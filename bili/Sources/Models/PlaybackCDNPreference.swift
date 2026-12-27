@@ -429,9 +429,8 @@ nonisolated enum MPVDeclaredAutoRouteMode: String, Equatable, Sendable {
 }
 
 /// Pure, immutable, declared-only route plan for MPV `.automatic` mode.
-/// Never synthesizes URLs except in the strictly gated all-declared-UPOS-failed rescue path,
-/// which preserves the exact `/upgcxcode/` path and signed query while switching only the host
-/// to a live-verified healthy Bilibili `upos-*.bilivideo.com` mirror.
+/// Health and probe hints rank intact declarations; they never authorize
+/// transferring a signed path/query to another host.
 nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
     let orderedURLs: [URL]
     let relayEligibleURLs: [URL]
@@ -596,96 +595,6 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         return !firstLabel.contains("302")
     }
 
-    /// True only for genuine HTTPS Bilibili `/upgcxcode/` UPOS URLs eligible for host-only rescue.
-    static func isRescuableUPOSURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.user == nil,
-              url.password == nil,
-              url.port == nil || url.port == 443,
-              isEligibleUPOSMirrorHost(url.host),
-              !url.isPCDNOrMCDNURL,
-              !url.isAkamaiHost,
-              url.path.lowercased().contains("/upgcxcode/")
-        else { return false }
-        return true
-    }
-
-    /// Safely synthesizes host-only UPOS rescue URLs ONLY when ALL 4 conditions hold:
-    /// 1. `requestedPreference == .automatic`
-    /// 2. Every usable declared URL in this representation is known-failed/avoided/degraded
-    /// 3. At least one declared URL is a genuine `https://upos-*.bilivideo.com/upgcxcode/` URL
-    /// 4. At least one verified live-healthy `upos-*.bilivideo.com` host is available and not failed
-    static func allDeclaredFailedUPOSRescueURLs(
-        declaredURLs: [URL],
-        requestedPreference: PlaybackCDNPreference,
-        failedHosts: Set<String>,
-        liveHealthyUPOSRescueHosts: [String],
-        includeAudioSessionAvoidance: Bool = false,
-        scope: PlaybackCDNRouteHealthScope = .current(),
-        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
-        now: Date = Date()
-    ) -> [URL] {
-        guard requestedPreference == .automatic,
-              !declaredURLs.isEmpty,
-              !liveHealthyUPOSRescueHosts.isEmpty
-        else { return [] }
-
-        let lookupHealthHost: (String) -> PlaybackCDNRouteHealthSummary = { host in
-            if let healthSummary { return healthSummary(host, scope) }
-            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
-        }
-        let sessionAvoided = includeAudioSessionAvoidance
-            ? MPVExternalAudioHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
-            : Set<String>()
-        let allFailed = sessionAvoided.union(
-            failedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
-
-        // Condition 2: EVERY usable declared URL must be known-failed/avoided/degraded.
-        for url in declaredURLs {
-            guard let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !host.isEmpty
-            else { return [] }
-            let isKnownFailed = allFailed.contains(host) || lookupHealthHost(host).isDegraded
-            if !isKnownFailed {
-                return []
-            }
-        }
-
-        // Condition 3: Must have a genuine Bilibili HTTPS `/upgcxcode/` UPOS source template.
-        guard let sourceTemplate = declaredURLs.first(where: isRescuableUPOSURL),
-              let sourceComponents = URLComponents(url: sourceTemplate, resolvingAgainstBaseURL: false)
-        else { return [] }
-
-        // Condition 4: Rewrite ONLY host to verified live-healthy UPOS mirror host(s).
-        let declaredSet = Set(declaredURLs)
-        var seenHosts = Set<String>()
-        var rescueURLs: [URL] = []
-        for rawHost in liveHealthyUPOSRescueHosts {
-            let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let host = trimmed.hasSuffix(".") ? String(trimmed.dropLast()) : trimmed
-            guard isEligibleUPOSMirrorHost(host),
-                  !allFailed.contains(host),
-                  !lookupHealthHost(host).isDegraded,
-                  seenHosts.insert(host).inserted
-            else { continue }
-            var components = URLComponents()
-            components.scheme = "https"
-            components.host = host
-            components.port = nil
-            components.user = nil
-            components.password = nil
-            components.percentEncodedPath = sourceComponents.percentEncodedPath
-            components.percentEncodedQuery = sourceComponents.percentEncodedQuery
-            guard let rescued = components.url,
-                  isRescuableUPOSURL(rescued),
-                  !declaredSet.contains(rescued)
-            else { continue }
-            rescueURLs.append(rescued)
-            if rescueURLs.count >= 3 { break }
-        }
-        return rescueURLs
-    }
-
     static func hostOnlyLabel(_ rawHost: String?) -> String {
         guard let raw = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return "unknown"
@@ -844,23 +753,12 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             ordered = declared
         }
 
-        let rescueURLs = (requestedPreference == .automatic && !liveHealthyUPOSRescueHosts.isEmpty)
-            ? allDeclaredFailedUPOSRescueURLs(
-                declaredURLs: declared,
-                requestedPreference: requestedPreference,
-                failedHosts: liveFailedHosts,
-                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
-                scope: scope,
-                healthSummary: healthSummary,
-                now: now)
-            : []
-        let finalOrdered = rescueURLs.isEmpty ? ordered : (rescueURLs + ordered).removingDuplicates()
-        let relayEligible = finalOrdered.filter(isRelayEligible)
-        let mode: MPVDeclaredAutoRouteMode = rescueURLs.isEmpty
-            ? resolveMode(orderedURLs: finalOrdered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
-            : .uposAllDeclaredFailedRescue
+        // Route health is a ranking hint for actually declared signed URLs,
+        // never authorization to send their signed path/query to another host.
+        let relayEligible = ordered.filter(isRelayEligible)
+        let mode = resolveMode(orderedURLs: ordered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
         return MPVDeclaredAutoRoutePlan(
-            orderedURLs: finalOrdered,
+            orderedURLs: ordered,
             relayEligibleURLs: relayEligible,
             preferredHostMissing: preferredHostMissing,
             declaredCount: declared.count,
@@ -868,9 +766,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             mode: mode,
             hintHost: hintHostLabel,
             hintAgeSeconds: hint.ageSeconds,
-            scopeSummary: scopeText,
-            usedAllDeclaredFailedUPOSRescue: !rescueURLs.isEmpty,
-            approvedRescueURLs: rescueURLs)
+            scopeSummary: scopeText)
     }
 }
 

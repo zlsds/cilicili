@@ -628,16 +628,13 @@ extension VideoDetailViewModel {
                   owner.receipt.exactVerifiedFallback,
                   owner.receipt.lookupIdentity==StartupPlayURLLookupIdentity(bvid:detail.bvid,cid:cid,page:page),
                   verifiedFallbackPageMatches(data,identity:owner.receipt.lookupIdentity),
-                  proof.matches(bvid: detail.bvid, cid: cid, page: page, requestedQuality: q,
-                      networkGeneration: owner.receipt.scope.networkEpoch),
-                  proof.cachePlatform == BiliAPIClient.playURLCachePlatform(
-                      libraryStore.playbackStreamSourcePreference.cachePlatform, requestedQuality: q, isStartup: true),
-                  proof.requiresHardwareDecode == libraryStore.forceHardwareDecodeEnabled,
-                  proof.prefersBackupAudioURL == libraryStore.prefersBackupAudioURL,
-                  data.hasExplicitlyUnavailableQuality(q),
-                  BiliAPIClient.canUseUnavailablePreferredStartupFallback(data, requestedQuality: q, isAuthoritativeSource: true),
                   let selected = preferredDefaultVariant(in: variants),
-                  proof.matchesRepresentation(selected)
+                  proof.permitsCachedFallback(data: data, bvid: detail.bvid, cid: cid, page: page,
+                      requestedQuality: q, networkGeneration: owner.receipt.scope.networkEpoch,
+                      cachePlatform: BiliAPIClient.playURLCachePlatform(
+                          libraryStore.playbackStreamSourcePreference.cachePlatform, requestedQuality: q, isStartup: true),
+                      requiresHardwareDecode: libraryStore.forceHardwareDecodeEnabled,
+                      prefersBackupAudioURL: libraryStore.prefersBackupAudioURL, selected: selected)
             else { return false }
             return true
         }()
@@ -830,7 +827,7 @@ extension VideoDetailViewModel {
             let compatibleURL:URL?
             if let exact=exactAudio.first {
                 chosenAudio=exact;compatibleURL=nil;confirmedFreshAudio=true
-            } else if let compatible=confirmedAudioCompatibilityCandidate(in:data,excluding:oldAudio,videoHost:previous.videoURL?.host) {
+            } else if request.audioHasConfirmedExhaustion,let compatible=confirmedAudioCompatibilityCandidate(in:data,excluding:oldAudio,videoHost:previous.videoURL?.host) {
                 chosenAudio=compatible.stream;compatibleURL=compatible.url;freshAudioCompatibility=true
             } else {
                 playURLState = .failed(DASHAudioRecovery.exhausted)

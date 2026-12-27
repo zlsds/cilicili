@@ -287,6 +287,10 @@ nonisolated enum MPVAudioStartupPrecheck {
         /// Active lease owning background same-track probes (if still running) and/or
         /// the already-verified backup URL + scope validator + optional Mac URLSession.
         let backupProbeLease: BackupProbeLease?
+        // Exact attempt-local observations frozen before returning to the owner.
+        var confirmedFailedURLs: Set<URL> = []
+        var confirmedRedirectFailures: Set<URL> = []
+        var unconfirmedProbeURLs: Set<URL> = []
 
         init(
             audioFiles: [String],
@@ -386,6 +390,8 @@ nonisolated enum MPVAudioStartupPrecheck {
         var inFlightURLs: [Int: URL] = [:]
         var inFlightSameTrackIndices = Set<Int>()
         var deadIndices = Set<Int>()
+        var deniedRedirectIndices = Set<Int>()
+        var unconfirmedIndices = Set<Int>()
         var unconfirmedCount = 0
         var probedCount = 0
         var lastFailedHost: String?
@@ -698,11 +704,13 @@ nonisolated enum MPVAudioStartupPrecheck {
 
                 case let .httpFailure(host, statusCode):
                     deadIndices.insert(index)
+                    if [301,302,303,307,308].contains(statusCode){deniedRedirectIndices.insert(index)}
                     lastFailedHost = host
                     lastFailedStatus = statusCode
                     lastReason = "http=\(statusCode)"
 
                 case .unconfirmed:
+                    unconfirmedIndices.insert(index)
                     unconfirmedCount += 1
                 }
 
@@ -876,7 +884,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             probe: probe,
             onTransportFailure: onTransportFailure)
 
-        return await withTaskCancellationHandler {
+        var outcome: Outcome = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let earlyOutcome: Outcome? = state.lock.withLock {
                     if state.winnerResumed || state.probesCompleted {
@@ -903,6 +911,13 @@ nonisolated enum MPVAudioStartupPrecheck {
         } onCancel: {
             state.handleCallerCancelled()
         }
+        if !Task.isCancelled {
+            let evidence=state.lock.withLock { (state.deadIndices,state.deniedRedirectIndices,state.unconfirmedIndices) }
+            outcome.confirmedFailedURLs=Set(evidence.0.map{runnableURLs[$0]})
+            outcome.confirmedRedirectFailures=Set(evidence.1.map{runnableURLs[$0]})
+            outcome.unconfirmedProbeURLs=Set(evidence.2.map{runnableURLs[$0]})
+        }
+        return outcome
     }
 }
 

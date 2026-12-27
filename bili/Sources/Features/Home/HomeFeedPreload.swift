@@ -457,11 +457,13 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                     currentCDN: context.api.libraryStore.effectivePlaybackCDNPreference.cacheKey,
                     requestedCDN: context.cdnPreference.cacheKey)
             else { return }
-            guard self.stableVisibleBudget.record(candidateBVID) else { return }
-            await VideoPreloadCenter.shared.preloadSpeculativeStartup(
+            guard self.stableVisibleBudget.canRecord(candidateBVID) else { return }
+            let outcome=await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                 candidate.video, api: context.api, preferredQuality: context.preferredQuality,
                 cdnPreference: context.cdnPreference, intent: .visibleCandidate, expectedAccountScope: accountScope,
                 source: "\(prefix)Visible", speculationOwner: owner)
+            guard self.speculativeOwner==owner,self.stableVisibleFeedRootBVID==feedRootBVID else{return}
+            self.stableVisibleBudget.recordAdmission(outcome,for:candidateBVID)
         }
     }
     private func cancelStableVisiblePreload() {

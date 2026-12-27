@@ -372,6 +372,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let raw:PlayURLData
         let expiresAt:Date
         let detailWorkMs,playURLWorkMs,completedAt:Double
+        let completedDate:Date
+        let requestSource:StartupPlayURLRequestSource
     }
     private typealias StartupBroker = SharedStartupRequestBroker<StartupWarmKey, StartupData, StartupData, Error, Void>
     private var startupBroker = StartupBroker()
@@ -387,7 +389,21 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private var pgcMetadataSeed:PGCMetadataSeed?
     private var pressedStartupHold:(bvid:String,startedAt:Date)?
     private func trimReadyStartupPackages(now:Date=Date()){
+        let auth=snapshot(), scope=currentStartupWarmScope(auth:auth)
+        let quality=SharedPlaybackQualityPreference.storedTarget(networkClass:PlaybackEnvironment.current.networkClass)
+        for key in startupBroker.allKeys where key.scope != scope || key.preferredQuality != quality {
+            if startupBroker.pending(for:key) != nil {
+                MacPreloadTelemetry.shared.recordCancelled(bvid:key.bvid)
+                logStartupCandidate(key.bvid,event:"cancelled",reason:"scopeChanged")
+            }
+            if startupBroker.ready(for:key) != nil{logStartupCandidate(key.bvid,event:"evicted",reason:"scopeChanged")}
+            startupBroker.remove(key)
+        }
+        let before=Set(startupBroker.readyEntries.map(\.key))
         startupBroker.trimReady(now:now,ttl:StartupSpeculationPolicy.readyTTL,capacity:3)
+        for key in before.subtracting(startupBroker.readyEntries.map(\.key)) {
+            logStartupCandidate(key.bvid,event:"evicted",reason:"expiryOrCapacity")
+        }
     }
     private var liveCDNProbe = SharedPlaybackCDNLiveProbeOwner()
     private var liveCDNProbeTask:Task<Void,Never>?
@@ -746,7 +762,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     /// for the exact current representation, not the global default quality.
     func freshAudioRecoveryPlan(movie: Movie, cid: Int, original: MacDeclaredPlaybackPlan,
         excludedAudioURLs: Set<URL>, cdnConfiguration: MacAudioRecoveryCDNConfiguration,
-        entryIntent: PlaybackLoadEntryIntent) async throws -> MacDeclaredPlaybackPlan {
+        entryIntent: PlaybackLoadEntryIntent, audioHasConfirmedExhaustion:Bool) async throws -> MacDeclaredPlaybackPlan {
         // Recovery uses an authoritative fresh signed PlayURL for this exact representation.
         guard entryIntent == .recovery, !entryIntent.allowsStartupCache, isCurrentSelection(original), let stored = original.manualManifest,
               stored.bvid == movie.bvid, stored.cid == cid,
@@ -791,13 +807,13 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             // a nil renderer plan alone must never be treated as proof of failed audio.
             guard !declared.runnableURLs.isEmpty || !declared.knownFailedURLs.isEmpty,
                   Set(declared.runnableURLs).isSubset(of:excludedAudioURLs) else{throw CatalogError.unsupported}
-            if let compatible=compatibilityAudioPlan(source:source,videoPlan:freshBase,failed:originalAudio,
+            if audioHasConfirmedExhaustion,let compatible=compatibilityAudioPlan(source:source,videoPlan:freshBase,failed:originalAudio,
                 requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration){return compatible}
             throw CatalogError.unsupported
         }
         // A valid fresh response explicitly lacks the original spec. Choose one
         // compatible audio stream, but resolve the identical video rendition.
-        guard let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:originalAudio,
+        guard audioHasConfirmedExhaustion,let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:originalAudio,
             scope:key.scope.network,knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
             softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
             preferredVideoHost:original.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork),
@@ -1420,15 +1436,20 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         owner.lastRiskRefreshEpoch=riskEpoch;owner.lastRiskRefreshAt=now
         return try await wbi(auth,purpose:.playback,forcesNetworkRefresh:true,extraFence:fence)
     }
-    private func startupKey(_ movie:Movie,auth:BiliAccountCredentialSnapshot)->StartupWarmKey{
+    private func currentStartupWarmScope(auth:BiliAccountCredentialSnapshot)->StartupWarmScope{
         let environment=PlaybackEnvironment.current
         let codec=VideoCodecPreference.stored()
-        let scope=StartupWarmScope(accountVersion:auth.version,accountMID:auth.accountMID,
+        return StartupWarmScope(accountVersion:auth.version,accountMID:auth.accountMID,
             loggedIn:auth.isLoggedIn,purposeEnabled:auth.isPurposeEnabled,
             network:.current(networkClass:environment.networkClass),codec:codec,
             backupAudio:PlaybackAudioURLPolicy.stored(),requiresHardwareDecode:PlaybackHardwareDecodePolicy.stored(),
             isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
             networkSelection:.current(),streamSource:.stored(),fallbackDeadlineEnabled:PlayableFallbackDeadlineExperiment.stored())
+    }
+    private func startupKey(_ movie:Movie,auth:BiliAccountCredentialSnapshot)->StartupWarmKey{
+        let scope=currentStartupWarmScope(auth:auth)
+        let environment=PlaybackEnvironment.current
+        let codec=scope.codec
         // A package describes the default part. The speculative seed is not the
         // request identity; startupData.cid is validated against authoritative /view before publication.
         return StartupWarmKey(bvid:movie.bvid,cid:nil,page:nil,
@@ -1464,44 +1485,54 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     func cancelStartupWarmup(for bvid:String?=nil){
         for key in startupBroker.allKeys where bvid==nil || bvid==key.bvid {
-            if startupBroker.pending(for:key) != nil { MacPreloadTelemetry.shared.recordCancelled(bvid:key.bvid) }
+            if startupBroker.pending(for:key) != nil {
+                MacPreloadTelemetry.shared.recordCancelled(bvid:key.bvid)
+                logStartupCandidate(key.bvid,event:"cancelled",reason:"scopeOrPressureInvalidated")
+            }
+            if startupBroker.ready(for:key) != nil{logStartupCandidate(key.bvid,event:"evicted",reason:"scopeOrPressureInvalidated")}
             startupBroker.remove(key)
         }
+        pressedStartupHold=nil
     }
     /// Cancels only in-flight speculative tasks while keeping scope-valid ready cache entries reusable.
-    func cancelPendingStartupWarmup(for bvid:String?=nil,preservingPressed:Bool=false){
+    func cancelPendingStartupWarmup(for bvid:String?=nil,preservingPressed:Bool=false,preserving keptBVID:String?=nil){
         let now=Date()
-        for key in startupBroker.pendingKeys where (bvid==nil || bvid==key.bvid) && startupBroker.pending(for:key)?.demand != true {
+        for key in startupBroker.pendingKeys where (bvid==nil || bvid==key.bvid) && key.bvid != keptBVID && startupBroker.pending(for:key)?.demand != true {
             if preservingPressed,let hold=pressedStartupHold,hold.bvid==key.bvid,
                 !StartupSpeculationPolicy.mayReplace(currentIsPressed:true,nextIsPressed:false,
                     currentAge:now.timeIntervalSince(hold.startedAt)){continue}
             MacPreloadTelemetry.shared.recordCancelled(bvid:key.bvid)
+            logStartupCandidate(key.bvid,event:"cancelled",reason:"speculativeOwnerRetired")
             startupBroker.cancel(key)
         }
     }
-    func cancelStartupWarmup(preserving bvid:String){
-        for key in startupBroker.allKeys where key.bvid != bvid {
-            if startupBroker.pending(for:key) != nil { MacPreloadTelemetry.shared.recordCancelled(bvid:key.bvid) }
-            startupBroker.remove(key)
-        }
+    private func logStartupCandidate(_ bvid:String,event:String,reason:String,source:String="-"){
+        MacPlaybackDiagLogger.write(["event":"preloadCandidateV1","bvid":bvid,"phase":event,"reason":reason,"source":source])
     }
-    func prewarmStartup(_ movie:Movie,intent:PlaybackEntryIntent,activePlaybackBandwidthConstrained:Bool=false,isFocusedOtherPlayback:Bool=false){
-        guard intent.isSpeculative, !movie.isPGC, Self.watchPage(movie) != nil else{return}
+    @discardableResult func prewarmStartup(_ movie:Movie,intent:PlaybackEntryIntent,activePlaybackBandwidthConstrained:Bool=false,isFocusedOtherPlayback:Bool=false,source:String="unknown")->StartupSpeculativeAdmission{
+        guard intent.isSpeculative, !movie.isPGC, Self.watchPage(movie) != nil else{return .declined}
         guard allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:activePlaybackBandwidthConstrained,
-            isFocusedOtherPlayback:isFocusedOtherPlayback) else{cancelPendingStartupWarmup();return}
+            isFocusedOtherPlayback:isFocusedOtherPlayback) else{
+            logStartupCandidate(movie.bvid,event:"skipped",reason:"environmentOrPlayback",source:source)
+            cancelPendingStartupWarmup();return .declined
+        }
         let auth=snapshot(),key=startupKey(movie,auth:auth),now=Date()
         trimReadyStartupPackages(now:now)
         if let hold=pressedStartupHold,hold.bvid != movie.bvid,
             startupBroker.pendingKeys.contains(where:{$0.bvid==hold.bvid}),
             !StartupSpeculationPolicy.mayReplace(currentIsPressed:true,nextIsPressed:intent.isPressed,
-                currentAge:now.timeIntervalSince(hold.startedAt)){return}
+                currentAge:now.timeIntervalSince(hold.startedAt)){
+                logStartupCandidate(movie.bvid,event:"skipped",reason:"pressedHold",source:source);return .declined
+            }
         if intent.isPressed {pressedStartupHold=(movie.bvid,now)}
         switch startupBroker.eligible(key,now:now,maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge) {
-        case .ready,.pending:return
+        case .ready:logStartupCandidate(movie.bvid,event:"coalesced",reason:"ready",source:source);return .ready
+        case .pending:logStartupCandidate(movie.bvid,event:"coalesced",reason:"pending",source:source);return .joined
         case .miss:break
         }
         cancelPendingStartupWarmup()
         MacPreloadTelemetry.shared.recordTop1Selected(bvid:movie.bvid)
+        logStartupCandidate(movie.bvid,event:"admitted",reason:"newOwner",source:source)
         let id=UUID()
         let task=Task(priority:intent.priority){[weak self] () throws -> StartupData in
             guard let self else{throw CancellationError()}
@@ -1513,15 +1544,20 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 if self.startupBroker.publish(.init(ownerID:id,value:value,date:completed,expiresAt:value.expiresAt),
                     for:key,owner:id,now:completed){
                     MacPreloadTelemetry.shared.recordReadyPublished()
+                    self.logStartupCandidate(movie.bvid,event:"ready",reason:"published",source:source)
                     self.trimReadyStartupPackages(now:completed)
                 }
                 return value
             }catch{
+                if self.startupBroker.owns(key,owner:id){
+                    self.logStartupCandidate(movie.bvid,event:"finished",reason:Task.isCancelled ? "cancelled":"failed",source:source)
+                }
                 self.startupBroker.finish(key,owner:id)
                 throw error
             }
         }
         startupBroker.start(key:key,owner:id,task:task,demand:false,beganAt:now)
+        return .admitted
     }
     private func fetchStartupData(_ movie:Movie,selectedCID:Int?,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,requestSource:StartupPlayURLRequestSource = .foreground) async throws -> StartupData {
@@ -1574,7 +1610,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 message:"startupCIDPath=\(reuseHint ? "verifiedParallel":hintedCID == nil ? "serialNoSeed":"seedRejected")")
             return StartupData(details:details,cid:cid,raw:raw,
                 expiresAt:PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL),
-                detailWorkMs:detailWorkMs,playURLWorkMs:playURLWorkMs,completedAt:CACurrentMediaTime())
+                detailWorkMs:detailWorkMs,playURLWorkMs:playURLWorkMs,completedAt:CACurrentMediaTime(),completedDate:Date(),requestSource:requestSource)
         }onCancel:{hintedTask?.cancel();detailTask.cancel()}
     }
     private func isPlayURLRequestCurrent(_ movie:Movie,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey)->Bool{
@@ -1758,7 +1794,24 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             })
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
         if let best=result.best,best.data.hasPlayableMediaQuality(quality) || best.isVerifiedUnavailablePreferredFallback {
-            return (best.data,(CACurrentMediaTime()-started)*1000)
+            var data=best.data
+            if !data.hasPlayableMediaQuality(quality),best.isVerifiedUnavailablePreferredFallback,
+               data.hasExplicitlyUnavailableQuality(quality),
+               let selectedQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:quality),
+               selectedQuality<quality,let variant=data.playVariants.first(where:{$0.isPlayable && $0.quality==selectedQuality}),
+               let video=variant.videoStream,let audio=variant.audioStream {
+                let page:SharedStartupWebpageIdentity?
+                if let knownPage{page=knownPage}else if let pageAuthority{page=try? await pageAuthority()}else{page=nil}
+                try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
+                if let page,page.bvid==movie.bvid,page.cid==cid {
+                    data.verifiedStartupFallback = .init(bvid:movie.bvid,cid:cid,page:page.page,
+                        requestedQuality:quality,selectedQuality:selectedQuality,networkGeneration:key.scope.network.networkGeneration,
+                        cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
+                        prefersBackupAudioURL:key.scope.backupAudio,verifiedVideoStream:video,verifiedAudioStream:audio,
+                        isCIDBound:data.startupCIDBoundIdentity?.matches(bvid:movie.bvid,cid:cid)==true)
+                }
+            }
+            return (data,(CACurrentMediaTime()-started)*1000)
         }
         let terminalErrors=result.observedErrors.filter{!SharedFullPlayURLFallbackTransaction.permitsAuthenticatedContinuation(after:$0)}
         if let unsafe=terminalErrors.first(where:{!SharedFullPlayURLFallbackTransaction.permitsRetainingAuthenticatedCandidate(after:$0)}){
@@ -1941,7 +1994,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             quality:key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred,codec:key.scope.codec)
         return StartupData(details:details,cid:cid,raw:raw,
             expiresAt:PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL),
-            detailWorkMs:detailWorkMs,playURLWorkMs:(CACurrentMediaTime()-playStart)*1000,completedAt:CACurrentMediaTime())
+            detailWorkMs:detailWorkMs,playURLWorkMs:(CACurrentMediaTime()-playStart)*1000,completedAt:CACurrentMediaTime(),completedDate:Date(),requestSource:.foreground)
     }
     /// The existing account-owned WBI transport and shared codec policy, with the
     /// dedicated PGC endpoint. Explicit API denial is terminal; no alternative API.
@@ -2030,7 +2083,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         if !movie.isPGC, entryIntent.allowsStartupCache, selectedCID==nil {
             claimed=startupBroker.claim(key,now:Date(),maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge)
         } else { claimed = .miss }
-        cancelStartupWarmup()
+        cancelPendingStartupWarmup()
         switch claimed {
         case .ready(let ready): prepared=ready.value;warmUse="ready"
         case .pending(let entry):
@@ -2045,6 +2098,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 } else {
                     entry.task.cancel()
                     MacPreloadTelemetry.shared.recordCancelled(bvid:movie.bvid)
+                    logStartupCandidate(movie.bvid,event:"cancelled",reason:"joinDeadline")
                     try Task.checkCancellation()
                     SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm join=deadlineCancelled")
                 }
@@ -2055,44 +2109,79 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         guard snapshot()==auth,key.scope.network.isCurrent() else{throw CatalogError.changedScope}
         // Preference changes fence pending and cold results alike; never select using a different profile from the query.
         guard startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
-        // A speculative miss uses exactly the original cold request path.
-        let value:StartupData
-        if let prepared{value=prepared}
-        else{value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)}
+        let canCache = !movie.isPGC && entryIntent.allowsStartupCache && selectedCID==nil
+        let quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
+        func resolve(_ data:StartupData)->MacDeclaredPlaybackPlan? {
+            guard PlayURLMediaExpiration.isReusable(expirationDate:data.expiresAt) else{return nil}
+            return MacDeclaredPlaybackPlan.resolve(data:data.raw,scope:key.scope.network,credentialVersion:auth.version,
+                accountMID:auth.accountMID,codec:key.scope.codec,preferredQuality:quality,
+                requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
+                shouldPreferEfficientVideo:PlaybackEnvironment.current.shouldPreferConservativePlayback,isCellularNetwork:key.scope.isCellularNetwork,
+                networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence())
+        }
+        func acceptable(_ data:StartupData,_ plan:MacDeclaredPlaybackPlan)->Bool{
+            if plan.variant.satisfiesPreferredQuality(quality){return true}
+            guard key.scope.networkSelection.isAutomatic,!data.raw.shouldRefetchForPreferredQuality(quality),
+                let proof=data.raw.verifiedStartupFallback,
+                let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:data.cid,
+                    authoritativeBVID:data.details.bvid,pages:data.details.pages) else{return false}
+            return proof.permitsCachedFallback(data:data.raw,bvid:movie.bvid,cid:data.cid,page:page.page,
+                requestedQuality:quality,networkGeneration:key.scope.network.networkGeneration,
+                cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
+                prefersBackupAudioURL:key.scope.backupAudio,selected:plan.variant)
+        }
+        var value:StartupData,plan:MacDeclaredPlaybackPlan
+        if let prepared,let cached=resolve(prepared),acceptable(prepared,cached){
+            value=prepared;plan=cached
+        }else{
+            let deferred=prepared.flatMap{candidate in resolve(candidate).map{(candidate,$0)}}
+            if prepared != nil{
+                logStartupCandidate(movie.bvid,event:"refetch",reason:deferred == nil ? "unusable":"targetNotProven")
+                warmUse="unusableFallback"
+            }
+            do{
+                value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)
+                try Task.checkCancellation()
+                guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
+                guard let resolved=resolve(value) else{throw CatalogError.unsupported}
+                plan=resolved
+            }catch{
+                try Task.checkCancellation()
+                guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key,
+                    entryIntent.allowsNetworkFailureCacheFallback,key.scope.networkSelection.isAutomatic,
+                    SharedFullPlayURLFallbackTransaction.permitsRetainingAuthenticatedCandidate(after:error),
+                    let (candidate,_)=deferred,let currentPlan=resolve(candidate) else{throw error}
+                value=candidate;plan=currentPlan;warmUse="networkFailureDeferredCache"
+            }
+        }
         try Task.checkCancellation()
         guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
-        guard let plan=MacDeclaredPlaybackPlan.resolve(data:value.raw,scope:key.scope.network,credentialVersion:auth.version,
-            accountMID:auth.accountMID,codec:key.scope.codec,preferredQuality:(key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred),
-            requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
-            shouldPreferEfficientVideo:PlaybackEnvironment.current.shouldPreferConservativePlayback,isCellularNetwork:key.scope.isCellularNetwork,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence()) else{
-            // Failed speculative data must not suppress the cold route's original fallback.
-            guard prepared != nil else{throw CatalogError.unsupported}
-            SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=unusableFallback")
-            let fresh=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)
-            guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
-            guard let plan=MacDeclaredPlaybackPlan.resolve(data:fresh.raw,scope:key.scope.network,credentialVersion:auth.version,
-                accountMID:auth.accountMID,codec:key.scope.codec,preferredQuality:(key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred),
-                requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
-                shouldPreferEfficientVideo:PlaybackEnvironment.current.shouldPreferConservativePlayback,isCellularNetwork:key.scope.isCellularNetwork,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence()) else{throw CatalogError.unsupported}
-            recordPreloadOutcome(startupTapIntent,movie:movie,cache:"unusableFallback")
-            recordStartupTapData(startupTapIntent,movie:movie,value:fresh,cache:"unusableFallback")
-            return(plan.retaining(.init(bvid:movie.bvid,cid:fresh.cid,data:fresh.raw,expiresAt:fresh.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),fresh.details,fresh.cid)
+        // Demand may retain its validated default-part result, without renewing the
+        // original response timestamp, signed expiry or cache scope on consumption.
+        if canCache,acceptable(value,plan),Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL {
+            startupBroker.store(.init(value:value,date:value.completedDate,expiresAt:value.expiresAt),for:key)
+            trimReadyStartupPackages()
         }
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
         let measuredCache:String
         if let intent=startupTapIntent,warmUse=="ready" || warmUse=="joined"{
             measuredCache=value.completedAt<=intent.at ? "ready":"joined"
         }else{measuredCache=warmUse}
-        recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache)
+        recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource)
         recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache)
         return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid)
     }
-    private func recordPreloadOutcome(_ intent:StartupTapIntent?,movie:Movie,cache:String){
+    private func startupProofPlatform(_ key:StartupWarmKey)->String{
+        "mac-startup-wbi-v18-\(key.scope.streamSource.cachePlatform)-\(key.codecPolicy)"
+    }
+    private func recordPreloadOutcome(_ intent:StartupTapIntent?,movie:Movie,cache:String,requestSource:StartupPlayURLRequestSource){
         // Only measured user taps belong to the hit-rate denominator. API/byte counters are not observed here.
-        guard intent != nil else{return}
-        let telemetry=MacPreloadTelemetry.shared.recordOpen(bvid:movie.bvid,cacheOutcome:cache)
+        guard let intent else{return}
+        // Exact links and search-submit are measured, but are not card predictions.
+        let telemetry=intent.source=="macCard" ? MacPreloadTelemetry.shared.recordOpen(bvid:movie.bvid,cacheOutcome:cache)
+            : MacPreloadTelemetry.shared.snapshot()
         MacPlaybackDiagLogger.write([
-            "event":"preloadOutcome","bvid":movie.bvid,"cache":cache,
+            "event":"preloadOutcome","bvid":movie.bvid,"cache":cache,"source":intent.source,"responseOrigin":requestSource.rawValue,
             "speculativeAdmissions":telemetry.top1SelectedCount,"warmClickHits":telemetry.top1ClickHitCount,
             "warmClickHitRate":telemetry.top1ClickHitRate,"readyCount":telemetry.readyCount,
             "joinedCount":telemetry.joinedCount,"missCount":telemetry.missCount,

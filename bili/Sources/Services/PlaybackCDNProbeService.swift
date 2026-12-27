@@ -400,8 +400,8 @@ nonisolated struct SharedPlaybackCDNLiveProbeOwner: Sendable {
         guard let snapshot, !snapshot.isExpired(now: now, freshnessInterval: freshnessInterval) else { return [] }
         let failed = failedHosts(context: context, now: now, freshnessInterval: freshnessInterval)
         var bestLatency: [String:Int] = [:]
-        for result in snapshot.results where result.probeMode == .realPlaybackURL
-            && result.didSucceed && !result.isWeakReference && result.isCandidateCompatible {
+        for result in snapshot.results where result.isActionableForPlaybackRecommendation
+            && result.downloadKilobytesPerSecond != nil {
             let age = now.timeIntervalSince(result.verifiedAt ?? snapshot.probedAt)
             guard age >= -120, age < freshnessInterval,
                   let host = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil

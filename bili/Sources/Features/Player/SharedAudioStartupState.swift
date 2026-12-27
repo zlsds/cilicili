@@ -1,5 +1,72 @@
 import Foundation
 
+/// Immutable command/load epoch. A later seek request must never relabel an
+/// old native failure just because its event has not yet drained.
+nonisolated struct SharedAudioReceiptEpochFence: Equatable, Sendable {
+    let generation:Int
+    let seekEpoch:UInt64
+    func matches(generation:Int,seekEpoch:UInt64)->Bool {
+        self.generation==generation && self.seekEpoch==seekEpoch
+    }
+}
+
+/// Per-attempt, in-memory audio evidence. URL values are exact signed addresses;
+/// never serialize/log this receipt. The caller owns account, network, media,
+/// generation and seek fences; an invalidated receipt cannot authorize recovery.
+nonisolated struct SharedAudioAttemptReceipt: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let admittedURLs: Set<URL>
+    let scopedExcludedURLs: Set<URL>
+    private(set) var confirmedProbeFailures: Set<URL>
+    let confirmedRedirectFailures: Set<URL>
+    let unconfirmedProbeURLs: Set<URL>
+    private(set) var nativeSubmittedURLs: Set<URL> = []
+    private(set) var nativeTerminalFailures: Set<URL> = []
+    private(set) var nativeRetiredFailures: Set<URL> = []
+    private(set) var decodedURL: URL?
+    private(set) var isValid = true
+
+    init(admitted: [URL], scopedExcluded: [URL] = [], confirmed: Set<URL> = [],
+         redirects:Set<URL> = [], unconfirmed:Set<URL> = []) {
+        admittedURLs = Set(admitted)
+        scopedExcludedURLs = Set(scopedExcluded).subtracting(admittedURLs)
+        confirmedProbeFailures = confirmed.intersection(admittedURLs.union(scopedExcludedURLs))
+        confirmedRedirectFailures=redirects.intersection(confirmedProbeFailures).intersection(admittedURLs)
+        unconfirmedProbeURLs=unconfirmed.intersection(admittedURLs).subtracting(confirmedProbeFailures)
+    }
+    var description:String { "AudioAttemptReceipt(admitted=\(admittedURLs.count),failed=\(exactFailedURLs.count),valid=\(isValid))" }
+    var debugDescription:String { description }
+    var exactFailedURLs: Set<URL> { confirmedProbeFailures.union(nativeTerminalFailures) }
+    var hasExhaustedEligible: Bool {
+        isValid && decodedURL == nil && (!admittedURLs.isEmpty || !scopedExcludedURLs.isEmpty)
+            && admittedURLs.isSubset(of:exactFailedURLs)
+    }
+    func matchesDeclaredStream(_ stream: DASHStream?) -> Bool {
+        guard let stream else { return false }
+        let declared = Set([URL(string:stream.baseURL)].compactMap{$0} + stream.backupPlayURLs)
+        let considered=admittedURLs.union(scopedExcludedURLs)
+        return !considered.isEmpty && considered.isSubset(of:declared)
+    }
+    mutating func submitted(_ raw: String?) {
+        guard isValid, let raw, let url=URL(string:raw), admittedURLs.contains(url) else{return}
+        nativeSubmittedURLs.insert(url)
+    }
+    mutating func terminal(_ raw: String?) {
+        guard isValid, let raw, let url=URL(string:raw), nativeSubmittedURLs.contains(url), decodedURL != url else{return}
+        nativeTerminalFailures.insert(url)
+    }
+    /// Call only after native teardown completed for this exact owned pending
+    /// command, with the loaded media identity verified before destroying it.
+    mutating func retired(_ raw:String?) {
+        terminal(raw)
+        if let raw,let url=URL(string:raw),nativeTerminalFailures.contains(url) {nativeRetiredFailures.insert(url)}
+    }
+    mutating func ready(_ raw: String?) {
+        guard isValid, let raw, let url=URL(string:raw), nativeSubmittedURLs.contains(url) else{return}
+        decodedURL=url;nativeTerminalFailures.remove(url);nativeRetiredFailures.remove(url);confirmedProbeFailures.remove(url)
+    }
+    mutating func invalidate() { isValid=false }
+}
+
 /// Queue-owned pure external DASH audio startup policy. Platform adapters supply
 /// monotonic clocks and an exact native readiness snapshot, then execute the
 /// returned effects on their existing runtime queue. It never performs I/O.
@@ -18,6 +85,8 @@ nonisolated struct SharedAudioStartupState {
     private(set) var initialPending = false
     private(set) var initialAbortRequested = false
     private var initialCommand: UInt64?
+    private var backupAbortRequested = false
+    private(set) var attemptReceipt: SharedAudioAttemptReceipt?
     private var outerBudget: TimeInterval = 6.7
     private(set) var lastFailure: String?
 
@@ -51,7 +120,7 @@ nonisolated struct SharedAudioStartupState {
         nextCommandID = id
     }
     mutating func begin(mediaURL: String?, primary: String?, deferred: String?,
-                        fallback: [String], outerBudget: TimeInterval, isPrimary: Bool) {
+                        fallback: [String], outerBudget: TimeInterval, isPrimary: Bool, receipt: SharedAudioAttemptReceipt? = nil) {
         reset()
         self.mediaURL = mediaURL
         expectedURL = deferred ?? primary
@@ -60,6 +129,7 @@ nonisolated struct SharedAudioStartupState {
         initialPending = deferred != nil
         self.outerBudget = outerBudget
         self.isPrimary = isPrimary
+        attemptReceipt = receipt
     }
     mutating func nextCommand() -> UInt64 {
         nextCommandID &+= 1
@@ -82,8 +152,16 @@ nonisolated struct SharedAudioStartupState {
               lastFailure == nil else { return false }
         return verificationDeadline.map { now >= $0 } ?? true
     }
-    mutating func clearAbortIntent() { initialAbortRequested = false }
-    mutating func markReady() { mediaURL = nil }
+    mutating func clearAbortIntent() {
+        initialAbortRequested = false; backupAbortRequested = false
+        // A seek with an outstanding attach can invalidate that command's context.
+        // Normal startup resume before audio-add need not discard valid signed probes.
+        if pendingCommand != nil { attemptReceipt?.invalidate() }
+    }
+    mutating func markInitialLoadSubmitted() {
+        guard !initialPending else{return};attemptReceipt?.submitted(expectedURL)
+    }
+    mutating func markReady() { attemptReceipt?.ready(expectedURL); mediaURL = nil }
     mutating func promote(_ backup: String?) {
         guard let backup, backup != expectedURL else { return }
         remaining.removeAll { $0 == backup }
@@ -97,6 +175,8 @@ nonisolated struct SharedAudioStartupState {
         if let attachedURL, let command {
             expectedURL = attachedURL
             pendingCommand = command
+            backupAbortRequested = false
+            attemptReceipt?.submitted(attachedURL)
             verificationDeadline = nil
             isPrimary = false
         }
@@ -133,6 +213,7 @@ nonisolated struct SharedAudioStartupState {
             guard initialPending, pendingCommand == nil else { return .ignore }
             if status >= 0 {
                 pendingCommand = id
+                attemptReceipt?.submitted(expectedURL)
                 initialCommand = id
                 isPrimary = true
                 deadline = nil
@@ -155,6 +236,7 @@ nonisolated struct SharedAudioStartupState {
                 let didAbort = initialAbortRequested
                 initialAbortRequested = false
                 if status < 0 {
+                    attemptReceipt?.terminal(expectedURL)
                     let reason = didAbort ? "timeout" : "err=\(status)"
                     lastFailure = reason
                     promote(verifiedBackup)
@@ -169,9 +251,12 @@ nonisolated struct SharedAudioStartupState {
                 verificationDeadline = floor
                 return .receipt(failedURL: nil, reason: nil, disposeLease: false, deadline: arm(now: now, deferredFloor: floor))
             }
+            let didAbort = backupAbortRequested
+            backupAbortRequested = false
             if status < 0 {
-                let reason = policy == .preserveRecordedReason ? (lastFailure ?? "err=\(status)")
-                    : (lastFailure == "timeout" ? "timeout" : "err=\(status)")
+                attemptReceipt?.terminal(expectedURL)
+                let reason = didAbort ? "timeout" : (policy == .preserveRecordedReason ? (lastFailure ?? "err=\(status)")
+                    : (lastFailure == "timeout" ? "timeout" : "err=\(status)"))
                 lastFailure = reason
                 verificationDeadline = nil
                 return .receipt(failedURL: expectedURL, reason: reason, disposeLease: false, deadline: nil)
@@ -190,17 +275,20 @@ nonisolated struct SharedAudioStartupState {
             return .abort(id: id, deadline: arm(now: now, deferredFloor: floor), failedURL: nil)
 
         case let .backupTimeout(id):
-            guard owns(id), !awaitingInitial(id) else { return .ignore }
-            lastFailure = "timeout"
-            return .abort(id: id, deadline: nil, failedURL: expectedURL)
+            guard owns(id), !awaitingInitial(id), !backupAbortRequested else { return .ignore }
+            backupAbortRequested = true
+            // An abort request is not a completed failure. A positive reply
+            // may win the race and must still pass the exact readiness gate.
+            return .abort(id: id, deadline: nil, failedURL: nil)
 
         case let .check(now, mediaMatches, exactReady, selected):
             guard let deadline else { return .ignore }
             guard now < deadline else { return .exhausted(url: expectedURL, reason: lastFailure ?? "timeout") }
             guard pendingCommand == nil, mediaMatches else { return .wait }
-            if let expectedURL, exactReady { return .ready(url: expectedURL, primary: isPrimary) }
+            if let expectedURL, exactReady { attemptReceipt?.ready(expectedURL); return .ready(url: expectedURL, primary: isPrimary) }
             if let verificationDeadline, now < verificationDeadline { return .wait }
             let reason = lastFailure ?? (selected ? "noSampleRate" : "noTrack")
+            attemptReceipt?.terminal(expectedURL)
             lastFailure = nil
             return .retry(url: expectedURL, reason: reason)
         }

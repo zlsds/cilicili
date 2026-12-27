@@ -270,12 +270,12 @@ actor VideoPreloadCenter {
     // A visible/pressed card is speculative until navigation is committed. It may
     // share metadata and PlayURL work, but cannot promote a player, fetch media,
     // or cancel the demand owner's work. One ordinary candidate at a time.
-    func preloadSpeculativeStartup(_ video: VideoItem, api: BiliAPIClient,
+    @discardableResult func preloadSpeculativeStartup(_ video: VideoItem, api: BiliAPIClient,
         preferredQuality: Int?, cdnPreference: PlaybackCDNPreference,
         intent: PlaybackEntryIntent, expectedAccountScope: String?, source: String, relatedPrefetchID: String? = nil,
-        speculationOwner: UUID? = nil) async {
+        speculationOwner: UUID? = nil) async -> StartupSpeculativeAdmission {
         guard intent.isSpeculative, !Task.isCancelled, !video.bvid.isEmpty,
-              !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return }
+              !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return .declined }
         let live = await MainActor.run {
             (PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
                 api.libraryStore.effectivePlaybackCDNPreference.cacheKey, UIApplication.shared.applicationState == .active,
@@ -284,7 +284,7 @@ actor VideoPreloadCenter {
         guard !Task.isCancelled, live.2, live.0 == expectedAccountScope, live.1 == cdnPreference.cacheKey,
             (!source.hasPrefix("dailyPicks") || live.3 == preferredQuality),
             let scope = admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference)
-        else { return }
+        else { return .declined }
         let environment = PlaybackEnvironment.current
         let now = Date()
         guard StartupSpeculationPolicy.allowsMetadata(
@@ -293,10 +293,10 @@ actor VideoPreloadCenter {
             focusedOther: !shouldAllowPreload(bvid: video.bvid, priority: .utility),
             pressureUntil: speculationPressureUntil,
             lowDataMode: environment.isLowDataModeEnabled,
-            now: now) else { return }
+            now: now) else { return .declined }
         if let existing = speculativeCandidate, existing.bvid != video.bvid {
             guard StartupSpeculationPolicy.mayReplace(currentIsPressed: existing.intent.isPressed,
-                nextIsPressed: intent.isPressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return }
+                nextIsPressed: intent.isPressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return .declined }
             cancelOrdinarySpeculation(for: existing.bvid)
         }
         if speculativeCandidate?.bvid != video.bvid || (intent.isPressed && speculativeCandidate?.intent.isPressed != true) {
@@ -305,18 +305,37 @@ actor VideoPreloadCenter {
             // The same candidate has a new visible owner; retain its in-flight fetch.
             speculativeCandidate = (existing.bvid, existing.intent, existing.startedAt, speculationOwner)
         }
+        // The actor observes actual broker owner admission in the same turn.
+        // Mere selection, duplicate join or an environment decline cannot spend
+        // the visible-page admission budget.
+        func pendingOwners() -> Set<UUID> {
+            var owners=Set(startupBroker.pendingKeys.filter{$0.bvid==video.bvid && $0.scope==scope}
+                .compactMap{startupBroker.pending(for:$0)?.ownerID})
+            if let owner=detailBroker.pending(for:video.bvid)?.ownerID{owners.insert(owner)}
+            return owners
+        }
+        let before=pendingOwners()
         // Known CID: PlayURL and metadata can proceed together. Unknown CID:
         // existing detail owner resolves it once, then starts the same PlayURL path.
         preloadPlayInfo(video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
             priority: intent.priority, warmsMedia: intent.warmsMedia, mediaWarmupMode: .routePlanOnly,
             relatedPrefetchID: relatedPrefetchID, preloadSource: source, expectedAccountScope: expectedAccountScope)
-        if video.cid != nil {
-            Task(priority: .utility) {
-                guard self.validatedScope(scope) != nil, self.speculativeCandidate?.bvid == video.bvid,
-                    self.shouldAllowPreload(bvid: video.bvid, priority: .utility) else { return }
-                _ = try? await self.detail(for: video.bvid, api: api, priority: .utility)
-            }
+        if video.cid != nil, validatedScope(scope) != nil, speculativeCandidate?.bvid==video.bvid,
+            shouldAllowPreload(bvid:video.bvid,priority:.utility),cachedDetail(for:video.bvid)==nil,
+            detailBroker.pending(for:video.bvid)==nil {
+            // Install the existing detail owner synchronously so this admission
+            // includes the actual metadata request, not a speculative Task shell.
+            _=startDetailRequest(for:video.bvid,api:api,priority:.utility)
         }
+        let after=pendingOwners()
+        if !after.subtracting(before).isEmpty{return .admitted}
+        if !after.isEmpty{return .joined}
+        if let cid=video.cid ?? cachedDetail(for:video.bvid)?.cid,
+            cachedPlayURL(for:video.bvid,cid:cid,page:nil,preferredQuality:Self.effectiveStartupQuality(preferredQuality),scopeToken:scope) != nil,
+            !cachedPlayURLMissingPreferredQuality(for:video.bvid,cid:cid,page:nil,preferredQuality:Self.effectiveStartupQuality(preferredQuality)){
+            return .ready
+        }
+        return .declined
     }
     func cancelOrdinarySpeculation(ownedBy owner: UUID, preserving bvid: String? = nil) {
         guard let candidate = speculativeCandidate,
@@ -872,6 +891,9 @@ actor VideoPreloadCenter {
                     for: bvid, api: api, priority: .userInitiated, allowsRetryOnSpeculativeCancel: false)
             }
         }
+        return try await startDetailRequest(for:bvid,api:api,priority:priority).value
+    }
+    private func startDetailRequest(for bvid:String,api:BiliAPIClient,priority:TaskPriority)->Task<VideoItem,Error>{
         let boundAccount = currentScopeToken().accountScope, ownerID = UUID()
         let task = Task(priority: priority) { [bvid] in
             defer { self.detailBroker.finish(bvid, owner: ownerID) }
@@ -884,7 +906,7 @@ actor VideoPreloadCenter {
             return detail
         }
         detailBroker.start(key: bvid, owner: ownerID, task: task, demand: priority == .userInitiated)
-        return try await task.value
+        return task
     }
     func storeDetail(_ detail: VideoItem) {
         guard !detail.bvid.isEmpty else { return }

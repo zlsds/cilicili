@@ -235,6 +235,21 @@ nonisolated struct VerifiedStartupFallbackProof: Sendable {
             && self.requestedQuality == requestedQuality && selectedQuality < requestedQuality
             && self.networkGeneration == networkGeneration
     }
+    /// Cache consumption requires a proof created only by an authoritative race,
+    /// not inferred from a lower-quality payload or an expiry/deadline result.
+    func permitsCachedFallback(data: PlayURLData, bvid: String, cid: Int, page: Int?,
+        requestedQuality: Int, networkGeneration: UInt64, cachePlatform: String,
+        requiresHardwareDecode: Bool, prefersBackupAudioURL: Bool, selected: PlayVariant) -> Bool {
+        matches(bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality,
+            networkGeneration: networkGeneration)
+            && self.cachePlatform == cachePlatform
+            && self.requiresHardwareDecode == requiresHardwareDecode
+            && self.prefersBackupAudioURL == prefersBackupAudioURL
+            && data.hasExplicitlyUnavailableQuality(requestedQuality)
+            && SharedPlayURLCodecPolicy.canUseUnavailablePreferredStartupFallback(data,
+                requestedQuality: requestedQuality, isAuthoritativeSource: true)
+            && matchesRepresentation(selected)
+    }
     func matchesRepresentation(_ variant: PlayVariant) -> Bool {
         variant.isPlayable && !variant.isProgressiveFastStart && variant.quality == selectedQuality
             && variant.videoStream == verifiedVideoStream && variant.audioStream == verifiedAudioStream

@@ -139,21 +139,9 @@ nonisolated struct MacAudioContinuityReceipt:Equatable,Sendable {
 }
 
 nonisolated enum MacAudioRefreshFailureEvidence {
-    static func isConfirmedProbeFailure(_ disposition: MPVAudioStartupPrecheck.ProbeDisposition) -> Bool {
-        switch disposition {
-        case .httpFailure, .transportFailure: return true
-        case .playable, .unconfirmed: return false
-        }
-    }
-
     static func eligibleFailures(_ failures: Set<URL>, declared: [URL]) -> Set<URL> {
         failures.intersection(declared)
     }
 
-    /// Include a native URL only after its actual attach/load command was attempted.
-    /// endBeforeAudioReady is ambiguous (video could have failed) unless a prior
-    /// actual audio failure already recorded this URL.
-    static func nativeAttemptFailed(_ url: String, attempted: Set<String>, reason: String) -> Bool {
-        attempted.contains(url) && reason != "endBeforeAudioReady"
-    }
+
 }

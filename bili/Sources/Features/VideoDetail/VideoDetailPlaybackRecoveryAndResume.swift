@@ -398,6 +398,8 @@ nonisolated enum PlaybackRecoveryLoad {
         var audioExhaustionStream: DASHStream? = nil
         var audioExhaustionScope: PlaybackSourceContextScope? = nil
         var confirmedAudioExhaustionVariant: PlayVariant? = nil
+        var audioExhaustionFailedURLs:Set<URL> = []
+        var audioHasConfirmedExhaustion = false
     }
     @TaskLocal static var request: Request?
 }
@@ -759,7 +761,8 @@ extension VideoDetailViewModel {
                     }
                     return
                 case .exhausted:
-                    if reason?.underlyingDescription=="externalAudioPrecheckConfirmedExhausted",
+                    if let receipt=reason?.audioAttemptReceipt,receipt.hasExhaustedEligible,
+                        receipt.matchesDeclaredStream(failedVariant.audioStream),
                         tryConfirmedAudioCompatibility(failedVariant:failedVariant,preservedPlaybackIntent:preservedPlaybackIntent) {return}
                     playbackFallbackMessage = DASHAudioRecovery.exhausted
                     return
@@ -1048,7 +1051,16 @@ extension VideoDetailViewModel {
         let audioExhaustionStream = reason?.category == .externalAudioExhausted && noDeclaredCandidatesToken != nil
             ? failedVariant.audioStream : nil
         let audioExhaustionScope = audioExhaustionStream != nil ? currentPlaybackSourceContextScope() : nil
-        let confirmedAudioExhaustionVariant = reason?.underlyingDescription=="externalAudioPrecheckConfirmedExhausted" && audioExhaustionStream != nil ? failedVariant:nil
+        let audioReceipt:SharedAudioAttemptReceipt? = {
+            guard audioExhaustionStream != nil,selectedPlayVariant==failedVariant,
+                  currentPlayURLContextScope==audioExhaustionScope,
+                  let receipt=reason?.audioAttemptReceipt,receipt.isValid,receipt.matchesDeclaredStream(audioExhaustionStream) else{return nil}
+            return receipt
+        }()
+        // Valid native receipts preserve exact video/audio even if some candidates
+        // were unattempted. Only exhausted evidence authorizes compatibility.
+        let confirmedAudioExhaustionVariant = audioExhaustionStream != nil && selectedPlayVariant==failedVariant
+            && currentPlayURLContextScope==audioExhaustionScope ? failedVariant:nil
         let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
         let (aid, bvid, cid, failedVariantID) = (detail.aid, detail.bvid, selectedCID, failedVariant.id)
         cancelPlaybackRecoveryReloadTask(advancesGeneration: false)
@@ -1122,7 +1134,9 @@ extension VideoDetailViewModel {
                 account: account, bvid: bvid, cid: cid, generation: generation,
                 autoplay: shouldResumePlayback, resumeTime: resumeTime, rate: playbackRate.rawValue,
                 audioExhaustionStream:audioExhaustionStream,audioExhaustionScope:audioExhaustionScope,
-                confirmedAudioExhaustionVariant:confirmedAudioExhaustionVariant)
+                confirmedAudioExhaustionVariant:confirmedAudioExhaustionVariant,
+                audioExhaustionFailedURLs:audioReceipt?.exactFailedURLs ?? [],
+                audioHasConfirmedExhaustion:audioReceipt?.hasExhaustedEligible == true)
             await PlaybackRecoveryLoad.$request.withValue(request) {
                 await self.loadPlayURL(entryIntent: .recovery)
             }

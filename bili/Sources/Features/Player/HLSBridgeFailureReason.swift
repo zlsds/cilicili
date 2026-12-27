@@ -31,6 +31,8 @@ nonisolated struct HLSBridgeFailureReason: Sendable, Equatable {
     let category: HLSBridgeRemoteFailureCategory
     let statusCode: Int?
     let urlHost, rangeDescription, underlyingDescription: String?
+    // Attempt-local, exact signed evidence. Never include in diagnostic serialization.
+    var audioAttemptReceipt: SharedAudioAttemptReceipt? = nil
     var playbackMessage: String { category.playbackMessage }
     var allowsSameSourceRecovery: Bool {
         switch category {

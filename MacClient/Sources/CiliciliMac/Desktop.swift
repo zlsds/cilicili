@@ -8,7 +8,7 @@ import QuartzCore
 
 // Native adapter around the exact shared 1095 planner and classifier. Evidence writes
 // are returned to the calling account/generation owner; no detached task changes health.
-private struct MacAudioPrecheckResult:Sendable{let outcome:MPVAudioStartupPrecheck.Outcome;let transportFailures:[String:String];let candidates:MacAudioCandidateDiagnostics.Summary;let confirmedFailedURLs:Set<URL>}
+private struct MacAudioPrecheckResult:Sendable{let outcome:MPVAudioStartupPrecheck.Outcome;let transportFailures:[String:String];let candidates:MacAudioCandidateDiagnostics.Summary}
 private final class MacAudioPrecheckEvidence:@unchecked Sendable{
     private let lock=NSLock();private var failures=[String:String]()
     // ONE raw probe disposition map per precheck attempt, fed by the single probe callback.
@@ -18,9 +18,6 @@ private final class MacAudioPrecheckEvidence:@unchecked Sendable{
         var diagnosticState:MacAudioCandidateDiagnostics.ProbeState{
             switch self{case .pending:return .pendingAtSnapshot;case .finished(let disposition,_):return MacAudioCandidateDiagnostics.state(disposition)}
         }
-        var isConfirmedFailure:Bool{
-            if case .finished(let disposition,_)=self{return MacAudioRefreshFailureEvidence.isConfirmedProbeFailure(disposition)};return false
-        }
     }
     private var observations=[URL:Observation]()
     private var deniedRedirects=[URL:Int]()
@@ -28,12 +25,12 @@ private final class MacAudioPrecheckEvidence:@unchecked Sendable{
     func deniedRedirectStatus(for url:URL)->Int?{lock.withLock{deniedRedirects[url]}}
     func begin(_ url:URL){lock.withLock{observations[url] = .pending}}
     func finish(_ url:URL,_ disposition:MPVAudioStartupPrecheck.ProbeDisposition,detail:MacAudioCandidateDiagnostics.ProbeDetail){lock.withLock{observations[url] = .finished(disposition,detail)}}
-    func observed()->(states:[URL:MacAudioCandidateDiagnostics.ProbeState],details:[URL:MacAudioCandidateDiagnostics.ProbeDetail],confirmedFailed:Set<URL>){
+    func observed()->(states:[URL:MacAudioCandidateDiagnostics.ProbeState],details:[URL:MacAudioCandidateDiagnostics.ProbeDetail]){
         lock.withLock{
             let details=observations.compactMapValues{observation -> MacAudioCandidateDiagnostics.ProbeDetail? in
                 if case .finished(_,let detail)=observation{return detail};return nil
             }
-            return (observations.mapValues(\.diagnosticState),details,Set(observations.compactMap{$0.value.isConfirmedFailure ? $0.key:nil}))
+            return (observations.mapValues(\.diagnosticState),details)
         }
     }
     func record(_ host:String,_ reason:String){lock.withLock{failures[host]=reason}}
@@ -77,7 +74,7 @@ private enum MacAudioPrecheckAdapter{
         let observed=evidence.observed()
         let candidates=MacAudioCandidateDiagnostics.summarize(runnable:plan.audioCandidates,knownFailed:plan.knownFailedAudioCandidates,
             observations:observed.states,selected:outcome.deferredInitialPrimary ?? outcome.audioFiles.first,fallback:outcome.fallbackAudio ?? [],details:observed.details)
-        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates,confirmedFailedURLs:observed.confirmedFailed)
+        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates)
     }
 }
 // Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
@@ -294,6 +291,8 @@ enum MacPlaybackDiagLogger{
     @Published private var playbackDiagnostics = MacPlaybackDiagnosticsSnapshot()
     private var lastDiagLogClock:CFTimeInterval=0
     private var mediaOpenClock:CFTimeInterval?
+    private let startupMeasurementOwner=UUID()
+    private var searchResolveTapIntent:StartupTapIntent?
     private var startupTapIntent:StartupTapIntent?
     private var startupTapAttempt:UUID?
     private var startupSubphaseKeys=Set<String>()
@@ -342,6 +341,7 @@ enum MacPlaybackDiagLogger{
         let fallback: [URL]?
         let deferredPrimary: URL?
         let lease: MPVAudioStartupPrecheck.BackupProbeLease?
+        let audioReceipt:SharedAudioAttemptReceipt?
     }
     private var nativeSession = MacNativeLaunchOwnership<PreparedNativeLaunch>()
     private var surfaceWaitTask: Task<Void,Never>?
@@ -658,7 +658,10 @@ enum MacPlaybackDiagLogger{
                     result.outcome.backupProbeLease?.dispose()
                     self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return
                 }
-                self.audioRecoveryFailedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(result.confirmedFailedURLs,declared:plan.audioCandidates))
+                let audioReceipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
+                    confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
+                    unconfirmed:result.outcome.unconfirmedProbeURLs)
+                self.audioRecoveryFailedURLs.formUnion(audioReceipt.exactFailedURLs)
                 audioPrecheckMilliseconds=result.outcome.elapsedMs
                 let selectionLabel=result.outcome.allConfirmedUnavailable ? "exhausted" : (result.outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (result.outcome.audioFiles.isEmpty ? "deferred" : (result.outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))
                 var fields=result.candidates.payload
@@ -681,19 +684,19 @@ enum MacPlaybackDiagLogger{
                 let fallback=(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))
                 guard !result.outcome.allConfirmedUnavailable,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
                     result.outcome.backupProbeLease?.dispose()
-                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"precheck",failedURLs:result.confirmedFailedURLs)
+                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"precheck",receipt:audioReceipt)
                     return
                 }
                 self.activeBackupProbeLease=result.outcome.backupProbeLease
                 // Preserve non-nil fallback sentinel even for a single playable primary: decoded audio must be verified.
-                self.stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:audio,fallback:fallback,deferredInitialPrimary:deferredPrimary,backupProbeLease:result.outcome.backupProbeLease)
+                self.stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:audio,fallback:fallback,deferredInitialPrimary:deferredPrimary,backupProbeLease:result.outcome.backupProbeLease,audioReceipt:audioReceipt)
             }
         }else{stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:nil,fallback:nil,deferredInitialPrimary:nil,backupProbeLease:nil)}
     }
-    private func stagePreparedNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?){
+    private func stagePreparedNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?,audioReceipt:SharedAudioAttemptReceipt?=nil){
         guard generation==mediaID,nativeGeneration==attempt,
               nativeSession.prepare(.init(url:url,relay:relay,mediaID:mediaID,attempt:attempt,
-                  audio:audio,fallback:fallback,deferredPrimary:deferredInitialPrimary,lease:backupProbeLease),for:attempt)
+                  audio:audio,fallback:fallback,deferredPrimary:deferredInitialPrimary,lease:backupProbeLease,audioReceipt:audioReceipt),for:attempt)
         else { backupProbeLease?.dispose();return }
         submitPreparedNativeIfReady()
         guard nativeGeneration==attempt,nativeSession.submittedAttempt==nil else { return }
@@ -720,10 +723,19 @@ enum MacPlaybackDiagLogger{
         }
         surfaceWaitTask?.cancel();surfaceWaitTask=nil
         launchNativeEngine(url:launch.url,relay:launch.relay,view:view,mediaID:launch.mediaID,attempt:launch.attempt,
-            audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease)
+            audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease,audioReceipt:launch.audioReceipt)
     }
-    private func handleExternalAudioExhaustion(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,source:String,failedURLs:Set<URL>){
+    private func handleExternalAudioExhaustion(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,source:String,receipt:SharedAudioAttemptReceipt){
         guard generation==mediaID,nativeGeneration==attempt else{return}
+        guard catalog.isCurrentSelection(plan) else{
+            invalidateStartupTap("audioReceiptScopeChanged");ready=false;loadingPlayback=false;playbackIssue=CatalogError.changedScope.localizedDescription
+            pendingNativeURL=nil;stopRelay(next:.terminal);return
+        }
+        let hasCurrentReceipt=receipt.isValid && receipt.matchesDeclaredStream(plan.variant.audioStream)
+        let hasConfirmedExhaustion=hasCurrentReceipt && receipt.hasExhaustedEligible
+        // A hard timeout with no owned terminal receipt still has the existing
+        // bounded same-spec refresh, but cannot authorize an audio downgrade.
+        let failedURLs=hasCurrentReceipt ? receipt.exactFailedURLs : []
         let movie=current,cid=currentCID
         let exact=MacRenditionKey(plan.variant)
         let cdnConfiguration=audioRecoveryCDNConfiguration ?? plan.networkSelection
@@ -740,7 +752,7 @@ enum MacPlaybackDiagLogger{
             canRequestBoundedPlayURLRefresh:eligible,coordinator:&recoveryCoordinator)
         guard decision.shouldHandleFailure else{return}
         let compatible:MacDeclaredPlaybackPlan? = {
-            guard decision.action == .exhausted,audioRecoveryRefreshTask==nil,let movie,let cid,
+            guard decision.action == .exhausted,hasConfirmedExhaustion,audioRecoveryRefreshTask==nil,let movie,let cid,
                 (!plan.usesAudioCompatibilityFallback || plan.audioContinuitySettings != nil),MacAudioCompatibilityRecoveryBudget.allows(
                     freshAttempts:audioRecoveryRefreshAttempts,compatibilityAttempts:audioRecoveryCompatibilityAttempts,
                     current:catalog.isCurrentSelection(plan),automatic:cdnConfiguration.permits(.current()),
@@ -755,7 +767,8 @@ enum MacPlaybackDiagLogger{
             "videoHost":selectedRoute?.displayText ?? "unknown","audioSwitchCount":audioSwitchCount,
             "failureSource":source,"exactFailedCount":failedURLs.intersection(plan.audioCandidates).count,"declaredCandidateCount":plan.audioCandidates.count,
             "failedCandidateIndices":plan.audioCandidates.enumerated().compactMap{failedURLs.contains($0.element) ? $0.offset:nil},
-            "chainExcludedExactCount":audioRecoveryFailedURLs.count,
+            "chainExcludedExactCount":audioRecoveryFailedURLs.count,"receiptConfirmedExhaustion":hasConfirmedExhaustion,
+            "receiptCurrent":hasCurrentReceipt,"nativeRetiredCount":receipt.nativeRetiredFailures.count,
             "decision":decision.action == .reloadPlayURL ? "refreshExactRendition":(compatible != nil ? "compatibleAudio":"terminal")])
         if let compatible,let url=pendingNativeURL.flatMap({compatible.videoCandidates.contains($0) ? $0:nil}) ?? compatible.videoCandidates.first,
             let movie,let cid,cdnConfiguration.permits(.current()),catalog.isCurrentSelection(compatible) {
@@ -791,7 +804,7 @@ enum MacPlaybackDiagLogger{
                 do{
                     guard self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery) else{return}
                     let next=try await self.catalog.freshAudioRecoveryPlan(movie:movie,cid:cid,original:plan,
-                        excludedAudioURLs:excluded,cdnConfiguration:cdnConfiguration,entryIntent:.recovery)
+                        excludedAudioURLs:excluded,cdnConfiguration:cdnConfiguration,entryIntent:.recovery,audioHasConfirmedExhaustion:hasConfirmedExhaustion)
                     try Task.checkCancellation()
                     guard self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery),
                           self.current?.bvid==movie.bvid,self.currentCID==cid,
@@ -830,10 +843,11 @@ enum MacPlaybackDiagLogger{
         playbackIssue=DASHAudioRecovery.exhausted;pendingNativeURL=nil;stopRelay(next:.terminal)
     }
 
-    private func launchNativeEngine(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?){
+    private func launchNativeEngine(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?,audioReceipt:SharedAudioAttemptReceipt?){
         guard validateAudioRecoveryCDN() else{backupProbeLease?.dispose();return}
         mpvSubmitClock=CACurrentMediaTime();audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;fileLoadedMilliseconds=nil;view.metalLayer.clear();controlsPending=false
         startupStage("loadSubmittedMs")
+        startupStage("macSurfaceReadyMs")
         selectedAudioHost=(deferredInitialPrimary ?? audio)?.host
         selectedAudioSpecification=nil;compatibleAudioReceipt=nil
         view.configureDynamicRange(isHDR: activePlan?.variant.dynamicRange.isHDR == true)
@@ -843,9 +857,27 @@ enum MacPlaybackDiagLogger{
             if !receipt.lease.isActive || catalog.cloudHistoryReadRequest() != receipt.request {nativeResumeTime=0}
             initialCloudResume=nil
         }
-        native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],
+        let timingObserver:MacMPVBackend.StartupTimingObserver?
+        if let intent=startupTapIntent,let measurementID=startupTapAttempt{
+            timingObserver={nativeID,timing in
+                Task{@MainActor in
+                    let fields=timing.fields(tapAt:intent.at)
+                    // The dedicated attempt event survives terminal failure or a
+                    // successor, but only the active measurement may merge it.
+                    var event=fields
+                    event["event"]="startupNativeTimingV1";event["clockBasis"]="tapMonotonic"
+                    event["bvid"]=intent.bvid;event["tapID"]=intent.id.uuidString
+                    event["attemptID"]=measurementID.uuidString;event["nativeAttemptID"]=nativeID.uuidString
+                    MacPlaybackDiagLogger.write(event.reduce(into:[String:Any]()){$0[$1.key]=$1.value})
+                    StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,values:fields)
+                }
+            }
+        }else{timingObserver=nil}
+        startupStage("macNativeEnqueueMs")
+        native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],audioAttemptReceipt:audioReceipt,
                     resumeTime:nativeResumeTime,paused:nativeResumePaused,restoreControls:manualRestoreControls,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
-                    drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
+                    drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil,
+                    onStartupTiming:timingObserver){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
@@ -955,13 +987,10 @@ enum MacPlaybackDiagLogger{
                     MacPlaybackDiagLogger.write(["event":"audioFailed","bvid":self.current?.bvid ?? "local","nativeAttemptID":resultID.uuidString,
                         "mediaGeneration":mediaID.uuidString,"audioHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for:host),"reason":reason])
                     if let plan=self.activePlan,plan.scope.isCurrent(),!plan.scope.isUnknown{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason)}
-                case .audioExhausted(let failedURLs):
+                case .audioExhausted(let receipt):
                     guard let exhaustedPlan=self.activePlan else{return}
-                    // Atomically consume the terminal attempt's immutable evidence;
-                    // independent per-route MainActor callbacks may arrive out of order.
-                    self.audioRecoveryFailedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(failedURLs,declared:exhaustedPlan.audioCandidates))
-                    self.handleExternalAudioExhaustion(plan:exhaustedPlan,mediaID:mediaID,attempt:resultID,source:"native",
-                        failedURLs:MacAudioRefreshFailureEvidence.eligibleFailures(failedURLs,declared:exhaustedPlan.audioCandidates))
+                    // Immutable shared exact receipt, not out-of-order failure callbacks.
+                    self.handleExternalAudioExhaustion(plan:exhaustedPlan,mediaID:mediaID,attempt:resultID,source:"native",receipt:receipt)
                 case .failed(let code,let reason):
                     let activeVariantID=self.activePlan?.variant.id ?? "local"
                     let decision=MacMPVRecoveryPolicy.recoveryDecision(
@@ -1052,7 +1081,7 @@ enum MacPlaybackDiagLogger{
             // A press is an admission edge, not persistent viewport state.
             catalog.prewarmStartup(movie,intent:intent,
                 activePlaybackBandwidthConstrained:loadingPlayback || playbackDiagnostics.pausedForCache,
-                isFocusedOtherPlayback:current != nil && !playbackPaused)
+                isFocusedOtherPlayback:current != nil && !playbackPaused,source:"press")
             return
         }
         startupHoverID=movie.bvid
@@ -1064,7 +1093,7 @@ enum MacPlaybackDiagLogger{
                 self.catalog.startupSpeculationIdentity(movie)==identity else{return}
             self.catalog.prewarmStartup(movie,intent:intent,
                 activePlaybackBandwidthConstrained:self.loadingPlayback || self.playbackDiagnostics.pausedForCache,
-                isFocusedOtherPlayback:self.current != nil && !self.playbackPaused)
+                isFocusedOtherPlayback:self.current != nil && !self.playbackPaused,source:"hover")
         }
     }
     func endCardStartupHover(_ movie:Movie){
@@ -1173,9 +1202,10 @@ enum MacPlaybackDiagLogger{
                 (now-self.feedScrollState.lastChangedAt)>0.25 || abs(self.feedScrollState.velocityPointsPerSecond)<=MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond,
                 let liveMovie=self.visibleFeedMovies[movie.bvid],self.catalog.startupSpeculationIdentity(liveMovie)==identity,
                 self.catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,
-                    isFocusedOtherPlayback:false),self.stableVisiblePreloadBudget.record(movie.bvid) else{return}
-            self.catalog.prewarmStartup(liveMovie,intent:.visibleCandidate,
-                activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,isFocusedOtherPlayback:false)
+                    isFocusedOtherPlayback:false),self.stableVisiblePreloadBudget.canRecord(movie.bvid) else{return}
+            let outcome=self.catalog.prewarmStartup(liveMovie,intent:.visibleCandidate,
+                activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,isFocusedOtherPlayback:false,source:"viewport")
+            self.stableVisiblePreloadBudget.recordAdmission(outcome,for:movie.bvid)
         }
     }
     private func cancelVisibleTop1Preload(){
@@ -1526,11 +1556,31 @@ enum MacPlaybackDiagLogger{
         }
     }
     private func cancelSearchResolution() {
+        if let intent=searchResolveTapIntent{
+            StartupTapMeasurementLedger.shared.invalidate(intent,reason:"resolutionCancelled")
+            searchResolveTapIntent=nil
+        }
         searchResolveTask?.cancel(); searchResolveTask = nil; searchResolveID = UUID()
         searchResolveIssue = nil
     }
+    private func resolvedSearchTap(movie:Movie,cid:Int?)->StartupTapIntent?{
+        guard let intent=searchResolveTapIntent else{return nil}
+        searchResolveTapIntent=nil
+        guard let resolved=StartupTapMeasurementLedger.shared.resolve(intent,bvid:movie.bvid,cid:cid) else{
+            StartupTapMeasurementLedger.shared.invalidate(intent,reason:"resolutionIdentityMismatchOrExpired")
+            return nil
+        }
+        return resolved
+    }
+    private func retireSearchTap(_ reason:String){
+        if let intent=searchResolveTapIntent{
+            StartupTapMeasurementLedger.shared.invalidate(intent,reason:reason)
+            searchResolveTapIntent=nil
+        }
+    }
 
     func submitSearch(){
+        let acceptedAt=CACurrentMediaTime()
         let q=searchText.trimmingCharacters(in:.whitespacesAndNewlines);guard !q.isEmpty else{return}
         cancelSearchResolution()
         let submission = BiliSearchSubmission.classify(q)
@@ -1541,17 +1591,29 @@ enum MacPlaybackDiagLogger{
             if changed{browse(.search)}else{close();Task{await refresh()}}
             return
         }
-        resolvePlaybackSubmission(submission)
+        resolvePlaybackSubmission(submission,source:"macSearchSubmission",acceptedAt:acceptedAt)
     }
     func openPlaybackURL(_ url:URL)->Bool{
+        let acceptedAt=CACurrentMediaTime()
         guard let submission=BiliSearchSubmission.classifyURL(url) else{return false}
         cancelSearchResolution()
-        resolvePlaybackSubmission(submission)
+        resolvePlaybackSubmission(submission,source:"macLink",acceptedAt:acceptedAt)
         return true
     }
-    private func resolvePlaybackSubmission(_ submission:BiliSearchSubmission){
+    private func resolvePlaybackSubmission(_ submission:BiliSearchSubmission,source:String,acceptedAt:Double){
         let requestID = searchResolveID, auth = catalog.snapshot()
+        if case .video(let bvid,let aid,_,let cid)=submission,
+           let knownBVID=bvid ?? aid.flatMap(BiliVideoID.avToBV){
+            searchResolveTapIntent=StartupTapMeasurementLedger.shared.begin(bvid:knownBVID,cid:cid,
+                source:source,at:acceptedAt,ownerID:startupMeasurementOwner)
+        }else{
+            searchResolveTapIntent=StartupTapMeasurementLedger.shared.beginUnresolved(source:source,
+                at:acceptedAt,ownerID:startupMeasurementOwner)
+        }
         searchResolveTask = Task { [weak self, catalog] in
+            defer {
+                if let self,self.searchResolveID==requestID{self.retireSearchTap("resolutionDiscarded")}
+            }
             do {
                 let target: BiliSearchSubmission
                 if case .short(let url) = submission { target = try await BiliSearchSubmission.resolveShort(url) }
@@ -1559,6 +1621,7 @@ enum MacPlaybackDiagLogger{
                 switch target {
                 case .invalidPart:
                     guard let self,!Task.isCancelled,self.searchResolveID==requestID,self.catalog.snapshot()==auth else{return}
+                    self.retireSearchTap("invalidPart")
                     self.searchResolveTask=nil;self.searchResolveIssue="链接指定的分P或 CID 无效。"
                     return
                 case .pgcEpisode(let ep):
@@ -1566,17 +1629,20 @@ enum MacPlaybackDiagLogger{
                     try Task.checkCancellation()
                     guard let self,self.searchResolveID==requestID,self.catalog.snapshot()==auth else{return}
                     self.searchResolveTask=nil
-                    self.open(movie,preferredCID:cid,userTap:true)
+                    let tap=self.resolvedSearchTap(movie:movie,cid:cid)
+                    self.open(movie,preferredCID:cid,userTap:tap != nil,acceptedTap:tap)
                     return
                 case .pgcSeason(let seasonID):
                     let (movie,cid)=try await catalog.resolveSearchPGC(route:PgcSeasonRoute(seasonID:seasonID,title:"番剧",cover:nil),expectedAuth:auth)
                     try Task.checkCancellation()
                     guard let self,self.searchResolveID==requestID,self.catalog.snapshot()==auth else{return}
                     self.searchResolveTask=nil
-                    self.open(movie,preferredCID:cid,userTap:true)
+                    let tap=self.resolvedSearchTap(movie:movie,cid:cid)
+                    self.open(movie,preferredCID:cid,userTap:tap != nil,acceptedTap:tap)
                     return
                 case .pgcMedia:
                     guard let self,!Task.isCancelled,self.searchResolveID==requestID,self.catalog.snapshot()==auth else{return}
+                    self.retireSearchTap("unsupportedMediaLink")
                     self.searchResolveTask=nil
                     self.searchResolveIssue="此链接仅包含番剧媒体编号，请复制该番剧的播放页或具体分集链接。"
                     return
@@ -1588,10 +1654,12 @@ enum MacPlaybackDiagLogger{
                 try Task.checkCancellation()
                 guard let self, self.searchResolveID == requestID, self.catalog.snapshot() == auth else { return }
                 self.searchResolveTask = nil
-                self.open(movie, preferredCID: selectedCID, userTap: true)
+                let tap=self.resolvedSearchTap(movie:movie,cid:selectedCID)
+                self.open(movie,preferredCID:selectedCID,userTap:tap != nil,acceptedTap:tap)
             } catch {
                 guard let self, !Task.isCancelled, self.searchResolveID == requestID,
                       self.catalog.snapshot() == auth else { return }
+                self.retireSearchTap("resolutionFailed")
                 self.searchResolveTask = nil
                 self.searchResolveIssue = "无法打开此视频链接：" + error.localizedDescription
             }
@@ -1916,11 +1984,7 @@ enum MacPlaybackDiagLogger{
         invalidateStartupTap("closed")
         playURLLoadCoordinator.invalidate();requestedPlaybackCID=nil
         retireViewportStartup()
-        if let bvid {
-            catalog.cancelStartupWarmup(preserving: bvid)
-        } else {
-            catalog.cancelStartupWarmup()
-        }
+        catalog.cancelPendingStartupWarmup(preserving:bvid)
         if !preservingPlayerFullscreen { exitPlayerFullscreen() }
 #if canImport(Libmpv)
         invalidateCloudResume()
@@ -1986,19 +2050,29 @@ enum MacPlaybackDiagLogger{
     }
     func open(_ movie: Movie, preferredCID: Int? = nil, resume: Bool = false, userTap: Bool = false,
               accountResume: Double? = nil, preservingPlayerFullscreen: Bool = false,
-              entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil, playbackIntentOverride:Bool? = nil) {
+              entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil, playbackIntentOverride:Bool? = nil,
+              acceptedTap:StartupTapIntent?=nil) {
+        let tapAt=CACurrentMediaTime()
         let entryIntent=requestedEntry ?? ((resume || accountResume != nil) ? .historyContinuation
             : preferredCID != nil ? .manualPage : .newOpen)
         let readsHistory=entryIntent == .historyContinuation && (resume || accountResume != nil)
         let keepsPlaybackIntent=entryIntent == .recovery || (entryIntent == .manualPage && current?.bvid==movie.bvid)
         let nextWantsPlayback=playbackIntentOverride ?? (keepsPlaybackIntent ? !playbackPaused : VideoPlaybackPreferenceStorage.autoplayEnabled())
         let nextRate = entryIntent == .recovery || playbackIntentOverride != nil ? speed : CiliPlaybackPreferenceStorage.readDefaultRate()
+        let measurement:StartupTapIntent?
+        if let acceptedTap{measurement=acceptedTap}
+        else if userTap,nextWantsPlayback {
+            measurement=StartupTapMeasurementLedger.shared.begin(bvid:movie.bvid,cid:preferredCID,
+                source:"macCard",at:tapAt,ownerID:startupMeasurementOwner)
+        }else{measurement=nil}
         cancelSearchResolution()
-        let tapAt=CACurrentMediaTime()
         invalidateStartupTap("navigation")
         closePlayback(preservingStartupWarmFor: entryIntent.allowsStartupCache ? movie.bvid:nil,
                       preservingPlayerFullscreen: preservingPlayerFullscreen)
-        guard let loadID=playURLLoadCoordinator.begin(entryIntent:entryIntent) else { return }
+        guard let loadID=playURLLoadCoordinator.begin(entryIntent:entryIntent) else {
+            if let measurement{StartupTapMeasurementLedger.shared.invalidate(measurement,reason:"loadAdmissionRejected")}
+            return
+        }
         speed = nextRate
         playbackPaused = !nextWantsPlayback
 #if canImport(Libmpv)
@@ -2012,10 +2086,16 @@ enum MacPlaybackDiagLogger{
         chainFailedVideoURLMemory.clear()
         recoveryAttemptCount=0
         current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
-        if userTap,nextWantsPlayback,entryIntent == .newOpen,preferredCID==nil{
-            StartupTapMeasurementLedger.shared.begin(bvid:movie.bvid,cid:nil,source:"macCard",at:tapAt)
-            startupTapIntent=StartupTapMeasurementLedger.shared.claim(bvid:movie.bvid,cid:nil)
-            noteStartupSubphase("macCloseReturnedMs",at:closeReturnedAt)
+        if let measurement {
+            if nextWantsPlayback,
+               let claimed=StartupTapMeasurementLedger.shared.claim(bvid:movie.bvid,cid:preferredCID,
+                    ownerID:startupMeasurementOwner),claimed.id==measurement.id {
+                startupTapIntent=claimed
+                noteStartupSubphase("macCloseReturnedMs",at:closeReturnedAt)
+            }else{
+                StartupTapMeasurementLedger.shared.invalidate(measurement,
+                    reason:nextWantsPlayback ? "tapClaimRejected":"autoplayDisabled")
+            }
         }
         ensureDetailContentLoaded()
         let closing=closeCompletion
@@ -2044,18 +2124,25 @@ enum MacPlaybackDiagLogger{
                 guard let self,self.generation==id,
                       self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent) else{return}
                 self.noteStartupSubphase("macCloseAwaitDoneMs")
-                guard self.catalog.snapshot()==auth else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
+                guard self.catalog.snapshot()==auth else{
+                    self.invalidateStartupTap("accountScopeChanged")
+                    self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return
+                }
                 if let historyReadScope, catalog.snapshot(.historyRead) != historyReadScope {throw CatalogError.changedScope}
                 let saved=readsHistory && resume ? self.localHistory.entries.first(where:{$0.id==movie.bvid}) : nil
                 let requestedCID=preferredCID ?? saved?.cid
                 self.requestedPlaybackCID=requestedCID
                 let apiStarted=CACurrentMediaTime()
+                self.noteStartupSubphase("macAPIAdmittedMs",at:apiStarted)
                 let (plan,details,cid)=try await catalog.stream(movie,selectedCID:requestedCID,entryIntent:entryIntent,
                     expectedAuth:auth,startupTapIntent:self.startupTapIntent)
                 try Task.checkCancellation()
                 guard self.generation==id,self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent) else{return}
                 if let historyReadScope, catalog.snapshot(.historyRead) != historyReadScope {throw CatalogError.changedScope}
-                guard self.catalog.isCurrentSelection(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
+                guard self.catalog.isCurrentSelection(plan),let url=plan.videoCandidates.first else{
+                    self.invalidateStartupTap("planScopeChanged")
+                    self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return
+                }
                 self.noteStartupSubphase("macAPIResultReceivedMs")
                 self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=(CACurrentMediaTime()-apiStarted)*1000
                 self.noteStartupSubphase("macDetailPublishedMs")

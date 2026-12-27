@@ -342,78 +342,136 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
 }
 @MainActor final class StartupTapMeasurementLedger {
     static let shared=StartupTapMeasurementLedger()
-    private var current:StartupTapIntent?
-    private var claimed=false
-    private var boundCID:Int?
-    private var attempt:UUID?
-    private var data:[String:String]=[:]
-    private var finished=false
-    private var qualifiedCacheOutcomes = StartupQualifiedCacheOutcomes()
+    private struct Record {
+        let owner: UUID
+        var intent: StartupTapIntent
+        var claimed=false
+        var boundCID:Int?
+        var attempt:UUID?
+        var attemptIndex=0
+        var data:[String:String]=[:]
+    }
+    private let legacyOwner=UUID()
+    private var records:[UUID:Record]=[:]
+    private var activeByOwner:[UUID:UUID]=[:]
+    private var qualifiedCacheOutcomes=StartupQualifiedCacheOutcomes()
+    private let clock:()->Double
+    private let eventSink:(([String:String])->Void)?
+    init(clock:@escaping ()->Double={CACurrentMediaTime()},eventSink:(([String:String])->Void)?=nil){
+        self.clock=clock;self.eventSink=eventSink
+    }
     func cacheOutcomeSnapshot() -> StartupQualifiedCacheOutcomes { qualifiedCacheOutcomes }
     func resetCacheOutcomeSnapshot() { qualifiedCacheOutcomes = .init() }
-    @discardableResult func begin(bvid:String,cid:Int?,source:String,at:Double=CACurrentMediaTime())->StartupTapIntent? {
-        guard !bvid.isEmpty,at.isFinite,at>=0 else{return nil}
-        if let current,!finished{
-            emit(current,phase:"unknown",extra:["reason":"superseded"])
-        }
-        let value=StartupTapIntent(id:UUID(),bvid:bvid,cid:cid,at:at,source:source)
-        current=value;claimed=false;boundCID=nil;attempt=nil;data=[:];finished=false
-        emit(value,phase:"tap")
-        return value
+
+    @discardableResult func begin(bvid:String,cid:Int?,source:String,at:Double=CACurrentMediaTime(),
+        ownerID:UUID?=nil)->StartupTapIntent? {
+        guard !bvid.isEmpty else{return nil}
+        return beginRecord(bvid:bvid,cid:cid,source:source,at:at,owner:ownerID ?? legacyOwner)
     }
-    func claim(bvid:String,cid:Int?,at:Double=CACurrentMediaTime())->StartupTapIntent?{
-        guard let current,!claimed,!finished,current.matches(bvid:bvid,cid:cid,now:at) else{return nil}
-        claimed=true
-        return current
+    /// A recognized short link or season/AV route has no authoritative BVID yet.
+    /// Log only a safe empty identity and keep the accepted monotonic clock.
+    func beginUnresolved(source:String,at:Double,ownerID:UUID)->StartupTapIntent? {
+        beginRecord(bvid:"",cid:nil,source:source,at:at,owner:ownerID)
+    }
+    private func beginRecord(bvid:String,cid:Int?,source:String,at:Double,owner:UUID)->StartupTapIntent? {
+        guard at.isFinite,at>=0 else{return nil}
+        let expired=records.values.filter{at-$0.intent.at>30}
+        for record in expired{retire(record,reason:"measurementExpired")}
+        if let previous=activeByOwner[owner],let record=records[previous]{retire(record,reason:"superseded")}
+        let intent=StartupTapIntent(id:UUID(),bvid:bvid,cid:cid,at:at,source:source)
+        let record=Record(owner:owner,intent:intent)
+        records[intent.id]=record;activeByOwner[owner]=intent.id
+        emit(record,phase:"tap")
+        return intent
+    }
+    /// Resolve only before claim. A supplied exact CID/BVID must agree with the
+    /// actual resolver; no metric may silently change the requested part.
+    func resolve(_ intent:StartupTapIntent,bvid:String,cid:Int?,at:Double=CACurrentMediaTime())->StartupTapIntent? {
+        guard var record=records[intent.id],!record.claimed,!bvid.isEmpty,
+              record.intent.bvid.isEmpty || record.intent.bvid==bvid,
+              record.intent.cid==nil || record.intent.cid==cid,
+              at.isFinite,at>=record.intent.at,at-record.intent.at<=30 else{return nil}
+        record.intent=StartupTapIntent(id:intent.id,bvid:bvid,cid:cid,at:record.intent.at,source:record.intent.source)
+        record.data["tapToResolutionReadyMs"]=String(format:"%.1f",(at-record.intent.at)*1000)
+        records[intent.id]=record;emit(record,phase:"resolved")
+        return record.intent
+    }
+    func claim(bvid:String,cid:Int?,at:Double=CACurrentMediaTime(),ownerID:UUID?=nil)->StartupTapIntent? {
+        guard let id=activeByOwner[ownerID ?? legacyOwner],var record=records[id],!record.claimed,
+              record.intent.matches(bvid:bvid,cid:cid,now:at) else{return nil}
+        record.claimed=true;records[id]=record;return record.intent
     }
     func matches(_ intent:StartupTapIntent,bvid:String,cid:Int?,at:Double=CACurrentMediaTime())->Bool {
-        guard let current,current.id==intent.id,!finished,claimed,current.matches(bvid:bvid,cid:cid,now:at) else{return false}
-        return boundCID==nil || boundCID==cid
+        guard let record=records[intent.id],record.claimed,
+              record.intent.matches(bvid:bvid,cid:cid,now:at) else{return false}
+        return record.boundCID==nil || record.boundCID==cid
     }
-    func bind(_ intent:StartupTapIntent,bvid:String,cid:Int)->Bool{
-        guard cid>0,matches(intent,bvid:bvid,cid:cid) else{return false}
-        boundCID=cid;return true
+    func bind(_ intent:StartupTapIntent,bvid:String,cid:Int)->Bool {
+        guard cid>0,matches(intent,bvid:bvid,cid:cid),var record=records[intent.id] else{return false}
+        record.boundCID=cid;records[intent.id]=record;return true
     }
-    func beginAttempt(_ intent:StartupTapIntent,bvid:String)->UUID?{
-        guard let cid=boundCID,matches(intent,bvid:bvid,cid:cid) else{return nil}
-        // Retry keeps the original tap clock, but no old renderer callback can complete it.
-        let id=UUID();attempt=id
-        for key in ["prepareMs","prepareWorkMs","relayPreflightMs","loadSubmittedMs","fileLoadedMs","restartMarkerMs","audioReadyMs","videoAdvanceMs"]{data[key]=nil}
-        emit(intent,phase:"attempt")
-        return id
+    func beginAttempt(_ intent:StartupTapIntent,bvid:String)->UUID? {
+        guard var record=records[intent.id],let cid=record.boundCID,
+              matches(intent,bvid:bvid,cid:cid,at:clock()) else{return nil}
+        // Keep the original tap clock and capture the previous attempt's last
+        // observed stages before replacing its measurement identity.
+        if record.attempt != nil{emit(record,phase:"attemptEnded",extra:["reason":"supersededByRetry"])}
+        let id=UUID();record.attempt=id;record.attemptIndex+=1
+        for key in ["prepareMs","prepareWorkMs","relayPreflightMs","loadSubmittedMs","fileLoadedMs","restartMarkerMs",
+                    "audioReadyMs","videoAdvanceMs","macSurfaceReadyMs","macNativeEnqueueMs","nativeQueueEnterMs",
+                    "nativePriorDestroyDoneMs","nativeCreateBeginMs","nativeCreateDoneMs","nativeInitBeginMs",
+                    "nativeInitDoneMs","nativeLoadfileCallMs","nativeLoadfileReturnMs","nativeLoadfileRC"] {
+            record.data[key]=nil
+        }
+        records[intent.id]=record;emit(record,phase:"attempt");return id
     }
-    func active(_ intent:StartupTapIntent,attempt id:UUID)->Bool{
-        current?.id==intent.id && attempt==id && !finished && CACurrentMediaTime()-intent.at<=30
+    func active(_ intent:StartupTapIntent,attempt id:UUID)->Bool {
+        guard let record=records[intent.id],record.attempt==id else{return false}
+        let elapsed=clock()-record.intent.at
+        return elapsed>=0 && elapsed<=30
     }
     func evidence(_ intent:StartupTapIntent,values:[String:String]){
-        guard current?.id==intent.id,!finished else{return}
-        data.merge(values){_,new in new}
+        guard var record=records[intent.id] else{return}
+        record.data.merge(values){_,new in new};records[intent.id]=record
+    }
+    func evidence(_ intent:StartupTapIntent,attempt id:UUID,values:[String:String]){
+        guard active(intent,attempt:id) else{return}
+        evidence(intent,values:values)
     }
     func stage(_ intent:StartupTapIntent,attempt id:UUID,name:String,at:Double=CACurrentMediaTime()){
-        guard active(intent,attempt:id),at.isFinite,at>=intent.at else{return}
-        if data[name]==nil{data[name]=String(format:"%.1f",(at-intent.at)*1000)}
+        guard active(intent,attempt:id),var record=records[intent.id],at.isFinite,at>=record.intent.at else{return}
+        if record.data[name]==nil{record.data[name]=String(format:"%.1f",(at-record.intent.at)*1000);records[intent.id]=record}
     }
     func complete(_ intent:StartupTapIntent,attempt id:UUID,presentedAt:Double,armedAt:Double,observedAt:Double){
-        guard active(intent,attempt:id),
+        guard active(intent,attempt:id),let record=records[intent.id],
             StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt),
-            presentedAt>=intent.at else{return}
-        finished=true
-        qualifiedCacheOutcomes.record(data["cache"])
-        emit(intent,phase:"qualifiedDrawable",extra:[
-            "qualifiedDrawableMs":String(format:"%.1f",(presentedAt-intent.at)*1000),
-            "presentationEvidence":"postAdvanceMetalDrawableUpperBound","exactVideoPTS":"unknown",
-            "visiblePixels":"unknown"])
+            presentedAt>=record.intent.at else{return}
+        qualifiedCacheOutcomes.record(record.data["cache"])
+        emit(record,phase:"qualifiedDrawable",extra:[
+            "qualifiedDrawableMs":String(format:"%.1f",(presentedAt-record.intent.at)*1000),
+            "presentationEvidence":"postAdvanceMetalDrawableUpperBound","exactVideoPTS":"unknown","visiblePixels":"unknown"])
+        remove(record)
     }
     func invalidate(_ intent:StartupTapIntent,reason:String){
-        guard current?.id==intent.id,!finished else{return}
-        finished=true;emit(intent,phase:"unknown",extra:["reason":reason])
+        guard let record=records[intent.id] else{return}
+        retire(record,reason:reason)
     }
-    private func emit(_ intent:StartupTapIntent,phase:String,extra:[String:String]=[:]){
-        var fields=data
+    private func retire(_ record:Record,reason:String){
+        emit(record,phase:"unknown",extra:["reason":reason]);remove(record)
+    }
+    private func remove(_ record:Record){
+        records[record.intent.id]=nil
+        if activeByOwner[record.owner]==record.intent.id{activeByOwner[record.owner]=nil}
+    }
+    private func emit(_ record:Record,phase:String,extra:[String:String]=[:]){
+        let intent=record.intent
+        var fields=record.data
         fields.merge(extra){_,new in new}
         fields["event"]="startupTapV1";fields["phase"]=phase;fields["tapID"]=intent.id.uuidString
-        fields["bvid"]=intent.bvid;fields["cid"]=String(boundCID ?? intent.cid ?? 0);fields["source"]=intent.source
-        if let attempt{fields["attemptID"]=attempt.uuidString}
+        fields["bvid"]=intent.bvid.isEmpty ? "-" : intent.bvid
+        fields["cid"]=String(record.boundCID ?? intent.cid ?? 0);fields["source"]=intent.source
+        if let attempt=record.attempt{fields["attemptID"]=attempt.uuidString;fields["attemptIndex"]=String(record.attemptIndex)}
+        if let eventSink{eventSink(fields);return}
         #if os(iOS)
         fields["platform"]=UIDevice.current.userInterfaceIdiom == .pad ? "iPadOS":"iOS"
         #if targetEnvironment(simulator)
