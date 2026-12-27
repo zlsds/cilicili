@@ -1917,7 +1917,8 @@ nonisolated struct MacRelatedReturnStack {
             StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,values:fields)
         }
         let rawObserver: (@Sendable(MacRawDrawableObservation.Sample)->Void)?
-        if let intent=startupTapIntent,let measurementID=startupTapAttempt,
+        if MacRawDrawableObservation.experimentEnabled,
+           let intent=startupTapIntent,let measurementID=startupTapAttempt,
            let measuredPlan=activePlan,let bvid=current?.bvid,let cid=currentCID,
            let rawWindow=view.window,NSApp.isActive,rawWindow.isVisible,
            rawWindow.occlusionState.contains(.visible),!view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
@@ -4978,9 +4979,11 @@ struct MacNativePlayerView:NSViewRepresentable {
         return view
     }
     func updateNSView(_ view:MacMPVMetalHostView,context:Context){
-        bindSurfaceOwner(to:view)
         bindInput(to:view)
         let owner=model.generation
+        // Preserve the existing callback when this optional admission trial
+        // is off. A reused current host only needs rebinding for a new owner.
+        if model.needsEarlyAdmissionSurface(for:owner){bindSurfaceOwner(to:view)}
         if view.window != nil,model.needsEarlyAdmissionSurface(for:owner){
             // A reused host has no new window callback. Respect SwiftUI's
             // update transaction: do not publish player state from updateNSView.

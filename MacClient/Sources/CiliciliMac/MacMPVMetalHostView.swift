@@ -5,6 +5,13 @@ import SwiftUI
 
 /// Diagnostic-only raw drawable evidence, independent of qualified advancement.
 nonisolated struct MacRawDrawableObservation: Sendable {
+    static var experimentEnabled:Bool {
+#if DEBUG
+        UserDefaults.standard.bool(forKey:"experimentalRawDrawableObservation")
+#else
+        false
+#endif
+    }
     enum Kind: String, Sendable { case firstAfterNativeLoadfile, firstPresentedAfterNativeReady }
     struct Ticket: Equatable, Sendable { let id: UUID; let armedAt: Double }
     struct Sample: Sendable {
