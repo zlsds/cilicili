@@ -1916,14 +1916,58 @@ nonisolated struct MacRelatedReturnStack {
             }
             StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,values:fields)
         }
+        let rawObserver: (@Sendable(MacRawDrawableObservation.Sample)->Void)?
+        if let intent=startupTapIntent,let measurementID=startupTapAttempt,
+           let measuredPlan=activePlan,let bvid=current?.bvid,let cid=currentCID,
+           let rawWindow=view.window,NSApp.isActive,rawWindow.isVisible,
+           rawWindow.occlusionState.contains(.visible),!view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
+           !nativeResumePaused,nativeResumeTime<=0.25,!editingSeek,gesturePreviewSeconds==nil,
+           intent.matches(bvid:bvid,cid:cid,now:CACurrentMediaTime()),catalog.isCurrentSelection(measuredPlan) {
+            rawObserver={ [weak self,weak view,weak rawWindow] sample in
+                Task { @MainActor [weak self,weak view,weak rawWindow] in
+                    guard let self,let view,let rawWindow,self.generation==mediaID,
+                          self.nativeGeneration==sample.ticket.id,sample.ticket.id==attempt,
+                          self.startupTapIntent?.id==intent.id,
+                          self.startupTapAttempt==measurementID || self.startupMediaSnapshotEligibleNativeID==attempt,
+                          self.current?.bvid==bvid,self.currentCID==cid,
+                          self.activePlan?.variant==measuredPlan.variant,self.catalog.isCurrentSelection(measuredPlan),
+                          self.nativeSurface===view,view.window===rawWindow,
+                          NSApp.isActive,rawWindow.isVisible,rawWindow.occlusionState.contains(.visible),
+                          !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
+                          !self.playbackPaused,!self.editingSeek,self.gesturePreviewSeconds==nil,
+                          sample.presentedAt>=intent.at else{return}
+                    let ledger=StartupTapMeasurementLedger.shared
+                    let key=sample.kind == .firstAfterNativeLoadfile ? "rawFirstDrawableMs":"rawAfterReadyDrawableMs"
+                    ledger.stage(intent,attempt:measurementID,name:key,at:sample.presentedAt)
+                    ledger.stage(intent,attempt:measurementID,name:"nativeRawDrawableArmedMs",at:sample.ticket.armedAt)
+                    if let readyAt=sample.readyAt{ledger.stage(intent,attempt:measurementID,name:"nativeReadyGateMs",at:readyAt)}
+                    func offset(_ at:Double)->String {String(format:"%.1f",(at-intent.at)*1000)}
+                    var fields:[String:Any]=[
+                        "event":"startupRawDrawableV1","clockBasis":"tapMonotonic","rawKind":sample.kind.rawValue,
+                        "bvid":bvid,"cid":cid,"tapID":intent.id.uuidString,"attemptID":measurementID.uuidString,
+                        "mediaGeneration":mediaID.uuidString,"nativeAttemptID":attempt.uuidString,
+                        "rawDrawableMs":offset(sample.presentedAt),"rawDrawableCheckoutMs":offset(sample.checkoutAt),
+                        "rawDrawableObservedMs":offset(sample.observedAt),"rawDrawableArmedMs":offset(sample.ticket.armedAt),
+                        "rawDrawableMainDeliveryMs":offset(CACurrentMediaTime()),
+                        "rawDrawableObservationDelayMs":String(format:"%.1f",max(0,(sample.observedAt-sample.presentedAt)*1000)),
+                        "loadingOverlayAtObservation":self.loadingPlayback && !self.ready ? 1:0,
+                        "surfaceOwnerVerified":1,"presentationEvidence":MacRawDrawableObservation.Sample.presentationEvidence,
+                        "visiblePixels":"unknown","exactVideoPTS":"unknown","audible":"unverified"
+                    ]
+                    if let readyAt=sample.readyAt{fields["nativeReadyGateMs"]=offset(readyAt)}
+                    MacPlaybackDiagLogger.write(fields)
+                }
+            }
+        }else{rawObserver=nil}
         startupStage("macNativeEnqueueMs")
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],audioAttemptReceipt:audioReceipt,
                     allowsRetainedCompatibility:activePlan.map(allowsRetainedAudioRecovery) ?? false,
                     directVideoEvidenceEligible:directVideoEvidenceEligible,
                     resumeTime:nativeResumeTime,paused:nativeResumePaused,restoreControls:manualRestoreControls,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
                     drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil,
-                    onStartupTiming:timingObserver,onAudioEvidence:audioObserver,experimentalAudio:experimentalAudio,
-                    absoluteAudioDeadline:absoluteAudioDeadline,rawRebuildAuthorization:rawRebuildAuthorization){[weak self] resultID,status in
+                    onStartupTiming:timingObserver,onAudioEvidence:audioObserver,onRawDrawable:rawObserver,
+                    experimentalAudio:experimentalAudio,absoluteAudioDeadline:absoluteAudioDeadline,
+                    rawRebuildAuthorization:rawRebuildAuthorization){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{
                     if case .experimentalAudioRetired(let restart)=status{restart.lease?.dispose()}
@@ -1952,7 +1996,10 @@ nonisolated struct MacRelatedReturnStack {
                         StartupTapMeasurementLedger.shared.evidence(intent,attempt:id,values:milestones.fields(tapAt:intent.at))
                     }
                     if let submitted=self.mpvSubmitClock{self.rawRestartMilliseconds=(CACurrentMediaTime()-submitted)*1000}
-                case .advancing:
+                case .advancing(let readyAt):
+                    if let intent=self.startupTapIntent,let id=self.startupTapAttempt {
+                        StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"nativeReadyGateMs",at:readyAt)
+                    }
                     self.manualRestoreControls=nil
                     if !self.ready {self.recordHistory()}
                     self.ready=true;self.loadingPlayback=false;self.nativeStage="MPV"
@@ -1981,7 +2028,10 @@ nonisolated struct MacRelatedReturnStack {
                             }
                         }
                     }
-                case .qualifiedVideoAdvancing:
+                case .qualifiedVideoAdvancing(let nativeAdvancedAt):
+                    if let intent=self.startupTapIntent,let id=self.startupTapAttempt {
+                        StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"nativeVideoAdvanceGateMs",at:nativeAdvancedAt)
+                    }
                     guard let intent=self.startupTapIntent,let measurementID=self.startupTapAttempt,
                         StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
                         NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),

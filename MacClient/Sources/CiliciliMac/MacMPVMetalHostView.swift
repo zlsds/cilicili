@@ -3,6 +3,52 @@ import Metal
 import QuartzCore
 import SwiftUI
 
+/// Diagnostic-only raw drawable evidence, independent of qualified advancement.
+nonisolated struct MacRawDrawableObservation: Sendable {
+    enum Kind: String, Sendable { case firstAfterNativeLoadfile, firstPresentedAfterNativeReady }
+    struct Ticket: Equatable, Sendable { let id: UUID; let armedAt: Double }
+    struct Sample: Sendable {
+        let kind: Kind
+        let ticket: Ticket
+        let checkoutAt, presentedAt, observedAt: Double
+        let readyAt: Double?
+        static let presentationEvidence = "unverifiedDrawableNotVideoPTS"
+    }
+    let ticket: Ticket
+    private(set) var readyAt: Double?
+    private var firstEmitted = false
+    private var afterReadyEmitted = false
+    var finished: Bool { firstEmitted && afterReadyEmitted }
+    init(id: UUID, armedAt: Double) { ticket = .init(id: id, armedAt: armedAt) }
+    mutating func markReady(id: UUID, at: Double) {
+        guard id == ticket.id, readyAt == nil, at.isFinite, at >= ticket.armedAt else { return }
+        readyAt = at
+    }
+    func acceptsCheckout(at: Double) -> Bool {
+        !finished && at.isFinite && at >= ticket.armedAt && at - ticket.armedAt <= 30
+    }
+    mutating func observe(ticket captured: Ticket, checkoutAt: Double, presentedAt: Double, observedAt: Double) -> [Sample] {
+        guard captured == ticket, acceptsCheckout(at: checkoutAt),
+              StartupDrawableQualification.acceptsDrawable(presentedAt: presentedAt, armedAt: checkoutAt, observedAt: observedAt),
+              observedAt - ticket.armedAt <= 30 else { return [] }
+        var result: [Sample] = []
+        func sample(_ kind: Kind) -> Sample {
+            .init(kind: kind, ticket: ticket, checkoutAt: checkoutAt, presentedAt: presentedAt, observedAt: observedAt, readyAt: readyAt)
+        }
+        if !firstEmitted {
+            firstEmitted = true
+            result.append(sample(.firstAfterNativeLoadfile))
+        }
+        // Capture a drawable already checked out before the gate if it
+        // actually presents afterwards; never require another fresh GPU draw.
+        if !afterReadyEmitted, let readyAt, presentedAt >= readyAt {
+            afterReadyEmitted = true
+            result.append(sample(.firstPresentedAfterNativeReady))
+        }
+        return result
+    }
+}
+
 /// One-shot actual presentation observation. Arm only after the matching playback-restart
 /// event; it is a conservative observed presentation latency, not a decoded-video PTS proof.
 nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
@@ -19,6 +65,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     private let observationLock=NSLock()
     private var observation:(UUID,@Sendable(UUID,CFTimeInterval)->Void)?
     private var qualifiedObservation:(UUID,Double,@Sendable(UUID,Double,Double)->Void)?
+    private var rawObservation: (state: MacRawDrawableObservation, handler: @Sendable(MacRawDrawableObservation.Sample)->Void)?
     private var statsID:UUID?
     private var statsStartTime:CFTimeInterval?
     private var lastPresentedTime:CFTimeInterval?
@@ -41,13 +88,28 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     func armQualified(id:UUID,at:Double,handler:@escaping @Sendable(UUID,Double,Double)->Void){
         observationLock.withLock{qualifiedObservation=(id,at,handler)}
     }
+    func armRaw(id: UUID, at: Double, handler: @escaping @Sendable(MacRawDrawableObservation.Sample)->Void) {
+        observationLock.withLock { rawObservation = (.init(id:id,armedAt:at),handler) }
+    }
+    func markRawReady(id: UUID, at: Double) {
+        observationLock.withLock { rawObservation?.state.markReady(id:id,at:at) }
+    }
+    func cancelRaw(id: UUID) {
+        observationLock.withLock { if rawObservation?.state.ticket.id == id { rawObservation = nil } }
+    }
+    #if DEBUG
+    func debugRawObservationTicket() -> MacRawDrawableObservation.Ticket? {
+        observationLock.withLock { rawObservation?.state.ticket }
+    }
+    #endif
     func cancelQualified(){
-        observationLock.withLock{qualifiedObservation=nil}
+        observationLock.withLock{qualifiedObservation=nil;rawObservation=nil}
     }
     func clear(){
         observationLock.withLock{
             observation=nil
             qualifiedObservation=nil
+            rawObservation=nil
             statsID=nil
             statsStartTime=nil
             lastPresentedTime=nil
@@ -74,12 +136,16 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     override func nextDrawable()->CAMetalDrawable?{
         let drawable=super.nextDrawable()
         guard let drawable else{return nil}
-        let captured=observationLock.withLock{(statsID,qualifiedObservation)}
-        guard captured.0 != nil || captured.1 != nil else{return drawable}
+        let captured=observationLock.withLock{
+            let checkoutAt = rawObservation != nil ? CACurrentMediaTime():0
+            if let rawObservation, !rawObservation.state.acceptsCheckout(at:checkoutAt) { self.rawObservation=nil }
+            return (statsID,qualifiedObservation,rawObservation?.state.ticket,checkoutAt)
+        }
+        guard captured.0 != nil || captured.1 != nil || captured.2 != nil else{return drawable}
         drawable.addPresentedHandler{[weak self] presented in
             let ts=presented.presentedTime,observedAt=CACurrentMediaTime()
             guard let self,ts.isFinite,ts>0 else{return}
-            let callbacks=self.observationLock.withLock{()->((UUID,(@Sendable(UUID,CFTimeInterval)->Void))?,(UUID,(@Sendable(UUID,Double,Double)->Void))?) in
+            let callbacks=self.observationLock.withLock{()->((UUID,(@Sendable(UUID,CFTimeInterval)->Void))?,(UUID,(@Sendable(UUID,Double,Double)->Void))?,([MacRawDrawableObservation.Sample],@Sendable(MacRawDrawableObservation.Sample)->Void)?) in
                 var normal:(UUID,(@Sendable(UUID,CFTimeInterval)->Void))?
                 var qualified:(UUID,(@Sendable(UUID,Double,Double)->Void))?
                 if let id=captured.0,self.statsID==id{
@@ -99,8 +165,17 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
                    StartupDrawableQualification.acceptsDrawable(presentedAt:ts,armedAt:current.1,observedAt:observedAt){
                     qualified=(current.0,current.2);self.qualifiedObservation=nil
                 }
-                return(normal,qualified)
+                var raw: ([MacRawDrawableObservation.Sample], @Sendable(MacRawDrawableObservation.Sample)->Void)?
+                if let capturedTicket=captured.2,var current=self.rawObservation,current.state.ticket==capturedTicket {
+                    let samples=current.state.observe(ticket:capturedTicket,checkoutAt:captured.3,presentedAt:ts,observedAt:observedAt)
+                    if !samples.isEmpty { raw=(samples,current.handler) }
+                    self.rawObservation=current.state.finished ? nil:current
+                }
+                return(normal,qualified,raw)
             }
+            // Raw sidecar is emitted once per kind, independent of the strict
+            // qualified callback. No new draw or pacing sample is generated.
+            if let (samples,callback)=callbacks.2{for sample in samples{callback(sample)}}
             if let (id,callback)=callbacks.0{callback(id,ts)}
             if let (id,callback)=callbacks.1{callback(id,ts,observedAt)}
         }

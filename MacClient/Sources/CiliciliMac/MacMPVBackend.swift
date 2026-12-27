@@ -268,7 +268,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let lease:MPVAudioStartupPrecheck.BackupProbeLease?
         let deadline:DispatchTime
     }
-    enum Update: Sendable { case loaded(MacNativeStartupMilestones?), restart(MacNativeStartupMilestones?), advancing, qualifiedVideoAdvancing, ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String),
+    enum Update: Sendable { case loaded(MacNativeStartupMilestones?), restart(MacNativeStartupMilestones?), advancing(Double), qualifiedVideoAdvancing(Double), ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String),
         experimentalAudioRetired(ExperimentalRawRestart),experimentalAudioUnavailable }
     typealias Handler = @Sendable (UUID,Update) -> Void
     typealias StartupTimingObserver = @Sendable (UUID,StartupTiming) -> Void
@@ -432,7 +432,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil,experimentalAudio:ExperimentalAudioAttachment?=nil,
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil,onRawDrawable:(@Sendable(MacRawDrawableObservation.Sample)->Void)?=nil,experimentalAudio:ExperimentalAudioAttachment?=nil,
         absoluteAudioDeadline:DispatchTime?=nil,rawRebuildAuthorization:(@Sendable ()->Bool)?=nil,
         callback:@escaping Handler){
         let box=SurfaceBox(layer)
@@ -569,7 +569,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let arg=isLocal ? url.path : url.absoluteString
             if audioStartup.active{audioStartup.loadStart = .now()}
             guard permitsExperimentalStartup() else {finishExperimentalAudioInconclusive();return}
-            timing?.loadfileCallAt=CACurrentMediaTime()
+            let loadfileAt=CACurrentMediaTime()
+            timing?.loadfileCallAt=loadfileAt
+            if let onRawDrawable,let measured=box.layer as? MacMeasuredMetalLayer {
+                measured.armRaw(id:generation,at:loadfileAt,handler:onRawDrawable)
+            }
             let rc=MPVSharedCommands.runCommand(mpv,["loadfile",arg,"replace"],asyncID:1)
             timing?.loadfileReturnAt=CACurrentMediaTime();timing?.loadfileRC=rc
             if audioStartup.active{emitAudioEvidence(.loadfileSubmitted,raw:nil,rc:rc)}
@@ -1270,9 +1274,10 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                         && (Int(stringProperty(h,"video-params/w") ?? "") ?? 0)>1
                         && (Int(stringProperty(h,"video-params/h") ?? "") ?? 0)>1
                         && stringProperty(h,"pause")=="no" && stringProperty(h,"seeking")=="no"
-                    if startupVideoQualification.observe(position:pos,videoReady:videoReady,at:CACurrentMediaTime()){
+                    let observedAt=CACurrentMediaTime()
+                    if startupVideoQualification.observe(position:pos,videoReady:videoReady,at:observedAt){
                         observesStartupVideo=false;mpv_unobserve_property(h,3)
-                        if let generation,let handler{handler(generation,.qualifiedVideoAdvancing)}
+                        if let generation,let handler{handler(generation,.qualifiedVideoAdvancing(observedAt))}
                     }
                 }
             }else if event.event_id==MPV_EVENT_END_FILE{
@@ -1312,9 +1317,14 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         guard sawRestart,!reportedAdvancing,!audioStartup.active,permitsExperimentalStartup() else{return}
         experimentalStartupAuthorization=nil
         reportedAdvancing=true;loadDeadline?.cancel();loadDeadline=nil
-        if let generation,let handler{handler(generation,.advancing)}
+        let readyAt=CACurrentMediaTime()
+        if let generation,startupFileLoaded,!pausedIntent {
+            (surface?.layer as? MacMeasuredMetalLayer)?.markRawReady(id:generation,at:readyAt)
+        }
+        if let generation,let handler{handler(generation,.advancing(readyAt))}
     }
     private func destroy(){
+        if let generation{(surface?.layer as? MacMeasuredMetalLayer)?.cancelRaw(id:generation)}
         resizeWork?.cancel()
         resizeWork = nil
         cropRestoreWork?.cancel()
