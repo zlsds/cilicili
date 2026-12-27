@@ -34,6 +34,20 @@ nonisolated final class MacCloseDrainReceipt:@unchecked Sendable {
     var completedAt:CFTimeInterval?{lock.withLock{stoppedAt}}
 }
 
+/// Diagnostic parity with actual native surface admission. A reused host with
+/// valid geometry is not ready until the early confirmed-demand media owner
+/// has been bound by the real SwiftUI view callback.
+nonisolated enum MacStartupSurfaceAdmissionState:String {
+    case awaitingEarlyAdmissionOwner,missingHost,detached,invalidGeometry,ready
+    static func resolve(mediaOwner:UUID,earlyOwner:UUID?,attachedOwner:UUID?,
+        hasHost:Bool,attached:Bool,validGeometry:Bool)->Self {
+        if earlyOwner==mediaOwner,attachedOwner != mediaOwner{return .awaitingEarlyAdmissionOwner}
+        guard hasHost else{return .missingHost}
+        guard attached else{return .detached}
+        return validGeometry ? .ready:.invalidGeometry
+    }
+}
+
 /// Small owner gate for automatic detail sidecars, not a new task scheduler.
 /// Manual panel/refresh actions are never blocked; stale releases do nothing.
 nonisolated struct MacStartupSidecarGate {
@@ -533,9 +547,11 @@ nonisolated struct MacRelatedReturnStack {
         StartupTapMeasurementLedger.shared.stage(startupTapIntent,attempt:startupTapAttempt,name:name)
     }
     private func invalidateStartupTap(_ reason:String){
+#if canImport(Libmpv)
         // C1 proof belongs to this confirmed cold tap, including a seek issued
         // before native playback is ready. Do not let its tail open after invalidation.
         cancelExperimentalAudioProof()
+#endif
         if let startupTapIntent{StartupTapMeasurementLedger.shared.invalidate(startupTapIntent,reason:reason)}
         startupTapIntent=nil;startupTapAttempt=nil;startupSubphaseKeys.removeAll(keepingCapacity:true)
         #if canImport(Libmpv)
@@ -551,6 +567,19 @@ nonisolated struct MacRelatedReturnStack {
     private var attachedSurfaceOwner:UUID?
     func needsEarlyAdmissionSurface(for owner:UUID)->Bool{
         earlyAdmissionSurfaceOwner==owner && generation==owner && attachedSurfaceOwner != owner
+    }
+    private func currentNativeSurfaceAdmissionState()->MacStartupSurfaceAdmissionState {
+        let view=nativeSurface
+        let attached=view?.window != nil
+        let validGeometry:Bool
+        if earlyAdmissionSurfaceOwner==generation,attachedSurfaceOwner != generation {
+            validGeometry=false
+        }else if let view,attached {
+            let pixels=view.convertToBacking(view.bounds)
+            validGeometry=MacMPVMetalHostView.pixelSize(width:pixels.width,height:pixels.height) != nil
+        }else{validGeometry=false}
+        return .resolve(mediaOwner:generation,earlyOwner:earlyAdmissionSurfaceOwner,attachedOwner:attachedSurfaceOwner,
+            hasHost:view != nil,attached:attached,validGeometry:validGeometry)
     }
     private var pendingNativeURL:URL?
     private var audioPrecheckTask:Task<MacAudioPrecheckResult,Never>?
@@ -1210,15 +1239,8 @@ nonisolated struct MacRelatedReturnStack {
         else { backupProbeLease?.dispose();return }
         startupStage("macPreflightPreparedMs")
         if let intent=startupTapIntent,let measurementID=startupTapAttempt {
-            let surfaceState:String
-            if let view=nativeSurface {
-                if view.window == nil {surfaceState="detached"}
-                else {
-                    let pixels=view.convertToBacking(view.bounds)
-                    surfaceState=MacMPVMetalHostView.pixelSize(width:pixels.width,height:pixels.height) == nil ? "invalidGeometry":"ready"
-                }
-            }else{surfaceState="missingHost"}
-            StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,values:["macSurfaceStateAtPrepared":surfaceState])
+            let surfaceState=currentNativeSurfaceAdmissionState()
+            StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,values:["macSurfaceStateAtPrepared":surfaceState.rawValue])
         }
         submitPreparedNativeIfReady()
         guard nativeGeneration==attempt,nativeSession.preparedPayload(for:attempt) != nil else { return }
@@ -3559,7 +3581,9 @@ nonisolated struct MacRelatedReturnStack {
         selectedRoute = u.isFileURL ? nil : .selected(url:u)
 #if canImport(Libmpv)
         pendingNativeURL=u
-        noteStartupSubphase("macPlayRequestedMs",extra:["macSurfaceReadyAtPlay":nativeSurface?.window != nil ? "1":"0"])
+        let surfaceState=currentNativeSurfaceAdmissionState()
+        noteStartupSubphase("macPlayRequestedMs",extra:["macSurfaceReadyAtPlay":surfaceState == .ready ? "1":"0",
+            "macSurfaceStateAtPlay":surfaceState.rawValue])
         startNativeIfReady()
 #else
         let item = AVPlayerItem(url:u)
