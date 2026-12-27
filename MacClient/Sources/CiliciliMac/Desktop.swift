@@ -634,6 +634,8 @@ nonisolated struct MacRelatedReturnStack {
     private var relayStartTask:Task<Void,Never>?
     private var nativeRelay:MPVStableVideoRangeRelay?
     private var nativeResumePaused=false
+    // Only restored from an actual retired playback snapshot, never guessed.
+    private var nativeResumeMuted:Bool?
     private var playbackCompletionTask:Task<Void,Never>?
     private var playbackCompletionID=UUID()
     private struct ManualRenditionTrace {
@@ -2045,10 +2047,36 @@ nonisolated struct MacRelatedReturnStack {
                     drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil,
                     onStartupTiming:timingObserver,onAudioEvidence:audioObserver,onRawDrawable:rawObserver,
                     experimentalAudio:experimentalAudio,absoluteAudioDeadline:absoluteAudioDeadline,
-                    rawRebuildAuthorization:rawRebuildAuthorization){[weak self] resultID,status in
+                    rawRebuildAuthorization:rawRebuildAuthorization,restoreMute:nativeResumeMuted){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{
                     if case .experimentalAudioRetired(let restart)=status{restart.lease?.dispose()}
+                    return
+                }
+                if case .experimentalPlaybackRetired(let retirement)=status {
+                    // The native queue already destroyed the exact accepted
+                    // token's handle. A network epoch change may invalidate
+                    // its old plan, but must not change the user's account or
+                    // subject. Reuse ordinary recovery once at the requested
+                    // seek position; no new user tap, no repeat experiment.
+                    let auth=self.catalog.snapshot()
+                    guard let prior=launchPlan,let plan=self.activePlan,let movie=self.current,
+                          let cid=self.currentCID,retirement.owner.mediaBVID==movie.bvid,
+                          retirement.owner.cid==cid,retirement.owner.attempt == .desktop(resultID),
+                          let relay,self.nativeRelay===relay,relay.scope==retirement.owner.relayScope,
+                          prior.variant==plan.variant,prior.accountMID==plan.accountMID,
+                          prior.credentialVersion==plan.credentialVersion,
+                          auth.accountMID==prior.accountMID,auth.version==prior.credentialVersion,
+                          retirement.target.isFinite,retirement.target>=0 else{
+                        self.stopRelay(next:.terminal);self.ready=false;self.loadingPlayback=false
+                        self.playbackIssue=CatalogError.changedScope.localizedDescription;return
+                    }
+                    MacPlaybackDiagLogger.write(["event":"experimentalAudioAcceptedSeekRecovery",
+                        "bvid":movie.bvid,"cid":cid,"nativeAttemptID":resultID.uuidString])
+                    let rate=self.speed,fullscreen=self.isPlayerFullscreen
+                    self.open(movie,preferredCID:cid,preservingPlayerFullscreen:fullscreen,entryIntent:.recovery,
+                        playbackIntentOverride:!retirement.paused,rateOverride:rate,
+                        experimentalRecoveryResume:(seconds:retirement.target,muted:retirement.muted))
                     return
                 }
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){
@@ -2056,6 +2084,7 @@ nonisolated struct MacRelatedReturnStack {
                     self.close();return
                 }
                 switch status {
+                case .experimentalPlaybackRetired:return
                 case .experimentalAudioRetired(let restart):
                     self.rebuildRetiredExperimentalAudio(restart,prior:launchPlan,url:url,relay:relay,mediaID:mediaID,
                         oldAttempt:resultID,fallback:fallback)
@@ -3368,7 +3397,7 @@ nonisolated struct MacRelatedReturnStack {
                 return nil
             }
         }
-        pendingNativeURL=nil;nativeResumeTime=0;nativeResumePaused=false;confirmedUnplayableVideoURLs.removeAll();nativeStage="";relayStage=""
+        pendingNativeURL=nil;nativeResumeTime=0;nativeResumePaused=false;nativeResumeMuted=nil;confirmedUnplayableVideoURLs.removeAll();nativeStage="";relayStage=""
 #endif
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;selectedAudioSpecification=nil;playbackDiagnostics = .init();lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
@@ -3390,7 +3419,8 @@ nonisolated struct MacRelatedReturnStack {
               accountResume: Double? = nil, preservingPlayerFullscreen: Bool = false,
               entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil, playbackIntentOverride:Bool? = nil,
               acceptedTap:StartupTapIntent?=nil, rateOverride:Double?=nil,
-              resolvedSearchReceipt:DesktopCatalog.ResolvedSearchDetailReceipt?=nil) {
+              resolvedSearchReceipt:DesktopCatalog.ResolvedSearchDetailReceipt?=nil,
+              experimentalRecoveryResume:(seconds:Double,muted:Bool?)?=nil) {
         let tapAt=CACurrentMediaTime()
         let entryIntent=requestedEntry ?? ((resume || accountResume != nil) ? .historyContinuation
             : preferredCID != nil ? .manualPage : .newOpen)
@@ -3418,6 +3448,7 @@ nonisolated struct MacRelatedReturnStack {
         playbackPaused = !nextWantsPlayback
 #if canImport(Libmpv)
         nativeResumePaused=playbackPaused
+        nativeResumeMuted=entryIntent == .recovery ? experimentalRecoveryResume?.muted:nil
         manualRestoreControls = (rate: nextRate, volume: volume)
 #endif
         requestedPlaybackCID=preferredCID
@@ -3526,7 +3557,11 @@ nonisolated struct MacRelatedReturnStack {
                 // the common detail gate still holds unrequested sidecars here.
                 self.ensureDetailContentLoaded()
 #if canImport(Libmpv)
-                if (readsHistory || entryIntent == .evictedReturn),let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = max(0, accountResume) }
+                if entryIntent == .recovery,let recovered=experimentalRecoveryResume,
+                   recovered.seconds.isFinite,preferredCID==cid{
+                    self.nativeResumeTime=max(0,recovered.seconds)
+                }
+                else if (readsHistory || entryIntent == .evictedReturn),let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = max(0, accountResume) }
                 else if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
                 else if let request=automaticHistoryRequest,let lease=self.cloudResumeLease,
                     let aid=details.aid.flatMap({$0>0 ? $0:nil}) ?? historyAID {
