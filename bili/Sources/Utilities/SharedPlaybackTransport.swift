@@ -171,16 +171,26 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
     /// The caller may retain the original exact URL in memory only for that probe.
     private let onRejectedRedirect:(@Sendable(URL,Int)->Void)?
     private let transportTrace:SharedAudioProbeTransportTrace?
+    private let captureRejectedURL:URL?
+    private var capturedRejectedStatus:Int?
 
-    init(onRejectedRedirect:(@Sendable(URL,Int)->Void)?=nil,transportTrace:SharedAudioProbeTransportTrace?=nil) {
+    func rejectedRedirectStatus(for url:URL)->Int? {
+        lock.withLock { captureRejectedURL == url ? capturedRejectedStatus : nil }
+    }
+
+    init(onRejectedRedirect:(@Sendable(URL,Int)->Void)?=nil,transportTrace:SharedAudioProbeTransportTrace?=nil,captureRejectedURL:URL?=nil) {
         self.onRejectedRedirect=onRejectedRedirect
         self.transportTrace=transportTrace
+        self.captureRejectedURL=captureRejectedURL
         super.init()
     }
 
     private func recordRejectedRedirect(_ task:URLSessionTask,_ response:HTTPURLResponse) {
         guard [301,302,303,307,308].contains(response.statusCode),
               let original=task.originalRequest?.url else{return}
+        if original == captureRejectedURL {
+            lock.withLock { capturedRejectedStatus=response.statusCode }
+        }
         onRejectedRedirect?(original,response.statusCode)
     }
 

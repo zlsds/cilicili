@@ -1088,18 +1088,28 @@ actor VideoPreloadCenter {
     ) async -> StartupPlayURLCacheLookup {
         let miss = StartupPlayURLCacheLookup(pendingOrCached: nil, playable: nil, stored: nil)
         guard let scope = validatedScope(scopeToken) else { return miss }
-        let alreadyReady = cachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope) != nil
-        let hadPending = matchingPendingPlayURLTask(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality) != nil
-        let pendingResult=await cachedOrPendingPlayURL(for:bvid,cid:cid,page:page,waitsForPending:true,
-            preferredQuality:preferredQuality,maximumPendingWait:maximumPendingWait,scopeToken:scope)
-        guard validatedScope(scope) != nil else{return miss}
-        // Read receipt and data in the same actor turn after awaiting pending.
-        // Never attach a new receipt to a data value from the prior actor turn.
-        let pending=pendingResult==nil ? nil:ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope,playableOnly:false)
+        var stored = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope,playableOnly:false)
+        let alreadyReady = stored != nil
+        var joinedPending = false
+        if !alreadyReady, let task = matchingPendingPlayURLTask(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality) {
+            if let maximumPendingWait {
+                if maximumPendingWait > 0, await PendingTaskDeadline.finishes(task, within: maximumPendingWait) {
+                    _ = await task.value
+                    joinedPending = true
+                }
+            } else {
+                _ = await task.value
+                joinedPending = true
+            }
+            guard validatedScope(scope) != nil else { return miss }
+            // Reopen once after the suspension, including a possible late-ready
+            // stored fallback on timeout. Data and receipt come from the same turn.
+            stored = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope,playableOnly:false)
+        }
+        let pending = alreadyReady || joinedPending ? stored : nil
         let playable=ownedCachedPlayablePlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope)
-        let stored=ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope,playableOnly:false)
         return StartupPlayURLCacheLookup(pendingOrCached:pending?.data,playable:playable?.data,stored:stored?.data,
-            pendingDisposition:pending==nil ? "miss" : alreadyReady ? "ready" : hadPending ? "joined" : "unknown",
+            pendingDisposition:pending==nil ? "miss" : alreadyReady ? "ready" : "joined",
             warmProvenance:pending?.warmProvenance,pendingReceipt:pending?.receipt,playableReceipt:playable?.receipt,storedReceipt:stored?.receipt)
     }
     /// The UI calls only after committed default-part playback. Reopen the exact

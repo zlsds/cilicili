@@ -62,9 +62,20 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
     mutating func reset(){phase = .idle}
 }
 
-/// A single retained native handle may be rearmed only after the fresh exact
-/// audio attempt really exhausted, with video still loaded on this owner.
+/// A retained native handle may be rearmed only after the fresh exact audio attempt
+/// really exhausted, with video still loaded on this owner.
 nonisolated enum MacRetainedAudioCompatibilityPolicy {
+    static func allowsRecoveryRound(refreshAttempts:Int,compatibilityAttempts:Int,automatic:Bool,usesCompatibility:Bool)->Bool {
+        refreshAttempts==1 && compatibilityAttempts==0 && automatic && !usesCompatibility
+    }
+    /// A freshly signed address is not the current native/relay identity. Keep
+    /// this same-manifest comparison strict rather than mixing old/new plans.
+    static func matchesSignedVideo(old:DASHStream?,new:DASHStream?,oldURL:URL?,newURL:URL?,
+        oldCandidates:[URL],newCandidates:[URL],expiration:Date?,now:Date=Date())->Bool {
+        guard let old,let new,let oldURL,let newURL,let expiration,
+              PlayURLMediaExpiration.isReusable(expirationDate:expiration,now:now) else{return false}
+        return old==new && oldURL==newURL && oldCandidates==newCandidates
+    }
     static func allows(ownerAllows:Bool,hardDeadline:Bool,fileLoaded:Bool,restarted:Bool,advanced:Bool,
         pathMatches:Bool,healthyVideo:Bool,pendingCommand:Bool,receiptExhausted:Bool)->Bool {
         ownerAllows && !hardDeadline && fileLoaded && restarted && !advanced && pathMatches && healthyVideo

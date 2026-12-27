@@ -1860,7 +1860,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let decision=await routeOwner.performance.decision(networkClass:environment.networkClass,wbiAvailable:shouldRaceWBI)
             .preferringWBIForPiliPlus(piliPlusStyleEnabled:true,wbiAvailable:shouldRaceWBI)
         let routing=StartupPlayURLRoutingPlan(schedulingDecision:decision,shouldRaceWBI:shouldRaceWBI,piliPlusStyleEnabled:true,
-            allowsWebpage:foreground && pageAuthority != nil,allowsDelayedHedge:!environment.shouldPreferConservativePlayback)
+            allowsWebpage:foreground && pageAuthority != nil,allowsDelayedHedge:foreground && !environment.shouldPreferConservativePlayback)
         let webpage:@Sendable () async throws->PlayURLData = {[self] in
             try Task.checkCancellation()
             guard let pageAuthority,let identity=try await pageAuthority(),identity.cid==cid,identity.bvid==movie.bvid else{throw SharedStartupWebpageIdentityUnavailableError()}

@@ -628,7 +628,8 @@ nonisolated struct PlaybackProbeLease: Sendable {
     }
     func refreshForPlaybackPressure(libraryStore: LibraryStore, owner: VideoDetailViewModel? = nil) {
         let now = Date()
-        guard SharedPlaybackRefreshPolicy.canStartCDNPressureProbe(
+        guard !PlaybackEnvironment.current.shouldPreferConservativePlayback,
+            SharedPlaybackRefreshPolicy.canStartCDNPressureProbe(
             usesAutomaticCDN: libraryStore.playbackCDNPreference == .automatic,
             isNetworkUnavailable: NetworkPathSnapshot.shared.networkUnavailable == true,
             last: lastPressureRefreshAt, now: now), let owner = owner ?? source else { return }
@@ -638,7 +639,8 @@ nonisolated struct PlaybackProbeLease: Sendable {
     }
     func refreshAfterSuccessfulPlaybackIfNeeded(libraryStore: LibraryStore, owner: VideoDetailViewModel, force: Bool = false) {
         guard libraryStore.playbackCDNPreference == .automatic, manualToken == nil,
-            source === owner, deferredRefreshTask == nil else { return }
+            source === owner, deferredRefreshTask == nil,
+            !PlaybackEnvironment.current.shouldPreferConservativePlayback else { return }
         // A pressure signal can arrive before a replacement renderer exists.
         // Never launch network work from it; wait for actual presentation and
         // one stable second, with a bounded rebuffer/recovery recheck window.
@@ -669,7 +671,8 @@ nonisolated struct PlaybackProbeLease: Sendable {
     private func startStableRefresh(libraryStore: LibraryStore, owner: VideoDetailViewModel, force: Bool) {
         let urls = resolvedPlaybackURLs(libraryStore, owner: owner)
         guard !urls.isEmpty, refreshTask == nil, manualToken == nil,
-            NetworkPathSnapshot.shared.networkUnavailable != true else { return }
+            NetworkPathSnapshot.shared.networkUnavailable != true,
+            !PlaybackEnvironment.current.shouldPreferConservativePlayback else { return }
         let now = Date()
         let previous = libraryStore.playbackCDNProbeSnapshotForCurrentContext
         if let previous, previous.recommendedPreference == nil,
@@ -696,7 +699,8 @@ nonisolated struct PlaybackProbeLease: Sendable {
     }
     private func startRefresh(libraryStore: LibraryStore, playbackURLs: [URL]) {
         guard manualToken == nil, !playbackStartupIsBusy(),
-            !playbackURLs.isEmpty, NetworkPathSnapshot.shared.networkUnavailable != true else { return }
+            !playbackURLs.isEmpty, NetworkPathSnapshot.shared.networkUnavailable != true,
+            !PlaybackEnvironment.current.shouldPreferConservativePlayback else { return }
         let token = UUID()
         refreshToken = token
         refreshUsesPlaybackURLs = !playbackURLs.isEmpty
@@ -728,7 +732,8 @@ nonisolated struct PlaybackProbeLease: Sendable {
             let authorized: @MainActor @Sendable () -> Bool = { [weak self, weak libraryStore] in
                 guard let self, let libraryStore, self.refreshToken == token,
                       libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken),
-                      !self.playbackStartupIsBusy(), self.manualToken == nil
+                      !self.playbackStartupIsBusy(), self.manualToken == nil,
+                      !PlaybackEnvironment.current.shouldPreferConservativePlayback
                 else { return false }
                 return self.resolvedPlaybackURLs(libraryStore) == playbackURLs
             }

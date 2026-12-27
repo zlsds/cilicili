@@ -146,7 +146,7 @@ nonisolated enum MacMPVRecoveryPolicy {
 /// Queue-bound, privacy-safe native evidence. Candidate addresses are only used
 /// for an exact in-memory index and never appear in the serialized event.
 nonisolated struct MacNativeAudioEvidence: Sendable {
-    enum Phase:String,Sendable {case syncLoadSubmitted,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted}
+    enum Phase:String,Sendable {case syncLoadSubmitted,loadfileSubmitted,fileLoaded,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted}
     let phase:Phase
     let audioRound:Int
     let candidateIndex:Int?
@@ -431,6 +431,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             timing?.loadfileCallAt=CACurrentMediaTime()
             let rc=MPVSharedCommands.runCommand(mpv,["loadfile",arg,"replace"],asyncID:1)
             timing?.loadfileReturnAt=CACurrentMediaTime();timing?.loadfileRC=rc
+            if audioStartup.active{emitAudioEvidence(.loadfileSubmitted,raw:nil,rc:rc)}
             if audioStartup.active,!audioStartup.initialPending,audioStartup.expectedURL != nil{emitAudioEvidence(.syncLoadSubmitted,raw:audioStartup.expectedURL,id:1,rc:rc)}
             guard rc>=0 else {fail(rc);return}
             audioStartup.markInitialLoadSubmitted()
@@ -788,6 +789,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 }
             }else if event.event_id==MPV_EVENT_FILE_LOADED{
                 startupFileLoaded=true
+                if audioStartup.active{emitAudioEvidence(.fileLoaded,raw:audioStartup.expectedURL)}
                 if let generation,let handler{handler(generation,.loaded)}
                 let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && stringProperty(h,"current-tracks/audio/selected")=="yes",now:.now()))
                 switch effect {

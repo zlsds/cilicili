@@ -3930,13 +3930,15 @@ nonisolated struct MPVStartupMilestones {
                                         message:"audioProbeTransportV1 gen=\(generation) audioRound=1 candidateIndex=\(index) \(message)")
                                 }
                             }
-                            let delegate=SharedMediaProbeRedirectFence(transportTrace:trace)
+                            let delegate=SharedMediaProbeRedirectFence(transportTrace:trace,captureRejectedURL:candidateURL)
                             let req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders, prefixBytes:audioProbePrefixBytes)
                             do {
                                 let sample = try await PlaybackBoundedPrefixProbe.read(req,limit:audioProbePrefixBytes,requireExactPrefix:audioProbePrefixBytes>1,
                                     onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL)},taskDelegate:delegate)
                                 trace.result(status:sample.response.statusCode,bytes:sample.count,error:nil)
-                                let disposition=MPVAudioStartupPrecheck.classify(
+                                let disposition=delegate.rejectedRedirectStatus(for:candidateURL).map{
+                                    MPVAudioStartupPrecheck.ProbeDisposition.httpFailure(host:candidateURL.host?.lowercased() ?? "unknown",statusCode:$0)
+                                } ?? MPVAudioStartupPrecheck.classify(
                                     response: sample.response,
                                     count: sample.count,
                                     requestedURL: candidateURL,
@@ -3946,7 +3948,7 @@ nonisolated struct MPVStartupMilestones {
                                 return disposition
                             } catch {
                                 trace.result(status:nil,bytes:nil,error:error)
-                                let disposition=MPVAudioStartupPrecheck.classify(error: error, host: candidateURL.host)
+                                let disposition=MPVAudioStartupPrecheck.classify(error:error,host:candidateURL.host,confirmedRedirectStatus:delegate.rejectedRedirectStatus(for:candidateURL))
                                 audioRouteAudit.finish(candidateURL,disposition:disposition,
                                     prefix:audioProbePrefixBytes,error:error)
                                 return disposition
@@ -3992,15 +3994,8 @@ nonisolated struct MPVStartupMilestones {
                 : .failure(.disabled)
             switch relayScopeResult {
             case .success(let relayScope):
-                // Only preconnect video origin when the relay is actually used, using the approved order's origin.
-                if !source.isLiveStream, !isAudioOnly,
-                   let approvedPrimary = relayScope.approvedURLs.first,
-                   let videoOriginURL = Self.preconnectOriginURL(for: approvedPrimary)
-                {
-                    Task.detached(priority: .utility) {
-                        MPVRelaySharedSessionPool.shared.preconnectOrigins([videoOriginURL])
-                    }
-                }
+                // The immediate signed anchor Range already opens the shared connection.
+                // A detached HEAD here competes with that request instead of prewarming it.
                 if relayScope.approvedURLs.first != primaryURL {
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
                         message: "relayScope state=declaredAnchorRestored selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0)")
@@ -4405,18 +4400,6 @@ nonisolated struct MPVStartupMilestones {
             evidence: evidence,
             excludedURLs: excludedURLs,
             isAutomaticSelection: isAutomaticSelection)
-    }
-
-    private nonisolated static func preconnectOriginURL(for url: URL) -> URL? {
-        guard DASHAudioRecovery.accepts(url), let scheme = url.scheme, let host = url.host, !host.isEmpty else {
-            return nil
-        }
-        var components = URLComponents()
-        components.scheme = scheme
-        components.host = host
-        components.port = url.port
-        components.path = "/"
-        return components.url
     }
 
     // MARK: - Transport & Audio Controls

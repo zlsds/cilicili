@@ -420,11 +420,16 @@ nonisolated struct StartupPlayURLRoutingPlan: Equatable, Sendable {
     let allowsWebpage, allowsDelayedHedge:Bool
     init(schedulingDecision: StartupPlayURLSchedulingDecision, shouldRaceWBI: Bool, piliPlusStyleEnabled: Bool,
         allowsWebpage:Bool=true,allowsDelayedHedge:Bool=true) {
-        self.schedulingDecision = schedulingDecision
+        // On conservative/speculative requests, do not race a large HTML response
+        // against WBI. If WBI is suppressed, retain the existing webpage-only path.
+        let serialWebpage = !allowsDelayedHedge && shouldRaceWBI && allowsWebpage
+        let decision = serialWebpage ? StartupPlayURLSchedulingDecision(primaryRoute: .wbi, fallbackRoute: .webpage)
+            : schedulingDecision
+        self.schedulingDecision = decision
         self.shouldRaceWBI = shouldRaceWBI
         self.allowsWebpage=allowsWebpage;self.allowsDelayedHedge=allowsDelayedHedge
-        defersWebpageFallbackUntilWBIFailure = allowsWebpage && schedulingDecision.defersWebpageFallbackUntilWBIFailure(
-            piliPlusStyleEnabled: piliPlusStyleEnabled)
+        defersWebpageFallbackUntilWBIFailure = allowsWebpage && decision.defersWebpageFallbackUntilWBIFailure(
+            piliPlusStyleEnabled: piliPlusStyleEnabled || serialWebpage)
     }
     var usesStaggeredFallback: Bool { allowsWebpage && schedulingDecision.usesStaggeredFallback }
     var startsWebpageHedge: Bool { allowsDelayedHedge && defersWebpageFallbackUntilWBIFailure }

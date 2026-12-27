@@ -544,7 +544,7 @@ extension VideoDetailViewModel {
                         guard let libraryStore else { return "" }
                         return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
                     })
-                engine.configureOneFreshAudioRecheck(previous:exactFreshAudioRecheck,scope:scope)
+                engine.configureOneFreshAudioRecheck(previous:exactFreshAudioRecheck,scope:scope,excluded:exactFailedAudioURLs)
                 engine.configureRedirectTrapCleanAlternative { [weak self] in
                     self?.cleanRedirectTrapAlternative(excluding: variant) != nil
                 }

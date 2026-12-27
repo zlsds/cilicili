@@ -1349,9 +1349,12 @@ extension BiliAPIClient {
             networkClass: playbackEnvironment.networkClass, wbiAvailable: shouldRaceWBI
         ).preferringWBIForPiliPlus(piliPlusStyleEnabled: piliPlusStyleEnabled, wbiAvailable: shouldRaceWBI)
         let routingPlan = StartupPlayURLRoutingPlan(schedulingDecision: schedulingDecision,
-            shouldRaceWBI: shouldRaceWBI, piliPlusStyleEnabled: piliPlusStyleEnabled)
+            shouldRaceWBI: shouldRaceWBI, piliPlusStyleEnabled: piliPlusStyleEnabled,
+            allowsDelayedHedge: requestSource.recordsSchedulerFeedback && !playbackEnvironment.shouldPreferConservativePlayback)
         let schedulerBaseMessage = shouldRaceWBI
-            ? schedulingDecision.diagnosticMessage(piliPlusStyleEnabled: piliPlusStyleEnabled)
+            ? (routingPlan.defersWebpageFallbackUntilWBIFailure && !routingPlan.startsWebpageHedge
+                ? "startupScheduler=adaptive mode=serial primary=wbi fallback=webpage"
+                : schedulingDecision.diagnosticMessage(piliPlusStyleEnabled: piliPlusStyleEnabled))
             : startupWBISuppressionMessage(mode: "adaptive", suppressionStatus: suppressionStatus, routeHint: routeHint)
         let schedulerMessage = piliPlusStyleEnabled
             ? "\(schedulerBaseMessage) strategy=\(PiliPlusStylePlayURLSelectionExperiment.currentStrategyKey) routeHint=\(routeHint?.rawValue ?? "none")"
