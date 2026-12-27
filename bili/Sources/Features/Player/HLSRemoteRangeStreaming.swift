@@ -1155,6 +1155,7 @@ nonisolated struct HLSVerifiedStartupPrefix: Sendable {
 /// Offline confirmed-demand audio tail handoff. No listener, real producer, or
 /// production caller. The existing shared streamer owns any claimed stream.
 nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@unchecked Sendable {
+    static let maximumParkedBytes=128*1024
     private struct CachedHeaderStream:HLSRemoteRangeTransportStream {
         let upstream:any HLSRemoteRangeTransportStream
         let header:HTTPURLResponse
@@ -1225,7 +1226,9 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
         try Task.checkCancellation()
         guard isCurrentOwner(),currentNetworkGeneration()==prefix.owner.networkGeneration,
               prefix.owner.permits(prefix.source,now:admissionDate()) else{return nil}
-        let stream=base.start(request:request)
+        // The shared transport enforces this cap from before task resume.
+        // No unbounded ordinary socket is opened just to speculate.
+        guard let stream=base.startParked(request:request,maximumBytes:maximumParkedBytes) else{return nil}
         // One terminal decision: preparation either cancels or transfers ownership.
         let terminal=OSAllocatedUnfairLock(initialState:false)
         let abandon:@Sendable ()->Void={
@@ -1303,8 +1306,9 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
         if let existing {
             if currentNetworkGeneration()==prefix.owner.networkGeneration,
                request.value(forHTTPHeaderField:"Range")==reservedRequest.value(forHTTPHeaderField:"Range"),
-               permitsNewRequest(request,now:now),CACurrentMediaTime()<unusedDeadline {
-                return existing // exact single claim; ownership moves to streamer
+               permitsNewRequest(request,now:now),CACurrentMediaTime()<unusedDeadline,
+               existing.upstream.releaseParkedLimit() {
+                return existing // exact single claim; normal demand watermarks restored
             }
             existing.cancel()
         }
