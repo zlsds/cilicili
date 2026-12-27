@@ -285,9 +285,13 @@ actor VideoPreloadCenter {
     @discardableResult func preloadSpeculativeStartup(_ video: VideoItem, api: BiliAPIClient,
         preferredQuality: Int?, cdnPreference: PlaybackCDNPreference,
         intent: PlaybackEntryIntent, expectedAccountScope: String?, source: String, relatedPrefetchID: String? = nil,
-        speculationOwner: UUID? = nil, sequential:Bool=false) async -> StartupSpeculativeAdmission {
+        speculationOwner: UUID? = nil, sequential:Bool=false, admissionID:UUID?=nil) async -> StartupSpeculativeAdmission {
+        func report(_ outcome: StartupSpeculativeAdmission, _ reason:String) -> StartupSpeculativeAdmission {
+            PlayerMetricsLog.logger.info("preloadCandidateV1 phase=\(outcome.rawValue,privacy:.public) reason=\(reason,privacy:.public) bvid=\(video.bvid,privacy:.public) source=\(source,privacy:.public) ticket=\(admissionID?.uuidString ?? "-",privacy:.public)")
+            return outcome
+        }
         guard intent.isSpeculative, !Task.isCancelled, !video.bvid.isEmpty,
-              !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return .declined }
+              !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return report(.declined,"invalidIntentOrIdentity") }
         let live = await MainActor.run {
             (PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
                 api.libraryStore.effectivePlaybackCDNPreference.cacheKey, UIApplication.shared.applicationState == .active,
@@ -296,7 +300,7 @@ actor VideoPreloadCenter {
         guard !Task.isCancelled, live.2, live.0 == expectedAccountScope, live.1 == cdnPreference.cacheKey,
             (!source.hasPrefix("dailyPicks") || live.3 == preferredQuality),
             let scope = admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference)
-        else { return .declined }
+        else { return report(.declined,"scopeOrAppInactive") }
         let environment = PlaybackEnvironment.current
         let now = Date()
         guard StartupSpeculationPolicy.allowsMetadata(
@@ -305,16 +309,16 @@ actor VideoPreloadCenter {
             focusedOther: !shouldAllowPreload(bvid: video.bvid, priority: .utility),
             pressureUntil: speculationPressureUntil,
             lowDataMode: environment.isLowDataModeEnabled,
-            now: now) else { return .declined }
+            now: now) else { return report(.declined,"environmentOrPlayback") }
         if let existing = speculativeCandidate, existing.bvid != video.bvid {
             // A passive successor cannot evict an in-flight ordinary package.
             // Press demand and confirmed demand keep their pre-existing priority.
             if (sequential || intent == .visibleCandidate),
                 startupBroker.pendingKeys.contains(where:{$0.bvid==existing.bvid}) || detailBroker.pending(for:existing.bvid) != nil {
-                return .declined
+                return report(.declined,"sequentialBusy")
             }
             guard StartupSpeculationPolicy.mayReplace(currentIsPressed: existing.intent.isPressed,
-                nextIsPressed: intent.isPressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return .declined }
+                nextIsPressed: intent.isPressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return report(.declined,"pressedHold") }
             cancelOrdinarySpeculation(for: existing.bvid)
         }
         if speculativeCandidate?.bvid != video.bvid || (intent.isPressed && speculativeCandidate?.intent.isPressed != true) {
@@ -347,14 +351,14 @@ actor VideoPreloadCenter {
             _=startDetailRequest(for:video.bvid,api:api,priority:.utility)
         }
         let after=pendingOwners()
-        if !after.subtracting(before).isEmpty{return .admitted}
-        if !after.isEmpty{return .joined}
+        if !after.subtracting(before).isEmpty{return report(.admitted,"newOwner")}
+        if !after.isEmpty{return report(.joined,"pendingOwner")}
         if let cid=video.cid ?? cachedDetail(for:video.bvid)?.cid,
             cachedPlayURL(for:video.bvid,cid:cid,page:nil,preferredQuality:Self.effectiveStartupQuality(preferredQuality),scopeToken:scope) != nil,
             !cachedPlayURLMissingPreferredQuality(for:video.bvid,cid:cid,page:nil,preferredQuality:Self.effectiveStartupQuality(preferredQuality)){
-            return .ready
+            return report(.ready,"reusable")
         }
-        return .declined
+        return report(.declined,"noReusableOrPendingOwner")
     }
     /// Wait for this speculative owner to actually publish its cached metadata
     /// and PlayURL. Unknown-CID detail may submit the single PlayURL task before

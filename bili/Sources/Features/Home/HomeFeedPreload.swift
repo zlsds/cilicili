@@ -449,12 +449,26 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let owner = speculativeOwner
         let prefix = sourcePrefix
         let sourcePreference=PlaybackStreamSourcePreference.stored()
+        let settingsScope = context.api.libraryStore.currentPlaybackCDNProbeSettingsConfigToken
+        let networkGeneration = NetworkPathSnapshot.shared.networkGeneration
         let accountScope = context.accountScope ?? PlaybackAccountScopeIdentity.make(
             libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
         stableVisiblePreloadTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: StableVisiblePreloadBudget.dwellNanoseconds)
             guard !Task.isCancelled, let self else { return }
             var advance=false
+            func ownsSelection() -> Bool {
+                !Task.isCancelled && !self.isPaused && self.speculativeOwner == owner
+                    && self.stableVisibleSelection.owns(ticket) && self.stableVisibleFeedRootBVID == feedRootBVID
+                    && self.stableVisibleCandidates[candidateBVID] != nil
+                    && NetworkPathSnapshot.shared.networkGeneration == networkGeneration
+                    && context.api.libraryStore.currentPlaybackCDNProbeSettingsConfigToken == settingsScope
+                    && DailyPicksPreloadLifecycle.mayAdmit(cancelled:Task.isCancelled,owner:owner,liveOwner:self.speculativeOwner,
+                        active:!self.isPaused,currentScope:PlaybackAccountScopeIdentity.make(libraryStore:context.api.libraryStore,sessionStore:context.api.sessionStore),
+                        requestedScope:accountScope,currentQuality:context.api.libraryStore.effectivePreferredVideoQuality,
+                        requestedQuality:context.preferredQuality,currentCDN:context.api.libraryStore.effectivePlaybackCDNPreference.cacheKey,
+                        requestedCDN:context.cdnPreference.cacheKey)
+            }
             defer {
                 if self.speculativeOwner == owner,
                     self.stableVisibleSelection.finish(ticket) {
@@ -466,38 +480,29 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                 let delay=await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(for:.dynamic)
                 if delay>0{do{try await Task.sleep(nanoseconds:delay)}catch{return}}
             }
-            guard !Task.isCancelled,!self.isPaused,
-                self.stableVisibleSelection.owns(ticket),
-                self.stableVisibleFeedRootBVID == feedRootBVID, self.stableVisibleCandidates[candidateBVID] != nil,
-                !PlaybackEnvironment.current.shouldPreferConservativePlayback,
-                PlaybackStreamSourcePreference.stored()==sourcePreference,
-                DailyPicksPreloadLifecycle.mayAdmit(cancelled: Task.isCancelled, owner: owner,
-                    liveOwner: self.speculativeOwner, active: !self.isPaused,
-                    currentScope: PlaybackAccountScopeIdentity.make(
-                        libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore),
-                    requestedScope: accountScope,
-                    currentQuality: context.api.libraryStore.effectivePreferredVideoQuality,
-                    requestedQuality: context.preferredQuality,
-                    currentCDN: context.api.libraryStore.effectivePlaybackCDNPreference.cacheKey,
-                    requestedCDN: context.cdnPreference.cacheKey)
-            else { return }
+            guard ownsSelection(), !PlaybackEnvironment.current.shouldPreferConservativePlayback,
+                PlaybackStreamSourcePreference.stored()==sourcePreference else { return }
             guard self.stableVisibleBudget.canRecord(candidateBVID),
                 self.stableVisibleSelection.markAwaitingCompletion(ticket) else { return }
+            PlayerMetricsLog.logger.info("preloadCandidateV1 phase=eligible source=\(prefix, privacy:.public) bvid=\(candidateBVID, privacy:.public) ticket=\(ticket.id.uuidString, privacy:.public) rank=\((ranked.firstIndex(of:candidateBVID) ?? 0)+1, privacy:.public)")
             let outcome=await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                 candidate.video, api: context.api, preferredQuality: context.preferredQuality,
                 cdnPreference: context.cdnPreference, intent: .visibleCandidate, expectedAccountScope: accountScope,
-                source: "\(prefix)Visible", speculationOwner: owner,sequential:true)
-            guard self.speculativeOwner==owner,self.stableVisibleFeedRootBVID==feedRootBVID else{return}
+                source: "\(prefix)Visible", speculationOwner: owner,sequential:true,admissionID:ticket.id)
+            guard ownsSelection() else{return}
             self.stableVisibleBudget.recordAdmission(outcome,for:candidateBVID)
-            guard !Task.isCancelled,self.stableVisibleSelection.owns(ticket),outcome != .declined else{return}
+            // Cooling candidates are skipped, never drained; a decline does not
+            // prevent advancing to the next eligible visible candidate.
+            if outcome == .declined {
+                advance=true
+                return
+            }
             let completed=await VideoPreloadCenter.shared.awaitVisibleSpeculationReady(candidate.video,owner:owner,
                 expectedAccountScope:accountScope,preferredQuality:context.preferredQuality,cdnPreference:context.cdnPreference)
-            advance=completed && PlaybackStreamSourcePreference.stored()==sourcePreference
-                && DailyPicksPreloadLifecycle.mayAdmit(cancelled:Task.isCancelled,owner:owner,liveOwner:self.speculativeOwner,
-                    active:!self.isPaused,currentScope:PlaybackAccountScopeIdentity.make(libraryStore:context.api.libraryStore,sessionStore:context.api.sessionStore),
-                    requestedScope:accountScope,currentQuality:context.api.libraryStore.effectivePreferredVideoQuality,
-                    requestedQuality:context.preferredQuality,currentCDN:context.api.libraryStore.effectivePlaybackCDNPreference.cacheKey,
-                    requestedCDN:context.cdnPreference.cacheKey)
+            guard ownsSelection() else{return}
+            self.stableVisibleBudget.recordCompletion(for:candidateBVID,completed:completed)
+            PlayerMetricsLog.logger.info("preloadCandidateV1 phase=\(completed ? "ready":"finished",privacy:.public) reason=\(completed ? "published":"unavailable",privacy:.public) source=\(prefix,privacy:.public) bvid=\(candidateBVID,privacy:.public) ticket=\(ticket.id.uuidString,privacy:.public)")
+            advance=PlaybackStreamSourcePreference.stored()==sourcePreference
         }
     }
     private func cancelStableVisiblePreload() {

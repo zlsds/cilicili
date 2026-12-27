@@ -17,27 +17,74 @@ nonisolated enum StartupSpeculativeAdmission: String, Sendable {
     case admitted, ready, joined, declined
 }
 
-// Admission budget, not cache state. Pausing a retained page never refunds admitted work.
+/// Bounded rolling admission budget, not cache state. Pausing does not refund work.
 nonisolated struct StableVisiblePreloadBudget {
     static let dwellNanoseconds: UInt64 = 350_000_000
+    static let admissionWindow: TimeInterval = 30
+    static let perCandidateWindow: TimeInterval = 90
+    static let retryCooldown: TimeInterval = 2
+    // Ready can have been published long before this admission. Recheck only on
+    // a later viewport event; the broker decides actual expiry.
+    static let readyRecheckInterval: TimeInterval = 5
     private static let limit = 5
-    private var attempted = Set<String>()
-    private var covered = Set<String>()
-    func canRecord(_ bvid: String) -> Bool { attempted.count < Self.limit && !attempted.contains(bvid) && !covered.contains(bvid) }
-    mutating func recordAdmission(_ outcome: StartupSpeculativeAdmission, for bvid: String) {
+    private static let perCandidateLimit = 2
+    private var admissions: [TimeInterval] = []
+    private struct Candidate {
+        var admissions: [TimeInterval] = []
+        var skipUntil: TimeInterval = 0
+    }
+    private var candidates: [String: Candidate] = [:]
+
+    func canRecord(_ bvid: String, now: TimeInterval = CACurrentMediaTime()) -> Bool {
+        guard admissions.filter({ now - $0 < Self.admissionWindow }).count < Self.limit else { return false }
+        guard let candidate = candidates[bvid] else { return true }
+        return now >= candidate.skipUntil &&
+            candidate.admissions.filter({ now - $0 < Self.perCandidateWindow }).count < Self.perCandidateLimit
+    }
+
+    mutating func recordAdmission(_ outcome: StartupSpeculativeAdmission, for bvid: String,
+        now: TimeInterval = CACurrentMediaTime()) {
+        prune(now: now)
         switch outcome {
-        case .admitted: _ = record(bvid)
-        case .ready, .joined: if covered.count < Self.limit { covered.insert(bvid) }
-        case .declined: break
+        case .admitted:
+            admissions.append(now)
+            candidates[bvid, default: Candidate()].admissions.append(now)
+            candidates[bvid, default: Candidate()].skipUntil = now + Self.retryCooldown
+        case .ready:
+            candidates[bvid, default: Candidate()].skipUntil = now + Self.readyRecheckInterval
+        case .joined, .declined:
+            candidates[bvid, default: Candidate()].skipUntil = now + Self.retryCooldown
         }
     }
-    @discardableResult mutating func record(_ bvid: String) -> Bool {
-        guard canRecord(bvid) else { return false }
-        attempted.insert(bvid)
+
+    /// Completion must be fenced by exact viewport ticket/generation.
+    mutating func recordCompletion(for bvid: String, completed: Bool,
+        now: TimeInterval = CACurrentMediaTime()) {
+        guard var candidate = candidates[bvid] else { return }
+        prune(now: now)
+        candidate.admissions.removeAll { now - $0 >= Self.perCandidateWindow }
+        candidate.skipUntil = now + (completed ? Self.readyRecheckInterval : Self.retryCooldown)
+        candidates[bvid] = candidate
+    }
+
+    @discardableResult mutating func record(_ bvid: String, now: TimeInterval = CACurrentMediaTime()) -> Bool {
+        guard canRecord(bvid, now: now) else { return false }
+        recordAdmission(.admitted, for: bvid, now: now)
         return true
     }
+
     mutating func invalidate(resetsBudget: Bool) {
-        if resetsBudget { attempted.removeAll(); covered.removeAll() }
+        if resetsBudget { admissions.removeAll(); candidates.removeAll() }
+    }
+
+    private mutating func prune(now: TimeInterval) {
+        admissions.removeAll { now - $0 >= Self.admissionWindow }
+        for key in Array(candidates.keys) {
+            candidates[key]?.admissions.removeAll { now - $0 >= Self.perCandidateWindow }
+            if let item = candidates[key], item.admissions.isEmpty, now >= item.skipUntil {
+                candidates.removeValue(forKey: key)
+            }
+        }
     }
 }
 
@@ -62,7 +109,7 @@ nonisolated enum StableVisiblePreloadWindow {
 nonisolated struct StableVisiblePreloadSelection<Key: Equatable & Sendable>: Sendable {
     struct Ticket: Equatable, Sendable {
         let key: Key
-        fileprivate let id: UUID
+        let id: UUID
     }
     private(set) var active: Ticket?
     private(set) var awaitingCompletion: Ticket?

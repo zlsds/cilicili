@@ -353,6 +353,51 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
     }
 }
 
+/// Geometry only: a hypothetical contiguous prefix beginning at object byte zero.
+nonisolated struct MPVRelayStartupRangeShape: Sendable {
+    let range: HTTPByteRange
+    let requested: HTTPByteRange?
+    var kind: String {
+        guard let requested else { return "whole" }
+        if requested.start < 0 { return "suffix" }
+        return requested.endInclusive == .max ? "openEnded" : "closed"
+    }
+    func overlap(prefixBytes: Int64) -> Int64 {
+        max(0, min(range.endInclusive + 1, prefixBytes) - range.start)
+    }
+}
+
+/// Per sampled request, diagnostic-only, no payload retained.
+private nonisolated struct MPVRelayStartupRangeSample: Sendable {
+    let metricsID: String
+    let index: Int
+    let requestAt: CFTimeInterval
+    let requestSinceRelayMilliseconds: Int64
+
+    func emit(phase: String, fields: [String: Int64], kind: String? = nil, head: Bool? = nil) {
+        let elapsed = Int64(max(0, (CACurrentMediaTime() - requestAt) * 1_000))
+        Task { @MainActor in
+#if os(macOS)
+            // Mac passes the existing native attempt UUID as metricsID; never emit other IDs here.
+            guard let attempt = UUID(uuidString: metricsID) else { return }
+            var row: [String: Any] = ["event": "relayStartupRangeV1", "phase": phase,
+                "nativeAttemptID": attempt.uuidString, "rangeSampleIndex": index, "rangeRequestElapsedMs": elapsed,
+                "rangeRequestSinceRelayMs": requestSinceRelayMilliseconds]
+            for (key, value) in fields { row[key] = value }
+            if let kind { row["rangeKind"] = kind }
+            if let head { row["rangeHEAD"] = head }
+            MacPlaybackDiagLogger.write(row)
+#else
+            let numbers = fields.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            let extras = kind.map { " rangeKind=\($0)" } ?? ""
+            let method = head.map { " rangeHEAD=\($0 ? 1 : 0)" } ?? ""
+            SharedRelayMetrics.record(.manifestStage, metricsID: metricsID,
+                message: "relayStartupRangeV1 phase=\(phase) rangeSampleIndex=\(index) rangeRequestElapsedMs=\(elapsed) rangeRequestSinceRelayMs=\(requestSinceRelayMilliseconds) \(numbers)\(extras)\(method)")
+#endif
+        }
+    }
+}
+
 /// Minimal video-only loopback HTTP Range relay for MPV.
 /// Reuses `HLSLoopbackEndpointPolicy`, `HLSProxyRequest`, `HLSProxyHTTPResponseBuilder`, `HTTPByteRange`,
 /// `HLSRemoteRangeStreamer.streamResilient`, `HLSRemoteRangeSystemTransport`, `HLSRemoteObjectIdentityValidator`,
@@ -465,6 +510,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var newEpochRescuesUsed = 0
         var invalidCandidateEpochs: [URL: UInt64] = [:]
         var candidateEvidence: [URL: RelayStartCandidateEvidence] = [:]
+        var startupRangeSamplingAt: CFTimeInterval?
+        var startupRangeSampleCount = 0
     }
     private let localPaceMeter = HLSTransferPaceMeter()
     private let hasSessionResumes = Atomic<Bool>(false)
@@ -624,6 +671,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.telemetry.startOutcome = outcome
             state.telemetry.fallbackReason = reason
             state.telemetry.startElapsedMs = max(0, elapsedMs)
+            if outcome == "on" || outcome == "backupProbe" {
+                state.startupRangeSamplingAt = CACurrentMediaTime()
+            }
             state.telemetry.selectedCDN = selectedURL.map { Self.strictCDNHostLabel(for: $0.host) } ?? "none"
             return state.telemetry.startLogMessage(isAutomatic: scope.isAutomaticSelection)
         }
@@ -1205,6 +1255,27 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 extraHeaders: ["Content-Range": "bytes */\(descriptor.totalLength)"], to: connection)
         }
 
+        // At most four valid downstream requests in the first three seconds of this relay.
+        // No request is blocked, rewritten, or retried for measurement.
+        let requestAt = CACurrentMediaTime()
+        let sample: MPVRelayStartupRangeSample? = stateLock.withLock { state in
+            guard let metricsID, !metricsID.isEmpty, !state.isClosed,
+                  let samplingAt = state.startupRangeSamplingAt,
+                  requestAt - samplingAt <= 3, state.startupRangeSampleCount < 4 else { return nil }
+            state.startupRangeSampleCount += 1
+            return .init(metricsID: metricsID, index: state.startupRangeSampleCount, requestAt: requestAt,
+                requestSinceRelayMilliseconds: Int64(max(0, (requestAt - samplingAt) * 1_000)))
+        }
+        if let sample {
+            let shape = MPVRelayStartupRangeShape(range: resolved, requested: request.range)
+            sample.emit(phase: "request", fields: [
+                "rangeStartByte": resolved.start, "rangeEndByte": resolved.endInclusive,
+                "rangeLengthBytes": resolved.length, "rangeObjectTotalBytes": descriptor.totalLength,
+                "rangePrefix32OverlapBytes": shape.overlap(prefixBytes: 32 * 1024),
+                "rangePrefix64OverlapBytes": shape.overlap(prefixBytes: 64 * 1024)
+            ], kind: shape.kind, head: request.method == "HEAD")
+        }
+
         let response = HLSProxyHTTPResponseBuilder.dataResponse(
             contentType: descriptor.contentType ?? "video/mp4",
             request: request,
@@ -1351,7 +1422,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             onSustainedVerifiedDelivery: recordSustained)
         do {
             // Cache intentionally omitted (cacheLimit: 0): VideoRangeCache.shared keys by URL path only.
-            _ = try await HLSRemoteRangeStreamer.streamResilient(
+            let result = try await HLSRemoteRangeStreamer.streamResilient(
                 range: resolved,
                 from: preferredPrimary,
                 fallbackURLs: fallbackURLs,
@@ -1362,14 +1433,36 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 closesConnection: true,
                 paceMeter: localPaceMeter,
                 transport: healthTransport,
-                identityPolicy: policy)
+                identityPolicy: policy,
+                onFirstChunkSent: sample.map { sample -> (@Sendable (Int) async -> Void) in
+                    { @Sendable count in sample.emit(phase: "firstDelivered", fields: ["rangeDeliveredBytes": Int64(count)]) }
+                },
+                onStartupLegObservation: sample.map { sample -> (@Sendable (HLSRemoteRangeStreamer.StartupLegObservation) -> Void) in
+                    { @Sendable leg in
+                        var fields: [String: Int64] = [
+                            "rangeLegIndex": Int64(leg.legIndex), "rangeLegStartByte": leg.range.start,
+                            "rangeLegLengthBytes": leg.range.length, "rangeLegElapsedMs": Int64(leg.elapsedMilliseconds),
+                            "rangeLegReceivedBytes": leg.receivedBytes, "rangeLegObservedEOF": leg.observedEOF ? 1 : 0,
+                            "rangeLegCleanExactEOF": leg.cleanExactEOF ? 1 : 0,
+                            "rangeLegShortEOF": leg.shortEOF ? 1 : 0,
+                            "rangeLegSucceeded": leg.succeeded ? 1 : 0
+                        ]
+                        if let ms = leg.headerValidatedMilliseconds { fields["rangeLegHeadersMs"] = Int64(ms) }
+                        sample.emit(phase: leg.phase.rawValue, fields: fields)
+                    }
+                })
+            sample?.emit(phase: "completed", fields: ["rangeDeliveredBytes": Int64(result.bytesReceived),
+                "rangeResumeCount": Int64(result.resumedCount)])
         } catch HLSRangeStreamError.responseAlreadyStarted {
+            sample?.emit(phase: "abortedAfterResponse", fields: [:])
             stateLock.withLock { $0.telemetry.streamAbortCount += 1 }
             sink.close()
         } catch is CancellationError {
+            sample?.emit(phase: "cancelled", fields: [:])
             stateLock.withLock { $0.telemetry.streamAbortCount += 1 }
             sink.close()
         } catch {
+            sample?.emit(phase: "failedBeforeResponse", fields: [:])
             await sendError(502, reason: "Bad Gateway", to: connection)
         }
     }

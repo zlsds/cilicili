@@ -26,6 +26,19 @@ nonisolated enum MacPlaybackOpenOrdering {
     }
 }
 
+/// Small owner gate for automatic detail sidecars, not a new task scheduler.
+/// Manual panel/refresh actions are never blocked; stale releases do nothing.
+nonisolated struct MacStartupSidecarGate {
+    private(set) var owner:UUID?
+    mutating func begin(_ mediaID:UUID){owner=mediaID}
+    mutating func cancel(){owner=nil}
+    func permits(_ mediaID:UUID,explicit:Bool)->Bool{explicit || owner != mediaID}
+    @discardableResult mutating func release(_ mediaID:UUID)->Bool{
+        guard owner==mediaID else{return false}
+        owner=nil;return true
+    }
+}
+
 // Native adapter around the exact shared 1095 planner and classifier. Evidence writes
 // are returned to the calling account/generation owner; no detached task changes health.
 private struct MacAudioPrecheckResult:Sendable{
@@ -363,7 +376,11 @@ nonisolated struct MacRelatedReturnStack {
         gesturePreviewSeconds=max(0,min(seconds,duration))
     }
     @Published var ready = false
-    @Published var loadingPlayback = false
+    @Published var loadingPlayback = false {
+        didSet {
+            if oldValue && !loadingPlayback {releaseStartupSidecars(mediaID:generation,reason:"playbackSettled")}
+        }
+    }
     @Published var apiMilliseconds:Double?
     @Published var fileLoadedMilliseconds:Double?
     @Published var restartMilliseconds:Double?
@@ -383,6 +400,28 @@ nonisolated struct MacRelatedReturnStack {
     private var startupTapIntent:StartupTapIntent?
     private var startupTapAttempt:UUID?
     private var startupSubphaseKeys=Set<String>()
+    private var startupSidecarGate=MacStartupSidecarGate()
+    private var startupSidecarDeadlineTask:Task<Void,Never>?
+    private func beginStartupSidecarGate(mediaID:UUID){
+        startupSidecarDeadlineTask?.cancel()
+        startupSidecarGate.begin(mediaID)
+        startupSidecarDeadlineTask=Task(priority:.utility){@MainActor [weak self] in
+            // Bound automatic sidebar starvation even if native admission stalls.
+            do{try await Task.sleep(for:.milliseconds(1200))}catch{return}
+            guard let self,!Task.isCancelled else{return}
+            self.releaseStartupSidecars(mediaID:mediaID,reason:"deadline")
+        }
+    }
+    private func cancelStartupSidecarGate(){
+        startupSidecarDeadlineTask?.cancel();startupSidecarDeadlineTask=nil;startupSidecarGate.cancel()
+    }
+    private func releaseStartupSidecars(mediaID:UUID,reason:String){
+        guard generation==mediaID,startupSidecarGate.release(mediaID) else{return}
+        startupSidecarDeadlineTask?.cancel();startupSidecarDeadlineTask=nil
+        guard current != nil else{return}
+        noteStartupSubphase("macSidecarsScheduledMs",extra:["macSidecarsReleaseReason":reason])
+        ensureDetailContentLoaded()
+    }
     private func noteStartupSubphase(_ key:String, at now:Double=CACurrentMediaTime(), extra:[String:String]=[:]){
         guard let intent=startupTapIntent,now.isFinite,now>=intent.at,startupSubphaseKeys.insert(key).inserted else{return}
         var fields=extra;fields[key]=String(format:"%.1f",(now-intent.at)*1000)
@@ -1438,6 +1477,8 @@ nonisolated struct MacRelatedReturnStack {
                 }
             }
         }
+        // The single native command has been enqueued before automatic sidecars.
+        releaseStartupSidecars(mediaID:mediaID,reason:"nativeEnqueued")
     }
 
 #endif
@@ -1602,8 +1643,14 @@ nonisolated struct MacRelatedReturnStack {
             let outcome=self.catalog.prewarmStartup(liveMovie,intent:.visibleCandidate,
                 activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,isFocusedOtherPlayback:false,source:"viewport",sequential:true)
             self.stableVisiblePreloadBudget.recordAdmission(outcome,for:movie.bvid)
-            guard outcome != .declined,self.visiblePreloadSelection.markAwaitingCompletion(ticket) else{return}
-            advance=await self.catalog.awaitVisibleStartupReady(liveMovie,identity:identity)
+            if outcome == .declined {advance=true;return}
+            guard self.visiblePreloadSelection.markAwaitingCompletion(ticket) else{return}
+            let completed=await self.catalog.awaitVisibleStartupReady(liveMovie,identity:identity)
+            guard !Task.isCancelled,self.visibleFeedGeneration==owner,self.visiblePreloadSelection.owns(ticket),
+                  self.catalog.startupSpeculationIdentity(liveMovie)==identity else{return}
+            self.stableVisiblePreloadBudget.recordCompletion(for:movie.bvid,completed:completed)
+            // A terminal miss cools down this BVID and advances to the next eligible Top-2.
+            advance=true
         }
     }
     private func cancelVisibleTop1Preload(){
@@ -2068,14 +2115,14 @@ nonisolated struct MacRelatedReturnStack {
                 default:break
                 }
                 guard case .video(let bvid, let aid, let page, let cid) = target else { throw CatalogError.rejected }
-                let (movie, selectedCID) = try await catalog.resolveSearchVideo(bvid: bvid, aid: aid,
+                let (movie, selectedCID,detailReceipt) = try await catalog.resolveSearchVideo(bvid: bvid, aid: aid,
                     page: page, cid: cid, expectedAuth: auth)
                 try Task.checkCancellation()
                 guard let self, self.searchResolveID == requestID, self.catalog.snapshot() == auth else { return }
                 self.searchResolveTask = nil
                 let tap=self.resolvedSearchTap(movie:movie,cid:selectedCID)
                 self.relatedReturnStack.clear()
-                self.open(movie,preferredCID:selectedCID,userTap:tap != nil,acceptedTap:tap)
+                self.open(movie,preferredCID:selectedCID,userTap:tap != nil,acceptedTap:tap,resolvedSearchReceipt:detailReceipt)
             } catch {
                 guard let self, !Task.isCancelled, self.searchResolveID == requestID,
                       self.catalog.snapshot() == auth else { return }
@@ -2094,8 +2141,8 @@ nonisolated struct MacRelatedReturnStack {
         if selected == .related{loadRelated(force:refresh)}
     }
     func ensureDetailContentLoaded(){
-        loadComments()
-        loadRelated()
+        loadComments(automatic:true)
+        loadRelated(automatic:true)
     }
     var detailAID: Int? {
         currentDetail?.aid.flatMap { $0 > 0 ? $0 : nil } ?? current?.aid.flatMap { $0 > 0 ? $0 : nil }
@@ -2104,7 +2151,9 @@ nonisolated struct MacRelatedReturnStack {
         guard let current, let aid = detailAID else { return nil }
         return MacDetailInteractionContext(aid: aid, bvid: current.bvid, auth: catalog.snapshot(.interaction))
     }
-    func loadComments(force:Bool=false){
+    func loadComments(force:Bool=false){loadComments(force:force,automatic:false)}
+    private func loadComments(force:Bool=false,automatic:Bool){
+        guard startupSidecarGate.permits(generation,explicit:!automatic) else{return}
         requestComments(append:false,force:force)
     }
     func hydratePreview(_ row: MacCommentPreview, threshold: Int) {
@@ -2187,8 +2236,8 @@ nonisolated struct MacRelatedReturnStack {
             }
         }
     }
-    func loadRelated(force:Bool=false){
-        guard let movie=current else{return}
+    func loadRelated(force:Bool=false,automatic:Bool=false){
+        guard startupSidecarGate.permits(generation,explicit:!automatic),let movie=current else{return}
         if !force && (relatedTask != nil || relatedFetched){return}
         relatedTask?.cancel();relatedRequestID=UUID()
         let request=relatedRequestID,id=generation,auth=catalog.snapshot(.main)
@@ -2385,8 +2434,8 @@ nonisolated struct MacRelatedReturnStack {
             if interactionChanged{resetComments();resetSupplemental()}
             if mainChanged{resetRelated()}
             if self.current != nil{
-                if interactionChanged{loadComments();loadSupplementalIfNeeded()}
-                if mainChanged{loadRelated()}
+                if interactionChanged{loadComments(automatic:true);loadSupplementalIfNeeded()}
+                if mainChanged{loadRelated(automatic:true)}
             }
         }
         if browseChanged{
@@ -2421,6 +2470,7 @@ nonisolated struct MacRelatedReturnStack {
             entryIntent: .evictedReturn, playbackIntentOverride: prior.wantsPlayback, rateOverride: prior.rate)
     }
     private func closePlayback(preservingStartupWarmFor bvid: String?, preservingPlayerFullscreen: Bool = false) {
+        cancelStartupSidecarGate()
         invalidateStartupTap("closed")
         playURLLoadCoordinator.invalidate();requestedPlaybackCID=nil
         retireViewportStartup()
@@ -2518,7 +2568,8 @@ nonisolated struct MacRelatedReturnStack {
     func open(_ movie: Movie, preferredCID: Int? = nil, resume: Bool = false, userTap: Bool = false,
               accountResume: Double? = nil, preservingPlayerFullscreen: Bool = false,
               entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil, playbackIntentOverride:Bool? = nil,
-              acceptedTap:StartupTapIntent?=nil, rateOverride:Double?=nil) {
+              acceptedTap:StartupTapIntent?=nil, rateOverride:Double?=nil,
+              resolvedSearchReceipt:DesktopCatalog.ResolvedSearchDetailReceipt?=nil) {
         let tapAt=CACurrentMediaTime()
         let entryIntent=requestedEntry ?? ((resume || accountResume != nil) ? .historyContinuation
             : preferredCID != nil ? .manualPage : .newOpen)
@@ -2554,7 +2605,6 @@ nonisolated struct MacRelatedReturnStack {
         routeRetryBudget.resetForExplicitUserChange()
         chainFailedVideoURLMemory.clear()
         recoveryAttemptCount=0
-        current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
         if let measurement {
             if nextWantsPlayback,
                let claimed=StartupTapMeasurementLedger.shared.claim(bvid:movie.bvid,cid:preferredCID,
@@ -2566,9 +2616,9 @@ nonisolated struct MacRelatedReturnStack {
                     reason:nextWantsPlayback ? "tapClaimRejected":"autoplayDisabled")
             }
         }
-        ensureDetailContentLoaded()
         let closing=closeCompletion
         let id=generation
+        beginStartupSidecarGate(mediaID:id)
         let auth=catalog.snapshot()
         let historyReadScope=readsHistory ? catalog.snapshot(.historyRead) : nil
         historyWriteOwner=catalog.historyWriteOwner()
@@ -2616,7 +2666,12 @@ nonisolated struct MacRelatedReturnStack {
                         let apiStarted=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIAdmittedMs",at:apiStarted)
                         let (plan,details,cid,cacheCommit)=try await catalog.stream(movie,selectedCID:requestedCID,entryIntent:entryIntent,
-                            expectedAuth:auth,startupTapIntent:self.startupTapIntent)
+                            expectedAuth:auth,startupTapIntent:self.startupTapIntent,resolvedSearchReceipt:resolvedSearchReceipt,
+                            onDetailRequestStarted:{[weak self] in
+                                guard let self,self.generation==id,self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent),
+                                      self.catalog.snapshot()==auth else{return}
+                                self.noteStartupSubphase("macDetailRequestStartedMs")
+                            })
                         try validateOwner()
                         let apiReceived=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIResultReceivedMs",at:apiReceived)
@@ -2635,10 +2690,10 @@ nonisolated struct MacRelatedReturnStack {
                 self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=apiElapsed
                 catalog.commitOpenedStartup(cacheCommit,movie:movie,cid:cid)
                 self.noteStartupSubphase("macDetailPublishedMs")
-                // A pending or already populated comment lane must follow the authoritative AID.
-                self.loadComments()
-                self.loadRelated()
-                self.noteStartupSubphase("macSidecarsScheduledMs")
+                // Manual requests are allowed during startup. If the explicit
+                // subject was provisional, rebind automatically after release;
+                // the common detail gate still holds unrequested sidecars here.
+                self.ensureDetailContentLoaded()
 #if canImport(Libmpv)
                 if (readsHistory || entryIntent == .evictedReturn),let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = max(0, accountResume) }
                 else if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
@@ -2657,8 +2712,13 @@ nonisolated struct MacRelatedReturnStack {
             } catch { guard let self,self.generation==id,!Task.isCancelled,
                            self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent) else{return}
                 self.invalidateStartupTap("openFailure");self.playbackIssue = error.localizedDescription; self.loadingPlayback = false
-                if self.commentsLoading && self.commentTask==nil{self.loadComments()} }
+                if self.commentsLoading && self.commentTask==nil{self.loadComments(automatic:true)} }
         }
+        // Enqueue confirmed demand before publishing the heavier detail view.
+        // Keep visible navigation synchronous; actual socket admission is
+        // separately recorded and remains protected by the request owner.
+        noteStartupSubphase("macDemandEnqueuedMs")
+        current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
     }
     func openFile() {
         clearCardStartup()
@@ -2697,6 +2757,7 @@ nonisolated struct MacRelatedReturnStack {
             }
         }
         player.replaceCurrentItem(with:item)
+        releaseStartupSidecars(mediaID:id,reason:"nativeEnqueued")
 #endif
     }
 #if canImport(Libmpv)

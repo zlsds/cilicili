@@ -1039,6 +1039,22 @@ enum HLSRemoteRangeStreamer {
             onFirstChunkSent: onFirstChunkSent)
     }
 
+    /// Optional, bounded Relay diagnostics. No response, URL, payload or headers escape.
+    nonisolated struct StartupLegObservation: Sendable {
+        enum Phase: String, Sendable { case firstByte, terminal }
+        let phase: Phase
+        let legIndex: Int
+        let range: HTTPByteRange
+        let headerValidatedMilliseconds: Int?
+        let elapsedMilliseconds: Int
+        let receivedBytes: Int64
+        let observedEOF: Bool
+        let succeeded: Bool
+
+        var cleanExactEOF: Bool { observedEOF && succeeded && receivedBytes == range.length }
+        var shortEOF: Bool { observedEOF && receivedBytes < range.length }
+    }
+
     nonisolated static func streamResilient(
         range: HTTPByteRange, from url: URL, fallbackURLs: [URL] = [], headers: [String: String], responseHeader: Data,
         sink: any HLSRangeOutputSink, cacheLimit: Int64, startupChunkSize: Int = 32 * 1024,
@@ -1051,7 +1067,8 @@ enum HLSRemoteRangeStreamer {
         stallTimeoutOverrideSeconds: TimeInterval? = nil,
         identityPolicy: HLSRemoteIdentityPolicy? = nil,
         onFirstByteReceived: (@Sendable (URL, Int, Double, CFTimeInterval) -> Void)? = nil,
-        onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil) async throws -> StreamResult {
+        onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil,
+        onStartupLegObservation: (@Sendable (StartupLegObservation) -> Void)? = nil) async throws -> StreamResult {
         let allURLs = ([url] + fallbackURLs).removingDuplicates()
         let cacheCollector = cacheLimit > 0 ? VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit) : nil
         let chunkSize = HLSRemoteRangeStreamer.clampedStartupChunkSize(startupChunkSize)
@@ -1075,6 +1092,7 @@ enum HLSRemoteRangeStreamer {
         var sameOriginRetriedURLs: Set<URL> = []
         var pendingResumeCharge = false
         var pendingResumeError: Error?
+        var observedLegCount = 0
         let flushImmediately = (identityPolicy?.flushEachValidatedChunk ?? false) && transform == nil
         let maxAllowedResumes = identityPolicy?.maxResumes.map {
             min(max($0, 0), HLSMidStreamResumePolicy.maxMidStreamResumes)
@@ -1147,6 +1165,14 @@ enum HLSRemoteRangeStreamer {
                     throw err
                 }
             }
+            // Only the first two legs of an explicitly sampled downstream request.
+            let observeLeg = observedLegCount < 2 ? onStartupLegObservation : nil
+            if observeLeg != nil { observedLegCount += 1 }
+            let observedLegIndex = observedLegCount
+            var observedHeaderMilliseconds: Int?
+            var observedRawBytes: Int64 = 0
+            var observedEOF = false
+            var exitedBodyEarly = false
             let legStream = transport.start(request: request)
             let watchdogState = LegWatchdogState(startedAt: legStart, lastDownstreamByteAt: lastDownstreamByteAt)
             let baseStallTimeout = identityPolicy?.stallTimeoutSeconds
@@ -1251,14 +1277,30 @@ enum HLSRemoteRangeStreamer {
                     } else {
                         try HLSRemoteRangeResponseValidator.validate(response, requestedRange: legRange, url: currentURL)
                     }
+                    if observeLeg != nil {
+                        observedHeaderMilliseconds = Int(max(0, (CACurrentMediaTime() - legStart) * 1_000))
+                    }
                     lastResponderURL = response.url
                     watchdogState.recordBytes(0, at: CACurrentMediaTime())
 
                     for try await rawData in legStream.chunks {
                         try Task.checkCancellation()
                         guard !rawData.isEmpty else { continue }
+                        if let observeLeg {
+                            let first = observedRawBytes == 0
+                            observedRawBytes += Int64(rawData.count)
+                            if first {
+                                observeLeg(.init(phase: .firstByte, legIndex: observedLegIndex, range: legRange,
+                                    headerValidatedMilliseconds: observedHeaderMilliseconds,
+                                    elapsedMilliseconds: Int(max(0, (CACurrentMediaTime() - legStart) * 1_000)),
+                                    receivedBytes: observedRawBytes, observedEOF: false, succeeded: false))
+                            }
+                        }
                         let remainingAllowed = range.length - totalBodyBytesSent - Int64(pendingChunk.count)
-                        if remainingAllowed <= 0 { break }
+                        if remainingAllowed <= 0 {
+                            exitedBodyEarly = true
+                            break
+                        }
                         let data: Data = rawData.count > Int(remainingAllowed)
                             ? Data(rawData.prefix(Int(remainingAllowed)))
                             : rawData
@@ -1405,6 +1447,9 @@ enum HLSRemoteRangeStreamer {
                         pendingChunk.removeAll(keepingCapacity: true)
                     }
 
+                    if observeLeg != nil {
+                        observedEOF = !exitedBodyEarly && !Task.isCancelled && watchdogState.currentTrigger() == nil
+                    }
                     if let trigger = watchdogState.currentTrigger() {
                         throw watchdogFailure(trigger, url: currentURL, range: legRange)
                     }
@@ -1425,6 +1470,12 @@ enum HLSRemoteRangeStreamer {
             }()
 
             let legElapsedMs = max((CACurrentMediaTime() - legStart) * 1_000, 0)
+            if let observeLeg {
+                observeLeg(.init(phase: .terminal, legIndex: observedLegIndex, range: legRange,
+                    headerValidatedMilliseconds: observedHeaderMilliseconds,
+                    elapsedMilliseconds: Int(legElapsedMs), receivedBytes: observedRawBytes,
+                    observedEOF: observedEOF, succeeded: legError == nil))
+            }
             lastLegBytes = legBytesReceived
 
             guard let legError else {

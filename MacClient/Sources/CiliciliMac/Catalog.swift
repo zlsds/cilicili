@@ -49,16 +49,16 @@ struct MacDynamicVideoPage:Decodable,Sendable{
     struct Dynamic:Decodable,Sendable{let major:Major?}
     struct Major:Decodable,Sendable{let archive:Archive?}
     struct Archive:Decodable,Sendable{
-        let bvid,title,cover,desc:String?;let aid:Int?;let durationText:String?
-        enum CodingKeys:String,CodingKey{case bvid,title,cover,desc,aid,durationText="duration_text"}
-        init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);bvid=c.lossyStr(.bvid);title=c.lossyStr(.title);cover=c.lossyStr(.cover);desc=c.lossyStr(.desc);aid=c.lossyInt(.aid);durationText=c.lossyStr(.durationText)}
+        let bvid,title,cover,desc:String?;let aid,cid:Int?;let durationText:String?
+        enum CodingKeys:String,CodingKey{case bvid,title,cover,desc,aid,cid,durationText="duration_text"}
+        init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);bvid=c.lossyStr(.bvid);title=c.lossyStr(.title);cover=c.lossyStr(.cover);desc=c.lossyStr(.desc);aid=c.lossyInt(.aid);cid=c.lossyInt(.cid).flatMap{$0>0 ? $0:nil};durationText=c.lossyStr(.durationText)}
     }
     func movies()->[Movie]{
         var seen=Set<String>()
         return (items ?? []).compactMap{item in
             guard let a=item.modules?.dynamic?.major?.archive,let b=a.bvid,let t=a.title,
                 BiliVideoID.extractBVID(from:b)==b,seen.insert(b).inserted else{return nil}
-            return Movie(bvid:b,title:t,pic:a.cover,owner:item.modules?.author.map(Movie.Owner.init),duration:parseColonDurationSeconds(a.durationText),aid:a.aid)
+            return Movie(bvid:b,title:t,pic:a.cover,owner:item.modules?.author.map(Movie.Owner.init),duration:parseColonDurationSeconds(a.durationText),aid:a.aid,startupCID:a.cid)
         }
     }
 }
@@ -385,6 +385,30 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let fallbackDeadlineEnabled:Bool
     }
     typealias StartupWarmKey = PlaybackRequestIdentity<StartupWarmScope>
+    /// One-shot authoritative /view handoff from the accepted search action.
+    /// No PlayURL or global cache. The exact caller consumes it at most once.
+    @MainActor final class ResolvedSearchDetailReceipt {
+        private let key:StartupWarmKey
+        private let account:BiliAccountCredentialSnapshot
+        private let requestedCID:Int?
+        private let expiresAt:Date
+        private var details:Details?
+        fileprivate init(details:Details,key:StartupWarmKey,account:BiliAccountCredentialSnapshot,
+                         requestedCID:Int?,expiresAt:Date) {
+            self.details=details;self.key=key;self.account=account
+            self.requestedCID=requestedCID;self.expiresAt=expiresAt
+        }
+        func take(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?,
+                  now:Date=Date())->Details? {
+            // Invalid consumers cannot retain or replay this receipt.
+            defer{details=nil}
+            guard key==expectedKey,self.account==account,requestedCID==selectedCID,
+                  now<expiresAt,let value=details,value.bvid==key.bvid,
+                  selectedCID==nil || selectedCID==value.cid || value.pages?.contains(where:{$0.cid==selectedCID})==true
+            else{return nil}
+            return value
+        }
+    }
     private struct StartupRouteOwner:Sendable{
         let scope:StartupWarmScope
         let health=StartupWBIHealthStore()
@@ -1012,7 +1036,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     /// The data task is created and resumed synchronously on the main actor
     /// *after* final credential validation, so no old request starts after a switch.
-    private func send(_ req:URLRequest,epoch:DesktopCredentialEpoch,extraFence:(@MainActor @Sendable ()->Bool)?=nil) async throws->(Data,URLResponse){
+    private func send(_ req:URLRequest,epoch:DesktopCredentialEpoch,extraFence:(@MainActor @Sendable ()->Bool)?=nil,
+        onRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws->(Data,URLResponse){
         let cancellation=DesktopRequestCancellation()
         let taskID=UUID()
         defer{epoch.remove(taskID)}
@@ -1029,13 +1054,15 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 }
                 epoch.add(task,id:taskID)
                 cancellation.start(task)
+                onRequestStarted?()
             }
         }onCancel:{cancellation.cancel()}
     }
     private func get<T:Decodable>(_ route:String,_ params:[String:String],_:T.Type,auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose,
             base:URL?=nil,anonymous:Bool=false,allowGuestNav:Bool=false,emptyPayload:T?=nil,
             referer:String?=nil,userAgent:String?=nil,
-            appRecommendHeaders:[String:String]=[:],extraFence:(@MainActor @Sendable ()->Bool)?=nil) async throws -> (T,HTTPURLResponse){
+            appRecommendHeaders:[String:String]=[:],extraFence:(@MainActor @Sendable ()->Bool)?=nil,
+            onRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws -> (T,HTTPURLResponse){
         let url=try BiliContentEndpoint.resolvedURL(base:base ?? apiBase,path:route,query:params)
         let appRecommendation=base==appRecommendBase && route==BiliAppRecommendRequestPolicy.path && purpose == .main
         guard url.scheme=="https",["api.bilibili.com","passport.bilibili.com"].contains(url.host ?? "") ||
@@ -1064,7 +1091,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         try validate(epoch)
         guard extraFence?() ?? true else{throw CatalogError.changedScope}
         if fence.decision.isCoolingDown{throw BiliAPIError.api(code:fence.decision.reasonCode,message:"接口冷却中，请稍后重试。")}
-        let (bytes,response)=try await send(req,epoch:epoch,extraFence:extraFence)
+        let (bytes,response)=try await send(req,epoch:epoch,extraFence:extraFence,onRequestStarted:onRequestStarted)
         try validate(epoch)
         guard extraFence?() ?? true else{throw CatalogError.changedScope}
         guard let http=response as? HTTPURLResponse else{throw CatalogError.unavailable}
@@ -1705,17 +1732,23 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         return true
     }
     private func fetchStartupData(_ movie:Movie,selectedCID:Int?,auth:BiliAccountCredentialSnapshot,
-        key:StartupWarmKey,requestSource:StartupPlayURLRequestSource = .foreground) async throws -> StartupData {
+        key:StartupWarmKey,requestSource:StartupPlayURLRequestSource = .foreground,
+        resolvedSearchDetails:Details?=nil,onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws -> StartupData {
         let scope=key.scope.network
         if movie.isPGC{return try await fetchPGCStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)}
         let hintedCID=SharedStartupSeedCID.requestHint(bvid:movie.bvid,seedCID:movie.startupCID,selectedCID:selectedCID)
         let detailStart=CACurrentMediaTime()
         let detailTask=Task{[self] () throws -> (Details,Double) in
+            if let resolvedSearchDetails {
+                try Task.checkCancellation()
+                guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
+                return (resolvedSearchDetails,0)
+            }
             let fence:@MainActor @Sendable ()->Bool = {[weak self] in
                 self?.isPlayURLRequestCurrent(movie,auth:auth,key:key)==true
             }
             let (details,_)=try await get(BiliContentEndpoint.detailPath,["bvid":movie.bvid],Details.self,
-                auth:auth,purpose:.playback,extraFence:fence)
+                auth:auth,purpose:.playback,extraFence:fence,onRequestStarted:onDetailRequestStarted)
             return (details,(CACurrentMediaTime()-detailStart)*1000)
         }
         let hintedTask:Task<(PlayURLData,Double),Error>?=hintedCID.map{cid in
@@ -2201,22 +2234,34 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         throw lastError ?? BiliAPIError.emptyPlayURL
     }
     func resolveSearchVideo(bvid: String?, aid: Int?, page: Int?, cid: Int?,
-        expectedAuth auth: BiliAccountCredentialSnapshot) async throws -> (Movie, Int?) {
+        expectedAuth auth: BiliAccountCredentialSnapshot) async throws -> (Movie, Int?, ResolvedSearchDetailReceipt?) {
         guard snapshot() == auth else { throw CatalogError.changedScope }
         // Ordinary BV opens already fetch detail through the playback pipeline.
-        if let bvid, page == nil, cid == nil {
-            return (Movie(bvid: bvid, title: bvid, pic: nil, owner: nil), nil)
+        if let bvid, aid == nil, page == nil, cid == nil {
+            return (Movie(bvid: bvid, title: bvid, pic: nil, owner: nil), nil, nil)
         }
         guard let query = bvid.map({ ["bvid": $0] }) ?? aid.map({ ["aid": String($0)] }) else { throw CatalogError.rejected }
+        let scope=currentStartupWarmScope(auth:auth)
+        let quality=SharedPlaybackQualityPreference.storedTarget(networkClass:PlaybackEnvironment.current.networkClass)
         let (item, _) = try await get(BiliContentEndpoint.detailPath, query, VideoItem.self, auth: auth, purpose: .playback)
         try Task.checkCancellation()
         guard snapshot() == auth else { throw CatalogError.changedScope }
         let movie = Movie(item)
         guard Self.watchPage(movie) != nil,bvid==nil || item.bvid==bvid,aid==nil || item.aid==aid else{throw CatalogError.rejected}
         let selected=try BiliPlaybackLinkPartSelection.selectedCID(page:page,cid:cid,defaultCID:item.cid,pages:item.pages)
-        return (movie,selected)
+        let key=startupKey(movie,auth:auth)
+        // A changed environment, absent default CID, or PGC route is not
+        // eligible for this UGC receipt; preserve the normal fetch path.
+        guard !movie.isPGC,key.scope==scope,key.preferredQuality==quality,scope.network.isCurrent(),
+              let defaultCID=item.cid,defaultCID>0 else{return(movie,selected,nil)}
+        let details=Details(cid:defaultCID,desc:item.desc,pages:item.pages,dimension:item.dimension,aid:item.aid,
+            ugcSeason:item.ugcSeason,title:item.title,owner:item.owner,stat:item.stat,bvid:item.bvid)
+        return (movie,selected,ResolvedSearchDetailReceipt(details:details,key:key,account:auth,
+            requestedCID:selected,expiresAt:Date().addingTimeInterval(20)))
     }
-    func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
+    func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil,
+        resolvedSearchReceipt:ResolvedSearchDetailReceipt?=nil,
+        onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
         try Task.checkCancellation()
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
         let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
@@ -2227,8 +2272,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         // Consume exactly this package; all other speculative owners become cancellable.
         trimReadyStartupPackages()
         let claimed: StartupBroker.Claim
-        if !movie.isPGC, entryIntent.allowsStartupCache, selectedCID==nil {
-            claimed=startupBroker.claim(key,now:Date(),maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge)
+        let claimTime=Date()
+        if !movie.isPGC, entryIntent.allowsStartupCache {
+            if selectedCID==nil {
+                claimed=startupBroker.claim(key,now:claimTime,maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge)
+            } else if case .ready(let ready)=startupBroker.eligible(key,now:claimTime),
+                      ready.value.cid==selectedCID,ready.value.details.bvid==movie.bvid {
+                // Only an already resolved authoritative part may be claimed.
+                // Never consume or wait for an unknown-part pending package.
+                claimed=startupBroker.claim(key,now:claimTime,maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge)
+            } else{claimed = .miss}
         } else { claimed = .miss }
         cancelPendingStartupWarmup()
         switch claimed {
@@ -2257,7 +2310,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         guard snapshot()==auth,key.scope.network.isCurrent() else{throw CatalogError.changedScope}
         // Preference changes fence pending and cold results alike; never select using a different profile from the query.
         guard startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
-        let canCache = !movie.isPGC && entryIntent.allowsStartupCache && selectedCID==nil
+        let resolvedDetails:Details?
+        if entryIntent == .newOpen || entryIntent == .manualPage {
+            resolvedDetails=resolvedSearchReceipt?.take(expectedKey:key,account:auth,selectedCID:selectedCID)
+        }else{resolvedDetails=nil}
         let quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
         func resolve(_ data:StartupData)->MacDeclaredPlaybackPlan? {
             guard PlayURLMediaExpiration.isReusable(expirationDate:data.expiresAt) else{return nil}
@@ -2288,7 +2344,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 warmUse="unusableFallback"
             }
             do{
-                value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)
+                value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key,
+                    resolvedSearchDetails:resolvedDetails,onDetailRequestStarted:onDetailRequestStarted)
                 reusedOwner=nil;predictionAtClaim=false
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
@@ -2304,7 +2361,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
         }
         try Task.checkCancellation()
-        guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
+        guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key,
+              selectedCID==nil || value.cid==selectedCID else{throw CatalogError.changedScope}
+        let canCache = !movie.isPGC && entryIntent.allowsStartupCache &&
+            (selectedCID==nil || selectedCID==value.details.cid)
         // Only the current WindowState owner may commit this capability after
         // native drain and exact plan assignment. A cancelled open never promotes.
         let commit:StartupCacheCommit? = canCache && acceptable(value,plan) && Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL
