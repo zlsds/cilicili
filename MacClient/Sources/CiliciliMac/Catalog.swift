@@ -458,7 +458,28 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         fileprivate let data:StartupData
         fileprivate let ownerID:UUID
     }
-    private typealias StartupBroker = SharedStartupRequestBroker<StartupWarmKey, StartupData, StartupData, Error, Void>
+    /// Detail belongs to one pending broker owner, not another global cache.
+    /// A detached claim alone may consume the completed authoritative default
+    /// part when its original PlayURL join expires.
+    @MainActor final class PendingStartupDetail {
+        private let key:StartupWarmKey
+        private let owner:UUID
+        private var completed:(Details,Double,Date)?
+        private var consumed=false
+        init(key:StartupWarmKey,owner:UUID){self.key=key;self.owner=owner}
+        func record(_ details:Details,elapsed:Double,now:Date=Date()){
+            guard !consumed,details.bvid==key.bvid,details.cid>0,elapsed.isFinite,elapsed>=0,completed==nil else{return}
+            completed=(details,elapsed,now)
+        }
+        func take(expectedKey:StartupWarmKey,owner:UUID,selectedCID:Int?,now:Date=Date())->(Details,Double)? {
+            guard self.key==expectedKey,self.owner==owner,selectedCID==nil,
+                  let (details,elapsed,date)=completed,now.timeIntervalSince(date)>=0,
+                  now.timeIntervalSince(date)<=StartupSpeculationPolicy.readyTTL else{return nil}
+            consumed=true;completed=nil
+            return (details,elapsed)
+        }
+    }
+    private typealias StartupBroker = SharedStartupRequestBroker<StartupWarmKey, StartupData, StartupData, Error, PendingStartupDetail>
     private var startupBroker = StartupBroker()
     // A brief, consume-once metadata handoff from confirmed link lookup, not a
     // signed PlayURL cache. Never persists or crosses credentials/network scope.
@@ -1700,6 +1721,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     func startupSpeculationIdentity(_ movie:Movie)->StartupWarmKey{
         startupKey(movie,auth:snapshot())
     }
+    func visibleStartupCoverage(now:Date=Date())->(ready:Set<String>,predictions:Set<String>){
+        trimReadyStartupPackages(now:now)
+        let entries=startupBroker.readyEntries
+        return (Set(entries.map{$0.key.bvid}),Set(entries.filter{$0.value.retentionClass == .unopenedPrediction}.map{$0.key.bvid}))
+    }
     func allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:Bool,isFocusedOtherPlayback:Bool)->Bool{
         let env=PlaybackEnvironment.current
         return !activePlaybackBandwidthConstrained && StartupSpeculationPolicy.allowsMetadata(
@@ -1781,10 +1807,13 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         MacPreloadTelemetry.shared.recordTop1Selected(bvid:movie.bvid)
         logStartupCandidate(movie.bvid,event:"admitted",reason:"newOwner",source:source)
         let id=UUID()
+        let pendingDetail=MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.pendingDetailKey)
+            ? PendingStartupDetail(key:key,owner:id):nil
         let task=Task(priority:intent.priority){[weak self] () throws -> StartupData in
             guard let self else{throw CancellationError()}
             do{
-                let value=try await self.fetchStartupData(movie,selectedCID:nil,auth:auth,key:key,requestSource:.preload)
+                let value=try await self.fetchStartupData(movie,selectedCID:nil,auth:auth,key:key,requestSource:.preload,
+                    pendingDetail:pendingDetail)
                 try Task.checkCancellation()
                 guard self.snapshot()==auth,self.startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
                 let completed=Date()
@@ -1803,7 +1832,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 throw error
             }
         }
-        startupBroker.start(key:key,owner:id,task:task,demand:false,beganAt:now)
+        startupBroker.start(key:key,owner:id,task:task,demand:false,beganAt:now,context:pendingDetail)
         return .admitted
     }
     /// Wait on the actual broker task, not a timer or a second request. A
@@ -1823,26 +1852,37 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchStartupData(_ movie:Movie,selectedCID:Int?,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,requestSource:StartupPlayURLRequestSource = .foreground,
-        resolvedSearchDetails:Details?=nil,onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws -> StartupData {
+        resolvedSearchDetails:Details?=nil,onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil,
+        reusedDetailWorkMs:Double=0,pendingDetail:PendingStartupDetail?=nil,immediateAdmission:Bool=false) async throws -> StartupData {
         let scope=key.scope.network
         if movie.isPGC{return try await fetchPGCStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)}
         let hintedCID=SharedStartupSeedCID.requestHint(bvid:movie.bvid,seedCID:movie.startupCID,selectedCID:selectedCID)
         let detailStart=CACurrentMediaTime()
-        let detailTask=Task{[self] () throws -> (Details,Double) in
+        let detailWork:@MainActor @Sendable () async throws -> (Details,Double) = {[self] in
             if let resolvedSearchDetails {
                 try Task.checkCancellation()
                 guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
-                return (resolvedSearchDetails,0)
+                return (resolvedSearchDetails,reusedDetailWorkMs)
             }
             let fence:@MainActor @Sendable ()->Bool = {[weak self] in
                 self?.isPlayURLRequestCurrent(movie,auth:auth,key:key)==true
             }
             let (details,_)=try await get(BiliContentEndpoint.detailPath,["bvid":movie.bvid],Details.self,
                 auth:auth,purpose:.playback,extraFence:fence,onRequestStarted:onDetailRequestStarted)
-            return (details,(CACurrentMediaTime()-detailStart)*1000)
+            let elapsed=(CACurrentMediaTime()-detailStart)*1000
+            if let pendingDetail{
+                try Task.checkCancellation()
+                guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
+                pendingDetail.record(details,elapsed:elapsed)
+            }
+            return (details,elapsed)
         }
+        let detailTask:Task<(Details,Double),Error>
+        if #available(macOS 26.0,*),immediateAdmission,requestSource == .foreground {
+            detailTask=Task.immediate(priority:.userInitiated,operation:detailWork)
+        }else{detailTask=Task(operation:detailWork)}
         let hintedTask:Task<(PlayURLData,Double,MacStartupResponseOrigin),Error>?=hintedCID.map{cid in
-            Task{[self] in
+            let work:@MainActor @Sendable () async throws -> (PlayURLData,Double,MacStartupResponseOrigin) = {[self] in
                 try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
                     knownPage:nil,pageAuthority:{
                         let (details,_)=try await detailTask.value
@@ -1850,6 +1890,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                             authoritativeBVID:details.bvid,pages:details.pages)
                     })
             }
+            if #available(macOS 26.0,*),immediateAdmission,requestSource == .foreground {
+                return Task.immediate(priority:.userInitiated,operation:work)
+            }
+            return Task(operation:work)
         }
         defer{hintedTask?.cancel();detailTask.cancel()}
         return try await withTaskCancellationHandler{
@@ -2368,12 +2412,13 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil,
         resolvedSearchReceipt:ResolvedSearchDetailReceipt?=nil,
-        onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
+        onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil,immediateAdmission:Bool=false) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
         try Task.checkCancellation()
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
         let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
         guard snapshot()==auth else{throw CatalogError.changedScope}
         var prepared:StartupData?
+        var reclaimedDetail:(Details,Double)?
         var warmUse="miss"
         var reusedOwner:UUID?,predictionAtClaim=false
         // Consume exactly this package; all other speculative owners become cancellable.
@@ -2404,11 +2449,18 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     let value=try await entry.task.value
                     if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){prepared=value;warmUse="joined";reusedOwner=entry.ownerID;predictionAtClaim = !entry.demand}
                 } else {
+                    // Claim already detached this exact pending owner, so viewport
+                    // cancellation cannot kill it. Retain only completed detail,
+                    // never a speculative signed PlayURL result after the deadline.
+                    if MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.pendingDetailKey),
+                       !Task.isCancelled,isPlayURLRequestCurrent(movie,auth:auth,key:key) {
+                        reclaimedDetail=entry.context?.take(expectedKey:key,owner:entry.ownerID,selectedCID:selectedCID)
+                    }
                     entry.task.cancel()
                     MacPreloadTelemetry.shared.recordCancelled(bvid:movie.bvid)
-                    logStartupCandidate(movie.bvid,event:"cancelled",reason:"joinDeadline")
+                    logStartupCandidate(movie.bvid,event:"cancelled",reason:reclaimedDetail == nil ? "joinDeadline":"joinDeadlineDetailReused")
                     try Task.checkCancellation()
-                    SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm join=deadlineCancelled")
+                    SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm join=\(reclaimedDetail == nil ? "deadlineCancelled":"deadlineDetailReused")")
                 }
             }catch{try Task.checkCancellation()}
         case .miss:break
@@ -2452,7 +2504,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             do{
                 value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key,
-                    resolvedSearchDetails:resolvedDetails,onDetailRequestStarted:onDetailRequestStarted)
+                    resolvedSearchDetails:resolvedDetails ?? reclaimedDetail?.0,onDetailRequestStarted:onDetailRequestStarted,
+                    reusedDetailWorkMs:resolvedDetails == nil ? reclaimedDetail?.1 ?? 0:0,immediateAdmission:immediateAdmission)
                 reusedOwner=nil;predictionAtClaim=false
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}

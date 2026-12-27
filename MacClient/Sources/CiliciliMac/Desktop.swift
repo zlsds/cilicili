@@ -26,6 +26,14 @@ nonisolated enum MacPlaybackOpenOrdering {
     }
 }
 
+/// A single real queue-drain receipt for the existing no-history close.
+nonisolated final class MacCloseDrainReceipt:@unchecked Sendable {
+    private let lock=NSLock()
+    private var stoppedAt:CFTimeInterval?
+    func complete(at time:CFTimeInterval){lock.withLock{if stoppedAt==nil{stoppedAt=time}}}
+    var completedAt:CFTimeInterval?{lock.withLock{stoppedAt}}
+}
+
 /// Small owner gate for automatic detail sidecars, not a new task scheduler.
 /// Manual panel/refresh actions are never blocked; stale releases do nothing.
 nonisolated struct MacStartupSidecarGate {
@@ -538,6 +546,11 @@ nonisolated struct MacRelatedReturnStack {
 #if canImport(Libmpv)
     private let native = MacMPVBackend()
     private weak var nativeSurface:MacMPVMetalHostView?
+    private var earlyAdmissionSurfaceOwner:UUID?
+    private var attachedSurfaceOwner:UUID?
+    func needsEarlyAdmissionSurface(for owner:UUID)->Bool{
+        earlyAdmissionSurfaceOwner==owner && generation==owner && attachedSurfaceOwner != owner
+    }
     private var pendingNativeURL:URL?
     private var audioPrecheckTask:Task<MacAudioPrecheckResult,Never>?
     // Optional C1 experiment only. One task and one bound proof on this existing
@@ -668,8 +681,12 @@ nonisolated struct MacRelatedReturnStack {
     private var confirmedUnplayableVideoURLs=Set<URL>()
     @Published var relayStage=""
     @Published var nativeStage = ""
-    func attachNativeSurface(_ view:MacMPVMetalHostView){
+    func attachNativeSurface(_ view:MacMPVMetalHostView,mediaOwner:UUID?=nil){
         guard view.window != nil else{return}
+        if earlyAdmissionSurfaceOwner==generation {
+            guard mediaOwner==generation else{return}
+            attachedSurfaceOwner=mediaOwner
+        }
         noteStartupSubphase("macSurfaceAttachedMs",extra:["macSurfaceReused":nativeSurface === view ? "1":"0"])
         if nativeSurface === view { startNativeIfReady();return }
         nativeSurface?.onDrawableChange = nil
@@ -1176,6 +1193,7 @@ nonisolated struct MacRelatedReturnStack {
     }
     private func submitPreparedNativeIfReady(){
         guard audioRecoveryRefreshTask==nil,nativeSession.canStart,let attempt=nativeGeneration,
+              earlyAdmissionSurfaceOwner != generation || attachedSurfaceOwner==generation,
               let view=nativeSurface,view.window != nil else { return }
         let rect=view.convertToBacking(view.bounds)
         guard MacMPVMetalHostView.pixelSize(width:rect.width,height:rect.height) != nil,
@@ -2244,12 +2262,8 @@ nonisolated struct MacRelatedReturnStack {
                 isFocusedOtherPlayback:false) else{cancelVisibleTop1Preload();return}
         let now=CACurrentMediaTime()
         let scroll=(now-feedScrollState.lastChangedAt)>0.25 ? MacFeedPreloadScrollState.settled : feedScrollState
-        // Existing geometry rank, then bound the visible window before removing
-        // admitted/covered IDs. This cannot advance to a third stable card.
         let candidates=Array(visibleFeedCandidates.values)
-        guard let first=MacFeedPreloadRanker.selectTop1(candidates:candidates,scrollState:scroll,minimumDwellSeconds:0,now:now) else{cancelVisibleTop1Preload();return}
-        let second=MacFeedPreloadRanker.selectTop1(candidates:candidates.filter{$0.bvid != first.bvid},scrollState:scroll,minimumDwellSeconds:0,now:now)
-        let ranked=StableVisiblePreloadWindow.topTwo([first.bvid]+[second?.bvid].compactMap{$0})
+        let eligibleDwell=MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.viewportKey)
         if let waiting=visiblePreloadSelection.awaitingCompletion{
             if let live=visibleFeedMovies[waiting.key.bvid],
                let candidate=visibleFeedCandidates[live.bvid],candidate.visibleRatio>=MacFeedPreloadRanker.minimumVisibleRatio,
@@ -2257,12 +2271,33 @@ nonisolated struct MacRelatedReturnStack {
             cancelVisibleTop1Preload()
             catalog.cancelPendingStartupWarmup(for:waiting.key.bvid,preservingPressed:true)
         }
-        guard let bvid=ranked.first(where:{stableVisiblePreloadBudget.canRecord($0)}),let movie=visibleFeedMovies[bvid] else{cancelVisibleTop1Preload();return}
+        let ranked:[String]
+        if eligibleDwell {
+            let coverage=catalog.visibleStartupCoverage()
+            let visible=Set(candidates.filter{$0.visibleRatio>=MacFeedPreloadRanker.minimumVisibleRatio}.map(\.bvid))
+            // Do not drain the whole grid/evict two useful predictions merely
+            // because completion invokes this scheduler again. An opened item
+            // leaves the prediction lane; other visible candidates then qualify.
+            guard coverage.predictions.intersection(visible).count<StartupReadyRetentionClass.predictionCapacity
+            else{cancelVisibleTop1Preload();return}
+            ranked=MacFeedPreloadRanker.eligibleTopTwo(candidates:candidates,scrollState:scroll,now:now){
+                !coverage.ready.contains($0) && stableVisiblePreloadBudget.canRecord($0,now:now) && visibleFeedMovies[$0] != nil
+            }
+        }else{
+            guard let first=MacFeedPreloadRanker.selectTop1(candidates:candidates,scrollState:scroll,minimumDwellSeconds:0,now:now)
+            else{cancelVisibleTop1Preload();return}
+            let second=MacFeedPreloadRanker.selectTop1(candidates:candidates.filter{$0.bvid != first.bvid},scrollState:scroll,minimumDwellSeconds:0,now:now)
+            ranked=StableVisiblePreloadWindow.topTwo([first.bvid]+[second?.bvid].compactMap{$0})
+        }
+        guard let bvid=ranked.first(where:{stableVisiblePreloadBudget.canRecord($0)}),let movie=visibleFeedMovies[bvid],
+              let initialCandidate=visibleFeedCandidates[bvid] else{cancelVisibleTop1Preload();return}
+        let delay=eligibleDwell ? MacFeedPreloadRanker.remainingDwellNanoseconds(firstVisibleAt:initialCandidate.firstVisibleAt,now:now)
+            : StableVisiblePreloadBudget.dwellNanoseconds
         let identity=catalog.startupSpeculationIdentity(movie),owner=visibleFeedGeneration
         guard let ticket=visiblePreloadSelection.select(identity) else{return}
         visiblePreloadTask?.cancel()
         visiblePreloadTask=Task(priority:.utility){[weak self] in
-            do{try await Task.sleep(nanoseconds:StableVisiblePreloadBudget.dwellNanoseconds)}catch{return}
+            if delay>0 {do{try await Task.sleep(nanoseconds:delay)}catch{return}}
             guard let self,!Task.isCancelled else{return}
             var advance=false
             defer{
@@ -2280,6 +2315,7 @@ nonisolated struct MacRelatedReturnStack {
                 let liveMovie=self.visibleFeedMovies[movie.bvid],self.catalog.startupSpeculationIdentity(liveMovie)==identity,
                 self.catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,
                     isFocusedOtherPlayback:false),self.stableVisiblePreloadBudget.canRecord(movie.bvid) else{return}
+            if eligibleDwell,self.catalog.visibleStartupCoverage().ready.contains(liveMovie.bvid){advance=true;return}
             let outcome=self.catalog.prewarmStartup(liveMovie,intent:.visibleCandidate,
                 activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,isFocusedOtherPlayback:false,source:"viewport",sequential:true)
             self.stableVisiblePreloadBudget.recordAdmission(outcome,for:movie.bvid)
@@ -2319,6 +2355,7 @@ nonisolated struct MacRelatedReturnStack {
     private var activePlan:MacDeclaredPlaybackPlan?
     private var listGeneration=UUID()
     private var closeCompletion:Task<CFTimeInterval?,Never>?
+    private var closeDrainReceipt:MacCloseDrainReceipt?
     private var loadTask: Task<Void,Never>?
     // The same logical PlayURL owner used by the mobile detail loader. Native
     // generation/session ownership still fences renderer and window callbacks.
@@ -3117,6 +3154,10 @@ nonisolated struct MacRelatedReturnStack {
     private func closePlayback(preservingStartupWarmFor bvid: String?, preservingPlayerFullscreen: Bool = false) {
         cancelStartupSidecarGate()
         invalidateStartupTap("closed")
+        closeDrainReceipt=nil
+#if canImport(Libmpv)
+        earlyAdmissionSurfaceOwner=nil;attachedSurfaceOwner=nil
+#endif
         playURLLoadCoordinator.invalidate();requestedPlaybackCID=nil
         retireViewportStartup()
         catalog.cancelPendingStartupWarmup(preserving:bvid)
@@ -3186,7 +3227,14 @@ nonisolated struct MacRelatedReturnStack {
             // Even a guest, incognito, or non-history session has a native drain.
             // Keep a single completion for this queue operation; no extra snapshot.
             let (result,continuation)=AsyncStream<CFTimeInterval>.makeStream()
-            native.stop(onStopped:{continuation.yield(CACurrentMediaTime());continuation.finish()})
+            let receipt=MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.earlyAdmissionKey)
+                ? MacCloseDrainReceipt():nil
+            closeDrainReceipt=receipt
+            native.stop(onStopped:{
+                let stoppedAt=CACurrentMediaTime()
+                receipt?.complete(at:stoppedAt)
+                continuation.yield(stoppedAt);continuation.finish()
+            })
             closeCompletion=Task{@MainActor in
                 for await stoppedAt in result{return stoppedAt}
                 return nil
@@ -3263,6 +3311,14 @@ nonisolated struct MacRelatedReturnStack {
         }
         let closing=closeCompletion
         let id=generation
+        let immediateAdmission:Bool
+        if #available(macOS 26.0,*) {
+            immediateAdmission=overlapClose && MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.earlyAdmissionKey)
+        }else{immediateAdmission=false}
+        let drainReceipt=immediateAdmission ? closeDrainReceipt:nil
+#if canImport(Libmpv)
+        if immediateAdmission {earlyAdmissionSurfaceOwner=id}
+#endif
         beginStartupSidecarGate(mediaID:id)
         let auth=catalog.snapshot()
         let historyReadScope=readsHistory ? catalog.snapshot(.historyRead) : nil
@@ -3281,7 +3337,7 @@ nonisolated struct MacRelatedReturnStack {
             }else{historyFetchTask=nil}
         }else{historyFetchTask=nil}
 #endif
-        loadTask = Task(priority: PlaybackEntryIntent.confirmedDemand.priority) { [weak self, catalog] in
+        let loadOperation:@MainActor @Sendable () async ->Void = { [weak self, catalog] in
             do {
                 guard let self else{return}
                 @MainActor func validateOwner() throws {
@@ -3294,7 +3350,9 @@ nonisolated struct MacRelatedReturnStack {
                 let (plan,details,cid,saved,apiElapsed,requestKey,cacheCommit)=try await MacPlaybackOpenOrdering.load(
                     overlap:overlapClose,
                     awaitClose:{
-                        let stoppedAt=await closing?.value
+                        let stoppedAt:CFTimeInterval?
+                        if let completed=drainReceipt?.completedAt{stoppedAt=completed}
+                        else{stoppedAt=await closing?.value}
                         try validateOwner()
                         // The queue callback's timestamp is the actual native drain;
                         // the join observation can be later when API takes longer.
@@ -3316,7 +3374,7 @@ nonisolated struct MacRelatedReturnStack {
                                 guard let self,self.generation==id,self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent),
                                       self.catalog.snapshot()==auth else{return}
                                 self.noteStartupSubphase("macDetailRequestStartedMs")
-                            })
+                            },immediateAdmission:immediateAdmission)
                         try validateOwner()
                         let apiReceived=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIResultReceivedMs",at:apiReceived)
@@ -3359,11 +3417,22 @@ nonisolated struct MacRelatedReturnStack {
                 self.invalidateStartupTap("openFailure");self.playbackIssue = error.localizedDescription; self.loadingPlayback = false
                 if self.commentsLoading && self.commentTask==nil{self.loadComments(automatic:true)} }
         }
-        // Enqueue confirmed demand before publishing the heavier detail view.
-        // Keep visible navigation synchronous; actual socket admission is
-        // separately recorded and remains protected by the request owner.
-        noteStartupSubphase("macDemandEnqueuedMs")
-        current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
+        // On the experiment lane, publish logical UI identity first, then
+        // immediately execute the confirmed demand's synchronous prefix in
+        // this same MainActor turn. No delay or async navigation publication.
+        // Risk/account fences remain unchanged; an actual actor suspension can
+        // still postpone socket admission, measured independently below.
+        if #available(macOS 26.0,*),immediateAdmission {
+            noteStartupSubphase("macDemandEnqueuedMs",extra:["macImmediateAdmission":"1"])
+            current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
+            let task=Task.immediate(priority:PlaybackEntryIntent.confirmedDemand.priority,operation:loadOperation)
+            if generation==id,playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent){loadTask=task}
+            else{task.cancel()}
+        }else{
+            loadTask=Task(priority:PlaybackEntryIntent.confirmedDemand.priority,operation:loadOperation)
+            noteStartupSubphase("macDemandEnqueuedMs")
+            current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
+        }
     }
     func openFile() {
         clearCardStartup()
@@ -4854,17 +4923,33 @@ struct MacNativePlayerView:NSViewRepresentable {
     var onPointerActivity: () -> Void = {}
     func makeNSView(context:Context)->MacMPVMetalHostView{
         let view=MacMPVMetalHostView()
-        view.onWindowAttachment={ [weak model,weak view] attached in
-            guard let model,let view else{return}
-            DispatchQueue.main.async{
-                if attached,view.window != nil{model.attachNativeSurface(view)}
-                else if view.window == nil{model.detachNativeSurface(view)}
-            }
-        }
+        bindSurfaceOwner(to:view)
         bindInput(to: view)
         return view
     }
-    func updateNSView(_ view:MacMPVMetalHostView,context:Context){bindInput(to: view)}
+    func updateNSView(_ view:MacMPVMetalHostView,context:Context){
+        bindSurfaceOwner(to:view)
+        bindInput(to:view)
+        let owner=model.generation
+        if view.window != nil,model.needsEarlyAdmissionSurface(for:owner){
+            // A reused host has no new window callback. Respect SwiftUI's
+            // update transaction: do not publish player state from updateNSView.
+            DispatchQueue.main.async{[weak model,weak view] in
+                guard let model,let view,view.window != nil,model.needsEarlyAdmissionSurface(for:owner) else{return}
+                model.attachNativeSurface(view,mediaOwner:owner)
+            }
+        }
+    }
+    private func bindSurfaceOwner(to view:MacMPVMetalHostView){
+        let owner=model.generation
+        view.onWindowAttachment={ [weak model,weak view] attached in
+            guard let model,let view else{return}
+            DispatchQueue.main.async{
+                if attached,view.window != nil{model.attachNativeSurface(view,mediaOwner:owner)}
+                else if view.window == nil{model.detachNativeSurface(view)}
+            }
+        }
+    }
     private func bindInput(to view: MacMPVMetalHostView) {
         view.onPointerActivity = onPointerActivity
         view.onGesturePreview = { [weak model] seconds in model?.updateGesturePreview(seconds) }

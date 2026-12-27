@@ -61,6 +61,20 @@ nonisolated enum MacPersistedWBIKeyStore {
     }
 }
 
+// Independent opt-in trials. Release builds retain the existing behavior.
+nonisolated enum MacStartupMetadataExperiment {
+    static let viewportKey = "cc.bili.mac.startup.viewportEligibleDwell.v1"
+    static let earlyAdmissionKey = "cc.bili.mac.startup.immediateAdmission.v1"
+    static let pendingDetailKey = "cc.bili.mac.startup.pendingDetailReuse.v1"
+    static func enabled(_ key:String,defaults:UserDefaults = .standard)->Bool {
+#if DEBUG
+        defaults.bool(forKey:key)
+#else
+        false
+#endif
+    }
+}
+
 /// Native geometry adapter for passive visible candidates. Pointer hover/press
 /// are explicit input edges; the shared mobile admission budget owns dwell.
 nonisolated struct MacFeedPreloadCandidate: Equatable, Sendable {
@@ -89,6 +103,22 @@ nonisolated struct MacFeedPreloadSelection: Equatable, Sendable {
 nonisolated enum MacFeedPreloadRanker {
     static let maximumScrollVelocityPointsPerSecond: Double = 420
     static let minimumVisibleRatio: Double = StableVisiblePreloadWindow.minimumVisibleRatio
+
+    /// Rank only eligible candidates, preserving the existing score and Top-2
+    /// ceiling. No change to the rolling admission budget or pressure fences.
+    static func eligibleTopTwo(candidates:[MacFeedPreloadCandidate],scrollState:MacFeedPreloadScrollState,
+        now:TimeInterval,eligible:(String)->Bool)->[String] {
+        let available=candidates.filter{eligible($0.bvid)}
+        guard let first=selectTop1(candidates:available,scrollState:scrollState,minimumDwellSeconds:0,now:now) else{return []}
+        let second=selectTop1(candidates:available.filter{$0.bvid != first.bvid},scrollState:scrollState,minimumDwellSeconds:0,now:now)
+        return StableVisiblePreloadWindow.topTwo([first.bvid]+[second?.bvid].compactMap{$0})
+    }
+
+    static func remainingDwellNanoseconds(firstVisibleAt:TimeInterval,now:TimeInterval)->UInt64 {
+        let required=Double(StableVisiblePreloadBudget.dwellNanoseconds)/1_000_000_000
+        guard firstVisibleAt.isFinite,now.isFinite else{return StableVisiblePreloadBudget.dwellNanoseconds}
+        return UInt64((max(0,required-max(0,now-firstVisibleAt))*1_000_000_000).rounded(.up))
+    }
 
     static func selectTop1(
         candidates: [MacFeedPreloadCandidate],
