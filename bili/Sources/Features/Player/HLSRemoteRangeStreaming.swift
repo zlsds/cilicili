@@ -812,11 +812,13 @@ nonisolated protocol HLSRemoteRangeTransportStream: Sendable {
     var chunks: AsyncThrowingStream<Data, Error> { get }
     /// Nil means the actual transport does not have a live redirect receipt.
     var observedNoRedirects: Bool? { get }
+    var didExceedParkedLimit: Bool { get }
     func cancel()
     func releaseParkedLimit()->Bool
 }
 nonisolated extension HLSRemoteRangeTransportStream {
     var observedNoRedirects: Bool? { nil }
+    var didExceedParkedLimit: Bool { false }
     func releaseParkedLimit()->Bool {false}
 }
 
@@ -882,6 +884,7 @@ nonisolated private final class HLSRemoteRangeSessionTransportStream: HLSRemoteR
             cancel()
         }
     }
+    var didExceedParkedLimit: Bool { handler.didExceedParkedLimit }
     func releaseParkedLimit()->Bool {handler.releaseParkedLimit()}
     func cancel() {
         let shouldCancel = cancelled.withLock { state -> Bool in
@@ -3391,6 +3394,11 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
     private var maximumParkedBytes:Int?
     private var parkedBytes=0
     private var parkedLimitFailed=false
+    var didExceedParkedLimit: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return parkedLimitFailed
+    }
     init(task: URLSessionDataTask,maximumParkedBytes:Int?=nil) {
         self.dataTask=task;self.maximumParkedBytes=maximumParkedBytes
     }
@@ -3445,8 +3453,8 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
                 parkedLimitFailed=true;lock.unlock();cancelStream();return
             }
             parkedBytes+=data.count
-            // Preserve room for in-flight delegate delivery after suspend.
-            if !desiredSuspended,parkedBytes>=max(1,limit/2){
+            // Suspend early (16 KiB) to preserve generous headroom for in-flight HTTP/2 delegate delivery.
+            if !desiredSuspended,parkedBytes>=min(max(1,limit/2),16*1024){
                 desiredSuspended=true;shouldSyncSuspension=true
             }
         }

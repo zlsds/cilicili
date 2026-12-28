@@ -341,9 +341,9 @@ private enum MacAudioPrecheckAdapter{
             evidence.begin(url)
             let rawDeclared=[plan.variant.audioStream?.baseURL].compactMap{$0}+(plan.variant.audioStream?.backupURL ?? [])
             let index=plan.audioCandidates.firstIndex(of:url) ?? -1
-            if index==0,let openAudio,openAudio.reservation.slot.source.absoluteString==url.absoluteString {
+            if let openAudio,let slot=openAudio.reservation.slot(for:url) {
                 let begin=CACurrentMediaTime()
-                let initial=await openAudio.relay.prepareOpenAudioInitialization(openAudio.reservation,
+                let initial=await openAudio.relay.prepareOpenAudioInitialization(openAudio.reservation,slot:slot,
                     requiredBytes:plan.audioProbePrefixBytes,deadlineAt:openDeadline)
                 let disposition:MPVAudioStartupPrecheck.ProbeDisposition
                 let detail:MacAudioCandidateDiagnostics.ProbeDetail
@@ -352,15 +352,15 @@ private enum MacAudioPrecheckAdapter{
                     // Only no actual parked producer allows this same
                     // candidate's ordinary bounded GET. Scope loss is not
                     // a confirmed failure and does not launch another probe.
-                    if !openAudio.relay.permitsOrdinaryProbeAfterOpenMiss(openAudio.reservation) {
+                    if !openAudio.relay.permitsOrdinaryProbeAfterOpenMiss(openAudio.reservation,source:url) {
                         disposition = .unconfirmed
                         detail = .openInitialization(elapsedMs:(CACurrentMediaTime()-begin)*1000,status:nil,bytes:nil,phase:"notStartedOwnerChanged")
                         evidence.finish(url,disposition,detail:detail);return disposition
                     }
                     // Continue below to the pre-existing bounded probe.
-                case .spentUnconfirmed:
+                case .spentUnconfirmed(let reason):
                     disposition = .unconfirmed
-                    detail = .openInitialization(elapsedMs:(CACurrentMediaTime()-begin)*1000,status:nil,bytes:nil,phase:"spentUnconfirmed")
+                    detail = .openInitialization(elapsedMs:(CACurrentMediaTime()-begin)*1000,status:nil,bytes:nil,phase:"spentUnconfirmed:\(reason)")
                     evidence.finish(url,disposition,detail:detail);return disposition
                 case .confirmedHTTP(let status):
                     disposition = .httpFailure(host:url.host?.lowercased() ?? "unknown",statusCode:status)
@@ -369,7 +369,7 @@ private enum MacAudioPrecheckAdapter{
                 case .ready(let proof):
                     // Synchronous one-shot offer BEFORE .playable reaches
                     // the existing scheduler, whose winner is authoritative.
-                    let accepted=openAudio.reservation.slot.offer(proof)
+                    let accepted=slot.offer(proof)
                     // If another candidate already won, cancel only the
                     // parked leg. Its actual strict initializer is still a
                     // legitimate same-track backup observation, never a new
@@ -416,7 +416,7 @@ private enum MacAudioPrecheckAdapter{
             }
             evidence.finish(url,disposition,detail:detail);return disposition
         },onTransportFailure:{host,reason in evidence.record(host,reason)})
-        let openProof=openAudio?.reservation.slot.freeze(deferredWinner:Task.isCancelled ? nil:outcome.deferredInitialPrimary)
+        let openProof=openAudio?.reservation.freeze(deferredWinner:Task.isCancelled ? nil:outcome.deferredInitialPrimary)
         let observed=evidence.observed()
         let candidates=MacAudioCandidateDiagnostics.summarize(runnable:plan.audioCandidates,knownFailed:plan.knownFailedAudioCandidates,
             observations:observed.states,selected:outcome.deferredInitialPrimary ?? outcome.audioFiles.first,fallback:outcome.fallbackAudio ?? [],details:observed.details)
@@ -1478,19 +1478,25 @@ nonisolated struct MacRelatedReturnStack {
             let relay=try MPVStableVideoRangeRelay(scope:scope,httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),metricsID:attempt.uuidString,
                 experimentalVideoAuthorization:videoAuthorization)
             nativeRelay=relay;relayStage="中继探测"
-            if wantsSingleOpen,permitsSingleOpenAudioForeground(),let origin=experimentalOrigin,let primary=plan.audioCandidates.first,
-               let owner=origin.bindingOwner(videoScope:relay.scope,winner:primary) {
-                let life=HLSVerifiedStartupPrefix.MacWinnerLease(origin:origin)
-                let foreground=MacReadyAudioHandoffPolicy.PendingForegroundAdmission()
-                let ownerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:false)
-                let admissionAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:true)
-                if let reserved=relay.reserveOpenAudioInitialization(owner:owner,
-                    isCurrentOwner:{life.isLive && ownerAllowed()},
-                    isCurrentAdmission:{foreground.isCurrent && admissionAllowed() &&
-                        !PlaybackEnvironment.current.isLowPowerModeEnabled && !PlaybackEnvironment.current.isThermallyElevated}) {
-                    experimentalAudioLease=life;experimentalAudioOwner=owner;pendingReadyAudioAdmission=foreground
-                    beginInitialAudioPrecheck(openAudio:(relay,reserved))
-                }else{life.discard();foreground.retire()}
+            if wantsSingleOpen,permitsSingleOpenAudioForeground(),let origin=experimentalOrigin {
+                let openOwners=Array(plan.audioCandidates.prefix(MPVAudioStartupPrecheck.maxConcurrency)).reduce(into:[MPVAudioRelayBindingExperiment.Owner]()){acc,candidate in
+                    guard !acc.contains(where:{$0.relayScope.approvedURLs.first?.absoluteString==candidate.absoluteString}),
+                          let owner=origin.bindingOwner(videoScope:relay.scope,winner:candidate) else{return}
+                    acc.append(owner)
+                }
+                if let firstOwner=openOwners.first {
+                    let life=HLSVerifiedStartupPrefix.MacWinnerLease(origin:origin)
+                    let foreground=MacReadyAudioHandoffPolicy.PendingForegroundAdmission()
+                    let ownerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:false)
+                    let admissionAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:true)
+                    if let reserved=relay.reserveOpenAudioInitializations(owners:openOwners,
+                        isCurrentOwner:{life.isLive && ownerAllowed()},
+                        isCurrentAdmission:{foreground.isCurrent && admissionAllowed() &&
+                            !PlaybackEnvironment.current.isLowPowerModeEnabled && !PlaybackEnvironment.current.isThermallyElevated}) {
+                        experimentalAudioLease=life;experimentalAudioOwner=firstOwner;pendingReadyAudioAdmission=foreground
+                        beginInitialAudioPrecheck(openAudio:(relay,reserved))
+                    }else{life.discard();foreground.retire()}
+                }
             }
             beginInitialAudioPrecheck() // no-op if the exact substituted task already exists
             // Match mobile: the immediate signed anchor Range opens the shared connection.
@@ -1759,15 +1765,17 @@ nonisolated struct MacRelatedReturnStack {
                     confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
                     unconfirmed:result.outcome.unconfirmedProbeURLs)
                 if let reservation=result.openAudioReservation {
-                    let owner=reservation.slot.owner
                     var published=false
                     if let proof=result.openAudioProof,let relay,self.nativeRelay===relay,
-                       self.experimentalAudioOwner==owner,let life=self.experimentalAudioLease,life.isLive,
+                       self.experimentalAudioOwner != nil,
+                       reservation.slots.contains(where:{$0.owner==proof.owner}),
+                       let life=self.experimentalAudioLease,life.isLive,
                        self.experimentalAudioOrigin(plan:plan,mediaID:mediaID,attempt:attempt)==life.origin,
                        MacReadyAudioHandoffPolicy.permitsPinnedVideo(relay.pinnedDeclaredVideoURL(for:url),first:plan.videoCandidates.first),
                        let raw=result.outcome.deferredInitialPrimary.flatMap(URL.init(string:)),
-                       audioReceipt.exactFailedURLs.isEmpty {
+                       !audioReceipt.exactFailedURLs.contains(raw) {
                         published=relay.publishOpenAudioInitialization(reservation,proof:proof,winner:raw,receipt:audioReceipt)
+                        if published { self.experimentalAudioOwner=proof.owner }
                     }
                     if !published {
                         result.openAudioProof?.discard()
@@ -1781,9 +1789,10 @@ nonisolated struct MacRelatedReturnStack {
                         self.experimentalAudioProofObservation?.boundAt=CACurrentMediaTime()
                         self.experimentalAudioProofObservation?.phase = .openInitializerPublished
                     }
+                    let winningIndex=result.openAudioProof.flatMap{reservation.candidateIndex(for:$0.source)} ?? -1
                     MacPlaybackDiagLogger.write(["event":"audioSingleOpenInitializerV1","mediaGeneration":mediaID.uuidString,
                         "nativeAttemptID":attempt.uuidString,"winnerProof":result.openAudioProof != nil,
-                        "published":published,"candidateIndex":0,
+                        "published":published,"candidateIndex":winningIndex,"reservedCount":reservation.slots.count,
                         "initializerBytes":result.openAudioProof?.receivedInitializationBytes ?? 0])
                 }
                 self.audioRecoveryFailedURLs.formUnion(audioReceipt.exactFailedURLs)
