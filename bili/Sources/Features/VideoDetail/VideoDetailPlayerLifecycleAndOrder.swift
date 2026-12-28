@@ -672,7 +672,7 @@ extension VideoDetailViewModel {
                 currentSecurityOwner() &&
                     MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network) &&
                     SharedDeclaredPlaybackNetworkSelection.current()==network
-            })
+            },isSecurityOwnerCurrent:currentSecurityOwner)
         return .init(bvid:detail.bvid,cid:cid,tapID:tap.id,video:video,selectedURL:selectedURL,
             dynamicRange:variant.dynamicRange,accountScope:context.accountScope,scope:scope,selection:network,
             authorization:authorization,isSecurityOwnerCurrent:currentSecurityOwner)

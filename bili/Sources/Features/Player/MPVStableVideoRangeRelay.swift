@@ -512,14 +512,19 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         let networkGeneration: UInt64
         let reusableUntil: Date
         let isCurrent: @Sendable () -> Bool
+        // Security scope outlives loss of an optional optimization (network
+        // pressure/foreground/TTL); absent explicit split, fail closed on the
+        // original owner predicate.
+        var isSecurityOwnerCurrent:(@Sendable ()->Bool)? = nil
+        var leaseClock:@Sendable ()->CFTimeInterval = {CACurrentMediaTime()}
         // Optional relay-owned fence, injected only by the existing listener.
         // A retired startup lease is distinct from stopping the ordinary relay.
         var canOffer:@Sendable ()->Bool = {true}
         var claim:@Sendable ()->Bool = {true}
         var claimIsCurrent:@Sendable ()->Bool = {true}
         var relayAlive:@Sendable ()->Bool = {true}
-        func permits(_ url: URL) -> Bool {
-            guard isCurrent(),NetworkPathSnapshot.shared.networkGeneration==networkGeneration,
+        func securityPermits(_ url:URL)->Bool {
+            guard isSecurityOwnerCurrent?() ?? isCurrent(),
                   PlayURLMediaExpiration.isReusable(expirationDate:reusableUntil),
                   BiliDeclaredMediaPolicy.acceptsRelay(url),
                   SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
@@ -528,6 +533,9 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                 return expiry.isFinite && expiry-Date().timeIntervalSince1970>PlayURLMediaExpiration.safetyMargin
             }
             return true
+        }
+        func permits(_ url:URL)->Bool {
+            isCurrent() && NetworkPathSnapshot.shared.networkGeneration==networkGeneration && securityPermits(url)
         }
     }
     /// The single downstream consumer reads the already-advanced iterator.
@@ -554,13 +562,14 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     private let base:any HLSRemoteRangeTransport
     private let pending:OSAllocatedUnfairLock<ReplayStream?>
     private let deadline:CFTimeInterval
-    private let claimed=OSAllocatedUnfairLock(initialState:false)
+    private enum Delivery:Sendable,Equatable {case pending,replayed,cold,cancelled}
+    private let delivery=OSAllocatedUnfairLock(initialState:Delivery.pending)
     private let onDecision:@Sendable (Int64)->Void
-    var didClaim:Bool{claimed.withLock{$0}}
+    var didClaim:Bool{delivery.withLock{$0 == .replayed}}
     private init(descriptor:MPVStableVideoRangeRelay.PinnedObjectDescriptor,authorization:Authorization,
                  request:URLRequest,base:any HLSRemoteRangeTransport,replay:ReplayStream,onDecision:@escaping @Sendable (Int64)->Void) {
         self.descriptor=descriptor;self.authorization=authorization;originalRequest=request;self.base=base;self.onDecision=onDecision
-        pending=OSAllocatedUnfairLock(initialState:Optional(replay));deadline=CACurrentMediaTime()+1
+        pending=OSAllocatedUnfairLock(initialState:Optional(replay));deadline=authorization.leaseClock()+1
     }
     deinit {cancelUnused()}
     func cancelUnused(reason:Int64=4){if let stream=pending.withLock({state in let stream=state;state=nil;return stream}){onDecision(reason);stream.cancel()}}
@@ -641,12 +650,43 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         guard !Task.isCancelled,authorization.relayAlive() else{return Cancelled()}
         return base.start(request:request)
     }
+    private func permitsInitialDelivery(_ request:URLRequest,claimed:Bool)->Bool {
+        guard !Task.isCancelled,authorization.relayAlive(),
+              claimed ? authorization.claimIsCurrent():authorization.canOffer(),
+              authorization.securityPermits(descriptor.anchorURL),
+              let url=request.url,authorization.securityPermits(url),
+              !Task.isCancelled,authorization.relayAlive(),
+              claimed ? authorization.claimIsCurrent():authorization.canOffer() else{return false}
+        return true
+    }
+    private func cancelInitialDelivery(_ replay:ReplayStream?,decision:Int64?=4)->any HLSRemoteRangeTransportStream {
+        if let decision{onDecision(decision)}
+        replay?.cancel();delivery.withLock{$0 = .cancelled};return Cancelled()
+    }
+    private func coldInitialDelivery(_ request:URLRequest,replay:ReplayStream?,claimed:Bool,
+                                     decision:Int64?)->any HLSRemoteRangeTransportStream {
+        // Cancellation of the parked leg may run an owner invalidation callback.
+        // Recheck after abandoning it, immediately before opening any raw leg.
+        replay?.cancel()
+        guard permitsInitialDelivery(request,claimed:claimed) else{return cancelInitialDelivery(nil)}
+        if let decision{onDecision(decision)}
+        guard permitsInitialDelivery(request,claimed:claimed) else{return cancelInitialDelivery(nil)}
+        delivery.withLock{$0 = .cold}
+        return cold(request)
+    }
     func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
         let replay=pending.withLock{state in let replay=state;state=nil;return replay}
-        guard let replay else{return cold(request)}
+        guard let replay else {
+            switch delivery.withLock({$0}) {
+            case .pending: // Timer may have expired the offer before the first GET.
+                return coldInitialDelivery(request,replay:nil,claimed:false,decision:nil)
+            case .cancelled:return Cancelled()
+            case .cold,.replayed:return cold(request) // Ordinary downstream range/seek.
+            }
+        }
         // The streamer asks for the concrete complete interval and If-Range;
         // the prefetched open-ended response already proves that same interval.
-        guard !Task.isCancelled,CACurrentMediaTime()<deadline,authorization.permits(descriptor.anchorURL),authorization.canOffer(),
+        guard !Task.isCancelled,authorization.leaseClock()<deadline,authorization.permits(descriptor.anchorURL),authorization.canOffer(),
               request.url?.absoluteString==descriptor.anchorURL.absoluteString,
               request.httpMethod==originalRequest.httpMethod,
               request.value(forHTTPHeaderField:"Range")=="bytes=0-\(descriptor.totalLength-1)",
@@ -659,24 +699,28 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
               request.allowsExpensiveNetworkAccess==originalRequest.allowsExpensiveNetworkAccess,
               request.allowsConstrainedNetworkAccess==originalRequest.allowsConstrainedNetworkAccess,
               request.assumesHTTP3Capable==originalRequest.assumesHTTP3Capable,
-              request.httpBody==nil,request.httpBodyStream==nil else{onDecision(2);replay.cancel();return cold(request)}
+              request.httpBody==nil,request.httpBodyStream==nil else{
+            return coldInitialDelivery(request,replay:replay,claimed:false,decision:authorization.leaseClock()>=deadline ? 3:2)
+        }
         // Atomically accept this first GET against the current listener owner.
-        // If seek/retirement won, the normal cold route may still be used.
-        guard authorization.claim() else{onDecision(4);replay.cancel();return cold(request)}
-        // Claim may race owner retirement, credential/network changes or TTL.
-        // Once a claim was accepted, a stale owner cannot expose parked bytes
-        // or open a replacement request on that retired startup's behalf.
-        guard !Task.isCancelled,authorization.relayAlive(),authorization.claimIsCurrent(),
-              authorization.permits(descriptor.anchorURL),CACurrentMediaTime()<deadline else{
-            onDecision(4);replay.cancel();return Cancelled()
+        // A failed claim may use the ordinary path only if retirement did not win.
+        guard authorization.claim() else{
+            return coldInitialDelivery(request,replay:replay,claimed:false,decision:2)
+        }
+        // Security revocation/retirement is terminal for this delivery; a
+        // healthy signed owner losing just the one-second lease or path
+        // eligibility is not a failure, and can use its normal exact request.
+        guard permitsInitialDelivery(request,claimed:true) else{return cancelInitialDelivery(replay)}
+        guard authorization.leaseClock()<deadline,authorization.permits(descriptor.anchorURL) else{
+            return coldInitialDelivery(request,replay:replay,claimed:true,decision:authorization.leaseClock()>=deadline ? 3:2)
         }
         let released=replay.upstream.releaseParkedLimit()
-        guard !Task.isCancelled,authorization.relayAlive(),authorization.claimIsCurrent(),
-              authorization.permits(descriptor.anchorURL),CACurrentMediaTime()<deadline else{
-            onDecision(4);replay.cancel();return Cancelled()
+        guard permitsInitialDelivery(request,claimed:true) else{return cancelInitialDelivery(replay)}
+        guard authorization.leaseClock()<deadline,authorization.permits(descriptor.anchorURL) else{
+            return coldInitialDelivery(request,replay:replay,claimed:true,decision:authorization.leaseClock()>=deadline ? 3:2)
         }
-        guard released else{onDecision(5);replay.cancel();return cold(request)}
-        claimed.withLock{$0=true};onDecision(1)
+        guard released else{return coldInitialDelivery(request,replay:replay,claimed:true,decision:5)}
+        delivery.withLock{$0 = .replayed};onDecision(1)
         return replay
     }
 }

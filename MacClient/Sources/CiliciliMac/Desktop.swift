@@ -1106,12 +1106,18 @@ nonisolated struct MacRelatedReturnStack {
                   StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid),
                   PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
             let account=catalog.account
-            return .init(networkGeneration:plan.scope.networkGeneration,reusableUntil:manifest.expiresAt,isCurrent:{
-                guard MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
-                      plan.networkSelection == .current(),plan.streamSource == .stored() else{return false}
+            let securityOwner:@Sendable ()->Bool={
+                let current=SharedDeclaredPlaybackNetworkSelection.current(),selection=plan.networkSelection
+                guard current.mode==selection.mode,current.customHost==selection.customHost,
+                      current.protocolFamily==selection.protocolFamily,current.excludeBiliMCDN==selection.excludeBiliMCDN,
+                      plan.streamSource == .stored() else{return false}
                 let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
                 return auth.accountMID==accountMID && auth.version==plan.credentialVersion && auth.isLoggedIn && auth.isPurposeEnabled
-            })
+            }
+            return .init(networkGeneration:plan.scope.networkGeneration,reusableUntil:manifest.expiresAt,isCurrent:{
+                securityOwner() && MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection) &&
+                    plan.networkSelection == .current()
+            },isSecurityOwnerCurrent:securityOwner)
         }()
         do{
             let relay=try MPVStableVideoRangeRelay(scope:scope,httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),metricsID:attempt.uuidString,
