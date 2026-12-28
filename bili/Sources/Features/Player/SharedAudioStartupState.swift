@@ -298,8 +298,15 @@ nonisolated struct SharedAudioStartupState {
               initialPending,initialCommand==nil,pendingCommand==nil,deferredPrimary==nil,
               let raw=expectedURL,let receipt=attemptReceipt,let loadStart,
               now<loadStart+outerBudget else{return .ignore}
-        guard case .desktop(let nativeAttempt)=owner.attempt,owner.seekEpoch==0,
-              owner.relayScope.sessionID==nativeAttempt.uuidString else{return .ignore}
+        let attemptMatchesSession:Bool = {
+            switch owner.attempt {
+            case .desktop(let nativeAttempt):
+                return owner.relayScope.sessionID==nativeAttempt.uuidString
+            case .mobile(let gen):
+                return owner.relayScope.sessionID=="\(owner.mediaBVID)-\(gen)"
+            }
+        }()
+        guard attemptMatchesSession,owner.seekEpoch==0 else{return .ignore}
         let id=nextCommand()
         guard let binding=MPVAudioRelayBindingExperiment.admit(owner:owner,current:current,upstreamRaw:raw,
             nativeURL:token,commandID:id,receipt:receipt,authorizesAudioToken:authorizesAudioToken) else{return .ignore}

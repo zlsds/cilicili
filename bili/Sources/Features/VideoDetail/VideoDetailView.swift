@@ -1579,7 +1579,7 @@ struct VideoDetailView: View {
                     }
             } initialContent: {
                 if portraitFeed != nil {
-                    PortraitFeedInitialContent(video: resolvedSeed).task { configureInitial() }
+                    PortraitFeedInitialContent(video: resolvedSeed).onAppear { configureInitial() }
                 } else {
                     VideoDetailInitialContent(
                         seedVideo: resolvedSeed, selectedContentTab: $presentationState.selectedContentTab,
@@ -1603,7 +1603,7 @@ struct VideoDetailView: View {
                     )
                     .environment(\.showsVideoDetailActionCounts, runtimeSettings.showsActionCounts)
                     .ignoresSafeArea(.container, edges: .trailing)
-                    .playbackUnderTransparentNavigationBar(usesTransparentNavigationBar).task { configureInitial() }
+                    .playbackUnderTransparentNavigationBar(usesTransparentNavigationBar).onAppear { configureInitial() }
                 }
             }.environment(\.videoDetailHasOuterBottomBar, true).modifier(
                 VideoDetailBottomToolbarModifier(

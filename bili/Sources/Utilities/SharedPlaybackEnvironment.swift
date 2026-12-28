@@ -77,9 +77,9 @@ nonisolated struct PlaybackEnvironment: Sendable {
     }
     nonisolated var preferredCloudHistoryStartupGrace: UInt64 {
         switch networkClass {
-        case .wifi: 150_000_000
-        case .unknown: 120_000_000
-        case .cellular, .constrained: 80_000_000
+        case .wifi: 45_000_000
+        case .unknown: 40_000_000
+        case .cellular, .constrained: 35_000_000
         }
     }
     nonisolated var diagnosticSummary: String {

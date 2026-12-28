@@ -1010,8 +1010,7 @@ nonisolated struct MacRelatedReturnStack {
         }
         guard plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",
               (!MPVAudioStartupPrecheck.readyAudioHandoffEnabled ||
-                (plan.networkSelection.excludeBiliMCDN && !MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled &&
-                    !MacEarlyTerminalAudioFirstPolicy.enabled)),
+                (plan.networkSelection.excludeBiliMCDN && !MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled)),
               !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true,
               !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled else{
             record("networkIneligible");return nil
@@ -1047,7 +1046,7 @@ nonisolated struct MacRelatedReturnStack {
                 record("accountIneligible");return nil
             }
             guard NSApp.isActive,!PlaybackEnvironment.current.isLowPowerModeEnabled,
-                  !PlaybackEnvironment.current.isThermallyElevated,NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi else{
+                  !PlaybackEnvironment.current.isThermallyConstrained,NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi else{
                 record("foregroundResourceOrMetered");return nil
             }
             guard MPVStableVideoRangeRelayPolicy.stored(),nativeResumeTime==0,initialCloudResume==nil,lateCloudResume==nil,
@@ -1090,7 +1089,7 @@ nonisolated struct MacRelatedReturnStack {
         let production=MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled
         let admissionAllowed:@Sendable ()->Bool={
             ownerAllowed() && (!production || (!PlaybackEnvironment.current.isLowPowerModeEnabled &&
-                !PlaybackEnvironment.current.isThermallyElevated))
+                !PlaybackEnvironment.current.isThermallyConstrained))
         }
         experimentalAudioPrepareTask=Task{@MainActor [weak self] in
             let result=await precheck.value
@@ -1224,7 +1223,7 @@ nonisolated struct MacRelatedReturnStack {
                 if let foreground {
                     localAdmission={
                         foreground.isCurrent && !PlaybackEnvironment.current.isLowPowerModeEnabled &&
-                            !PlaybackEnvironment.current.isThermallyElevated
+                            !PlaybackEnvironment.current.isThermallyConstrained
                     }
                 }else{localAdmission=nil}
                 let proposed=MacMPVBackend.ExperimentalAudioLateTake(raw:raw,owner:owner,lease:lease,relay:relay,
@@ -1385,6 +1384,11 @@ nonisolated struct MacRelatedReturnStack {
         if let plan=activePlan,!catalog.isCurrentSelection(plan){playbackIssue=CatalogError.changedScope.localizedDescription;loadingPlayback=false;nativeSession.reset(to:.terminal);return}
         let mediaID=generation,attempt=UUID()
         guard nativeSession.begin(attempt) else{return};nativeStage="打开媒体"
+        if let view=nativeSurface,view.window != nil {
+            native.prewarmHandle(layer:view.metalLayer,
+                forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,
+                isLocal:url.isFileURL,generation:attempt)
+        }
         preNativeAudioRound=1
         if let intent=startupTapIntent{
             startupTapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:current?.bvid ?? "")
@@ -1453,12 +1457,13 @@ nonisolated struct MacRelatedReturnStack {
                   !excluded.contains(preferred),
                   MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(preferred),
                   let accountMID=plan.accountMID,accountMID>0,
-                  recoveryAttemptCount==0,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
-                  !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime==0,
+                  recoveryAttemptCount==0,
+                  !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime<=0.25,
                   let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
                   manifest.bvid==movie.bvid,manifest.cid==cid,
                   let tap=startupTapIntent,let measurement=startupTapAttempt,
-                  (StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) || !excluded.isEmpty),
+                  (StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) || !excluded.isEmpty ||
+                    audioRecoveryRefreshAttempts>0 || audioRecoveryCompatibilityAttempts>0),
                   StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid),
                   PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
             let account=catalog.account
@@ -1493,7 +1498,7 @@ nonisolated struct MacRelatedReturnStack {
                     if let reserved=relay.reserveOpenAudioInitializations(owners:openOwners,
                         isCurrentOwner:{life.isLive && ownerAllowed()},
                         isCurrentAdmission:{foreground.isCurrent && admissionAllowed() &&
-                            !PlaybackEnvironment.current.isLowPowerModeEnabled && !PlaybackEnvironment.current.isThermallyElevated}) {
+                            !PlaybackEnvironment.current.isLowPowerModeEnabled && !PlaybackEnvironment.current.isThermallyConstrained}) {
                         experimentalAudioLease=life;experimentalAudioOwner=firstOwner;pendingReadyAudioAdmission=foreground
                         beginInitialAudioPrecheck(openAudio:(relay,reserved))
                     }else{life.discard();foreground.retire()}
@@ -2338,9 +2343,16 @@ nonisolated struct MacRelatedReturnStack {
                         MacPlaybackDiagLogger.write(["event":"earlyAudioRefreshConsumed","bvid":movie.bvid,"cid":cid,"nativeAttemptID":attempt.uuidString,
                             "failedExactOverlapCount":prefetched?.exactAudioURLs.intersection(excluded).count ?? 0])
                     }else{prefetched=nil}
-                    let next=try await self.catalog.freshAudioRecoveryPlan(movie:movie,cid:cid,original:plan,
+                    var next=try await self.catalog.freshAudioRecoveryPlan(movie:movie,cid:cid,original:plan,
                         excludedAudioURLs:excluded,cdnConfiguration:cdnConfiguration,entryIntent:.recovery,audioHasConfirmedExhaustion:hasConfirmedExhaustion,prefetched:prefetched,
                         preferredAudioVideoHost:verifiedVideoHost)
+                    if source=="earlyConfirmed302",verifiedVideoHost==nil,next.redirectTrapContext==nil,
+                       let priorTrap=plan.redirectTrapContext,let freshData=next.manualManifest?.data {
+                        var carried=MacRedirectTrapContext(data:freshData,codec:priorTrap.codec,
+                            isCellularNetwork:priorTrap.isCellularNetwork,probeEvidence:priorTrap.probeEvidence)
+                        carried.consumedAlternates=priorTrap.consumedAlternates
+                        next.redirectTrapContext=carried
+                    }
                     if let earlyToken{self.earlyAudioRefreshOwner.finish(earlyToken)}
                     try Task.checkCancellation()
                     guard self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery),
@@ -2612,7 +2624,7 @@ nonisolated struct MacRelatedReturnStack {
         }
         // A history/seek intent arriving during preparation cannot claim a
         // speculative from-zero body. Keep the existing pinned video route.
-        if nativeResumeTime != 0 || nativeResumePaused || editingSeek || !NSApp.isActive || view.window?.isKeyWindow != true {
+        if nativeResumeTime > 0.25 || nativeResumePaused || editingSeek || !NSApp.isActive || view.window?.isKeyWindow != true {
             relay?.discardVideoStartupHandoff()
         }
         if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled,

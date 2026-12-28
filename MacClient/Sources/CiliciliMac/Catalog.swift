@@ -1753,7 +1753,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let env=PlaybackEnvironment.current
         return !activePlaybackBandwidthConstrained && StartupSpeculationPolicy.allowsMetadata(
             wifi:env.networkClass == .wifi,lowPower:env.isLowPowerModeEnabled,
-            thermal:env.isThermallyElevated,focusedOther:isFocusedOtherPlayback,
+            thermal:env.isThermallyConstrained,focusedOther:isFocusedOtherPlayback,
             pressureUntil:startupPressureUntil,lowDataMode:env.isLowDataModeEnabled)
     }
     #if DEBUG

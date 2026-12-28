@@ -508,6 +508,15 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let previousOutputCrop: CGRect?
     }
 
+    private struct PrewarmedHandle {
+        let handle: OpaquePointer
+        let surface: SurfaceBox
+        var generation: UUID
+        let forceHardwareDecode: Bool
+        let isLocal: Bool
+    }
+    private var prewarmedHandle: PrewarmedHandle?
+
     private final class WakeBox: @unchecked Sendable {
         weak var owner:MacMPVBackend?
         private let lock=NSLock()
@@ -549,6 +558,53 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let orphan=Orphan(handle,token,surface)
             queue.async{orphan.dispose()}
         }
+        if let prewarmed = prewarmedHandle {
+            let orphan = Orphan(prewarmed.handle, nil, prewarmed.surface)
+            queue.async { orphan.dispose() }
+        }
+    }
+
+    /// Overlaps prior-handle teardown + mpv_create + mpv_initialize with
+    /// concurrent relay/audio preflights on the same serial native queue.
+    func prewarmHandle(layer: CAMetalLayer, forceHardwareDecode: Bool, isLocal: Bool, generation: UUID) {
+        let box = SurfaceBox(layer)
+        queue.async { [self, box] in
+            guard self.retainedAudioToken == nil else { return }
+            if self.handle == nil, var existing = self.prewarmedHandle,
+               existing.surface.layer === box.layer,
+               existing.forceHardwareDecode == forceHardwareDecode,
+               existing.isLocal == isLocal
+            {
+                existing.generation = generation
+                self.prewarmedHandle = existing
+                return
+            }
+            destroy()
+            guard isLocal || FileManager.default.isReadableFile(atPath: "/etc/ssl/cert.pem") else { return }
+            guard let mpv = mpv_create() else { return }
+            var wid = Int64(Int(bitPattern: Unmanaged.passUnretained(box.layer).toOpaque()))
+            guard mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid) >= 0 else { mpv_terminate_destroy(mpv); return }
+            let required = MacMPVStartupOptions.requiredOptions(
+                forceHardwareDecode: forceHardwareDecode,
+                initiallyPaused: true)
+            for (k, v) in required {
+                guard mpv_set_option_string(mpv, k, v) >= 0 else { mpv_terminate_destroy(mpv); return }
+            }
+            for (k, v) in MacMPVStartupOptions.shaderCacheOptions() {
+                let status = mpv_set_option_string(mpv, k, v)
+                if status < 0 { NSLog("MPV optional shader-cache option %@ rejected (%d)", k, status) }
+            }
+            if !isLocal {
+                guard mpv_set_option_string(mpv, "tls-ca-file", "/etc/ssl/cert.pem") >= 0,
+                      mpv_set_option_string(mpv, "network-timeout", MPVSharedHTTPPolicy.networkTimeoutOption) >= 0,
+                      MPVSharedCommands.setStringMap(mpv, name: "stream-lavf-o", entries: MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs(), asOption: true) >= 0
+                else { mpv_terminate_destroy(mpv); return }
+            }
+            guard mpv_initialize(mpv) >= 0 else { mpv_terminate_destroy(mpv); return }
+            self.prewarmedHandle = PrewarmedHandle(
+                handle: mpv, surface: box, generation: generation,
+                forceHardwareDecode: forceHardwareDecode, isLocal: isLocal)
+        }
     }
     func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil,onRawDrawable:(@Sendable(MacRawDrawableObservation.Sample)->Void)?=nil,experimentalAudio:ExperimentalAudioAttachment?=nil,
         absoluteAudioDeadline:DispatchTime?=nil,rawRebuildAuthorization:(@Sendable ()->Bool)?=nil,
@@ -568,6 +624,21 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             var timing=onStartupTiming.map{_ in StartupTiming(queueEnteredAt:CACurrentMediaTime())}
             defer {if let timing{onStartupTiming?(generation,timing)}}
+            var adoptedPrewarm: PrewarmedHandle?
+            if absoluteAudioDeadline == nil, handle == nil, let prewarmed = self.prewarmedHandle,
+               prewarmed.generation == generation, prewarmed.surface.layer === box.layer,
+               prewarmed.forceHardwareDecode == forceHardwareDecode, prewarmed.isLocal == url.isFileURL
+            {
+                adoptedPrewarm = prewarmed
+                self.prewarmedHandle = nil
+            }
+            defer {
+                if let unused = adoptedPrewarm {
+                    mpv_terminate_destroy(unused.handle)
+                    let surface = unused.surface
+                    DispatchQueue.main.async { _ = surface }
+                }
+            }
             destroy()
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
@@ -637,42 +708,58 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             if audioStartup.active {audioEvidenceObserver=onAudioEvidence;beginAudioEvidence(declaredAudio)}
             pausedIntent=paused
-            timing?.createBeginAt=CACurrentMediaTime()
-            guard let mpv=mpv_create() else {
+            let mpv: OpaquePointer
+            if let adopted = adoptedPrewarm {
+                adoptedPrewarm = nil
+                let now = CACurrentMediaTime()
+                timing?.createBeginAt = now
+                timing?.createDoneAt = now
+                timing?.initBeginAt = now
+                timing?.initDoneAt = now
+                mpv = adopted.handle
+                handle = mpv
+                self.surface = adopted.surface
+                let pauseStatus = mpv_set_property_string(mpv, "pause", (paused || audioStartup.active) ? "yes" : "no")
+                guard pauseStatus >= 0 else { fail(pauseStatus); return }
+            } else {
+                timing?.createBeginAt=CACurrentMediaTime()
+                guard let created=mpv_create() else {
+                    timing?.createDoneAt=CACurrentMediaTime()
+                    experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
+                    fail(-1,message:"mpvCreateFailed");return
+                }
                 timing?.createDoneAt=CACurrentMediaTime()
-                experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
-                fail(-1,message:"mpvCreateFailed");return
-            }
-            timing?.createDoneAt=CACurrentMediaTime()
-            handle=mpv;self.surface=box
-            var wid=Int64(Int(bitPattern:Unmanaged.passUnretained(box.layer).toOpaque()))
-            let w=mpv_set_option(mpv,"wid",MPV_FORMAT_INT64,&wid)
-            guard w>=0 else {fail(w);return}
-            let required = MacMPVStartupOptions.requiredOptions(
-                forceHardwareDecode: forceHardwareDecode,
-                initiallyPaused: paused || audioStartup.active)
-            for (k,v) in required {
-                let status=mpv_set_option_string(mpv,k,v)
+                mpv = created
+                handle=mpv;self.surface=box
+                var wid=Int64(Int(bitPattern:Unmanaged.passUnretained(box.layer).toOpaque()))
+                let w=mpv_set_option(mpv,"wid",MPV_FORMAT_INT64,&wid)
+                guard w>=0 else {fail(w);return}
+                let required = MacMPVStartupOptions.requiredOptions(
+                    forceHardwareDecode: forceHardwareDecode,
+                    initiallyPaused: paused || audioStartup.active)
+                for (k,v) in required {
+                    let status=mpv_set_option_string(mpv,k,v)
+                    guard status >= 0 else {fail(status);return}
+                }
+                // Shader cache is an optimization; an unavailable directory/option may
+                // not make an otherwise valid MPV session fail to start.
+                for (k,v) in MacMPVStartupOptions.shaderCacheOptions() {
+                    let status=mpv_set_option_string(mpv,k,v)
+                    if status < 0 { NSLog("MPV optional shader-cache option %@ rejected (%d)",k,status) }
+                }
+                if !isLocal {
+                    let status=mpv_set_option_string(mpv,"tls-ca-file","/etc/ssl/cert.pem")
+                    guard status >= 0 else {fail(status);return}
+                    let timeoutStatus=mpv_set_option_string(mpv,"network-timeout",MPVSharedHTTPPolicy.networkTimeoutOption)
+                    guard timeoutStatus >= 0 else {fail(timeoutStatus);return}
+                    let lavfOptStatus=MPVSharedCommands.setStringMap(mpv,name:"stream-lavf-o",entries:MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs(),asOption:true)
+                    guard lavfOptStatus >= 0 else {fail(lavfOptStatus);return}
+                }
+                timing?.initBeginAt=CACurrentMediaTime()
+                let status=mpv_initialize(mpv)
+                timing?.initDoneAt=CACurrentMediaTime()
                 guard status >= 0 else {fail(status);return}
             }
-            // Shader cache is an optimization; an unavailable directory/option may
-            // not make an otherwise valid MPV session fail to start.
-            for (k,v) in MacMPVStartupOptions.shaderCacheOptions() {
-                let status=mpv_set_option_string(mpv,k,v)
-                if status < 0 { NSLog("MPV optional shader-cache option %@ rejected (%d)",k,status) }
-            }
-            if !isLocal {
-                let status=mpv_set_option_string(mpv,"tls-ca-file","/etc/ssl/cert.pem")
-                guard status >= 0 else {fail(status);return}
-                let timeoutStatus=mpv_set_option_string(mpv,"network-timeout",MPVSharedHTTPPolicy.networkTimeoutOption)
-                guard timeoutStatus >= 0 else {fail(timeoutStatus);return}
-                let lavfOptStatus=MPVSharedCommands.setStringMap(mpv,name:"stream-lavf-o",entries:MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs(),asOption:true)
-                guard lavfOptStatus >= 0 else {fail(lavfOptStatus);return}
-            }
-            timing?.initBeginAt=CACurrentMediaTime()
-            let status=mpv_initialize(mpv)
-            timing?.initDoneAt=CACurrentMediaTime()
-            guard status >= 0 else {fail(status);return}
             // All MPV property/ABI writes require an initialized handle. Perform one
             // restoration before loadfile (never inside the required options loop).
             if let restore=restoreControls {
@@ -1651,6 +1738,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             mpv_set_wakeup_callback(h,nil,nil)
             handle=nil
             mpv_terminate_destroy(h)
+        }
+        if let prewarmed=prewarmedHandle{
+            prewarmedHandle=nil
+            mpv_terminate_destroy(prewarmed.handle)
+            let prewarmSurface=prewarmed.surface
+            DispatchQueue.main.async{_ = prewarmSurface}
         }
         if let token{Unmanaged<WakeBox>.fromOpaque(token).release();self.token=nil}
         // Release layer on main after mpv teardown; no synchronous main dispatch.

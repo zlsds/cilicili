@@ -9,10 +9,10 @@ nonisolated enum MPVAudioStartupPrecheck {
     static let maxConcurrency = 3
     static let maxInitializationProbeBytes = 4 * 1024
 
-    /// Mac Release uses the measured ready-at-enqueue path only. Debug
-    /// keeps the independent ablation; neither preference enables mobile.
+    /// Release uses the measured ready-at-enqueue path on Mac and iOS. Debug
+    /// keeps explicit opt-in A/B control via UserDefaults.
     static var productionReadyAudioHandoffEnabled:Bool {
-        #if os(macOS) && !DEBUG
+        #if !DEBUG
         return true
         #else
         return false
@@ -25,12 +25,12 @@ nonisolated enum MPVAudioStartupPrecheck {
         return false
         #endif
     }
-    /// Mac Release uses multi-candidate single-open audio handoff by default;
-    /// Debug keeps explicit opt-in A/B control via UserDefaults.
+    /// Release uses multi-candidate single-open audio handoff by default on
+    /// Mac and iOS; Debug keeps explicit opt-in A/B control via UserDefaults.
     static var experimentalSingleOpenAudioEnabled:Bool {
-        #if os(macOS) && !DEBUG
+        #if !DEBUG
         return true
-        #elseif DEBUG && os(macOS)
+        #elseif DEBUG
         return UserDefaults.standard.bool(forKey:"experimentalAudioSingleOpenInitializer")
         #else
         return false

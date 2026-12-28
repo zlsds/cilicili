@@ -551,6 +551,13 @@ extension VideoDetailViewModel {
                 mpvEngine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
+                if let tap=measuredTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                   !isAudioOnly {
+                    mpvEngine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
+                        tap:tap,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
+                } else {
+                    mpvEngine.configureVideoStartupAuthorization(nil)
+                }
             } else if resolvedEngine == nil {
                 let engine = MPVPlayerRenderingEngine(declaredAutoVideoPlan: approvedVideoPlan)
                 engine.configureLiveAudioProbeScope(
@@ -568,10 +575,8 @@ extension VideoDetailViewModel {
                 engine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
-                // Initial newly-created player only; force/recovery paths
-                // deliberately leave the original strict anchor unchanged.
                 if let tap=measuredTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
-                   !isAudioOnly,PlaybackRecoveryLoad.request==nil {
+                   !isAudioOnly {
                     engine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
                         tap:tap,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
                 }
@@ -618,24 +623,30 @@ extension VideoDetailViewModel {
     }
     private func makeVideoStartupAuthorizationSeed(tap:StartupTapIntent,variant:PlayVariant,selectedURL:URL,
         resumeTime:TimeInterval,scope:PlaybackCDNRouteHealthScope)->MPVMobileVideoStartupAuthorizationSeed? {
-        guard MPVVideoOpenRangeHandoff.enabled,resumeTime==0,!detail.isPGCEpisode,
-              !isPlaybackInvalidatedForNavigation,!hasPendingNavigationInterruption,
-              UIApplication.shared.applicationState == .active,
-              let cid=selectedCID,cid>0,tap.matches(bvid:detail.bvid,cid:cid,now:CACurrentMediaTime()),
-              StartupTapMeasurementLedger.shared.matches(tap,bvid:detail.bvid,cid:cid),
-              let context=currentPlayURLContextScope,context==currentPlaybackSourceContextScope(),
+        func reject(_ reason:String)->MPVMobileVideoStartupAuthorizationSeed? {
+            PlayerMetricsLog.record(.manifestStage,metricsID:detail.bvid,
+                message:"videoHandoffGate stage=seed reason=\(reason) thermal=\(PlaybackEnvironment.current.thermalPressure.rawValue) resume=\(String(format:"%.2f",resumeTime))")
+            return nil
+        }
+        guard MPVVideoOpenRangeHandoff.enabled else{return reject("disabled")}
+        guard resumeTime<=0.25 else{return reject("resumeTime")}
+        guard !detail.isPGCEpisode,!isPlaybackInvalidatedForNavigation,!hasPendingNavigationInterruption,
+              UIApplication.shared.applicationState == .active else{return reject("pgcOrInactive")}
+        guard let cid=selectedCID,cid>0,tap.matches(bvid:detail.bvid,cid:cid,now:CACurrentMediaTime()),
+              StartupTapMeasurementLedger.shared.matches(tap,bvid:detail.bvid,cid:cid) else{return reject("tapMismatch")}
+        guard let context=currentPlayURLContextScope,context==currentPlaybackSourceContextScope(),
               context.networkGeneration==scope.networkGeneration,
               let data=currentPlayURLData,let video=variant.videoStream,
               data.dash?.video?.contains(video)==true,
               ([video.baseURL]+(video.backupURL ?? [])).contains(selectedURL.absoluteString),
-              !selectedURL.isPCDNOrMCDNURL else{return nil}
+              !selectedURL.isPCDNOrMCDNURL else{return reject("contextOrStream")}
         let now=Date()
         let expiration=PlayURLMediaExpiration.expirationDate(for:data,storedAt:now,
             fallbackTTL:StartupSpeculationPolicy.readyTTL)
         guard MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(selectedURL,now:now),
-              PlayURLMediaExpiration.isReusable(expirationDate:expiration,now:now) else{return nil}
+              PlayURLMediaExpiration.isReusable(expirationDate:expiration,now:now) else{return reject("expired")}
         let network=SharedDeclaredPlaybackNetworkSelection.current()
-        guard MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network) else{return nil}
+        guard MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network) else{return reject("pathDisallowed")}
         let library=libraryStore,session=sessionStore
         let settings=library.threadSafeRequestSettings()
         let credential=session.requestAccountScope(for:.playback,multiAccountEnabled:settings.multiAccountEnabled,
@@ -643,7 +654,7 @@ extension VideoDetailViewModel {
         // No guessed anonymous scope or retained credentials in the seed.
         guard !settings.guestModeEnabled,credential.isLoggedIn,credential.isPurposeEnabled,let mid=credential.accountMID,mid>0,
               session.threadSafePlaybackAccountScopeKey(multiAccountEnabled:settings.multiAccountEnabled,
-                  guestModeEnabled:settings.guestModeEnabled)==context.accountScope else{return nil}
+                  guestModeEnabled:settings.guestModeEnabled)==context.accountScope else{return reject("accountIneligible")}
         let version=credential.version,codec=VideoCodecPreference.stored()
         let hardware=PlaybackHardwareDecodePolicy.stored(),backup=PlaybackAudioURLPolicy.stored()
         let currentSecurityOwner:@Sendable ()->Bool = {

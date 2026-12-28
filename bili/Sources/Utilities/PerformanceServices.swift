@@ -305,7 +305,7 @@ actor VideoPreloadCenter {
         let now = Date()
         guard StartupSpeculationPolicy.allowsMetadata(
             wifi: environment.networkClass == .wifi, lowPower: environment.isLowPowerModeEnabled,
-            thermal: environment.isThermallyElevated,
+            thermal: environment.isThermallyConstrained,
             focusedOther: !shouldAllowPreload(bvid: video.bvid, priority: .utility),
             pressureUntil: speculationPressureUntil,
             lowDataMode: environment.isLowDataModeEnabled,

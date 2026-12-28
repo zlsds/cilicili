@@ -542,7 +542,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                             environment:PlaybackEnvironment = .current)->Bool {
         selection.isAutomatic && selection.excludeBiliMCDN && !scope.isUnknown && scope.isCurrent() &&
             scope.networkClass=="wifi" && environment.networkClass == .wifi && !environment.isLowPowerModeEnabled &&
-            !environment.isThermallyElevated && !environment.isLowDataModeEnabled &&
+            !environment.isThermallyConstrained && !environment.isLowDataModeEnabled &&
             !NetworkPathSnapshot.shared.usesCellular && NetworkPathSnapshot.shared.networkUnavailable != true
     }
     static func signedURLHasReusableExpiry(_ url:URL,now:Date=Date())->Bool {
@@ -702,9 +702,6 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     static func prepareAudioInitialization(slot:AudioInitializationSlot,videoScope:MPVStableVideoRangeRelayScope,
         requiredBytes:Int,headers:[String:String],base:any HLSRemoteRangeTransport,
         authorization:Authorization,deadlineAt:CFTimeInterval,enabled:Bool=false) async -> AudioPreparationResult {
-        #if !DEBUG && !os(macOS)
-        return .notStarted
-        #else
         // A duplicate call must never masquerade as a new ordinary probe.
         guard slot.reserve() else{return .spentUnconfirmed(reason:"duplicateReserve")}
         let owner=slot.owner,url=slot.source,audioScope=owner.relayScope
@@ -760,7 +757,6 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
             return "other"
         }()
         return .spentUnconfirmed(reason:fallbackReason)
-        #endif
     }
 
     let descriptor: MPVStableVideoRangeRelay.PinnedObjectDescriptor
@@ -797,9 +793,6 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                         minimumInitialBytes:Int=1,maximumParkedBytes:Int=maximumInitialBytes,
                         initialOnly:Bool=false,onStarted:@Sendable ()->Void={},
                         onRejection:(@Sendable (String)->Void)?=nil) async -> Self? {
-        #if !DEBUG && !os(macOS)
-        guard !initialOnly,minimumInitialBytes==1,maximumParkedBytes==maximumInitialBytes else{return nil}
-        #endif
         guard minimumInitialBytes>0,minimumInitialBytes<=maximumParkedBytes,
               maximumParkedBytes<=maximumInitialBytes,
               !Task.isCancelled,authorization.permits(url),authorization.canOffer(),deadlineAt>CACurrentMediaTime(),
@@ -1643,7 +1636,6 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     func reserveOpenAudioInitializations(owners:[MPVAudioRelayBindingExperiment.Owner],
         isCurrentOwner:@escaping @Sendable ()->Bool,isCurrentAdmission:@escaping @Sendable ()->Bool,
         enabled:Bool=MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled)->OpenAudioReservation? {
-        #if os(macOS)
         guard enabled,!owners.isEmpty,owners.count<=MPVAudioStartupPrecheck.maxConcurrency,
               isCurrentOwner(),isCurrentAdmission(),
               let firstOwner=owners.first,
@@ -1694,9 +1686,6 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             canOffer:pending,claim:{pending() && claimCurrent()},claimIsCurrent:claimCurrent,relayAlive:current)
         return .init(id:id,path:"/mpv-audio/\(token).m4s",
             slots:slots,authorization:authorization)
-        #else
-        return nil
-        #endif
     }
     func permitsOrdinaryProbeAfterOpenMiss(_ reservation:OpenAudioReservation,source:URL?=nil)->Bool {
         let target=source ?? reservation.slot.source
