@@ -480,6 +480,46 @@ nonisolated struct MPVExperimentalAudioRequestTransport: HLSRemoteRangeTransport
     }
 }
 
+/// Existing listener's exact open-audio leg. No cold retry before native
+/// selected/decoded acceptance; later seeks use the same pinned object.
+nonisolated struct MPVOpenAudioRequestTransport:HLSRemoteRangeTransport {
+    let lease:MPVVideoOpenRangeHandoff
+    let base:any HLSRemoteRangeTransport
+    let initial:Bool
+    let ownsRequest:@Sendable ()->Bool
+    let permitsNewRequest:@Sendable ()->Bool
+    private struct Cancelled:HLSRemoteRangeTransportStream {
+        func response() async throws -> URLResponse {throw CancellationError()}
+        var chunks:AsyncThrowingStream<Data,Error>{AsyncThrowingStream{$0.finish(throwing:CancellationError())}}
+        func cancel(){}
+    }
+    func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
+        let descriptor=lease.descriptor
+        guard !Task.isCancelled,ownsRequest(),permitsNewRequest(),
+              request.url?.absoluteString==descriptor.anchorURL.absoluteString,
+              request.httpMethod=="GET",request.httpBody==nil,request.httpBodyStream==nil,
+              !request.httpShouldHandleCookies,
+              request.value(forHTTPHeaderField:"Accept-Encoding")=="identity",
+              request.value(forHTTPHeaderField:"If-Range")==descriptor.strongETag,
+              let range=HTTPByteRange(httpHeaderValue:request.value(forHTTPHeaderField:"Range")),
+              range.start>=0,range.endInclusive>=range.start,range.endInclusive<descriptor.totalLength,
+              request.value(forHTTPHeaderField:"Range")=="bytes=\(range.start)-\(range.endInclusive)",
+              ["Cookie","Authorization","Proxy-Authorization","Host"].allSatisfy({request.value(forHTTPHeaderField:$0)==nil})
+        else{if initial{lease.cancelUnused()};return Cancelled()}
+        let stream:any HLSRemoteRangeTransportStream
+        if initial {
+            stream=lease.start(request:request)
+        }else{
+            lease.cancelUnused()
+            guard !Task.isCancelled,permitsNewRequest() else{return Cancelled()}
+            stream=base.start(request:request)
+        }
+        guard !Task.isCancelled,ownsRequest() else{stream.cancel();return Cancelled()}
+        return HLSAudioTailHandoffExperiment.ExactResponderStream(upstream:stream,
+            expectedURL:descriptor.anchorURL,ownsRequest:ownsRequest)
+    }
+}
+
 /// One confirmed-demand original upstream stream, never a second media cache.
 /// Admission proves the response and first bytes, NOT a complete object/EOF.
 nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unchecked Sendable {
@@ -587,11 +627,37 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     nonisolated final class AudioInitializationSlot:@unchecked Sendable {
         let owner:MPVAudioRelayBindingExperiment.Owner
         let source:URL
-        private let spent=OSAllocatedUnfairLock(initialState:false)
+        private struct State {
+            var spent=false
+            var sealed=false
+            var proof:AudioInitializationProof?
+        }
+        private let state=OSAllocatedUnfairLock(initialState:State())
         init(owner:MPVAudioRelayBindingExperiment.Owner,source:URL){self.owner=owner;self.source=source}
         fileprivate func reserve()->Bool{
-            spent.withLock{value in guard !value else{return false};value=true;return true}
+            state.withLock{value in guard !value.spent,!value.sealed else{return false};value.spent=true;return true}
         }
+        /// Publish BEFORE the existing probe returns playable. The ordinary
+        /// scheduler can freeze a different winner concurrently; late offers
+        /// then cancel their one opened task instead of surviving the outcome.
+        func offer(_ proof:AudioInitializationProof)->Bool {
+            let accepted=state.withLock{value in
+                guard value.spent,!value.sealed,value.proof==nil,proof.owner==owner,
+                      proof.source.absoluteString==source.absoluteString else{return false}
+                value.proof=proof;return true
+            }
+            if !accepted{proof.discard()}
+            return accepted
+        }
+        func freeze(deferredWinner:String?)->AudioInitializationProof? {
+            let proof=state.withLock{value in
+                value.sealed=true
+                let proof=value.proof;value.proof=nil;return proof
+            }
+            guard deferredWinner==source.absoluteString else{proof?.discard();return nil}
+            return proof
+        }
+        deinit{_ = freeze(deferredWinner:nil)}
     }
     enum AudioPreparationResult:Sendable {
         case notStarted // Ordinary bounded probe may still own this candidate.
@@ -696,7 +762,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     private let delivery=OSAllocatedUnfairLock(initialState:Delivery.pending)
     private let onDecision:@Sendable (Int64)->Void
     var didClaim:Bool{delivery.withLock{$0 == .replayed}}
-    private var hasUnclaimedPreparedStream:Bool {
+    fileprivate var hasUnclaimedPreparedStream:Bool {
         authorization.leaseClock()<deadline && authorization.permits(descriptor.anchorURL) && authorization.canOffer() &&
             delivery.withLock{$0 == .pending} && pending.withLock{$0 != nil}
     }
@@ -992,20 +1058,44 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     /// One optional, separately pinned audio representation on this existing
     /// listener. No native callsite; never uses video sticky/health state.
+    private enum ExperimentalAudioBody:Sendable {
+        case prefix(HLSVerifiedStartupPrefix,HLSAudioTailHandoffExperiment)
+        case openRange(MPVVideoOpenRangeHandoff)
+        var descriptor:PinnedObjectDescriptor {
+            switch self{
+            case .prefix(let prefix,_):return .init(anchorURL:prefix.source,totalLength:prefix.totalLength,
+                strongETag:prefix.strongETag,contentType:"audio/mp4")
+            case .openRange(let lease):return lease.descriptor
+            }
+        }
+        var hasUnclaimedPreparedStream:Bool {
+            switch self{case .prefix(_,let tail):return tail.hasUnclaimedPreparedStream
+            case .openRange(let lease):return lease.hasUnclaimedPreparedStream}
+        }
+        func cancelUnused(){
+            switch self{case .prefix(_,let tail):tail.cancelUnused()
+            case .openRange(let lease):lease.cancelUnused()}
+        }
+    }
     private struct ExperimentalAudioRoute:Sendable {
         let id:UUID
         let owner:MPVAudioRelayBindingExperiment.Owner
         let path:String
-        let prefix:HLSVerifiedStartupPrefix
-        let tail:HLSAudioTailHandoffExperiment
+        let body:ExperimentalAudioBody
         let isCurrentOwner:@Sendable ()->Bool
         var lifetime:MPVExperimentalAudioRouteLifetime
         var exposed=false
         var resumes=0
         func permitsNewRequest()->Bool {
-            MPVStableVideoRangeRelay.permitsNewExperimentalAudioRequest(prefix,
-                currentNetworkGeneration:NetworkPathSnapshot.shared.networkGeneration,
-                isCurrentOwner:isCurrentOwner())
+            switch body{
+            case .prefix(let prefix,_):
+                return MPVStableVideoRangeRelay.permitsNewExperimentalAudioRequest(prefix,
+                    currentNetworkGeneration:NetworkPathSnapshot.shared.networkGeneration,isCurrentOwner:isCurrentOwner())
+            case .openRange(let lease):
+                return isCurrentOwner() && NetworkPathSnapshot.shared.networkGeneration==owner.sourceScope.networkGeneration &&
+                    HLSVerifiedStartupPrefix.Owner(scope:owner.relayScope,networkGeneration:owner.sourceScope.networkGeneration,
+                        seekGeneration:owner.seekEpoch,reusableUntil:owner.reusableUntil).permits(lease.descriptor.anchorURL)
+            }
         }
     }
     private enum VideoStartupHandoffState:Sendable,Equatable {case available,claimed,retired}
@@ -1460,12 +1550,98 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             isCurrentOwner:current()) else{tail.cancelUnused();return .ownerChanged}
         published=stateLock.withLock {state in
             guard !state.isClosed,state.audioReservation?.id==id,state.audioRoute==nil else{return false}
-            state.audioRoute=ExperimentalAudioRoute(id:id,owner:owner,path:path,prefix:prefix,tail:tail,isCurrentOwner:current,
+            state.audioRoute=ExperimentalAudioRoute(id:id,owner:owner,path:path,body:.prefix(prefix,tail),isCurrentOwner:current,
                 lifetime:.init(seekEpoch:owner.seekEpoch))
             return true
         }
         if !published {tail.cancelUnused()}
         return published ? .ready:.publicationRejected
+    }
+
+    /// The selected primary request belongs to this existing listener, even
+    /// before its port/strict video proof arrives. No new listener or session.
+    struct OpenAudioReservation:Sendable {
+        fileprivate let id:UUID
+        fileprivate let path:String
+        let slot:MPVVideoOpenRangeHandoff.AudioInitializationSlot
+        fileprivate let authorization:MPVVideoOpenRangeHandoff.Authorization
+    }
+    func reserveOpenAudioInitialization(owner:MPVAudioRelayBindingExperiment.Owner,
+        isCurrentOwner:@escaping @Sendable ()->Bool,isCurrentAdmission:@escaping @Sendable ()->Bool,
+        enabled:Bool=MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled)->OpenAudioReservation? {
+        #if DEBUG && os(macOS)
+        guard enabled,
+              isCurrentOwner(),isCurrentAdmission(),owner.seekEpoch==0,
+              owner.relayScope.sessionID==scope.sessionID,owner.relayScope.accountScope==scope.accountScope,
+              owner.relayScope.approvedURLs.count==1,
+              let source=owner.relayScope.approvedURLs.first,
+              let token=try? Self.generateToken() else{return nil}
+        let id=UUID()
+        guard stateLock.withLock({state in
+            guard !state.isClosed,!state.audioPreparationSpent,state.audioReservation==nil else{return false}
+            state.audioPreparationSpent=true;state.audioReservation=(id,owner);return true
+        }) else{return nil}
+        let current:@Sendable ()->Bool={[weak self] in
+            guard let self,isCurrentOwner() else{return false}
+            return self.stateLock.withLock{!$0.isClosed && $0.audioReservation?.id==id}
+        }
+        let pending:@Sendable ()->Bool={[weak self] in
+            guard let self,current(),isCurrentAdmission() else{return false}
+            return self.stateLock.withLock{state in
+                !state.isClosed && state.audioReservation?.id==id &&
+                    (state.audioRoute==nil || (state.audioRoute?.id==id &&
+                        state.audioRoute?.lifetime.mayAdmitStartupPrefix==true))
+            }
+        }
+        let claimCurrent:@Sendable ()->Bool={[weak self] in
+            guard let self,current() else{return false}
+            return self.stateLock.withLock{state in
+                !state.isClosed && state.audioRoute?.id==id && state.audioRoute?.exposed==true &&
+                    state.audioRoute?.lifetime.seekEpoch==owner.seekEpoch
+            }
+        }
+        let authorization=MPVVideoOpenRangeHandoff.Authorization(
+            networkGeneration:owner.sourceScope.networkGeneration,reusableUntil:owner.reusableUntil,
+            isCurrent:{current() && isCurrentAdmission()},isSecurityOwnerCurrent:current,
+            canOffer:pending,claim:{pending() && claimCurrent()},claimIsCurrent:claimCurrent,relayAlive:current)
+        return .init(id:id,path:"/mpv-audio/\(token).m4s",
+            slot:.init(owner:owner,source:source),authorization:authorization)
+        #else
+        return nil
+        #endif
+    }
+    func permitsOrdinaryProbeAfterOpenMiss(_ reservation:OpenAudioReservation)->Bool {
+        !Task.isCancelled && reservation.authorization.permits(reservation.slot.source) &&
+            reservation.authorization.canOffer()
+    }
+    func prepareOpenAudioInitialization(_ reservation:OpenAudioReservation,requiredBytes:Int,
+        deadlineAt:CFTimeInterval) async -> MPVVideoOpenRangeHandoff.AudioPreparationResult {
+        await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:reservation.slot,videoScope:scope,
+            requiredBytes:requiredBytes,headers:upstreamHeaders,base:transport.upstream,
+            authorization:reservation.authorization,deadlineAt:deadlineAt,
+            enabled:true)
+    }
+    /// Existing scheduler's exact deferred winner has frozen. Synchronous
+    /// publication of the same actual task; never start a second tail.
+    func publishOpenAudioInitialization(_ reservation:OpenAudioReservation,
+        proof:MPVVideoOpenRangeHandoff.AudioInitializationProof,winner:URL,receipt:SharedAudioAttemptReceipt)->Bool {
+        let owner=reservation.slot.owner
+        guard receipt.exactFailedURLs.isEmpty,
+              let current=reservation.authorization.isSecurityOwnerCurrent,
+              reservation.authorization.permits(winner),reservation.authorization.canOffer(),
+              let lease=proof.take(currentOwner:owner,deferredWinner:winner,receipt:receipt) else{
+            proof.discard();return false
+        }
+        let published=stateLock.withLock{state in
+            guard !state.isClosed,state.isStarted,state.audioReservation?.id==reservation.id,
+                  state.audioReservation?.owner==owner,state.audioRoute==nil else{return false}
+            state.audioRoute = .init(id:reservation.id,owner:owner,path:reservation.path,body:.openRange(lease),
+                isCurrentOwner:current,lifetime:.init(seekEpoch:owner.seekEpoch))
+            return true
+        }
+        if !published{lease.cancelUnused();return false}
+        guard reservation.authorization.permits(winner) else{discardExperimentalAudioRoute(for:owner);return false}
+        return true
     }
 
     /// Non-consuming snapshot for transferring an ALREADY reserved preparation
@@ -1477,7 +1653,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return route.exposed ? (nil,.alreadyExposed):(route,.ready)
         }
         guard let route=captured.0 else{return captured.1}
-        return route.tail.hasUnclaimedPreparedStream ? .ready:.tailExpired
+        return route.body.hasUnclaimedPreparedStream ? .ready:.tailExpired
     }
 
     /// Ready-only handoff. Taking while preparation is pending abandons that
@@ -1494,7 +1670,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         guard let route=captured.0 else{return(nil,captured.1)}
         guard route.permitsNewRequest() else{discardExperimentalAudioRoute(for:owner);return(nil,.ownerChanged)}
-        guard route.tail.hasUnclaimedPreparedStream else{discardExperimentalAudioRoute(for:owner);return(nil,.tailExpired)}
+        guard route.body.hasUnclaimedPreparedStream else{discardExperimentalAudioRoute(for:owner);return(nil,.tailExpired)}
         guard let port=listener.port,
               let url=URL(string:"http://127.0.0.1:\(port.rawValue)"+route.path) else {
             discardExperimentalAudioRoute(for:owner);return(nil,.listenerUnavailable)
@@ -1549,7 +1725,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                   state.audioRoute?.lifetime.markAccepted()==true else{return false}
             return true
         }
-        if marked {route.tail.cancelUnused()}
+        if marked {route.body.cancelUnused()}
         return marked
     }
 
@@ -1570,7 +1746,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return ids
         }
         guard let retired else{return false}
-        route.tail.cancelUnused()
+        route.body.cancelUnused()
         for id in retired {releaseConnection(id)}
         // A concurrent owner/network invalidation cannot authorize a new seek.
         return route.permitsNewRequest()
@@ -1579,12 +1755,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     /// Navigation/owner loss (including a pre-acceptance seek) explicitly
     /// retires only this audio token. Expiry of new requests is separate.
     func discardExperimentalAudioRoute(for owner:MPVAudioRelayBindingExperiment.Owner) {
-        let retired=stateLock.withLock {state -> (HLSAudioTailHandoffExperiment?,[UInt64]) in
+        let retired=stateLock.withLock {state -> (ExperimentalAudioBody?,[UInt64]) in
             guard state.audioReservation?.owner==owner else{return(nil,[])}
             let route=state.audioRoute
             state.audioReservation=nil;state.audioRoute=nil
             let ids=Array(state.audioConnections);state.audioConnections.removeAll()
-            return(route?.tail,ids)
+            return(route?.body,ids)
         }
         retired.0?.cancelUnused()
         for id in retired.1 {releaseConnection(id)}
@@ -1904,7 +2080,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     }
     func stop() {
         let toCancel = stateLock.withLock { state -> (
-            [Task<Void, Never>], [NWConnection], CheckedContinuation<NWEndpoint.Port, Error>?, Task<Void, Never>?, [Task<Void, Never>], String?, HLSAudioTailHandoffExperiment?
+            [Task<Void, Never>], [NWConnection], CheckedContinuation<NWEndpoint.Port, Error>?, Task<Void, Never>?, [Task<Void, Never>], String?, ExperimentalAudioBody?
         ) in
             guard !state.isClosed else { return ([], [], nil, nil, [], nil,nil) }
             state.isClosed = true
@@ -1932,7 +2108,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.startContinuation = nil
             let deadlineTask = state.startDeadlineTask
             state.startDeadlineTask = nil
-            let audioTail=state.audioRoute?.tail
+            let audioTail=state.audioRoute?.body
             state.audioReservation=nil;state.audioRoute=nil;state.audioConnections.removeAll()
             return (tasks, conns, cont, deadlineTask, hdrTimers, stopLog,audioTail)
         }
@@ -2341,7 +2517,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard request.method=="GET" || request.method=="HEAD" else {
             return await sendError(405,reason:"Method Not Allowed",to:connection,recordVideoTelemetry:false)
         }
-        let total=route.prefix.totalLength
+        let descriptor=route.body.descriptor
+        let total=descriptor.totalLength
         guard !Self.hasInvalidRawRangeHeader(rawRequest),
               let range=Self.resolveRange(request.range,totalLength:total) else {
             return await sendError(416,reason:"Range Not Satisfiable",extraHeaders:["Content-Range":"bytes */\(total)"],
@@ -2373,7 +2550,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             servedRange:request.range==nil ? nil:range,closesConnection:true)
         var header=response.headerData
         if let end=header.range(of:Data("\r\n\r\n".utf8)) {
-            header.insert(contentsOf:"\r\nETag: \(route.prefix.strongETag)".utf8,at:end.lowerBound)
+            header.insert(contentsOf:"\r\nETag: \(descriptor.strongETag)".utf8,at:end.lowerBound)
         }
         let sink=NWConnectionRangeSink(connection:connection)
         if request.method=="HEAD" {
@@ -2382,9 +2559,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             }
             try? await sink.write(header);sink.close();return
         }
-        let policy=HLSRemoteIdentityPolicy(expectedTotalLength:total,expectedStrongETag:route.prefix.strongETag,
+        let preAcceptedOpen:Bool = {
+            if case .openRange=route.body{return route.lifetime.mayAdmitStartupPrefix}
+            return false
+        }()
+        let policy=HLSRemoteIdentityPolicy(expectedTotalLength:total,expectedStrongETag:descriptor.strongETag,
             downstreamSilentDeadlineSeconds:MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
-            maxResumes:HLSMidStreamResumePolicy.maxMidStreamResumes,
+            maxResumes:preAcceptedOpen ? 0:HLSMidStreamResumePolicy.maxMidStreamResumes,
             stallTimeoutSeconds:MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
             requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
             currentNetworkGeneration:{NetworkPathSnapshot.shared.networkGeneration},
@@ -2398,13 +2579,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     return true
                 }
             })
-        let startupPrefix = route.lifetime.mayAdmitStartupPrefix
-            ? HLSVerifiedStartupPrefix.Admission(prefix:route.prefix,currentOwner:route.prefix.owner,
-                isCurrentOwner:ownsRequest) : nil
-        let requestTransport=MPVExperimentalAudioRequestTransport(tail:route.tail,
-            coldOnly:!route.lifetime.mayAdmitStartupPrefix,ownsRequest:ownsRequest)
+        let startupPrefix:HLSVerifiedStartupPrefix.Admission?
+        let requestTransport:any HLSRemoteRangeTransport
+        switch route.body{
+        case .prefix(let prefix,let tail):
+            startupPrefix=route.lifetime.mayAdmitStartupPrefix
+                ? .init(prefix:prefix,currentOwner:prefix.owner,isCurrentOwner:ownsRequest):nil
+            requestTransport=MPVExperimentalAudioRequestTransport(tail:tail,
+                coldOnly:!route.lifetime.mayAdmitStartupPrefix,ownsRequest:ownsRequest)
+        case .openRange(let lease):
+            startupPrefix=nil
+            requestTransport=MPVOpenAudioRequestTransport(lease:lease,base:transport.upstream,
+                initial:preAcceptedOpen,ownsRequest:ownsRequest,
+                permitsNewRequest:{ownsRequest() && route.permitsNewRequest()})
+        }
         do {
-            _=try await HLSRemoteRangeStreamer.streamResilient(range:range,from:route.prefix.source,
+            _=try await HLSRemoteRangeStreamer.streamResilient(range:range,from:descriptor.anchorURL,
                 headers:upstreamHeaders,responseHeader:header,sink:sink,cacheLimit:0,transport:requestTransport,
                 identityPolicy:policy,experimentalPrefix:startupPrefix)
         } catch HLSRangeStreamError.responseAlreadyStarted {

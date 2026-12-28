@@ -4,7 +4,7 @@ import Foundation
 /// routing authority. Times share the same monotonic clock and attempt.
 nonisolated struct MacAudioProofObservation:Sendable {
     enum Phase:String,Sendable {
-        case awaitingWinner,noWinner,ownerChanged,bindRejected,tailPreparing,tailReturned,tailTransportError
+        case awaitingWinner,noWinner,ownerChanged,bindRejected,tailPreparing,tailReturned,tailTransportError,openInitializerPublished
     }
     let attempt:UUID
     let startedAt:Double
@@ -57,6 +57,12 @@ nonisolated enum MacAudioCandidateDiagnostics {
         let responseHost: String?
         var proofStrongETag:Bool?=nil
         var proofExactResponder:Bool?=nil
+        var openInitializationPhase:String?=nil
+        static func openInitialization(elapsedMs:Double,status:Int?,bytes:Int?,phase:String)->Self {
+            .init(elapsedMs:elapsedMs,status:status,bytes:bytes,urlErrorCode:nil,urlErrorMatchesRequest:nil,
+                rangeHeaderPresent:nil,validPrefixHeaders:nil,encoding:nil,redirectResult:nil,targetHost:nil,
+                targetScheme:nil,responseHost:nil,openInitializationPhase:phase)
+        }
 
         static func response(_ response: HTTPURLResponse, requestedURL: URL, bytes: Int,
                              prefix: Int, elapsedMs: Double, confirmedRedirectStatus:Int?=nil,
@@ -91,6 +97,7 @@ nonisolated enum MacAudioCandidateDiagnostics {
         }
         var payload:[String:Any]{
             var values:[String:Any]=["probeMs":elapsedMs]
+            if let openInitializationPhase{values["openInitializationPhase"]=openInitializationPhase}
             if let status{values["httpStatus"]=status};if let bytes{values["readBytes"]=bytes}
             if let urlErrorCode{values["urlErrorCode"]=urlErrorCode}
             if let urlErrorMatchesRequest{values["urlErrorMatchesRequest"]=urlErrorMatchesRequest}

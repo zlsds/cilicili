@@ -2577,7 +2577,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource,predictionAtClaim:predictionAtClaim)
         recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache,plan:plan,requestedQuality:quality,
             prefersBackupAudioURL:key.scope.backupAudio)
-        if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled,let tap=startupTapIntent {
+        if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled,let tap=startupTapIntent {
             let decision=MacReadyAudioHandoffPolicy.coldDemandDisposition(entry:entryIntent,cache:measuredCache,
                 source:value.requestSource,response:value.responseOrigin,completedAt:value.completedAt,tap:tap,
                 bvid:movie.bvid,cid:value.cid,requestedCID:selectedCID,consumedSearchReceipt:resolvedDetails != nil)

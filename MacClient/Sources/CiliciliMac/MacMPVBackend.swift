@@ -323,6 +323,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let lease:HLSVerifiedStartupPrefix.MacWinnerLease
         let relay:MPVStableVideoRangeRelay
         let authorization:@Sendable ()->Bool
+        var openRawAuthorization:(@Sendable ()->Bool)?=nil
         func discard(){lease.discard();relay.discardExperimentalAudioRoute(for:owner)}
     }
     /// Transfer only an existing bound reservation and its producer. The
@@ -335,6 +336,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let authorization:@Sendable ()->Bool
         let preparation:Task<Void,Never>?
         var localAdmission:(@Sendable ()->Bool)?=nil
+        var openRawAuthorization:(@Sendable ()->Bool)?=nil
         func discard(){
             preparation?.cancel()
             lease.discard()
@@ -355,7 +357,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 },discard:{discard()})
             if case .local(let token)=decision {
                 return(decision,.init(token:token,raw:raw,owner:owner,lease:lease,relay:relay,
-                    authorization:authorization),disposition)
+                    authorization:authorization,openRawAuthorization:openRawAuthorization),disposition)
             }
             return(decision,nil,disposition)
         }
@@ -365,6 +367,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let receipt:SharedAudioAttemptReceipt
         let lease:MPVAudioStartupPrecheck.BackupProbeLease?
         let deadline:DispatchTime
+        var openRawAuthorization:(@Sendable ()->Bool)?=nil
     }
     struct ExperimentalPlaybackRetirement:Sendable {
         let owner:MPVAudioRelayBindingExperiment.Owner
@@ -418,6 +421,10 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     // A missed late proposal uses normal raw recovery and timing, but still
     // owns the exact originating security fence until native readiness.
     private var lateDirectAudioAuthorization:(@Sendable ()->Bool)?
+    private func retainLateDirectAuthorization(_ authorization:@escaping @Sendable ()->Bool){
+        let previous=lateDirectAudioAuthorization
+        lateDirectAudioAuthorization={ (previous?() ?? true) && authorization() }
+    }
     private var experimentalStartupFenced:Bool { experimentalStartupAuthorization != nil }
     private func permitsExperimentalStartup()->Bool {
         // Keep normal playback free of even a new clock read.
@@ -545,7 +552,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     }
     func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil,onRawDrawable:(@Sendable(MacRawDrawableObservation.Sample)->Void)?=nil,experimentalAudio:ExperimentalAudioAttachment?=nil,
         absoluteAudioDeadline:DispatchTime?=nil,rawRebuildAuthorization:(@Sendable ()->Bool)?=nil,
-        restoreMute:Bool?=nil,experimentalAudioLateTake:ExperimentalAudioLateTake?=nil,callback:@escaping Handler){
+        restoreMute:Bool?=nil,experimentalAudioLateTake:ExperimentalAudioLateTake?=nil,
+        openRawAuthorization:(@Sendable ()->Bool)?=nil,callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             if let absoluteAudioDeadline {
@@ -563,6 +571,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             destroy()
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
+            self.lateDirectAudioAuthorization=openRawAuthorization
+            guard openRawAuthorization?() ?? true else{
+                timing?.lateAudioAdmission = .retiredOwner
+                lease?.dispose();finishExperimentalAudioInconclusive();return
+            }
             if let late=experimentalAudioLateTake,!late.authorization(){
                 timing?.lateAudioAdmission = .retiredOwner
                 lease?.dispose()
@@ -613,7 +626,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                     // optional proposal and preserve the exact original
                     // raw precheck/backup and ordinary timeout semantics.
                     late.discard()
-                    self.lateDirectAudioAuthorization=late.authorization
+                    self.retainLateDirectAuthorization(late.authorization)
                     guard permitsExperimentalStartup() else{
                         timing?.lateAudioAdmission = .retiredOwner
                         finishExperimentalAudioInconclusive();return
@@ -1171,7 +1184,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                   PlayURLMediaExpiration.isReusable(expirationDate:context.owner.reusableUntil),
                   SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(context.raw)
             else{return nil}
-            return .init(raw:context.raw,receipt:receipt,lease:lease,deadline:cap)
+            return .init(raw:context.raw,receipt:receipt,lease:lease,deadline:cap,openRawAuthorization:context.openRawAuthorization)
         }()
         if restart != nil{backupProbeLease=nil} // transfer, do not dispose in destroy()
         destroy()
@@ -1224,7 +1237,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     /// single proven local-retirement direct retry. No timing policy change.
     private func submitDeferredRaw(_ h:OpaquePointer,raw:String,id:UInt64,
         authorization:(@Sendable ()->Bool)?=nil){
-        if let authorization{lateDirectAudioAuthorization=authorization}
+        if let authorization{retainLateDirectAuthorization(authorization)}
         guard permitsExperimentalStartup() else {finishExperimentalAudioInconclusive();return}
         let rc=MPVSharedCommands.runCommand(h,["audio-add",raw,"select"],asyncID:id)
         guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}

@@ -25,18 +25,29 @@ nonisolated enum MPVAudioStartupPrecheck {
         return false
         #endif
     }
+    /// Separate explicit Debug readback, no historical experiment mask bit.
+    static var experimentalSingleOpenAudioEnabled:Bool {
+        #if DEBUG && os(macOS)
+        return UserDefaults.standard.bool(forKey:"experimentalAudioSingleOpenInitializer")
+        #else
+        return false
+        #endif
+    }
+    static var strictReadyAudioHandoffEnabled:Bool {
+        productionReadyAudioHandoffEnabled || experimentalSingleOpenAudioEnabled
+    }
     static func readyAudioHandoffPolicy(production:Bool,debugOptIn:Bool)->Bool {
         production || debugOptIn
     }
     static var readyAudioHandoffEnabled:Bool {
         readyAudioHandoffPolicy(production:productionReadyAudioHandoffEnabled,
-            debugOptIn:experimentalAudioLateReadyHandoffEnabled)
+            debugOptIn:experimentalAudioLateReadyHandoffEnabled || experimentalSingleOpenAudioEnabled)
     }
 
     /// Proof producer only. No transport or native token enabled.
     static var experimentalPrefixRetentionEnabled:Bool {
         #if DEBUG
-        return readyAudioHandoffEnabled || UserDefaults.standard.bool(forKey:"experimentalAudioPrefixRetention")
+        return !experimentalSingleOpenAudioEnabled && (readyAudioHandoffEnabled || UserDefaults.standard.bool(forKey:"experimentalAudioPrefixRetention"))
         #else
         return productionReadyAudioHandoffEnabled
         #endif

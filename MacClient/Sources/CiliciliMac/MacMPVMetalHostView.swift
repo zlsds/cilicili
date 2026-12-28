@@ -266,6 +266,10 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
     nonisolated(unsafe) private var appResignObserver: NSObjectProtocol?
     nonisolated(unsafe) private var screenLockObserver: NSObjectProtocol?
+    var hasStrictStartupForegroundRetirement:Bool {
+        window != nil && retireStartupVideoHandoff != nil && resignKeyObserver != nil &&
+            occlusionObserver != nil && appResignObserver != nil && screenLockObserver != nil
+    }
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
@@ -527,7 +531,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             NotificationCenter.default.removeObserver(occlusionObserver);self.occlusionObserver=nil
         }
         if let window {
-            if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled {
+            if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled {
                 occlusionObserver = NotificationCenter.default.addObserver(
                     forName:NSWindow.didChangeOcclusionStateNotification,object:window,queue:.main
                 ){[weak self] _ in

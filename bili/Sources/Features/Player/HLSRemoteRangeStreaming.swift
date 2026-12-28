@@ -997,6 +997,12 @@ nonisolated struct HLSVerifiedStartupPrefix: Sendable {
             var invalidated=false
         }
         private let lock:OSAllocatedUnfairLock<Storage>
+        /// Same owner/liveness token for a real open-range lease; no bounded
+        /// payload or synthetic prefix is constructed in this mode.
+        init(origin:MacWinnerOrigin){
+            self.origin=origin
+            lock=OSAllocatedUnfairLock(initialState:Storage(payload:nil))
+        }
         init(origin:MacWinnerOrigin,payload:SharedBoundedPrefixProbe.VerifiedPayload) {
             self.origin=origin
             lock=OSAllocatedUnfairLock(initialState:Storage(payload:payload))
@@ -1192,18 +1198,42 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
     /// The shared transport can follow a policy-allowed redirect. Experimental
     /// audio pins one exact origin, so every cold leg must validate the responder
     /// before the streamer can write any of that leg's bytes.
-    private struct ExactResponderStream:HLSRemoteRangeTransportStream {
+    struct ExactResponderStream:HLSRemoteRangeTransportStream {
         let upstream:any HLSRemoteRangeTransportStream
         let expectedURL:URL
+        // Only the new actual-open audio route supplies the request owner.
+        // Preserve legacy C3 cold semantics when absent.
+        var ownsRequest:(@Sendable ()->Bool)?=nil
+        private func checkOwner() throws {
+            if let ownsRequest,Task.isCancelled || !ownsRequest(){upstream.cancel();throw CancellationError()}
+        }
         func response() async throws -> URLResponse {
+            try checkOwner()
             let response=try await upstream.response()
+            try checkOwner()
             guard response.url?.absoluteString==expectedURL.absoluteString else {
                 upstream.cancel()
                 throw HLSExperimentalPrefixResponderRefusal()
             }
             return response
         }
-        var chunks:AsyncThrowingStream<Data,Error>{upstream.chunks}
+        private final class CurrentIterator:@unchecked Sendable {
+            var iterator:AsyncThrowingStream<Data,Error>.Iterator
+            init(_ stream:AsyncThrowingStream<Data,Error>){iterator=stream.makeAsyncIterator()}
+            func next() async throws -> Data?{try await iterator.next()}
+        }
+        var chunks:AsyncThrowingStream<Data,Error>{
+            guard ownsRequest != nil else{return upstream.chunks}
+            let iterator=CurrentIterator(upstream.chunks)
+            return AsyncThrowingStream(unfolding:{
+                try checkOwner()
+                let next:Data?
+                do{next=try await iterator.next()}
+                catch{try checkOwner();throw error}
+                try checkOwner()
+                return next
+            })
+        }
         func cancel(){upstream.cancel()}
     }
     private struct CancelledStream:HLSRemoteRangeTransportStream {
