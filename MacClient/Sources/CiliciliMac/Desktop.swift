@@ -1139,6 +1139,12 @@ nonisolated struct MacRelatedReturnStack {
                         "disposition":observed.disposition.rawValue,"reason":observed.reason]
                     if let ms=observed.elapsedMilliseconds { row["ms"]=ms }
                     if let code=observed.statusCode { row["status"]=code }
+                    if let fields=observed.redirectDiagnostics {
+                        // Rejected routes expose only the fixed public family,
+                        // never a first label that could encode a peer address.
+                        row["host"]=fields["sourcePublicFamily"] ?? "unknown"
+                        for (key,value) in fields where row[key]==nil {row[key]=value}
+                    }
                     return row
                 }
                 MacPlaybackDiagLogger.write(["event":"relayPreflightV1","bvid":self.current?.bvid ?? "local",

@@ -95,6 +95,59 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         if !name.isEmpty,name.utf8.allSatisfy({(48...57).contains($0)||$0==46}){return "numericHostOther"}
         return "otherDNS"
     }
+    /// Fixed public namespace/pattern labels are diagnostic hypotheses only.
+    /// Never infer an unknown registrable domain or expose an arbitrary label.
+    static func redirectPublicFamily(_ host:String?)->String {
+        let kind=hostKind(host)
+        guard let raw=host?.lowercased(),!raw.isEmpty else{return kind}
+        let name=raw.hasSuffix(".") ? String(raw.dropLast()):raw
+        func belongs(_ suffix:String)->Bool{name==suffix || name.hasSuffix("."+suffix)}
+        if kind=="biliMCDN" {return "biliMCDN"}
+        if kind=="biliUPOS" || kind=="biliMedia" {
+            let label=name.split(separator:".").first.map(String.init) ?? ""
+            if label.contains("302ppio") {return "bili302PPIOPattern"}
+            if label.contains("302kodo") {return "bili302KodoPattern"}
+            if label.contains("302") {return "bili302OtherPattern"}
+            if name.hasPrefix("cn-") {return "biliCNPattern"}
+            if name.hasPrefix("ec-") {return "biliECPattern"}
+            if name.hasPrefix("upos-") || name.hasPrefix("proxy-tf-") {return "biliUPOSPattern"}
+            return kind
+        }
+        if belongs("edge.mountaintoys.cn") {return "peerMountaintoysEdgePattern"}
+        if belongs("nexusedgeio.com") {return "peerNexusEdgePattern"}
+        if belongs("ahdohpiechei.com") {return "peerAhdohpiecheiPattern"}
+        if belongs("szbdyd.com") {return "peerSZBDYDPattern"}
+        if kind=="akamai" {return "biliKnownAkamaiHost"}
+        // Public patent CN113157997B identifies the apd-*.v.smtcdns.com
+        // namespace as a Tencent Video domain pattern. A hexadecimal label is
+        // a narrower observation category, never an authorization receipt.
+        let smtcSuffix=".v.smtcdns.com"
+        if name.hasSuffix(smtcSuffix) {
+            let label=name.dropLast(smtcSuffix.count)
+            if label.hasPrefix("apd-"),!label.contains(".") {
+                let token=label.dropFirst(4)
+                if (1...59).contains(token.utf8.count),token.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+                    return "tencentVideoAPDHexPattern"
+                }
+                return "tencentVideoAPDOtherPattern"
+            }
+        }
+        if belongs("smtcdns.com") {return "smtcdnsOtherPattern"}
+        // User-observed external families, ownership/PCDN status unverified.
+        if belongs("nexitech.cn") {return "nexitechExternalFamily"}
+        if belongs("yirujs.com") {return "yirujsExternalFamily"}
+        // Official CDN CNAME namespaces; not proof of HTTP redirect permission,
+        // physical ISP ownership or the delivered object.
+        if belongs("cdn.dnsv1.com") {return "tencentPublicCNAMEFamily"}
+        if belongs("bdydns.com") {return "baiduPublicCNAMEFamily"}
+        return kind
+    }
+    static func osMCDNQueryDiagnostic(_ url:URL?)->String {
+        guard let url,let components=URLComponents(url:url,resolvingAgainstBaseURL:true) else{return "unknown"}
+        return String(components.queryItems?.contains {
+            $0.name.lowercased()=="os" && $0.value?.lowercased()=="mcdn"
+        } == true)
+    }
     static func portKind(_ url:URL?)->String {
         guard let url else{return "unknown"}
         guard let port=url.port else{return "implicit"}
@@ -234,6 +287,9 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
             "exactDeclaredTarget":"unknown",
             "allowedByFence":String(allowed),"denial":denial,
             "fenceReason":(verdict ?? SharedMediaProbeRedirectFence.redirectVerdict(original:original,target:newURL)).rawValue]
+        row["sourcePublicFamily"]=redirectPublicFamily(original.host)
+        row["targetPublicFamily"]=redirectPublicFamily(target?.host)
+        row["targetOSMCDNQuery"]=osMCDNQueryDiagnostic(target)
         if let target {
             // Equality here is only diagnostic. Equal path/query bytes do not
             // authorize another origin, signature or representation.
@@ -249,6 +305,30 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
             row["targetFragmentPresent"]=String(target.fragment != nil)
         }
         return row
+    }
+    /// Strict Relay's existing rejected response is a Location observation,
+    /// not a delegate target receipt. Keep the two provenance types distinct.
+    static func strictRelayRedirectFields(original:URL,approved:Set<URL>?,response:HTTPURLResponse)->[String:String] {
+        let raw=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines)
+        let target=raw.flatMap{!$0.isEmpty ? URL(string:$0,relativeTo:response.url ?? original)?.absoluteURL:nil}
+        let row=redirectFields(original:original,declared:approved ?? [],response:response,newURL:target,
+            allowed:false,denial:"policy")
+        // No generic media-probe verdict or parsedMatchesFoundation: strict
+        // Relay has its own suffix/HTTPS gate and this is not its delegate URL.
+        let keys=["sourcePublicFamily","targetPublicFamily","targetHostKind","targetScheme",
+                  "targetPortClass","targetPortBucket","locationParse","samePathBytes","sameQueryBytes",
+                  "targetQueryPresent","targetUserinfoPresent","targetFragmentPresent","targetOSMCDNQuery"]
+        var result=row.filter{keys.contains($0.key)}
+        result["redirectEvidenceSource"]="responseLocation"
+        result["exactApprovedTarget"]=target.flatMap{url in approved.map{set in String(set.contains(where:{$0.absoluteString==url.absoluteString}))}} ?? "unknown"
+        if let target {
+            if !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target) {result["strictLocationPolicyReason"]="excludedBiliMCDN"}
+            else if target.scheme?.lowercased() != "https" {result["strictLocationPolicyReason"]="nonHTTPS"}
+            else if target.user != nil || target.password != nil {result["strictLocationPolicyReason"]="userinfo"}
+            else if !BiliDeclaredMediaPolicy.acceptsRelay(target) {result["strictLocationPolicyReason"]="outsideMediaAllowlist"}
+            else {result["strictLocationPolicyReason"]="unknown"}
+        }else{result["strictLocationPolicyReason"]="missingOrInvalid"}
+        return result
     }
     func redirect(taskID:Int,response:HTTPURLResponse,newURL:URL?,allowed:Bool,denial:String,
         verdict:SharedMediaProbeRedirectFence.RedirectVerdict) {

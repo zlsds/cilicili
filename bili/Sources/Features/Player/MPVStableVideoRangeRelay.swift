@@ -575,7 +575,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     func cancelUnused(reason:Int64=4){if let stream=pending.withLock({state in let stream=state;state=nil;return stream}){onDecision(reason);stream.cancel()}}
     static func prepare(url:URL,headers:[String:String],base:any HLSRemoteRangeTransport,
                         authorization:Authorization,deadlineAt:CFTimeInterval,
-                        probeTransport:(any HLSRemoteRangeTransport)?=nil,
+                        probeTransport:(any HLSRemoteRangeTransport)?=nil,approvedURLs:Set<URL>?=nil,
                         onDisallowedRedirect:@Sendable (MPVStableVideoRangeRelay.HLSRemoteDisallowedRedirectError)->Void={_ in},
                         onFailure:@Sendable (Error,Bool)->Void={_,_ in},
                         onDecision:@escaping @Sendable (Int64)->Void={_ in}) async -> Self? {
@@ -598,8 +598,9 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                 if MPVStableVideoRangeRelay.isDisallowedRedirectResponse(response,requestURL:url) {
                     let target=response.value(forHTTPHeaderField:"Location").flatMap{URL(string:$0.trimmingCharacters(in:.whitespacesAndNewlines),relativeTo:response.url ?? url)?.absoluteURL}
                     if stream.observedNoRedirects==true,!Task.isCancelled,authorization.permits(url),authorization.canOffer(),CACurrentMediaTime()<deadlineAt {
-                        let error=MPVStableVideoRangeRelay.HLSRemoteDisallowedRedirectError(statusCode:response.statusCode,targetHostLabel:MPVStableVideoRangeRelay.strictCDNHostLabel(for:target?.host),
-                            excludedByMCDNPolicy:target.map{!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}==true)
+                        let error=MPVStableVideoRangeRelay.HLSRemoteDisallowedRedirectError(statusCode:response.statusCode,targetHostLabel:SharedAudioProbeTransportTrace.redirectPublicFamily(target?.host),
+                            excludedByMCDNPolicy:target.map{!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}==true,
+                            redirectDiagnostics:SharedAudioProbeTransportTrace.strictRelayRedirectFields(original:url,approved:approvedURLs,response:response))
                         onDisallowedRedirect(error);onFailure(error,false)
                     }
                     return nil
@@ -1024,6 +1025,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let statusCode: Int
         var targetHostLabel: String? = nil
         var excludedByMCDNPolicy:Bool = false
+        var redirectDiagnostics:[String:String]? = nil
     }
 
     private func recordStartSummaryIfNeeded(
@@ -1079,6 +1081,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let reason: String
         let statusCode: Int?
         var elapsedMilliseconds: Int? = nil
+        var redirectDiagnostics:[String:String]? = nil
     }
 
     /// Returns per-URL probe evidence recorded during this relay start only.
@@ -1462,11 +1465,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         reason: String,
         statusCode: Int?, error: Error? = nil, elapsedMilliseconds: Int? = nil
     ) {
-        if let redirect = error as? HLSRemoteDisallowedRedirectError {
-            Self.emitLog(metricsID: metricsID, message: "relayPolicyReject kind=\(redirect.excludedByMCDNPolicy ? "excludedBiliMCDN" : "disallowedRedirect") status=\(redirect.statusCode) source=\(Self.strictCDNHostLabel(for: url.host)) target=\(redirect.targetHostLabel ?? "unknown")")
+        let redirect=error as? HLSRemoteDisallowedRedirectError
+        if let redirect {
+            let details=(redirect.redirectDiagnostics ?? [:]).sorted{$0.key<$1.key}.map{"\($0.key)=\($0.value)"}.joined(separator:" ")
+            Self.emitLog(metricsID: metricsID, message: "relayPolicyReject kind=\(redirect.excludedByMCDNPolicy ? "excludedBiliMCDN" : "disallowedRedirect") status=\(redirect.statusCode) source=\(SharedAudioProbeTransportTrace.redirectPublicFamily(url.host)) target=\(redirect.redirectDiagnostics?["targetPublicFamily"] ?? "unknown") \(details)")
         }
         let entry = RelayStartCandidateEvidence(
-            url: url, disposition: disposition, reason: reason, statusCode: statusCode, elapsedMilliseconds: elapsedMilliseconds)
+            url: url, disposition: disposition, reason: reason, statusCode: statusCode, elapsedMilliseconds: elapsedMilliseconds,
+            redirectDiagnostics:redirect?.redirectDiagnostics)
         stateLock.withLock { $0.candidateEvidence[url] = entry }
     }
 
@@ -2262,9 +2268,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             trialWasAdmitted=true
             let trialSample=metricsID.map{MPVRelayStartupRangeSample(metricsID:$0,index:0,requestAt:primaryStart,requestSinceRelayMilliseconds:0)}
             do {
-                let trialResult=try await PendingTaskDeadline.value(within:UInt64(trialBudget*1_000_000_000),operation:{[upstreamHeaders,transport] in
+                let trialResult=try await PendingTaskDeadline.value(within:UInt64(trialBudget*1_000_000_000),operation:{[upstreamHeaders,transport,scope] in
                     await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
-                        base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,
+                        base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
                         onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
                         onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])})
                 })
@@ -2437,8 +2443,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 let target=http.value(forHTTPHeaderField:"Location").flatMap { URL(string:$0.trimmingCharacters(in:.whitespacesAndNewlines),relativeTo:http.url ?? url)?.absoluteURL }
                 return .failure(
                     error: HLSRemoteDisallowedRedirectError(statusCode: http.statusCode,
-                        targetHostLabel: Self.strictCDNHostLabel(for:target?.host),
-                        excludedByMCDNPolicy:target.map { !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) } == true),
+                        targetHostLabel: SharedAudioProbeTransportTrace.redirectPublicFamily(target?.host),
+                        excludedByMCDNPolicy:target.map { !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) } == true,
+                        redirectDiagnostics:SharedAudioProbeTransportTrace.strictRelayRedirectFields(original:url,approved:Set(scope.approvedURLs),response:http)),
                     isDeterministicIdentity: false)
             }
             let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
