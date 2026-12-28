@@ -205,7 +205,7 @@ nonisolated struct SharedAudioStartupState {
         guard remainingSeconds > 0 else { return nil }
         let backups = remaining.filter { candidate in
             candidate != raw
-                && URL(string: candidate).map(SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL) == true
+                && URL(string: candidate).map { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) } == true
         }
         return ExperimentalRawFallbackPlan(
             primaryRawURL: raw,

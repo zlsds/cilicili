@@ -3284,7 +3284,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
             await recordManifestStage(metricsID: metricsID, "routePlanReady state=\(planState)")
         #endif
         let cacheKey = bridgeCacheKey(videoTracks: videoTracks, audioTrack: audioTrack, headers: headers)
-        let bridgeResult: (bridge: LocalHLSBridge, state: LocalHLSBridgeInstanceCache.State)
+        let bridgeResult: (bridge: LocalHLSBridge, state: LocalHLSBridgeInstanceCache.State, ownsLiveBridge: Bool)
         if let cacheKey {
             bridgeResult = try await LocalHLSBridgeInstanceCache.shared.cachedOrBuild(
                 for: cacheKey, storesForReuse: storesBridgeForReuse
@@ -3292,13 +3292,19 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
         } else {
             bridgeResult = (
                 try await build(from: plan, headers: headers, metricsID: metricsID, onRemoteFailure: onRemoteFailure),
-                .miss)
+                .miss,
+                !storesBridgeForReuse)
         }
         let bridge = bridgeResult.bridge.withCacheDiagnostics(
             routePlanState: planState, serverState: bridgeResult.state.rawValue)
-        bridge.updateMetricsID(metricsID)
-        bridge.updateHeaders(headers)
-        bridge.updateRemoteFailureHandler(onRemoteFailure)
+        LocalHLSBridgeInstanceCache.configureOwnerIfNeeded(
+            ownsLiveBridge: bridgeResult.ownsLiveBridge,
+            storesForReuse: storesBridgeForReuse
+        ) {
+            bridge.updateMetricsID(metricsID)
+            bridge.updateHeaders(headers)
+            bridge.updateRemoteFailureHandler(onRemoteFailure)
+        }
         let elapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: start)
         #if DEBUG
             await recordManifestStage(
@@ -5324,17 +5330,25 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
     private var memory = HLSTimedCache<Bridge>(ttl: 90, maxCount: 6)
     private var pendingBuilds: [String: PendingBuild] = [:]
     private var claimedPendingIDs: Set<UUID> = []
+    nonisolated static func configureOwnerIfNeeded(
+        ownsLiveBridge: Bool,
+        storesForReuse: Bool,
+        apply: () -> Void
+    ) {
+        guard !storesForReuse && ownsLiveBridge else { return }
+        apply()
+    }
     func cachedOrBuild(
         for key: String, storesForReuse: Bool, builder: @escaping @Sendable () async throws -> Bridge
-    ) async throws -> (bridge: Bridge, state: State) {
+    ) async throws -> (bridge: Bridge, state: State, ownsLiveBridge: Bool) {
         memory.trimExpired { $0.stop() }
         if storesForReuse {
             if let hit = memory.value(for: key) {
-                if hit.isServerAlive { return (hit, .hit) }
+                if hit.isServerAlive { return (hit, .hit, false) }
                 memory.removeValue(forKey: key)?.stop()
             }
         } else if let hit = memory.removeValue(forKey: key) {
-            if hit.isServerAlive { return (hit, .hit) }
+            if hit.isServerAlive { return (hit, .hit, true) }
             hit.stop()
         }
         if let pendingBuild = pendingBuilds[key] {
@@ -5346,16 +5360,16 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
                 claimedPendingIDs.insert(pendingBuild.id)
                 let bridge = try await pendingBuild.task.value
                 if bridge.isServerAlive {
-                    return (bridge, .pending)
+                    return (bridge, .pending, true)
                 }
                 bridge.stop()
                 let rebuilt = try await builder()
-                return (rebuilt, .miss)
+                return (rebuilt, .miss, true)
             } else {
                 do {
                     let bridge = try await pendingBuild.task.value
                     if bridge.isServerAlive {
-                        return (bridge, .pending)
+                        return (bridge, .pending, false)
                     }
                     bridge.stop()
                     if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
@@ -5368,7 +5382,7 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
         if !storesForReuse {
             // Foreground consumers never share a live LocalHLSBridge via pendingBuilds.
             let bridge = try await builder()
-            return (bridge, .miss)
+            return (bridge, .miss, true)
         }
         let pendingBuild = PendingBuild(task: Task.detached(priority: .userInitiated) { try await builder() })
         pendingBuilds[key] = pendingBuild
@@ -5378,22 +5392,22 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
                 pendingBuilds[key] = nil
                 if bridge.isServerAlive {
                     memory.insert(bridge, for: key) { $0.stop() }
-                    return (bridge, .miss)
+                    return (bridge, .miss, false)
                 }
                 bridge.stop()
                 let rebuilt = try await builder()
                 if rebuilt.isServerAlive, pendingBuilds[key] == nil, memory.value(for: key) == nil {
                     memory.insert(rebuilt, for: key) { $0.stop() }
                 }
-                return (rebuilt, .miss)
+                return (rebuilt, .miss, false)
             }
             if claimedPendingIDs.remove(pendingBuild.id) != nil {
                 // Claimed by a foreground consumer; do not re-insert into memory or stop it.
-                return (bridge, .miss)
+                return (bridge, .miss, false)
             }
             // Prebuild was invalidated/replaced while in flight and unclaimed; stop orphan server.
             bridge.stop()
-            return (bridge, .miss)
+            return (bridge, .miss, false)
         } catch {
             if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
             claimedPendingIDs.remove(pendingBuild.id)

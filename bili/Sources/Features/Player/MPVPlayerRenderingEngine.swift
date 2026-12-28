@@ -1193,11 +1193,53 @@ nonisolated struct MPVPositionCacheState: Sendable {
         invalidateCacheObservation()
     }
 
-    mutating func adoptPendingSeekForReload() {
-        guard requestedSeekTarget != nil else { return }
+    struct ReloadSeekSelection: Equatable, Sendable {
+        let seekEpoch: UInt64
+        let target: TimeInterval
+    }
+
+    func isSeekSubmitted(_ epoch: UInt64) -> Bool {
+        submittedSeek == epoch
+    }
+
+    func selectReloadSeekTarget(
+        currentGeneration: Int,
+        deferredSeek: SharedPendingLocalAudioSeek?
+    ) -> ReloadSeekSelection? {
+        let deferredCandidate: ReloadSeekSelection? = {
+            guard let deferredSeek, deferredSeek.generation == currentGeneration else { return nil }
+            return ReloadSeekSelection(seekEpoch: deferredSeek.seekEpoch, target: deferredSeek.target)
+        }()
+        let lockedCandidate: ReloadSeekSelection? = {
+            guard generation == currentGeneration, let target = requestedSeekTarget else { return nil }
+            return ReloadSeekSelection(seekEpoch: seekGeneration, target: target)
+        }()
+        switch (deferredCandidate, lockedCandidate) {
+        case let (deferred?, locked?):
+            return deferred.seekEpoch > locked.seekEpoch ? deferred : locked
+        case (nil, let locked?):
+            return locked
+        case (let deferred?, nil):
+            if generation == currentGeneration && seekGeneration >= deferred.seekEpoch {
+                return nil
+            }
+            return deferred
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    @discardableResult
+    mutating func adoptPendingSeekForReload(appliedEpoch: UInt64?, appliedTarget: TimeInterval?) -> Bool {
+        guard let appliedEpoch,
+              let appliedTarget,
+              seekGeneration == appliedEpoch,
+              requestedSeekTarget == appliedTarget
+        else { return false }
         submittedSeek = seekGeneration
         observedSeek = seekGeneration
         invalidateCacheObservation()
+        return true
     }
 
     mutating func restart() -> Bool {
@@ -2210,6 +2252,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard self.positionCacheLock.withLock({ state in
                     state.generation == generation && generation == self.currentGeneration && state.seekGeneration == epoch
                         && state.requestedSeekTarget == target
+                        && !state.isSeekSubmitted(epoch)
                 }) else { return }
                 if self.audioStartup.experimentalRelayCommandID != nil, self.acceptedMobileLocalAudioOwner == nil {
                     // Initial local audio attach is still in-flight/unverified: coalesce and retain
@@ -2735,6 +2778,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 state.generation == deferredSeek.generation
                     && state.seekGeneration == deferredSeek.seekEpoch
                     && state.requestedSeekTarget == deferredSeek.target
+                    && !state.isSeekSubmitted(deferredSeek.seekEpoch)
             }) else { return }
             if pacing != nil { pacingBoundary(.seek, handle) }
             gateSpeedLocked(handle)
@@ -2777,11 +2821,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 $0.authorization() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
             } ?? true
             let deferredSeek = pendingLocalAudioSeek
-            let lockedSeekTarget = positionCacheLock.withLock {
-                $0.generation == currentGeneration ? $0.requestedSeekTarget : nil
+            let appliedReloadSeek = positionCacheLock.withLock { state in
+                state.selectReloadSeekTarget(currentGeneration: currentGeneration, deferredSeek: deferredSeek)
             }
-            let targetTime: TimeInterval = (deferredSeek?.generation == currentGeneration ? deferredSeek?.target : nil)
-                ?? lockedSeekTarget
+            let targetTime: TimeInterval = appliedReloadSeek?.target
                 ?? Self.doubleProperty(handle, MPVObservedProperty.timePos.name)
                 ?? baseRequest?.resumeTime
                 ?? 0
@@ -2803,7 +2846,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                   let baseRequest,
                   baseRequest.generation == currentGeneration,
                   localAuthorized,
-                  URL(string: baseRequest.primaryURL).map(SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL) == true
+                  URL(string: baseRequest.primaryURL).map { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) } == true
             else {
                 finishAudioRecovery(handle, status: .exhausted, audioURL: fallbackAudioURL, reason: "localAudioInconclusive", into: &batch)
                 return
@@ -2866,7 +2909,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             positionCacheLock.withLock { state in
                 guard state.generation == currentGeneration else { return }
                 state.markFileEnded(generation: currentGeneration)
-                state.adoptPendingSeekForReload()
+                state.adoptPendingSeekForReload(
+                    appliedEpoch: appliedReloadSeek?.seekEpoch,
+                    appliedTarget: appliedReloadSeek?.target)
             }
             publishAudioDeadline(fallbackPlan.deadline, now: now, into: &batch)
             let deadlineWork = DispatchWorkItem { [weak self] in
