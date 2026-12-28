@@ -337,7 +337,8 @@ private enum MacAudioPrecheckAdapter{
         // request can never obtain its own independent 420ms budget.
         let openDeadline=CACurrentMediaTime()+MPVAudioStartupPrecheck.budgetSeconds
         let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
-            verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,probe:{url in
+            verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,
+            preferDeferredPrimaryForOpenAudio:openAudio != nil,probe:{url in
             evidence.begin(url)
             let rawDeclared=[plan.variant.audioStream?.baseURL].compactMap{$0}+(plan.variant.audioStream?.backupURL ?? [])
             let index=plan.audioCandidates.firstIndex(of:url) ?? -1
@@ -1053,7 +1054,8 @@ nonisolated struct MacRelatedReturnStack {
                   gesturePreviewSeconds==nil,!ready,!plan.usesAudioCompatibilityFallback else{
                 record("relayOrPlaybackIntent");return nil
             }
-            guard confirmedUnplayableVideoURLs.isEmpty,chainFailedVideoURLMemory.urls(for:chain).isEmpty,
+            guard !plan.videoCandidates.contains(where:{confirmedUnplayableVideoURLs.contains($0)}),
+                  chainFailedVideoURLMemory.urls(for:chain).isEmpty,
                   audioRecoveryFailedURLs.isEmpty,plan.knownFailedAudioCandidates.isEmpty else{
                 record("failedChain");return nil
             }
@@ -1547,6 +1549,15 @@ nonisolated struct MacRelatedReturnStack {
                 }
                 let evidence=observedEvidence
                 self.confirmedUnplayableVideoURLs.formUnion(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
+                if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
+                   NetworkPathSnapshot.shared.networkUnavailable != true {
+                    for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                        PlaybackCDNRouteHealthStore.shared.record(
+                            url: entry.url, scope: plan.scope, succeeded: false, isStartup: true,
+                            slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,
+                            nativeVideoLegToFirstObservedBodyMilliseconds: nil)
+                    }
+                }
                 let candidate=(!scope.isAutomaticSelection && evidence[preferred]?.disposition == .confirmedUnplayable) ? nil : MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
                     approvedURLs:scope.approvedURLs,evidence:evidence,excludedURLs:self.confirmedUnplayableVideoURLs,isAutomaticSelection:scope.isAutomaticSelection)
                 relay.stop();self.nativeRelay=nil
@@ -1565,10 +1576,13 @@ nonisolated struct MacRelatedReturnStack {
                     // No native handle was submitted for this attempt. If the in-flight
                     // audio precheck held single-open slots bound to the stopped relay,
                     // reset it so the replacement relay starts its own bound precheck.
-                    if self.experimentalAudioOwner != nil {
+                    if self.experimentalAudioOwner != nil || self.experimentalAudioSpentMediaID == mediaID {
                         self.audioPrecheckTask?.cancel()
                         self.audioPrecheckTask = nil
                         self.cancelExperimentalAudioProof()
+                        if self.experimentalAudioSpentMediaID == mediaID {
+                            self.experimentalAudioSpentMediaID = nil
+                        }
                     }
                     self.relayStartTask = nil
                     self.nativeSession.reset(to:.idle)
@@ -2114,7 +2128,11 @@ nonisolated struct MacRelatedReturnStack {
     private func preNativeVideoRetentionURL(from old:MacDeclaredPlaybackPlan,to next:MacDeclaredPlaybackPlan,
             mediaID:UUID,attempt:UUID,source:String,receipt:SharedAudioAttemptReceipt,retainedToken:UUID?)->URL? {
         #if DEBUG
-        guard UserDefaults.standard.bool(forKey:"experimentalPreNativeVideoRelayRetention"),source=="precheck",
+        let retentionEnabled = UserDefaults.standard.bool(forKey:"experimentalPreNativeVideoRelayRetention")
+        #else
+        let retentionEnabled = true
+        #endif
+        guard retentionEnabled,source=="precheck",
               retainedToken==nil,!editingSeek,!manualSwitchPending,!ready,generation==mediaID,
               nativeSession.ownsPreparation(attempt),preNativeAudioRound<3,
               receipt.admittedURLs==Set(old.audioCandidates),receipt.authorizesSecondCompatibleAudio(for:old.variant.audioStream),
@@ -2125,9 +2143,6 @@ nonisolated struct MacRelatedReturnStack {
               relay.scope.approvedURLs.allSatisfy({url in old.videoCandidates.contains(where:{$0.absoluteString==url.absoluteString})})
         else{return nil}
         return relay.preNativeRetainedPlaybackURL(networkGeneration:old.scope.networkGeneration)
-        #else
-        return nil
-        #endif
     }
 
     private func validatesPreNativeRetention(_ retained:MacDeclaredPlaybackPlan,relay:MPVStableVideoRangeRelay?,localURL:URL)->Bool{
@@ -2747,6 +2762,26 @@ nonisolated struct MacRelatedReturnStack {
            nativeResumeTime<=0.25,!nativeResumePaused,!editingSeek {
             relay.admitNativeBodyHealthSample(sessionID:attempt.uuidString,planScope:plan.scope,playbackURL:url)
         }
+        let qualifiedObserver: (@Sendable (UUID, Double, Double, Double) -> Void)?
+        if let intent = startupTapIntent, let measurementID = startupTapAttempt {
+            qualifiedObserver = { [weak self, weak view] observedID, armedAt, presentedAt, observedAt in
+                Task { @MainActor [weak self, weak view] in
+                    guard let self, let view, self.generation == mediaID, self.nativeGeneration == observedID,
+                          self.startupTapAttempt == measurementID, self.nativeSurface === view,
+                          NSApp.isActive, let window = view.window, window.isVisible, window.occlusionState.contains(.visible),
+                          !view.isHiddenOrHasHiddenAncestor, view.alphaValue > 0.01,
+                          !self.playbackPaused, !self.editingSeek, self.gesturePreviewSeconds == nil else { return }
+                    let wasActive = StartupTapMeasurementLedger.shared.active(intent, attempt: measurementID)
+                    StartupTapMeasurementLedger.shared.stage(intent, attempt: measurementID, name: "videoAdvanceMs", at: armedAt)
+                    StartupTapMeasurementLedger.shared.complete(intent, attempt: measurementID,
+                        presentedAt: presentedAt, armedAt: armedAt, observedAt: observedAt)
+                    if wasActive, !StartupTapMeasurementLedger.shared.active(intent, attempt: measurementID) {
+                        self.startupMediaSnapshotEligibleNativeID = observedID
+                    }
+                    self.startupTapAttempt = nil
+                }
+            }
+        } else { qualifiedObserver = nil }
         let lateCallbackAuthorization=admittedLateTake?.authorization
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],audioAttemptReceipt:audioReceipt,
                     allowsRetainedCompatibility:activePlan.map(allowsRetainedAudioRecovery) ?? false,
@@ -2754,6 +2789,7 @@ nonisolated struct MacRelatedReturnStack {
                     resumeTime:nativeResumeTime,paused:nativeResumePaused,restoreControls:manualRestoreControls,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
                     drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil,
                     onStartupTiming:timingObserver,onAudioEvidence:audioObserver,onRawDrawable:rawObserver,
+                    onQualifiedDrawable:qualifiedObserver,
                     experimentalAudio:experimentalAudio,absoluteAudioDeadline:absoluteAudioDeadline,
                     rawRebuildAuthorization:rawRebuildAuthorization,restoreMute:nativeResumeMuted,
                     experimentalAudioLateTake:admittedLateTake,openRawAuthorization:openRawAuthorization){[weak self] resultID,status in
@@ -2878,22 +2914,24 @@ nonisolated struct MacRelatedReturnStack {
                         StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
                         NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
                         !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,!self.playbackPaused,!self.editingSeek,self.gesturePreviewSeconds==nil else{return}
-                    let armedAt=CACurrentMediaTime()
-                    self.startupStage("videoAdvanceMs")
-                    view.metalLayer.armQualified(id:resultID,at:armedAt){[weak self,weak view] observedID,presentedAt,observedAt in
-                        Task{@MainActor [weak self,weak view] in
-                            guard let self,let view,self.generation==mediaID,self.nativeGeneration==observedID,
-                                self.startupTapAttempt==measurementID,self.nativeSurface===view,
-                                NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
-                                !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
-                                !self.playbackPaused,!self.editingSeek,self.gesturePreviewSeconds==nil else{return}
-                            let wasActive=StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID)
-                            StartupTapMeasurementLedger.shared.complete(intent,attempt:measurementID,
-                                presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
-                            if wasActive,!StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID) {
-                                self.startupMediaSnapshotEligibleNativeID=observedID
+                    StartupTapMeasurementLedger.shared.stage(intent, attempt: measurementID, name: "videoAdvanceMs", at: nativeAdvancedAt)
+                    if qualifiedObserver == nil {
+                        let armedAt=CACurrentMediaTime()
+                        view.metalLayer.armQualified(id:resultID,at:armedAt){[weak self,weak view] observedID,presentedAt,observedAt in
+                            Task{@MainActor [weak self,weak view] in
+                                guard let self,let view,self.generation==mediaID,self.nativeGeneration==observedID,
+                                    self.startupTapAttempt==measurementID,self.nativeSurface===view,
+                                    NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
+                                    !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
+                                    !self.playbackPaused,!self.editingSeek,self.gesturePreviewSeconds==nil else{return}
+                                let wasActive=StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID)
+                                StartupTapMeasurementLedger.shared.complete(intent,attempt:measurementID,
+                                    presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
+                                if wasActive,!StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID) {
+                                    self.startupMediaSnapshotEligibleNativeID=observedID
+                                }
+                                self.startupTapAttempt=nil
                             }
-                            self.startupTapAttempt=nil
                         }
                     }
                 case .ended:
@@ -4310,7 +4348,11 @@ nonisolated struct MacRelatedReturnStack {
         let id=generation
         let immediateAdmission:Bool
         if #available(macOS 26.0,*) {
+            #if !DEBUG
+            immediateAdmission=overlapClose
+            #else
             immediateAdmission=overlapClose && MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.earlyAdmissionKey)
+            #endif
         }else{immediateAdmission=false}
         let drainReceipt=immediateAdmission ? closeDrainReceipt:nil
 #if canImport(Libmpv)

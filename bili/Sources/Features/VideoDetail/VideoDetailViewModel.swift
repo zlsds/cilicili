@@ -756,8 +756,14 @@ extension UIApplication {
         guard !isPlaybackInvalidatedForNavigation, !hasStartedInitialLoad else { return }
         hasStartedInitialLoad = true
         prefetchSeedUploaderAvatarIfNeeded()
-        Task { @MainActor [weak self] in
-            await self?.load()
+        if #available(iOS 26.0, *) {
+            _ = Task.immediate(priority: .userInitiated) { @MainActor [weak self] in
+                await self?.load()
+            }
+        } else {
+            Task(priority: .userInitiated) { @MainActor [weak self] in
+                await self?.load()
+            }
         }
     }
     func load() async {
@@ -843,7 +849,9 @@ extension UIApplication {
     }
     private func startPlaybackAfterFastStartActivation() async {
         beginCloudHistoryResumeFetchIfNeeded()
-        await prioritizeCurrentPlaybackForStartup()
+        Task(priority: .userInitiated) { @MainActor [weak self] in
+            await self?.prioritizeCurrentPlaybackForStartup()
+        }
         scheduleUploaderAndInteractionLoadIfNeeded()
         let waitsForFirstFrame = Self.shouldWaitForFirstFrameForDetailMetadata(
             autoplayEnabled: libraryStore.videoDetailAutoplayEnabled,

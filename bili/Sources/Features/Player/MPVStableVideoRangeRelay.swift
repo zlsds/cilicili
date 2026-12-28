@@ -2649,7 +2649,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let policy=HLSRemoteIdentityPolicy(expectedTotalLength:total,expectedStrongETag:descriptor.strongETag,
             downstreamSilentDeadlineSeconds:MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
             maxResumes:preAcceptedOpen ? 0:HLSMidStreamResumePolicy.maxMidStreamResumes,
-            stallTimeoutSeconds:MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
+            stallTimeoutSeconds:preAcceptedOpen ? 0.40:MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
             requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
             currentNetworkGeneration:{NetworkPathSnapshot.shared.networkGeneration},
             onBeforeResumeAttempt:{[weak self] _ in

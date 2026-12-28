@@ -1380,6 +1380,8 @@ extension VideoDetailViewModel {
         } else {
             PlayerMetricsLog.logger.info(
                 "cloudHistoryResumeDeferred graceMs=\(grace / 1_000_000) aid=\(aid, privacy: .public)")
+            PlayerMetricsLog.record(.manifestStage, metricsID: bvid,
+                message: "cloudHistoryResumeDeferred graceMs=\(grace / 1_000_000) aid=\(aid)")
             Task { @MainActor [weak self] in
                 let history = await task.value
                 guard let self, !task.isCancelled, self.playURLLoadStartTime == loadStartedAt,

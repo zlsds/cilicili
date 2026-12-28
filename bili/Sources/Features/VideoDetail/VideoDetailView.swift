@@ -1680,10 +1680,10 @@ struct VideoDetailView: View {
             let isTwoColumnSplit = Self.isInitialTwoColumnSplit(isPortraitFeed: portraitFeed != nil)
             let isCommentsVisible = presentationState.selectedContentTab == .comments || isTwoColumnSplit
             viewModel.setCommentsVisibility(isCommentsVisible)
-            if isCommentsVisible {
-                viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
-            }
             viewModel.beginInitialLoadIfNeeded()
+            if isCommentsVisible {
+                viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
+            }
         }
     }
     private func clearPerformanceTestCache(bvid: String, mediaURLs: Set<String>) {

@@ -514,6 +514,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         let sameTrackBackupURLs: Set<URL>
         let lease: BackupProbeLease
         let limit: Int
+        let preferDeferredPrimaryForOpenAudio: Bool
         let probe: @Sendable (URL) async -> ProbeDisposition
         let onTransportFailure: (@Sendable (String, String) -> Void)?
         let compatibleHedge:CompatibleHedge?
@@ -550,6 +551,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             firstByteEvidence: FirstByteEvidence?,
             sameTrackBackupURLs: Set<URL>,
             lease: BackupProbeLease,
+            preferDeferredPrimaryForOpenAudio: Bool = false,
             probe: @escaping @Sendable (URL) async -> ProbeDisposition,
             onTransportFailure: (@Sendable (String, String) -> Void)?,
             compatibleHedge:CompatibleHedge?
@@ -561,6 +563,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             self.firstByteEvidence = firstByteEvidence
             self.sameTrackBackupURLs = sameTrackBackupURLs
             self.lease = lease
+            self.preferDeferredPrimaryForOpenAudio = preferDeferredPrimaryForOpenAudio
             self.limit = max(1, min(maxConcurrency, runnableURLs.count+(compatibleHedge == nil ? 0:1)))
             self.probe = probe
             self.onTransportFailure = onTransportFailure
@@ -837,6 +840,25 @@ nonisolated enum MPVAudioStartupPrecheck {
                                     backupProbeLease: lease)
                                 resumeTarget = (cont, outcome)
                             }
+                        } else if preferDeferredPrimaryForOpenAudio {
+                            // Open-audio reservation already holds an active verified stream for this winner;
+                            // keep deferredInitialPrimary so the caller can publish it instead of falling back to cold sync.
+                            probesCompleted = true
+                            shouldDisposeLease = true
+                            if let cont {
+                                let outcome = Outcome(
+                                    audioFiles: [],
+                                    fallbackAudio: fallback,
+                                    allConfirmedUnavailable: false,
+                                    lastFailedAudioHost: nil,
+                                    lastFailedStatusCode: nil,
+                                    lastFailureReason: nil,
+                                    elapsedMs: elapsedMs(),
+                                    skippedDeadCount: knownFailedURLs.count,
+                                    probedCount: probedCount,
+                                    deferredInitialPrimary: url.absoluteString)
+                                resumeTarget = (cont, outcome)
+                            }
                         } else {
                             // No same-track alternate in-flight or verified: stay legacy sync.
                             probesCompleted = true
@@ -1015,6 +1037,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
         compatibleHedge:CompatibleHedge?=nil,
+        preferDeferredPrimaryForOpenAudio: Bool = false,
         probe: @escaping @Sendable (URL) async -> ProbeDisposition,
         onTransportFailure: (@Sendable (String, String) -> Void)? = nil
     ) async -> Outcome {
@@ -1075,6 +1098,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             firstByteEvidence: firstByteEvidence,
             sameTrackBackupURLs: sameTrackBackupURLs,
             lease: lease,
+            preferDeferredPrimaryForOpenAudio: preferDeferredPrimaryForOpenAudio,
             probe: probe,
             onTransportFailure: onTransportFailure,compatibleHedge:compatibleHedge)
 

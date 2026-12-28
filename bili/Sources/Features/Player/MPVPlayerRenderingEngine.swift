@@ -2434,9 +2434,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             let now=CACurrentMediaTime(),trace=activeAudioStartupTrace(now:now)
             let isReady=status == .primaryReady || status == .attached
-            if trace != nil{
-                if isReady{audioStartupTrace?.markReady(at:now)}
-                logAudioStartup(status.rawValue,fields:Self.audioStartupReadinessFields(handle,expected:targetURL),into:&batch)
+            if trace != nil, isReady {
+                audioStartupTrace?.markReady(at:now)
             }
             let didUnpauseImmediately:Bool
             if isReady,immediateUnpauseLock.withLock({state in
@@ -2445,15 +2444,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 return true
             }) {
                 if lastSpeedStatus < 0 { _ = applySpeedLocked(handle, rate: lastRequestedSpeed) }
-                let unpauseStatus=Self.setFlagProperty(handle,"pause",false)
-                captureAudioOutputAfterUnpause(handle,unpauseStatus:unpauseStatus)
+                // Non-blocking async unpause BEFORE diagnostic property reads so libmpv's core
+                // starts playback immediately without stalling runtime.queue on AudioUnit/property locks.
+                let unpauseStatus=Self.setFlagPropertyAsync(handle,"pause",false)
                 if let activeTrace=activeAudioStartupTrace(now:now),activeTrace.readyAt != nil {
-                    batch.append(.audioStartupDiagnostic("phase=unpauseCommand rc=\(unpauseStatus) immediate=1 \(activeTrace.fields(at:CACurrentMediaTime()))",activeTrace.seekEpoch))
-                    audioStartupTrace=nil
+                    batch.append(.audioStartupDiagnostic("phase=unpauseCommand rc=\(unpauseStatus) immediate=1 async=1 \(activeTrace.fields(at:CACurrentMediaTime()))",activeTrace.seekEpoch))
                 }
+                captureAudioOutputAfterUnpause(handle,unpauseStatus:unpauseStatus)
                 didUnpauseImmediately=(unpauseStatus >= 0)
             } else {
                 didUnpauseImmediately=false
+            }
+            if trace != nil {
+                logAudioStartup(status.rawValue,fields:Self.audioStartupReadinessFields(handle,expected:targetURL),into:&batch)
+                if didUnpauseImmediately { audioStartupTrace = nil }
             }
             let receiptFence=audioReceiptFence
             // recordSeekTarget updates the cache synchronously, before the native
@@ -3027,6 +3031,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private static func setFlagProperty(_ mpv: OpaquePointer, _ name: String, _ value: Bool) -> Int32 {
             var flag: Int32 = value ? 1 : 0
             return mpv_set_property(mpv, name, MPV_FORMAT_FLAG, &flag)
+        }
+
+        @discardableResult
+        private static func setFlagPropertyAsync(_ mpv: OpaquePointer, _ name: String, _ value: Bool) -> Int32 {
+            var flag: Int32 = value ? 1 : 0
+            return mpv_set_property_async(mpv, 0, name, MPV_FORMAT_FLAG, &flag)
         }
 
         @discardableResult
@@ -4243,7 +4253,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     source: source,
                     selectedVideoURL: primaryURL,
                     sessionID: "\(source.metricsID)-\(generation)",
-                    accountScope:authorizedVideoSeed?.accountScope,
+                    accountScope:authorizedVideoSeed?.accountScope ?? videoStartupSeed?.accountScope,
                     approvedDeclaredOrder: resolvedAutoPlan?.orderedURLs,
                     approvedUPOSAllDeclaredFailedRescueURLs: approvedRescueURLs,
                     routeSummary: relayRouteSummary,
@@ -4301,8 +4311,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     return Set([URL(string: audioStream.baseURL)].compactMap { $0 } + audioStream.backupPlayURLs)
                 }()
                 var openAudioPair: (relay: MPVStableVideoRangeRelay, reservation: MPVStableVideoRangeRelay.OpenAudioReservation)?
+                let audioOpenSeed: MPVMobileVideoStartupAuthorizationSeed? = {
+                    if let seed = authorizedVideoSeed { return seed }
+                    guard let seed = videoStartupSeed,
+                          seed.bvid == source.metricsID, seed.cid > 0, !seed.accountScope.isEmpty,
+                          seed.scope == audioRecoveryScope, seed.isSecurityOwnerCurrent(),
+                          PlayURLMediaExpiration.isReusable(expirationDate: seed.authorization.reusableUntil),
+                          MPVVideoOpenRangeHandoff.permitsPath(scope: audioRecoveryScope, selection: seed.selection)
+                    else { return nil }
+                    return seed
+                }()
                 if MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,
-                   let relay = startedRelay, let seed = authorizedVideoSeed,
+                   let relay = startedRelay, let seed = audioOpenSeed,
+                   relay.scope.accountScope == seed.accountScope,
                    audioProbePrefixBytes > 1, let audioStream = source.audioStream,
                    audioStream.codecs?.lowercased().hasPrefix("mp4a.") == true,
                    audioStream.id != nil, (audioStream.bandwidth ?? 0) > 0,
@@ -4361,6 +4382,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         firstByteEvidence: firstByteEvidence,
                         sameTrackBackupURLs: sameTrackBackupURLs,
                         scopeValidator: { capturedScope.isCurrent() },
+                        preferDeferredPrimaryForOpenAudio: openAudioPair != nil,
                         probe: { candidateURL in
                             let index=plan.runnableURLs.firstIndex(of:candidateURL) ?? -1
                             let rawDeclared=[source.audioStream?.baseURL].compactMap{$0}+(source.audioStream?.backupURL ?? [])
@@ -4564,6 +4586,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 .map(\.url))
                         if relay.scope.isAutomaticSelection && scopeIsCurrent {
                             confirmedFailedDirectVideoURLs.formUnion(failedURLs)
+                            if !audioRecoveryScope.isUnknown, NetworkPathSnapshot.shared.networkUnavailable != true {
+                                for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                                    PlaybackCDNRouteHealthStore.shared.record(
+                                        url: entry.url, scope: audioRecoveryScope, succeeded: false, isStartup: true,
+                                        slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,
+                                        nativeVideoLegToFirstObservedBodyMilliseconds: nil)
+                                }
+                            }
                         }
                         let approvedOrder = relay.scope.approvedURLs
                         relay.stop()
@@ -5531,6 +5561,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 }
                             }
                             if hasFileLoaded && hasObservedPlaybackRestart {
+                                if tapQualification.baseline == nil, let pos = cachedRenderedVideoTime ?? cachedCurrentTime {
+                                    _ = tapQualification.seedBaseline(position: pos, videoReady: true)
+                                }
                                 reportFirstFrameIfNeeded(at: cachedRenderedVideoTime ?? cachedCurrentTime ?? 0)
                             }
                             if hasFileLoaded, !isPausedForCache, !isCoreIdle {
@@ -5541,6 +5574,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         } else {
                             startMPVPlaybackNow()
                             if hasFileLoaded && hasObservedPlaybackRestart {
+                                if tapQualification.baseline == nil, let pos = cachedRenderedVideoTime ?? cachedCurrentTime {
+                                    _ = tapQualification.seedBaseline(position: pos, videoReady: true)
+                                }
                                 reportFirstFrameIfNeeded(at: cachedRenderedVideoTime ?? cachedCurrentTime ?? 0)
                             }
                         }
@@ -5637,6 +5673,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 observedPlaybackRestartInBatch = true
                 syncCachedPositionsFromRuntime()
                 if hasFileLoaded, !isWaitingForExternalAudio, let observed = cachedRenderedVideoTime {
+                    if tapQualification.baseline == nil {
+                        _ = tapQualification.seedBaseline(position: observed, videoReady: true)
+                    }
                     reportFirstFrameIfNeeded(at: observed)
                 }
                 shouldSyncState = true
