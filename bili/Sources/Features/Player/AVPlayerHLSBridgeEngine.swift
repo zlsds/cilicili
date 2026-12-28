@@ -3996,13 +3996,15 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
         onFirstByte: (@Sendable (URL, Int, Double, CFTimeInterval) async -> Void)?,
         onComplete: (@Sendable (VideoRangeCacheFetchSource, URL, Int, Double) async -> Void)?) async throws -> Data {
         guard !sourceURLs.isEmpty else { throw PlayerEngineError.unsupportedMedia }
+        let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
         var lastError: Error?
         for (index, url) in sourceURLs.enumerated() {
             try Task.checkCancellation()
             let fetchStart = CACurrentMediaTime()
-            let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: [url, primaryURL])
             do {
-                let cacheResult = try await VideoRangeCache.shared.cachedOrFetchWithSource(url: url, range: range) {
+                let cacheResult = try await VideoRangeCache.shared.cachedOrFetchWithSource(
+                    url: url, range: range, admission: admission
+                ) {
                     try await fetchRemoteByteRangeWithRetry(
                         range, from: url, headers: headers, policy: remoteRequestPolicy, onFirstByte: onFirstByte)
                 }
@@ -4031,6 +4033,11 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                 }
                 return data
             } catch {
+                if Task.isCancelled
+                    || !(await VideoRangeCache.shared.isAdmissionCurrent(admission, for: url))
+                {
+                    throw error is CancellationError ? error : CancellationError()
+                }
                 await HLSSourcePreferenceCache.shared.recordFailure(url: url, for: sourceURLs,
                     elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: fetchStart), error: error,
                     networkClass: networkClass, scope: healthScope)
@@ -4064,7 +4071,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                         // CDN scoring measures request work, excluding fallback scheduling delay.
                         fetchStart = CACurrentMediaTime()
                         let cacheResult = try await VideoRangeCache.shared.cachedOrFetchWithSource(
-                            url: url, range: range) {
+                            url: url, range: range, admission: admission) {
                             try await fetchRemoteByteRangeWithRetry(
                                 range, from: url, headers: headers, policy: remoteRequestPolicy,
                                 onFirstByte: onFirstByte)
@@ -4105,7 +4112,14 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                     #endif
                     group.cancelAll()
                     return Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource), Error>.success(payload)
-                case .failure(let error): lastError = error
+                case .failure(let error):
+                    lastError = error
+                    if error is CancellationError,
+                        !(await VideoRangeCache.shared.isAdmissionCurrent(admission, for: primaryURL))
+                    {
+                        group.cancelAll()
+                        return .failure(error)
+                    }
                 }
             }
             return .failure(lastError ?? PlayerEngineError.unsupportedMedia)
@@ -6859,11 +6873,12 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 to: connection, trailingData: trailingData, recoveryRequestID: recoveryRequestID,
                 healthScope: healthScope)
             return }
+        let batchAdmission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
         var lastError: Error?
         for (index, url) in sourceURLs.enumerated() {
             try Task.checkCancellation()
-            let reservation = await VideoRangeCache.shared.reserveExternalFetch(
-                url: url, range: range, maxCacheBytes: Self.maxStreamingCacheBytes)
+            let reservation = try await VideoRangeCache.shared.reserveExternalFetch(
+                url: url, range: range, maxCacheBytes: Self.maxStreamingCacheBytes, admission: batchAdmission)
             switch reservation {
             case .cached(let data):
                 #if DEBUG
@@ -6906,14 +6921,21 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                         traceSource: "joined", includesTraceElapsed: false)
                     return } catch {
                     lastError = error
-                    guard index < sourceURLs.count - 1, !Task.isCancelled else { break }
-                    continue
+                    if Task.isCancelled
+                        || !(await VideoRangeCache.shared.isAdmissionCurrent(batchAdmission, for: url))
+                    {
+                        throw error is CancellationError ? error : CancellationError()
+                    }
+                    if index < sourceURLs.count - 1 {
+                        continue
+                    }
+                    break
                 }
             case .unreserved, .reserved: break
             }
             do {
                 let streamStart = CACurrentMediaTime()
-                let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
+                let admission = batchAdmission
                 let closesConnection = request.shouldCloseConnection || transform != nil
                 let responseHeader = streamingHeaderData(
                     contentType: contentType, request: request, responseLength: range.length, totalLength: totalLength,

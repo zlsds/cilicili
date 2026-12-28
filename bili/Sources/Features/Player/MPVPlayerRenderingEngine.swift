@@ -6346,6 +6346,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     Self.logger.error("mpv loadfile failed code=\(code, privacy: .public) gen=\(generation, privacy: .public) error=\(redactedMessage, privacy: .public)")
                     publishPlaybackState(.failed(redactedMessage))
                 } else {
+                    recordTapStage("nativeLoadfileCallMs", at: submittedAt)
                     startupMilestones?.record(.loadCommandAccepted, at: submittedAt)
                 }
 

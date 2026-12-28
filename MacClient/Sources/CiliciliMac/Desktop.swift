@@ -4919,14 +4919,14 @@ nonisolated struct MacRelatedReturnStack {
         guard let bvid=current?.bvid,!bvid.isEmpty,let tapID=activeDiagnosticsTapID else{
             return StartupDiagnosticsPresentation.make(
                 snapshot:nil,legacyFirstFrameTotalMs:nil,fallbackEngine:fallbackEngine,
-                isPending:false,didFail:didFail,isResume:isResume)
+                isPending:false,didFail:false,isResume:false)
         }
         let matched=StartupTapMeasurementLedger.shared.snapshot(
             ownerID:startupMeasurementOwner,tapID:tapID,bvid:bvid,cid:currentCID,attemptID:startupTapAttempt)
         let isPending = matched != nil && loadingPlayback && !didFail
         return StartupDiagnosticsPresentation.make(
             snapshot:matched,legacyFirstFrameTotalMs:nil,fallbackEngine:fallbackEngine,
-            isPending:isPending,didFail:didFail,isResume:isResume)
+            isPending:isPending,didFail:matched != nil && didFail,isResume:matched != nil && isResume)
     }
     var diagnosticsText:String{
         func ms(_ value:Double?)->String{value.map{String(format:"%.0f ms",$0)} ?? "未观测"}
