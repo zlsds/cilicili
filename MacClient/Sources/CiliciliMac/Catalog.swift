@@ -2572,7 +2572,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             measuredCache=value.completedAt<=intent.at ? "ready":"joined"
         }else{measuredCache=warmUse}
         recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource,predictionAtClaim:predictionAtClaim)
-        recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache,plan:plan,requestedQuality:quality)
+        recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache,plan:plan,requestedQuality:quality,
+            prefersBackupAudioURL:key.scope.backupAudio)
         return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid,commit)
     }
     func commitOpenedStartup(_ commit:StartupCacheCommit?,movie:Movie,cid:Int){
@@ -2606,7 +2607,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         ])
     }
     private func recordStartupTapData(_ intent:StartupTapIntent?,movie:Movie,value:StartupData,cache:String,
-        plan:MacDeclaredPlaybackPlan,requestedQuality:Int){
+        plan:MacDeclaredPlaybackPlan,requestedQuality:Int,prefersBackupAudioURL:Bool){
         guard let intent,StartupTapMeasurementLedger.shared.bind(intent,bvid:movie.bvid,cid:value.cid) else{return}
         var fields=[
             "cache":cache,"detailWorkMs":String(format:"%.1f",value.detailWorkMs),
@@ -2624,9 +2625,13 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         ]
         if let count=plan.targetDASHCandidateCount{fields["builtTargetDASHCandidateCount"]=String(count)}
         if let count=plan.targetProgressiveCandidateCount{fields["builtTargetProgressiveCandidateCount"]=String(count)}
-        fields.merge(plan.networkSelection.regionalPreference.diagnosticFields(data:value.raw,variant:plan.variant,
-            plannedVideoURL:plan.videoCandidates.first,plannedAudioURL:plan.audioCandidates.first,
-            excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,policyApplies:plan.networkSelection.isAutomatic)){_,new in new}
+        StartupTapMeasurementLedger.shared.initialRegionalEvidence(intent,
+            values:plan.networkSelection.regionalPreference.diagnosticFields(data:value.raw,
+                videoStream:plan.variant.videoStream,audioStream:plan.variant.audioStream,
+                progressiveVideo:plan.variant.isProgressiveFastStart,
+                plannedVideoURL:plan.videoCandidates.first,plannedAudioURL:plan.audioCandidates.first,
+                excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,videoPolicyApplies:plan.networkSelection.isAutomatic,
+                audioPolicyApplies:plan.networkSelection.isAutomatic && !prefersBackupAudioURL))
         StartupTapMeasurementLedger.shared.evidence(intent,values:fields)
     }
     func generateLogin(expectedAuth:BiliAccountCredentialSnapshot) async throws->QRCodeLoginInfo{

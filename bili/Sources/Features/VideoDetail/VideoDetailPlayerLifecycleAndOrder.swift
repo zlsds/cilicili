@@ -445,10 +445,15 @@ extension VideoDetailViewModel {
             guard let measuredTap,let data=currentPlayURLData,
                   let sourceScope=currentPlayURLContextScope,
                   sourceScope==currentPlaybackSourceContextScope() else{return}
-            StartupTapMeasurementLedger.shared.evidence(measuredTap,
-                values:libraryStore.currentRegionalCDNPreference.diagnosticFields(data:data,variant:variant,
+            StartupTapMeasurementLedger.shared.initialRegionalEvidence(measuredTap,
+                values:libraryStore.currentRegionalCDNPreference.diagnosticFields(data:data,
+                    videoStream:isAudioOnly ? nil:variant.videoStream,
+                    audioStream:listenAudioVariant?.stream ?? variant.audioStream,
+                    progressiveVideo:!isAudioOnly && variant.isProgressiveFastStart,
                     plannedVideoURL:resolvedVideoURL,plannedAudioURL:resolvedAudioURL,
-                    excludeBiliMCDN:libraryStore.excludeBiliMCDN,policyApplies:usesMPVAutoDeclared))
+                    excludeBiliMCDN:libraryStore.excludeBiliMCDN,
+                    videoPolicyApplies:usesMPVAutoDeclared && !isAudioOnly,
+                    audioPolicyApplies:usesMPVAutoDeclared && !libraryStore.prefersBackupAudioURL))
         }
         if usesMPVAutoDeclared {
             let hint = libraryStore.automaticPlaybackCDNHostHint()

@@ -458,8 +458,9 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
     /// planned representation. Labels, counts, and fixed enums only; no URL,
     /// host, signature, credential, or new request. A planned route is not
     /// evidence of successful playback or actual final redirect destination.
-    func diagnosticFields(data:PlayURLData,variant:PlayVariant,plannedVideoURL:URL?,plannedAudioURL:URL?,
-                          excludeBiliMCDN:Bool,policyApplies:Bool=true)->[String:String] {
+    func diagnosticFields(data:PlayURLData,videoStream:DASHStream?,audioStream:DASHStream?,
+                          progressiveVideo:Bool,plannedVideoURL:URL?,plannedAudioURL:URL?,
+                          excludeBiliMCDN:Bool,videoPolicyApplies:Bool,audioPolicyApplies:Bool)->[String:String] {
         func streamURLs(_ stream:DASHStream)->[URL] {
             [URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs
         }
@@ -468,11 +469,11 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
         }
         let allVideo=(data.dash?.video ?? []).flatMap(streamURLs)+(data.durl ?? []).flatMap(durlURLs)
         let allAudio=(data.dash?.audio ?? []).flatMap(streamURLs)
-        let selectedVideo=variant.videoStream.map(streamURLs) ??
-            (variant.isProgressiveFastStart && data.durl?.count==1 ? data.durl?.first.map(durlURLs) ?? []:[])
-        let selectedAudio=variant.audioStream.map(streamURLs) ?? []
+        let selectedVideo=videoStream.map(streamURLs) ??
+            (progressiveVideo && data.durl?.count==1 ? data.durl?.first.map(durlURLs) ?? []:[])
+        let selectedAudio=audioStream.map(streamURLs) ?? []
         var fields=[String:String]()
-        func append(_ prefix:String,all:[URL],selected:[URL],planned:URL?) {
+        func append(_ prefix:String,all:[URL],selected:[URL],planned:URL?,policyApplies:Bool) {
             let raw=Array(Set(all)),exact=Array(Set(selected))
             let labels=raw.compactMap(DeclaredRegion.label),exactLabels=exact.compactMap(DeclaredRegion.label)
             let eligible=exact.filter{DeclaredRegion.parse($0) != nil &&
@@ -483,10 +484,14 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
             fields[prefix+"SpecMatchedRegionalCount"]=String(exactLabels.filter{rank($0) != Int.max}.count)
             fields[prefix+"EligibleRegionalCount"]=String(eligible.count)
             fields[prefix+"EligibleMatchedRegionalCount"]=String(eligible.filter{rank($0) != Int.max}.count)
-            fields[prefix+"RegionPreferenceStatus"]=policyApplies ? status(for:exact,selected:planned,eligible:eligible):"policyInactive"
+            let status=policyApplies ? status(for:exact,selected:planned,eligible:eligible):"policyInactive"
+            fields[prefix+"RegionPreferenceStatus"]=status=="selectedDeclared" ? "plannedSelectedDeclared":
+                (status=="availableNotSelected" ? "availableNotPlanned":status)
         }
-        append("video",all:allVideo,selected:selectedVideo,planned:plannedVideoURL)
-        append("audio",all:allAudio,selected:selectedAudio,planned:plannedAudioURL)
+        append("video",all:allVideo,selected:selectedVideo,planned:plannedVideoURL,
+            policyApplies:videoPolicyApplies && (videoStream != nil || progressiveVideo))
+        append("audio",all:allAudio,selected:selectedAudio,planned:plannedAudioURL,
+            policyApplies:audioPolicyApplies && audioStream != nil)
         return fields
     }
 }

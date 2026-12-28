@@ -772,6 +772,16 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         let elapsed=clock()-record.intent.at
         return elapsed>=0 && elapsed<=30
     }
+    /// Original planned manifest only, before any native attempt. A later
+    /// compatibility/recovery plan must not relabel previous tap-global evidence.
+    func initialRegionalEvidence(_ intent:StartupTapIntent,values:@autoclosure ()->[String:String]){
+        guard var record=records[intent.id],let cid=record.boundCID,
+              record.attemptIndex==0,record.data["regionalEvidenceScope"]==nil,
+              matches(intent,bvid:record.intent.bvid,cid:cid,at:clock()) else{return}
+        record.data.merge(values()){_,new in new}
+        record.data["regionalEvidenceScope"]="initialPlannedManifest"
+        records[intent.id]=record
+    }
     func evidence(_ intent:StartupTapIntent,values:[String:String]){
         guard var record=records[intent.id] else{return}
         record.data.merge(values){_,new in new};records[intent.id]=record
