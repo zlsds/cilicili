@@ -350,6 +350,26 @@ nonisolated struct DASHInfo: Sendable {
         for stream in secondary ?? [] where seen.insert(streamKey(stream)).inserted { result.append(stream) }
         return result.isEmpty ? nil : result
     }
+    // Only inside one decoded response: preserve backup addresses belonging to
+    // exactly the same declared representation and literal signed primary.
+    // The cross-response mergingStreams transaction keeps its old behavior.
+    nonisolated fileprivate static func decodedStreams(primary: [DASHStream]?,
+        secondary: [DASHStream]?) -> [DASHStream]? {
+        var result: [DASHStream] = []
+        var seen = Set<Data>()
+        func append(_ stream: DASHStream, isSecondary: Bool) {
+            if let index = result.firstIndex(where: { $0.hasSameDeclaredRepresentation(as: stream) }) {
+                result[index] = result[index].addingDeclaredBackups(from: stream)
+                return
+            }
+            // Keep legacy primary order and secondary collision policy.
+            let inserted = seen.insert(Data(streamKey(stream).utf8)).inserted
+            if !isSecondary || inserted { result.append(stream) }
+        }
+        for stream in primary ?? [] { append(stream, isSecondary: false) }
+        for stream in secondary ?? [] { append(stream, isSecondary: true) }
+        return result.isEmpty ? nil : result
+    }
     nonisolated private static func streamKey(_ s: DASHStream) -> String {
         "\(s.id ?? 0)|\(s.codecs ?? "")|\(s.mimeType ?? "")|\(s.baseURL)"
     }
@@ -362,11 +382,11 @@ nonisolated extension DASHInfo: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         duration = c.lossyInt(.duration)
         let dolby = try? c.nestedContainer(keyedBy: NestedMediaCodingKeys.self, forKey: .dolby)
-        video = Self.mergedStreams(primary: try c.opt(.video), secondary: try dolby?.opt(.video))
+        video = Self.decodedStreams(primary: try c.opt(.video), secondary: try dolby?.opt(.video))
         let flacAudio: DASHStream? = try (try? c.nestedContainer(keyedBy: NestedMediaCodingKeys.self,
             forKey: .flac))?.opt(.audio)
         let dolbyAudio: [DASHStream]? = try dolby?.opt(.audio)
-        audio = Self.mergedStreams(primary: (flacAudio.map { [$0] } ?? []) + (dolbyAudio ?? []),
+        audio = Self.decodedStreams(primary: (flacAudio.map { [$0] } ?? []) + (dolbyAudio ?? []),
             secondary: try c.opt(.audio))
     }
 }
@@ -388,8 +408,43 @@ nonisolated struct DASHStream: Decodable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lossyInt(.id)
-        baseURL = try c.firstOpt(.baseURL, .baseURLAlt) ?? ""
-        backupURL = try c.firstOpt(.backupURL, .backupURLAlt)
+        // Missing/null/empty aliases are distinct from a present, malformed
+        // value. A malformed or conflicting primary cannot authorize backups
+        // attributed to that alias, even when the other primary is valid.
+        func primaryAlias(_ key: CodingKeys) -> (value: String?, malformed: Bool) {
+            do {
+                let value: String? = try c.opt(key)
+                return (value, false)
+            } catch { return (nil, true) }
+        }
+        let camel = primaryAlias(.baseURL)
+        let snake = primaryAlias(.baseURLAlt)
+        let camelPrimary = camel.value.flatMap { $0.isEmpty ? nil : $0 }
+        let snakePrimary = snake.value.flatMap { $0.isEmpty ? nil : $0 }
+        if let primary = camelPrimary {
+            baseURL = primary
+            let camelBackups: [String]? = try c.opt(.backupURL)
+            if snake.malformed || snakePrimary.map({ !primary.utf8.elementsEqual($0.utf8) }) == true {
+                backupURL = camelBackups
+            } else {
+                let snakeBackups: [String]? = camelBackups != nil
+                    ? (try? c.opt(.backupURLAlt)) : try c.opt(.backupURLAlt)
+                backupURL = Self.orderedBackups(primary: primary, first: camelBackups, second: snakeBackups)
+            }
+        } else if let primary = snakePrimary {
+            baseURL = primary
+            if camel.malformed {
+                backupURL = try c.opt(.backupURLAlt)
+            } else {
+                let camelBackups: [String]? = try c.opt(.backupURL)
+                let snakeBackups: [String]? = camelBackups != nil
+                    ? (try? c.opt(.backupURLAlt)) : try c.opt(.backupURLAlt)
+                backupURL = Self.orderedBackups(primary: primary, first: camelBackups, second: snakeBackups)
+            }
+        } else {
+            baseURL = try c.firstOpt(.baseURL, .baseURLAlt) ?? ""
+            backupURL = try c.firstOpt(.backupURL, .backupURLAlt)
+        }
         bandwidth = c.lossyInt(.bandwidth)
         codecs = try c.opt(.codecs)
         codecid = c.lossyInt(.codecid)
@@ -406,6 +461,24 @@ nonisolated struct DASHStream: Decodable, Hashable, Sendable {
         bandwidth=stream.bandwidth; codecs=stream.codecs; codecid=stream.codecid
         width=stream.width; height=stream.height; frameRate=stream.frameRate
         mimeType=stream.mimeType; segmentBase=stream.segmentBase
+    }
+    nonisolated private static func orderedBackups(primary: String, first: [String]?, second: [String]?) -> [String]? {
+        guard first != nil || second != nil else { return nil }
+        var seen: Set<Data> = [Data(primary.utf8)]
+        return ((first ?? []) + (second ?? [])).filter { seen.insert(Data($0.utf8)).inserted }
+    }
+    nonisolated fileprivate func hasSameDeclaredRepresentation(as other: DASHStream) -> Bool {
+        // Equal raw primary is essential: never join two signed requests even
+        // if their BVID / quality / codec happen to be identical.
+        id != nil && !baseURL.isEmpty && id == other.id && baseURL.utf8.elementsEqual(other.baseURL.utf8)
+            && bandwidth == other.bandwidth && codecs == other.codecs && codecid == other.codecid
+            && width == other.width && height == other.height && frameRate == other.frameRate
+            && mimeType == other.mimeType && segmentBase == other.segmentBase
+    }
+    nonisolated fileprivate func addingDeclaredBackups(from other: DASHStream) -> DASHStream {
+        guard hasSameDeclaredRepresentation(as: other), let backups = Self.orderedBackups(
+            primary: baseURL, first: backupURL, second: other.backupURL) else { return self }
+        return .init(declaredSubsetOf: self, primary: baseURL, backups: backups)
     }
     nonisolated func restrictingDeclaredURLs(to ordered:[URL])->DASHStream? {
         let raw=[baseURL]+(backupURL ?? [])
