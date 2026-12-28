@@ -169,10 +169,6 @@ struct PlaybackSessionSnapshot: Equatable {
         guard let player else {
             publish(.idle)
             return }
-        publish(Self.makeSnapshot(player: player, isPreparing: player.isPreparing, isPlaying: player.isPlaying,
-                isBuffering: player.isBuffering, errorMessage: player.errorMessage, isSeekable: player.isSeekable,
-                hasPresentedPlayback: player.hasPresentedPlayback,
-                isPictureInPictureActive: player.isPictureInPictureActive))
         stateCancellable = Publishers.CombineLatest4(
             player.isPreparingPublisher, player.isPlayingPublisher, player.isBufferingPublisher, player.errorMessagePublisher).combineLatest(
             Publishers.CombineLatest3(

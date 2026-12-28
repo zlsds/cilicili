@@ -622,10 +622,19 @@ extension BiliAPIClient {
         }
         let requestID = UUID()
         let startGate = PendingPlayURLRequestStartGate()
-        let task = Task<PlayURLData, Error>(priority: .userInitiated) {
+        let task = Task<PlayURLData, Error>(priority: .userInitiated) { [self] in
             await startGate.wait()
             try Task.checkCancellation()
-            return try await operation()
+            do {
+                let value = try await operation()
+                await state.clearPlayURLStageTask(for: cacheKey, id: requestID)
+                return value
+            } catch {
+                await state.clearPlayURLStageTask(for: cacheKey, id: requestID)
+                logPlayURLStage(stage, bvid: bvid, cid: cid, start: start, error: error)
+                await state.storePlayURLFailure(error, for: cacheKey)
+                throw error
+            }
         }
         let request = PendingPlayURLStageRequest(id: requestID, task: task)
         if let existingTask = await state.insertPlayURLStageTaskIfAbsent(request, for: cacheKey) {
@@ -635,16 +644,6 @@ extension BiliAPIClient {
             return try await Self.awaitSharedTask(existingTask.task)
         }
         await startGate.open()
-        Task(priority: .utility) { [self] in
-            do {
-                _ = try await task.value
-                await state.clearPlayURLStageTask(for: cacheKey, id: requestID)
-            } catch {
-                await state.clearPlayURLStageTask(for: cacheKey, id: requestID)
-                logPlayURLStage(stage, bvid: bvid, cid: cid, start: start, error: error)
-                await state.storePlayURLFailure(error, for: cacheKey)
-            }
-        }
         return try await Self.awaitSharedTask(task)
     }
     nonisolated static func playURLFailureCacheKey(
@@ -1936,6 +1935,7 @@ extension BiliAPIClient {
         let json: String
         if PiliPlusStylePlayURLSelectionExperiment.stored() {
             let streamStart = CACurrentMediaTime()
+            var didReceiveFullPage = false
             do {
                 let result = try await webPagePlayInfoStreamFetch(request, URLSessionTask.highPriority)
                 if let extractedJSON = result.json {
@@ -1945,9 +1945,9 @@ extension BiliAPIClient {
                             mode: "incremental", receivedBytes: result.receivedByteCount,
                             expectedBytes: result.expectedByteCount,
                             elapsedMilliseconds: Double(result.elapsedMilliseconds)), bvid: bvid)
-                } else if let data = result.fullPageData, !data.isEmpty,
-                    let extractedJSON = try? extractPlayInfo(from: data) {
-                    json = extractedJSON
+                } else if let data = result.fullPageData, !data.isEmpty {
+                    didReceiveFullPage = true
+                    json = try extractPlayInfo(from: data)
                     await recordStartupSchedulerMessage(
                         Self.piliPlusWebpageStreamDiagnosticMessage(
                             mode: "completedPage", receivedBytes: result.receivedByteCount,
@@ -1955,7 +1955,7 @@ extension BiliAPIClient {
                             elapsedMilliseconds: Double(result.elapsedMilliseconds)), bvid: bvid)
                 } else { throw result.receivedByteCount == 0 ? BiliAPIError.emptyData : BiliAPIError.missingPayload }
             } catch {
-                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                if didReceiveFullPage || Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                     throw error
                 }
                 let fallbackReason =
@@ -1993,25 +1993,33 @@ extension BiliAPIClient {
         return nil
     }
     static func extractBalancedJSONObject(from source: Substring) -> String? {
-        guard let start = source.firstIndex(of: "{") else { return nil }
+        let utf8 = source.utf8
+        guard let start = utf8.firstIndex(of: 0x7B) else { return nil }
         var depth = 0
         var inString = false
         var isEscaped = false
-        for index in source[start...].indices {
-            let ch = source[index]
+        var index = start
+        while index < utf8.endIndex {
+            let byte = utf8[index]
             if inString {
-                if isEscaped { isEscaped = false } else if ch == "\\" { isEscaped = true }
-                else if ch == "\"" { inString = false }
-                continue
-            }
-            if ch == "\"" {
+                if isEscaped {
+                    isEscaped = false
+                } else if byte == 0x5C {
+                    isEscaped = true
+                } else if byte == 0x22 {
+                    inString = false
+                }
+            } else if byte == 0x22 {
                 inString = true
-            } else if ch == "{" {
+            } else if byte == 0x7B {
                 depth += 1
-            } else if ch == "}" {
+            } else if byte == 0x7D {
                 depth -= 1
-                if depth == 0 { return String(source[start...index]) }
+                if depth == 0 {
+                    return String(decoding: utf8[start...index], as: UTF8.self)
+                }
             }
+            utf8.formIndex(after: &index)
         }
         return nil
     }

@@ -1039,6 +1039,7 @@ nonisolated enum PlaybackCDNProbeService {
                 + remaining.components.attoseconds / 1_000_000_000))
             let bareLimit = target.mode == .bareHostFallback ? acceptedSmallBodyLimit : 0
             let capturedRequest = request
+            let transferStart = ContinuousClock.now
             let sample = try await PendingTaskDeadline.value(within: requestBudget) {
                 if let prefixReader {
                     return try await prefixReader(capturedRequest,effectiveRangeBytes,bareLimit)
@@ -1052,16 +1053,20 @@ nonisolated enum PlaybackCDNProbeService {
             try Task.checkCancellation()
             guard let sample else { throw URLError(.timedOut) }
             try Task.checkCancellation()
-            let elapsedDuration = ContinuousClock.now - start
+            let now = ContinuousClock.now
+            let elapsedDuration = now - start
             let elapsedSeconds = Double(elapsedDuration.components.seconds)
                 + Double(elapsedDuration.components.attoseconds) / 1e18
+            let transferDuration = now - transferStart
+            let transferElapsedSeconds = Double(transferDuration.components.seconds)
+                + Double(transferDuration.components.attoseconds) / 1e18
             let elapsed = Int(elapsedSeconds * 1000)
             let statusCode = sample.response.statusCode
             let didSucceed = sample.count > 0
             let throughputKBps = (didSucceed && target.mode == .realPlaybackURL
                     && effectiveRangeBytes >= minimumBytesForThroughputEstimate
                     && sample.count >= minimumBytesForThroughputEstimate)
-                ? (Double(sample.count) / 1024.0) / max(elapsedSeconds, 0.005) : nil
+                ? (Double(sample.count) / 1024.0) / max(transferElapsedSeconds, 0.005) : nil
             let finalResponseHost = sample.response.url?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
             let requestedHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
             let redirectedToDifferentHost = finalResponseHost != nil && requestedHost != nil && finalResponseHost != requestedHost

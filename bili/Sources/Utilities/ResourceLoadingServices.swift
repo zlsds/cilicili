@@ -1506,7 +1506,7 @@ nonisolated enum ResourceLoadingDiagnosticsTextFormatter {
 }
 
 nonisolated enum ResourceLoadingForegroundScope: String, Sendable {
-    case home, dynamic
+    case home, dynamic, videoDetail
 }
 
 actor ResourceLoadingForegroundPriorityGate {

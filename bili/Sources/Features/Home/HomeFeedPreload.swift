@@ -238,6 +238,10 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     }
     func schedulePlaybackPreload(for videos: [VideoItem], initialDelay: TimeInterval) {
         playbackPreloadTask?.cancel()
+        guard !PlaybackEnvironment.current.shouldPreferConservativePlayback else {
+            playbackPreloadTask = nil
+            return
+        }
         let limit = 1
         let candidates = Array(
             videos.filter { !$0.bvid.isEmpty && !$0.bvid.hasPrefix("av") && !$0.isPGCEpisode }.prefix(limit))
@@ -307,7 +311,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         cancelStableVisiblePreload()
         unconfirmedPressTask?.cancel()
         unconfirmedPressTask = nil
-        if sourcePrefix == "dailyPicks" || sourcePrefix == "dynamic" {
+        if sourcePrefix == "home" || sourcePrefix == "dailyPicks" || sourcePrefix == "dynamic" {
             let retired = speculativeOwner
             speculativeOwner = UUID()
             Task { await VideoPreloadCenter.shared.cancelOrdinarySpeculation(ownedBy: retired, preserving: bvid) }
@@ -337,7 +341,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         guard intent != .visibleCandidate else { return }
         let confirmed = !intent.isSpeculative
         let bvid = video.bvid
-        guard !bvid.isEmpty, !bvid.hasPrefix("av"), confirmed || !isPaused else { return }
+        guard !bvid.isEmpty, !bvid.hasPrefix("av"),
+            confirmed || (!isPaused && !PlaybackEnvironment.current.shouldPreferConservativePlayback && !video.isPGCEpisode)
+        else { return }
         let now = CACurrentMediaTime()
         if !confirmed, let lastPressedAt = pressedPreloadTimestamps[bvid],
             now - lastPressedAt < Self.pressPreloadCooldownSeconds

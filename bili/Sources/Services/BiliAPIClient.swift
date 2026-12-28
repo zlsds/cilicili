@@ -457,7 +457,7 @@ nonisolated extension BiliAPIClient {
     typealias AppRecommendHeaderContext = BiliAppRecommendRequestPolicy.HeaderContext
     static func awaitSharedTask<Value: Sendable>(_ task: Task<Value, Error>) async throws -> Value {
         let waiter = PendingTaskWaiter<Value>()
-        Task(priority: .utility) { do { waiter.succeed(try await task.value) } catch { waiter.fail(error) } }
+        Task { do { waiter.succeed(try await task.value) } catch { waiter.fail(error) } }
         return try await withTaskCancellationHandler {
             try await waiter.value()
         } onCancel: { waiter.fail(CancellationError()) }

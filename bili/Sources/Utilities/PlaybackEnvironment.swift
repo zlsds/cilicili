@@ -86,7 +86,7 @@ nonisolated enum MemoryPressureEvictionCoordinator {
         } else {
             Task { @MainActor in evictMainActorCaches() }
         }
-        evictSynchronousNonisolatedCaches(level: .critical)
+        evictSynchronousNonisolatedCaches(level: .warning)
         Task(priority: .utility) {
             await evictBackgroundAsyncCaches()
         }
@@ -94,7 +94,7 @@ nonisolated enum MemoryPressureEvictionCoordinator {
 
     static func evictForBackgroundNow() async {
         await MainActor.run { evictMainActorCaches() }
-        evictSynchronousNonisolatedCaches(level: .critical)
+        evictSynchronousNonisolatedCaches(level: .warning)
         await evictBackgroundAsyncCaches()
     }
 
@@ -463,11 +463,11 @@ enum PlaybackStartupURLProbeService {
     }
     private static func rankURLs(_ urls: [URL], headers: [String: String], byteLimit: Int, timeout: TimeInterval,
         scope: PlaybackCDNRouteHealthScope, networkClass: PlaybackEnvironment.NetworkClass,excludeBiliMCDN:Bool) async {
-        guard urls.count > 1 else { return }
-        func current()->Bool { !Task.isCancelled && scope.isCurrent() && excludeBiliMCDN==SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() }
+        guard urls.count > 1, !PlaybackEnvironment.current.shouldPreferConservativePlayback else { return }
+        func current()->Bool { !Task.isCancelled && scope.isCurrent() && !PlaybackEnvironment.current.shouldPreferConservativePlayback && excludeBiliMCDN==SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() }
         for url in urls {
             guard current() else { return }
-            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) else { continue }
+            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url, excludeBiliMCDN: excludeBiliMCDN) else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData

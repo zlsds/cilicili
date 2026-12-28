@@ -1462,7 +1462,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         audioTimer?.cancel();audioTimer=nil
         guard retainedAudioToken==nil,let when=audioStartup.nextCheck else{return};let epoch=generation
         let job=DispatchWorkItem{[weak self] in guard let self,self.generation==epoch,let h=self.handle else{return};self.audioTimer=nil;self.checkAudio(h)}
-        audioTimer=job;queue.asyncAfter(deadline:max(when,.now() + .milliseconds(5)),execute:job)
+        audioTimer=job;queue.asyncAfter(deadline:max(when,.now() + .milliseconds(25)),execute:job)
     }
     private func recordStartupBoundary(_ event:mpv_event) {
         guard nativeStartupMilestones != nil,!sawRestart else{return}
@@ -1646,7 +1646,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                     }
                 }
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==4{
-                scheduleSurfaceResize()
+                if let raw=event.data?.assumingMemoryBound(to:mpv_event_property.self).pointee,
+                   raw.format==MPV_FORMAT_FLAG,let data=raw.data,
+                   data.assumingMemoryBound(to:Int32.self).pointee == 0 {
+                    scheduleSurfaceResize()
+                }
             }else if MPVAudioReadinessObserver.shouldWake(
                 propertyID:event.event_id==MPV_EVENT_PROPERTY_CHANGE ? event.reply_userdata:nil,
                 audioReconfigured:event.event_id==MPV_EVENT_AUDIO_RECONFIG,

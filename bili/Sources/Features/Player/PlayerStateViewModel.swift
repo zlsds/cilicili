@@ -632,59 +632,61 @@ enum PlayerScrubInteractionSource: String, Sendable {
     #endif
     @ObservationIgnored private(set) var currentTime: TimeInterval = 0
     var duration: TimeInterval? {
-        didSet { durationSubject.send(duration) }
+        didSet { if duration != oldValue { durationSubject.send(duration) } }
     }
     var isPlaying = false {
-        didSet { isPlayingSubject.send(isPlaying) }
+        didSet { if isPlaying != oldValue { isPlayingSubject.send(isPlaying) } }
     }
     var isSeekable = false {
-        didSet { isSeekableSubject.send(isSeekable) }
+        didSet { if isSeekable != oldValue { isSeekableSubject.send(isSeekable) } }
     }
     var playbackRate: BiliPlaybackRate = .x10 {
-        didSet { playbackRateSubject.send(playbackRate) }
+        didSet { if playbackRate != oldValue { playbackRateSubject.send(playbackRate) } }
     }
     var isPreparing = true {
-        didSet { isPreparingSubject.send(isPreparing) }
+        didSet { if isPreparing != oldValue { isPreparingSubject.send(isPreparing) } }
     }
     var isBuffering = false {
-        didSet { isBufferingSubject.send(isBuffering) }
+        didSet { if isBuffering != oldValue { isBufferingSubject.send(isBuffering) } }
     }
     var pictureInPictureErrorMessage: String?
     var errorMessage: String? {
-        didSet { errorMessageSubject.send(errorMessage) }
+        didSet { if errorMessage != oldValue { errorMessageSubject.send(errorMessage) } }
     }
     var isPictureInPictureActive = false {
         didSet {
-            if isPictureInPictureActive != oldValue { updateDisplayWakeIfActive() }
+            guard isPictureInPictureActive != oldValue else { return }
+            updateDisplayWakeIfActive()
             isPictureInPictureActiveSubject.send(isPictureInPictureActive)
         }
     }
     private(set) var isPictureInPictureEnabled = false {
-        didSet { isPictureInPictureEnabledSubject.send(isPictureInPictureEnabled) }
+        didSet { if isPictureInPictureEnabled != oldValue { isPictureInPictureEnabledSubject.send(isPictureInPictureEnabled) } }
     }
     var volume: Float = 1
     var isMuted = false
     private(set) var loadingProgress = 0.08 {
-        didSet { loadingProgressSubject.send(loadingProgress) }
+        didSet { if loadingProgress != oldValue { loadingProgressSubject.send(loadingProgress) } }
     }
     private(set) var hasPresentedPlayback = false {
         didSet {
-            if hasPresentedPlayback != oldValue { updateDisplayWakeIfActive() }
+            guard hasPresentedPlayback != oldValue else { return }
+            updateDisplayWakeIfActive()
             hasPresentedPlaybackSubject.send(hasPresentedPlayback)
         }
     }
     private(set) var isPlaybackSurfaceReady = false
     private(set) var isCurrentPlaybackSurfaceReadyForDisplay = false {
-        didSet { isCurrentPlaybackSurfaceReadyForDisplaySubject.send(isCurrentPlaybackSurfaceReadyForDisplay) }
+        didSet { if isCurrentPlaybackSurfaceReadyForDisplay != oldValue { isCurrentPlaybackSurfaceReadyForDisplaySubject.send(isCurrentPlaybackSurfaceReadyForDisplay) } }
     }
     private(set) var isAwaitingAppBackgroundSurfaceRecovery = false
     private(set) var activeSponsorBlockSegment: SponsorBlockSegment?
     private(set) var recentSponsorBlockSkipNotice: SponsorBlockSkipNotice? {
-        didSet { recentSponsorBlockSkipNoticeSubject.send(recentSponsorBlockSkipNotice) }
+        didSet { if recentSponsorBlockSkipNotice != oldValue { recentSponsorBlockSkipNoticeSubject.send(recentSponsorBlockSkipNotice) } }
     }
     private(set) var prepareElapsedMilliseconds: Int?
     private(set) var firstFrameElapsedMilliseconds: Int? {
-        didSet { firstFrameElapsedMillisecondsSubject.send(firstFrameElapsedMilliseconds) }
+        didSet { if firstFrameElapsedMilliseconds != oldValue { firstFrameElapsedMillisecondsSubject.send(firstFrameElapsedMilliseconds) } }
     }
     private(set) var bufferingCount = 0
     private(set) var startupBufferCount = 0
@@ -695,7 +697,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private(set) var lastBufferingElapsedMilliseconds: Int?
     private(set) var playbackPhase: PlayerPlaybackPhase = .idle {
         didSet {
-            if playbackPhase != oldValue { updateDisplayWakeIfActive() }
+            guard playbackPhase != oldValue else { return }
+            updateDisplayWakeIfActive()
             playbackPhaseSubject.send(playbackPhase)
         }
     }
@@ -704,25 +707,25 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private(set) var canRequestPreviousTrack = false
     private(set) var recoveryAttemptCount = 0
     private(set) var engineDiagnostics: PlayerEngineDiagnostics = .empty {
-        didSet { engineDiagnosticsSubject.send(engineDiagnostics) }
+        didSet { if engineDiagnostics != oldValue { engineDiagnosticsSubject.send(engineDiagnostics) } }
     }
     private(set) var videoPresentationSize: CGSize = .zero {
-        didSet { videoPresentationSizeSubject.send(videoPresentationSize) }
+        didSet { if videoPresentationSize != oldValue { videoPresentationSizeSubject.send(videoPresentationSize) } }
     }
     private(set) var lastFailureReason: HLSBridgeFailureReason?
     private(set) var isUserSeeking = false {
-        didSet { isUserSeekingSubject.send(isUserSeeking) }
+        didSet { if isUserSeeking != oldValue { isUserSeekingSubject.send(isUserSeeking) } }
     }
     private(set) var isAwaitingInitialManualPlayback = false {
-        didSet { isAwaitingInitialManualPlaybackSubject.send(isAwaitingInitialManualPlayback) }
+        didSet { if isAwaitingInitialManualPlayback != oldValue { isAwaitingInitialManualPlaybackSubject.send(isAwaitingInitialManualPlayback) } }
     }
     private(set) var isAwaitingRelatedVideoReturnPlayback = false {
-        didSet { isAwaitingRelatedVideoReturnPlaybackSubject.send(isAwaitingRelatedVideoReturnPlayback) }
+        didSet { if isAwaitingRelatedVideoReturnPlayback != oldValue { isAwaitingRelatedVideoReturnPlaybackSubject.send(isAwaitingRelatedVideoReturnPlayback) } }
     }
     private(set) var videoAspectMode: PlayerVideoAspectMode = .fit
     private(set) var videoMirrorTransform: PlayerVideoMirrorTransform = .identity
     private(set) var isFullscreenScreenLocked = false {
-        didSet { isFullscreenScreenLockedSubject.send(isFullscreenScreenLocked) }
+        didSet { if isFullscreenScreenLocked != oldValue { isFullscreenScreenLockedSubject.send(isFullscreenScreenLocked) } }
     }
     private(set) var isSwitchingAirPlayDirectStream = false
     private(set) var isUsingAirPlayDirectStream = false
@@ -732,7 +735,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private(set) var airPlayAvailableQualities: [CastQualityOption] = []
     private(set) var isExternalPlaybackActivePublished = false {
         didSet {
-            if isExternalPlaybackActivePublished != oldValue { updateDisplayWakeIfActive() }
+            guard isExternalPlaybackActivePublished != oldValue else { return }
+            updateDisplayWakeIfActive()
             isExternalPlaybackActivePublishedSubject.send(isExternalPlaybackActivePublished)
         }
     }
@@ -873,10 +877,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var isSurfaceMigrating = false
     @ObservationIgnored private var isNativePictureInPictureActive = false
     private(set) var isNativeFullScreenPresented = false {
-        didSet { isNativeFullScreenPresentedSubject.send(isNativeFullScreenPresented) }
+        didSet { if isNativeFullScreenPresented != oldValue { isNativeFullScreenPresentedSubject.send(isNativeFullScreenPresented) } }
     }
     private(set) var engineBindingRevision = 0 {
-        didSet { engineBindingRevisionSubject.send(engineBindingRevision) }
+        didSet { if engineBindingRevision != oldValue { engineBindingRevisionSubject.send(engineBindingRevision) } }
     }
     @ObservationIgnored private var allowsAutomaticPictureInPictureFromInline = true
     @ObservationIgnored private var shouldPausePlaybackAfterPictureInPictureStops = false
@@ -5496,7 +5500,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func refreshPlaybackState() {
         guard !isTerminated else { return }
-        guard ActivePlaybackCoordinator.shared.isActive(self) || !wantsAutoplay else { return }
+        let isActiveSession = ActivePlaybackCoordinator.shared.isActive(self)
+        guard isActiveSession || !wantsAutoplay else { return }
+        if !isActiveSession, !isPlaying, !isPreparing, !isBuffering, !isUserSeeking, !isPictureInPictureActive,
+            errorMessage == nil, engine.playbackErrorMessage == nil
+        { return }
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
         syncEngineDiagnosticsForPeriodicRefresh()
         if let playbackErrorMessage = engine.playbackErrorMessage {
@@ -7212,12 +7220,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func syncEngineDiagnosticsForPeriodicRefresh() {
         guard !isAppInBackgroundForNowPlaying else { return }
-        if isPreparing || isBuffering || isUserSeeking || playbackPhase == .waitingForFirstFrame
-            || playbackPhase == .recovering || playbackPhase == .seeking {
-            syncEngineDiagnostics()
-            return }
         let now = CACurrentMediaTime()
-        let minimumInterval: TimeInterval = (wantsAutoplay || isPlaying) ? 2.5 : 4.0
+        let isTransitional = isPreparing || isBuffering || isUserSeeking || playbackPhase == .waitingForFirstFrame
+            || playbackPhase == .recovering || playbackPhase == .seeking
+        let minimumInterval: TimeInterval = isTransitional ? 0.5 : ((wantsAutoplay || isPlaying) ? 2.5 : 4.0)
         guard now - lastPeriodicEngineDiagnosticsSyncTime >= minimumInterval else { return }
         lastPeriodicEngineDiagnosticsSyncTime = now
         syncEngineDiagnostics()

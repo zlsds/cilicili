@@ -114,36 +114,81 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
     static let slowdownPaceRatio: Double = 0.45
     static let unmeasuredSlowdownFloorBytesPerSecond: Double = 256 * 1024
 
-    private let stateLock = OSAllocatedUnfairLock(initialState: State())
+    private struct HostEntry: Sendable {
+        var state = State()
+        var lastUsedSequence: UInt64 = 0
+    }
+
+    private struct Storage: Sendable {
+        var global = State()
+        var byHost: [String: HostEntry] = [:]
+        var nextSequence: UInt64 = 0
+    }
+
+    private static let maxTrackedHosts = 16
+    private let stateLock = OSAllocatedUnfairLock(initialState: Storage())
 
     init() {}
 
-    func snapshot() -> State {
-        stateLock.withLock { $0 }
+    func snapshot(host: String? = nil) -> State {
+        let normalizedHost = Self.normalizedHostKey(host)
+        return stateLock.withLock { storage in
+            if let normalizedHost, var entry = storage.byHost[normalizedHost], entry.state.sampleCount > 0 {
+                storage.nextSequence &+= 1
+                entry.lastUsedSequence = storage.nextSequence
+                storage.byHost[normalizedHost] = entry
+                return entry.state
+            }
+            return storage.global
+        }
     }
 
     func reset() {
-        stateLock.withLock { $0 = State() }
+        stateLock.withLock { $0 = Storage() }
     }
 
     /// Records a completed transfer sample when `bytes >= 48 KiB` so tiny metadata reads
     /// or short rescue tails do not skew connection pace estimates.
-    func recordTransfer(bytes: Int64, elapsedMilliseconds: Double) {
+    func recordTransfer(bytes: Int64, elapsedMilliseconds: Double, host: String? = nil) {
         guard bytes >= HLSMidStreamResumePolicy.minimumSpeedSampleBytes,
             elapsedMilliseconds.isFinite, elapsedMilliseconds >= 20
         else { return }
         let bps = Double(bytes) / (elapsedMilliseconds / 1_000.0)
         guard bps.isFinite, bps > 0 else { return }
-        stateLock.withLock { state in
-            if state.sampleCount == 0 {
-                state.connectionBytesPerSecond = bps
-                state.recentTransferMilliseconds = elapsedMilliseconds
-            } else {
-                state.connectionBytesPerSecond = state.connectionBytesPerSecond * 0.72 + bps * 0.28
-                state.recentTransferMilliseconds = state.recentTransferMilliseconds * 0.72 + elapsedMilliseconds * 0.28
+        let normalizedHost = Self.normalizedHostKey(host)
+        stateLock.withLock { storage in
+            Self.applySample(to: &storage.global, bps: bps, elapsedMilliseconds: elapsedMilliseconds)
+            if let normalizedHost {
+                if storage.byHost[normalizedHost] == nil, storage.byHost.count >= Self.maxTrackedHosts {
+                    if let evictKey = storage.byHost.min(by: { $0.value.lastUsedSequence < $1.value.lastUsedSequence })?.key {
+                        storage.byHost.removeValue(forKey: evictKey)
+                    }
+                }
+                storage.nextSequence &+= 1
+                var entry = storage.byHost[normalizedHost] ?? HostEntry()
+                Self.applySample(to: &entry.state, bps: bps, elapsedMilliseconds: elapsedMilliseconds)
+                entry.lastUsedSequence = storage.nextSequence
+                storage.byHost[normalizedHost] = entry
             }
-            state.sampleCount = min(state.sampleCount + 1, 10_000)
         }
+    }
+
+    private static func normalizedHostKey(_ host: String?) -> String? {
+        guard let trimmed = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func applySample(to state: inout State, bps: Double, elapsedMilliseconds: Double) {
+        if state.sampleCount == 0 {
+            state.connectionBytesPerSecond = bps
+            state.recentTransferMilliseconds = elapsedMilliseconds
+        } else {
+            state.connectionBytesPerSecond = state.connectionBytesPerSecond * 0.72 + bps * 0.28
+            state.recentTransferMilliseconds = state.recentTransferMilliseconds * 0.72 + elapsedMilliseconds * 0.28
+        }
+        state.sampleCount = min(state.sampleCount + 1, 10_000)
     }
 
     /// Dynamically adapts hedge delay to observed transfer pace so healthy fast networks
@@ -152,9 +197,10 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
     func adaptiveHedgeDelayNanoseconds(
         baseDelayNanoseconds: UInt64,
         environment: PlaybackEnvironment,
-        snapshot: HLSPlaybackTransferSnapshot
+        snapshot: HLSPlaybackTransferSnapshot,
+        host: String? = nil
     ) -> UInt64 {
-        let state = self.snapshot()
+        let state = self.snapshot(host: host)
         let floorMs: Double
         switch environment.networkClass {
         case .wifi:
@@ -164,7 +210,7 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
                 floorMs = snapshot.effectiveDeadlineSeconds > 1.2 ? 550 : 320
             }
         case .unknown: floorMs = 340
-        case .cellular: floorMs = 220
+        case .cellular: floorMs = 500
         case .constrained: floorMs = 640
         }
         let baseMs = max(Double(baseDelayNanoseconds) / 1_000_000.0, floorMs)
