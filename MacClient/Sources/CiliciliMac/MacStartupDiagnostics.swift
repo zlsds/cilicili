@@ -499,3 +499,35 @@ nonisolated struct MacDirectSingleDURLMilestones: Equatable, Sendable {
         return result
     }
 }
+
+/// Passive monotonic network start/end clocks (`CACurrentMediaTime()`) recorded at
+/// existing URLSession task resume and completion boundaries for `/view` and WBI.
+/// Performs zero extra requests; any unobserved or pre-tap field emits `"unknown"`.
+nonisolated struct MacStartupNetworkClock: Equatable, Sendable {
+    static let unobservableValue = "unknown"
+    var viewNetworkStartAt: Double? = nil
+    var viewNetworkEndAt: Double? = nil
+    var wbiNetworkStartAt: Double? = nil
+    var wbiNetworkEndAt: Double? = nil
+
+    private static func formattedOffset(_ at: Double?, since tapAt: Double) -> String {
+        guard let at, at.isFinite, tapAt.isFinite, at >= tapAt else { return unobservableValue }
+        return String(format: "%.1f", (at - tapAt) * 1000)
+    }
+
+    private static func formattedDuration(start: Double?, end: Double?) -> String {
+        guard let start, let end, start.isFinite, end.isFinite, end >= start else { return unobservableValue }
+        return String(format: "%.1f", (end - start) * 1000)
+    }
+
+    func evidenceFields(tapAt: Double) -> [String: String] {
+        [
+            "viewNetworkStartMs": Self.formattedOffset(viewNetworkStartAt, since: tapAt),
+            "viewNetworkEndMs": Self.formattedOffset(viewNetworkEndAt, since: tapAt),
+            "viewNetworkDurationMs": Self.formattedDuration(start: viewNetworkStartAt, end: viewNetworkEndAt),
+            "wbiNetworkStartMs": Self.formattedOffset(wbiNetworkStartAt, since: tapAt),
+            "wbiNetworkEndMs": Self.formattedOffset(wbiNetworkEndAt, since: tapAt),
+            "wbiNetworkDurationMs": Self.formattedDuration(start: wbiNetworkStartAt, end: wbiNetworkEndAt)
+        ]
+    }
+}

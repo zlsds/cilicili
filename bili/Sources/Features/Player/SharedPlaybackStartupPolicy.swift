@@ -575,9 +575,41 @@ nonisolated struct StartupPlayURLAttempt: Sendable {
 }
 
 nonisolated struct StartupPlayURLRaceResult: Sendable {
+    nonisolated struct ResolvedDecision: Sendable {
+        let hasRequestedMedia: Bool
+        let candidateQuality: Int?
+        let verifiedFallbackCandidate: PlayURLData.CanonicalVariantProjection.VerifiedFallbackCandidate?
+    }
+
     let data: PlayURLData
     let isVerifiedUnavailablePreferredFallback: Bool
     var responseRoute: StartupPlayURLRoute? = nil
+    var projectionPolicy: PlayURLData.CanonicalVariantProjection.Policy? = nil
+    var hasRequestedMedia: Bool? = nil
+    var candidateQuality: Int? = nil
+    var verifiedFallbackCandidate: PlayURLData.CanonicalVariantProjection.VerifiedFallbackCandidate? = nil
+
+    /// Reuses the race's single-pass projection result strictly when the policy scope
+    /// is unchanged; otherwise recomputes synchronously under `currentPolicy`.
+    func resolveDecision(
+        requestedQuality: Int,
+        currentPolicy: PlayURLData.CanonicalVariantProjection.Policy = .currentDefault(),
+        buildVariants: ((PlayURLData, PlayURLData.CanonicalVariantProjection.Policy) -> [PlayVariant])? = nil
+    ) -> ResolvedDecision {
+        if let projectionPolicy, projectionPolicy == currentPolicy, let hasRequestedMedia {
+            return ResolvedDecision(
+                hasRequestedMedia: hasRequestedMedia,
+                candidateQuality: candidateQuality,
+                verifiedFallbackCandidate: isVerifiedUnavailablePreferredFallback ? verifiedFallbackCandidate : nil)
+        }
+        let projection = data.canonicalVariantProjection(policy: currentPolicy, buildVariants: buildVariants)
+        return ResolvedDecision(
+            hasRequestedMedia: projection.hasPlayableMediaQuality(requestedQuality),
+            candidateQuality: projection.startupCandidateQuality(requestedQuality: requestedQuality),
+            verifiedFallbackCandidate: isVerifiedUnavailablePreferredFallback
+                ? projection.verifiedUnavailableFallbackCandidate(requestedQuality: requestedQuality)
+                : nil)
+    }
 }
 
 nonisolated final class NonBlockingAsyncRaceQueue<Element: Sendable>: @unchecked Sendable {
@@ -777,9 +809,14 @@ nonisolated enum SharedStartupPlayURLRace {
                                requestedQuality:Int,rhsQualityOverride:Int??=nil)->StartupPlayURLRaceResult?{
         let rhsQuality:Int?
         if let override=rhsQualityOverride{rhsQuality=override}
+        else if rhs.projectionPolicy != nil{rhsQuality=rhs.candidateQuality}
         else{rhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:rhs.data,requestedQuality:requestedQuality)}
         guard let rhsQuality else{return lhs}
-        guard let lhs,let lhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:lhs.data,requestedQuality:requestedQuality) else{return rhs}
+        guard let lhs else{return rhs}
+        let lhsQuality:Int?
+        if lhs.projectionPolicy != nil{lhsQuality=lhs.candidateQuality}
+        else{lhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:lhs.data,requestedQuality:requestedQuality)}
+        guard let lhsQuality else{return rhs}
         if rhsQuality != lhsQuality{return rhsQuality>lhsQuality ? rhs:lhs}
         return rhs.isVerifiedUnavailablePreferredFallback ? rhs:lhs
     }
@@ -804,6 +841,8 @@ nonisolated enum SharedStartupPlayURLRace {
         startupGrace:UInt64,webpageHedge:PiliPlusWebpageHedge?,
         hedgePromotionGraceNanoseconds:UInt64=webpageHedgePromotionGraceNanoseconds,
         staggeredDelayNanoseconds:UInt64=PlaybackStartupRequestSchedulingPolicy.staggeredFallbackDelayNanoseconds,
+        projectionPolicy:PlayURLData.CanonicalVariantProjection.Policy?=nil,
+        buildVariants:(@Sendable (PlayURLData,PlayURLData.CanonicalVariantProjection.Policy)->[PlayVariant])?=nil,
         request:@escaping @Sendable (StartupPlayURLRoute,PiliPlusWebpageHedge?) async->StartupPlayURLAttempt,
         onObservation:@escaping @Sendable (Observation) async->Void={_ in},
         onGraceExpired:@escaping @Sendable ()->Void={},
@@ -877,15 +916,26 @@ nonisolated enum SharedStartupPlayURLRace {
                 if attempt.stage=="startupWebpageHedge",startedDeferred.withLock({$0}){continue}
                 var startDeferred=false
                 if let data=attempt.data{
-                    let projection=data.canonicalVariantProjection()
+                    let resolvedPolicy=projectionPolicy ?? .currentDefault()
+                    let projection=data.canonicalVariantProjection(policy:resolvedPolicy,buildVariants:buildVariants)
                     let isVerifiedUnavailable=projection.canUseUnavailablePreferredStartupFallback(
                         requestedQuality:requestedQuality,isAuthoritativeSource:attempt.isAuthoritativePlayURLSource)
-                    let result=StartupPlayURLRaceResult(data:data,isVerifiedUnavailablePreferredFallback:isVerifiedUnavailable,
-                        responseRoute:attempt.route)
                     let hasRequested=projection.hasPlayableMediaQuality(requestedQuality)
+                    let candidateQuality=projection.startupCandidateQuality(requestedQuality:requestedQuality)
+                    let verifiedFallback=isVerifiedUnavailable
+                        ? projection.verifiedUnavailableFallbackCandidate(requestedQuality:requestedQuality)
+                        : nil
+                    let result=StartupPlayURLRaceResult(
+                        data:data,
+                        isVerifiedUnavailablePreferredFallback:isVerifiedUnavailable,
+                        responseRoute:attempt.route,
+                        projectionPolicy:projection.policy,
+                        hasRequestedMedia:hasRequested,
+                        candidateQuality:candidateQuality,
+                        verifiedFallbackCandidate:verifiedFallback)
                     let accepted=hasRequested || result.isVerifiedUnavailablePreferredFallback
                     best=prefer(best,result,requestedQuality:requestedQuality,
-                        rhsQualityOverride:.some(projection.startupCandidateQuality(requestedQuality:requestedQuality)))
+                        rhsQualityOverride:.some(candidateQuality))
                     if accepted{
                         if routingPlan.defersWebpageFallbackUntilWBIFailure,attempt.route == .wbi{
                             await fallbackTracker?.markNotNeeded()

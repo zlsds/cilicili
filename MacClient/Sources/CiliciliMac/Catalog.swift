@@ -434,15 +434,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     typealias StartupWarmKey = PlaybackRequestIdentity<StartupWarmScope>
     nonisolated final class PreloadedSearchWBI: @unchecked Sendable {
+        typealias OffMainWBIHTTPOutcome = (result:Result<PlayURLData,Error>,requestStartedAt:UInt64,networkWindow:(start:Double,end:Double)?)
         typealias PreflightResult = (suppression:StartupWBISuppressionStatus?,hint:StartupWBIRouteHint?,decision:StartupPlayURLSchedulingDecision,
-            inFlight:(startedAt:CFTimeInterval,task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>)?)
+            inFlight:(startedAt:CFTimeInterval,task:Task<OffMainWBIHTTPOutcome,Never>)?)
         let cid:Int
         let queryQuality:Int
         let keys:WBIKeys
         let key:StartupWarmKey
         private let state=OSAllocatedUnfairLock(initialState:(cancelled:false,
             preflight:Optional<Task<PreflightResult,Never>>.none,
-            http:Optional<Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>>.none))
+            http:Optional<Task<OffMainWBIHTTPOutcome,Never>>.none))
         init(cid:Int,queryQuality:Int,keys:WBIKeys,key:StartupWarmKey) {
             self.cid=cid;self.queryQuality=queryQuality;self.keys=keys;self.key=key
         }
@@ -453,7 +454,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             if shouldCancel{task.cancel()}
         }
-        func attachHTTP(_ task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>) {
+        func attachHTTP(_ task:Task<OffMainWBIHTTPOutcome,Never>) {
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
                 s.http=task;return false
@@ -473,7 +474,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             return value
         }
         func cancel() {
-            let tasks=state.withLock{s -> (Task<PreflightResult,Never>?,Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>?) in
+            let tasks=state.withLock{s -> (Task<PreflightResult,Never>?,Task<OffMainWBIHTTPOutcome,Never>?) in
                 s.cancelled=true
                 let p=s.preflight,h=s.http
                 s.preflight=nil;s.http=nil
@@ -542,6 +543,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let completedDate:Date
         let requestSource:StartupPlayURLRequestSource
         let responseOrigin:MacStartupResponseOrigin
+        var networkClock:MacStartupNetworkClock = .init()
     }
     struct StartupCacheCommit:Sendable {
         fileprivate let key:StartupWarmKey
@@ -1252,7 +1254,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     /// The data task is created and resumed synchronously on the main actor
     /// *after* final credential validation, so no old request starts after a switch.
     private func send(_ req:URLRequest,epoch:DesktopCredentialEpoch,extraFence:(@MainActor @Sendable ()->Bool)?=nil,
-        onRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws->(Data,URLResponse){
+        onRequestStarted:(@MainActor @Sendable ()->Void)?=nil,
+        onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async throws->(Data,URLResponse){
         let cancellation=DesktopRequestCancellation()
         let taskID=UUID()
         defer{epoch.remove(taskID)}
@@ -1262,12 +1265,18 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     try validate(epoch)
                     guard extraFence?() ?? true else{throw CatalogError.changedScope}
                 }catch{continuation.resume(throwing:error);return}
+                let networkStartBox=OSAllocatedUnfairLock<Double?>(initialState:nil)
                 let task=session.dataTask(with:req){data,response,error in
+                    let networkEnd=CACurrentMediaTime()
+                    if let start=networkStartBox.withLock({$0}) {
+                        onNetworkWindow?(start,networkEnd)
+                    }
                     if let error{continuation.resume(throwing:error)}
                     else if let data,let response{continuation.resume(returning:(data,response))}
                     else{continuation.resume(throwing:CatalogError.unavailable)}
                 }
                 epoch.add(task,id:taskID)
+                networkStartBox.withLock{$0=CACurrentMediaTime()}
                 cancellation.start(task)
                 onRequestStarted?()
             }
@@ -1278,7 +1287,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             referer:String?=nil,userAgent:String?=nil,
             appRecommendHeaders:[String:String]=[:],extraFence:(@MainActor @Sendable ()->Bool)?=nil,
             onRequestStarted:(@MainActor @Sendable ()->Void)?=nil,
-            demandDetailObserver:MacDemandDetailObserver?=nil) async throws -> (T,HTTPURLResponse){
+            demandDetailObserver:MacDemandDetailObserver?=nil,
+            onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async throws -> (T,HTTPURLResponse){
         let url=try BiliContentEndpoint.resolvedURL(base:base ?? apiBase,path:route,query:params)
         let appRecommendation=base==appRecommendBase && route==BiliAppRecommendRequestPolicy.path && purpose == .main
         guard url.scheme=="https",["api.bilibili.com","passport.bilibili.com"].contains(url.host ?? "") ||
@@ -1316,7 +1326,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         try validate(epoch)
         guard extraFence?() ?? true else{throw CatalogError.changedScope}
         if fence.decision.isCoolingDown{throw BiliAPIError.api(code:fence.decision.reasonCode,message:"接口冷却中，请稍后重试。")}
-        let (bytes,response)=try await send(req,epoch:epoch,extraFence:extraFence,onRequestStarted:onRequestStarted)
+        let (bytes,response)=try await send(req,epoch:epoch,extraFence:extraFence,onRequestStarted:onRequestStarted,onNetworkWindow:onNetworkWindow)
         try validate(epoch)
         guard extraFence?() ?? true else{throw CatalogError.changedScope}
         guard let http=response as? HTTPURLResponse else{throw CatalogError.unavailable}
@@ -1991,6 +2001,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             ? SharedStartupSeedCID.requestHint(bvid:movie.bvid,seedCID:movie.startupCID,selectedCID:selectedCID)
             : nil
         let detailStart=CACurrentMediaTime()
+        let viewNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
         let detailWork:@MainActor @Sendable () async throws -> (Details,Double) = {[self] in
             if let resolvedSearchDetails {
                 try Task.checkCancellation()
@@ -2005,7 +2016,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             #endif
             let (details,_)=try await get(BiliContentEndpoint.detailPath,["bvid":movie.bvid],Details.self,
                 auth:auth,purpose:.playback,extraFence:fence,onRequestStarted:onDetailRequestStarted,
-                demandDetailObserver:demandDetailObserver)
+                demandDetailObserver:demandDetailObserver,
+                onNetworkWindow:{start,end in viewNetworkWindowBox.withLock{$0=(start,end)}})
             let elapsed=(CACurrentMediaTime()-detailStart)*1000
             if let pendingDetail{
                 try Task.checkCancellation()
@@ -2018,8 +2030,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         if #available(macOS 26.0,*),immediateAdmission,requestSource == .foreground {
             detailTask=Task.immediate(priority:.userInitiated,operation:detailWork)
         }else{detailTask=Task(operation:detailWork)}
-        let hintedTask:Task<(PlayURLData,Double,MacStartupResponseOrigin),Error>?=hintedCID.map{cid in
-            let work:@MainActor @Sendable () async throws -> (PlayURLData,Double,MacStartupResponseOrigin) = {[self] in
+        let hintedTask:Task<(PlayURLData,Double,MacStartupResponseOrigin,(start:Double,end:Double)?),Error>?=hintedCID.map{cid in
+            let work:@MainActor @Sendable () async throws -> (PlayURLData,Double,MacStartupResponseOrigin,(start:Double,end:Double)?) = {[self] in
                 try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
                     knownPage:nil,pageAuthority:{
                         let (details,_)=try await detailTask.value
@@ -2040,26 +2052,33 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             if let actualBVID=details.bvid,actualBVID != movie.bvid{throw CatalogError.rejected}
             try Task.checkCancellation()
             guard snapshot()==auth,scope.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
-            let raw:PlayURLData,playURLWorkMs:Double,responseOrigin:MacStartupResponseOrigin
+            let raw:PlayURLData,playURLWorkMs:Double,responseOrigin:MacStartupResponseOrigin,wbiNetworkWindow:(start:Double,end:Double)?
             let reuseHint=SharedStartupSeedCID.canConsume(hint:hintedCID,bvid:movie.bvid,
                 authoritativeBVID:details.bvid,authoritativeCID:cid)
             if reuseHint,let hintedTask{
-                (raw,playURLWorkMs,responseOrigin)=try await hintedTask.value
+                (raw,playURLWorkMs,responseOrigin,wbiNetworkWindow)=try await hintedTask.value
             }else{
                 hintedTask?.cancel()
                 let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:cid,authoritativeBVID:details.bvid,pages:details.pages)
                 let authority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?
                 if let page{authority={page}}else{authority=nil}
-                (raw,playURLWorkMs,responseOrigin)=try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
+                (raw,playURLWorkMs,responseOrigin,wbiNetworkWindow)=try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
                     knownPage:page,pageAuthority:authority,preloadedSearchWBI:preloadedSearchWBI)
             }
             try Task.checkCancellation()
             guard snapshot()==auth,scope.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
             SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,
                 message:"startupCIDPath=\(reuseHint ? "verifiedParallel":hintedCID == nil ? "serialNoSeed":"seedRejected")")
+            let viewNet=viewNetworkWindowBox.withLock{$0}
+            let networkClock=MacStartupNetworkClock(
+                viewNetworkStartAt:viewNet?.start,
+                viewNetworkEndAt:viewNet?.end,
+                wbiNetworkStartAt:wbiNetworkWindow?.start,
+                wbiNetworkEndAt:wbiNetworkWindow?.end)
             return StartupData(details:details,cid:cid,raw:raw,
                 expiresAt:PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL),
-                detailWorkMs:detailWorkMs,playURLWorkMs:playURLWorkMs,completedAt:CACurrentMediaTime(),completedDate:Date(),requestSource:requestSource,responseOrigin:responseOrigin)
+                detailWorkMs:detailWorkMs,playURLWorkMs:playURLWorkMs,completedAt:CACurrentMediaTime(),completedDate:Date(),
+                requestSource:requestSource,responseOrigin:responseOrigin,networkClock:networkClock)
         }onCancel:{hintedTask?.cancel();detailTask.cancel()}
     }
     private func isPlayURLRequestCurrent(_ movie:Movie,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey)->Bool{
@@ -2067,8 +2086,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchPiliPlusWBIQualityAttempt(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,queryQuality:Int,requestedQuality:Int,keys:WBIKeys,
-        preloaded:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>?=nil,
-        preloadedStartedAt:CFTimeInterval?=nil) async -> PiliPlusWBIQualityAttempt {
+        preloaded:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>?=nil,
+        preloadedStartedAt:CFTimeInterval?=nil,
+        onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async -> PiliPlusWBIQualityAttempt {
         let started=preloadedStartedAt ?? CACurrentMediaTime()
         var raw:PlayURLData?
         var selectionElapsed:Double?
@@ -2084,6 +2104,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     await preloaded.value
                 } onCancel: { preloaded.cancel() }
                 try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+                if let window=completed.networkWindow {
+                    onNetworkWindow?(window.start,window.end)
+                }
                 requestStartedAt=completed.requestStartedAt
                 response=try completed.result.get()
             } else {
@@ -2091,15 +2114,18 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 requestStartedAt=DispatchTime.now().uptimeNanoseconds
                 response=try await get("/x/player/wbi/playurl",WBISigner.sign(params,keys:keys),PlayURLData.self,
                     auth:auth,purpose:.playback,referer:"https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(movie.bvid))",
-                    userAgent:BiliSharedPlayURLQuery.userAgent(for:.web),extraFence:fence).0
+                    userAgent:BiliSharedPlayURLQuery.userAgent(for:.web),extraFence:fence,
+                    onNetworkWindow:onNetworkWindow).0
             }
             raw=response
-            let data=try SharedPlayURLCodecPolicy.requirePlayablePayload(response)
+            if let code=response.code,code != 0 {throw BiliAPIError.api(code:code,message:response.message)}
             let selectionStart=CACurrentMediaTime()
-            let selected=SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:requestedQuality)
+            let projection=response.canonicalVariantProjection()
+            let data=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:projection)
+            let selected=projection.startupCandidateQuality(requestedQuality:requestedQuality)
             selectionElapsed=(CACurrentMediaTime()-selectionStart)*1000
-            let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(data,selectedQuality:selected,
-                requestedQuality:requestedQuality,bvid:movie.bvid,cid:cid)
+            let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(data,projection:projection,
+                selectedQuality:selected,requestedQuality:requestedQuality,bvid:movie.bvid,cid:cid)
             try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
             var proven=validated.data
             if let scope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,accountMID:auth.accountMID,
@@ -2118,7 +2144,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchWBIStartupRaceAttempt(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,quality:Int,
-        preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>)?=nil) async -> StartupPlayURLAttempt {
+        preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)?=nil,
+        onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async -> StartupPlayURLAttempt {
         let started=preloadedInitial?.startedAt ?? CACurrentMediaTime()
         var candidate:PlayURLData?
         var authoritative=false
@@ -2134,7 +2161,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let consumedPreload=OSAllocatedUnfairLock(initialState:false)
             let outcome=try await SharedPiliPlusWBIStartupPolicy.run(requestedQuality:quality,keys:keys,
                 request:{[self] q,activeKeys in
-                    let preloaded:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>?
+                    let preloaded:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>?
                     let preloadedStartedAt:CFTimeInterval?
                     if let initial=preloadedInitial,initial.queryQuality==q,
                        consumedPreload.withLock({used in guard !used else{return false};used=true;return true}) {
@@ -2143,7 +2170,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     } else { preloaded=nil; preloadedStartedAt=nil }
                     return await fetchPiliPlusWBIQualityAttempt(movie,cid:cid,auth:auth,key:key,
                         queryQuality:q,requestedQuality:quality,keys:activeKeys,
-                        preloaded:preloaded,preloadedStartedAt:preloadedStartedAt)
+                        preloaded:preloaded,preloadedStartedAt:preloadedStartedAt,onNetworkWindow:onNetworkWindow)
                 },refreshKeys:{[self] in
                     try await refreshPlaybackWBIKeysAfterRiskControl(auth,fence:fence)
                 })
@@ -2246,7 +2273,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         routeOwner:StartupRouteOwner,hintKey:StartupWBIRouteHintKey,canSuppressWBI:Bool,
         networkClass:PlaybackEnvironment.NetworkClass,
         initialRequest:OffMainStartupWBIRequest?,
-        onHTTPTask:(@Sendable (Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>)->Void)?=nil
+        onHTTPTask:(@Sendable (Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)->Void)?=nil
     ) async -> PreloadedSearchWBI.PreflightResult {
         let suppression=await routeOwner.health.suppressionStatus()
         let hint=await routeOwner.hints.hint(for:hintKey)
@@ -2257,7 +2284,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             return (suppression,hint,decision,nil)
         }
         let startedAt=CACurrentMediaTime()
-        let task=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) { () -> (result:Result<PlayURLData,Error>,requestStartedAt:UInt64) in
+        let task=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) { () -> PreloadedSearchWBI.OffMainWBIHTTPOutcome in
             let isScopeCurrent:()->Bool = {
                 guard !initial.epoch.isRetired else{return false}
                 let liveAuth=initial.account.threadSafeCredentialSnapshot(for:.playback,multiAccountEnabled:true)
@@ -2268,6 +2295,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             if let pendingRiskSync=initial.pendingRiskSync { _ = await pendingRiskSync.value }
             let requestStartedAt=DispatchTime.now().uptimeNanoseconds
+            let networkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
             let result:Result<PlayURLData,Error>
             do {
                 try Task.checkCancellation()
@@ -2289,7 +2317,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                             continuation.resume(with:outcome)
                         }
                         guard isScopeCurrent() else{finish(.failure(CatalogError.changedScope));return}
+                        let networkStartBox=OSAllocatedUnfairLock<Double?>(initialState:nil)
                         let dataTask=initial.session.dataTask(with:initial.req){data,response,error in
+                            let networkEnd=CACurrentMediaTime()
+                            if let start=networkStartBox.withLock({$0}) {
+                                networkWindowBox.withLock{$0=(start,networkEnd)}
+                            }
                             if let error{finish(.failure(error))}
                             else if let data,let response{finish(.success((data,response)))}
                             else{finish(.failure(CatalogError.unavailable))}
@@ -2297,6 +2330,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                         guard isScopeCurrent(),initial.epoch.addIfLive(dataTask,id:taskID) else{
                             dataTask.cancel();finish(.failure(CatalogError.changedScope));return
                         }
+                        networkStartBox.withLock{$0=CACurrentMediaTime()}
                         cancellation.start(dataTask)
                     }
                 } onCancel: { cancellation.cancel() }
@@ -2312,7 +2346,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             } catch {
                 result = .failure(error)
             }
-            return (result,requestStartedAt)
+            return (result,requestStartedAt,networkWindowBox.withLock{$0})
         }
         onHTTPTask?(task)
         return (suppression,hint,decision,(startedAt,task))
@@ -2321,9 +2355,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private func fetchStartupRaw(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,
         requestSource:StartupPlayURLRequestSource,knownPage:SharedStartupWebpageIdentity?,
         pageAuthority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?,
-        preloadedSearchWBI:PreloadedSearchWBI?=nil) async throws->(PlayURLData,Double,MacStartupResponseOrigin){
+        preloadedSearchWBI:PreloadedSearchWBI?=nil) async throws->(PlayURLData,Double,MacStartupResponseOrigin,(start:Double,end:Double)?){
         defer { preloadedSearchWBI?.cancel() }
         let started=CACurrentMediaTime(),quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
+        let wbiNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
         let routeOwner=routeOwner(for:key.scope)
         let hintKey=StartupWBIRouteHintKey(bvid:movie.bvid,cid:cid,requestedQuality:quality,accountMID:auth.accountMID,credentialVersion:auth.version)
@@ -2363,7 +2398,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let hint=preflight.hint
         let shouldRaceWBI = !canSuppressWBI || (suppression==nil && hint != .webpageOnly)
         let decision=preflight.decision
-        let preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>)? =
+        let preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)? =
             preflight.inFlight.flatMap { live in cachedWBIKeys.map { (initialQueryQuality,$0,live.startedAt,live.task) } }
         let routing=StartupPlayURLRoutingPlan(schedulingDecision:decision,shouldRaceWBI:shouldRaceWBI,piliPlusStyleEnabled:true,
             allowsWebpage:foreground && pageAuthority != nil,allowsDelayedHedge:foreground && !environment.shouldPreferConservativePlayback)
@@ -2377,7 +2412,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             delayNanoseconds:SharedStartupPlayURLRace.webpageHedgeDelayNanoseconds,requestedQuality:quality,request:webpage):nil
         let result=await SharedStartupPlayURLRace.run(routingPlan:routing,requestedQuality:quality,
             startupGrace:environment.preferredPlayURLStartupGrace,webpageHedge:hedge,request:{[self] route,hedge in
-                if route == .wbi{return await fetchWBIStartupRaceAttempt(movie,cid:cid,auth:auth,key:key,quality:quality,preloadedInitial:preloadedInitial)}
+                if route == .wbi{return await fetchWBIStartupRaceAttempt(movie,cid:cid,auth:auth,key:key,quality:quality,preloadedInitial:preloadedInitial,onNetworkWindow:{start,end in wbiNetworkWindowBox.withLock{$0=(start,end)}})}
                 let pageStarted=CACurrentMediaTime()
                 do{
                     let data:PlayURLData
@@ -2412,11 +2447,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             })
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
         if let best=result.best {
-            let bestProjection=best.data.canonicalVariantProjection()
-            if bestProjection.hasPlayableMediaQuality(quality) || best.isVerifiedUnavailablePreferredFallback {
+            let decision=best.resolveDecision(requestedQuality:quality)
+            if decision.hasRequestedMedia || best.isVerifiedUnavailablePreferredFallback {
                 var data=best.data
                 if best.isVerifiedUnavailablePreferredFallback,
-                   let fallback=bestProjection.verifiedUnavailableFallbackCandidate(requestedQuality:quality) {
+                   let fallback=decision.verifiedFallbackCandidate {
                     let selectedQuality=fallback.selectedQuality
                     let video=fallback.videoStream
                     let audio=fallback.audioStream
@@ -2431,7 +2466,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                             isCIDBound:data.startupCIDBoundIdentity?.matches(bvid:movie.bvid,cid:cid)==true)
                     }
                 }
-                return (data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
+                return (data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute),wbiNetworkWindowBox.withLock{$0})
             }
         }
         let terminalErrors=result.observedErrors.filter{!SharedFullPlayURLFallbackTransaction.permitsAuthenticatedContinuation(after:$0)}
@@ -2443,11 +2478,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             // result. Do not throw it away solely because the optional route
             // timed out; do not launch a further fallback request.
             guard let best=result.best else{throw transportFailure}
-            return (best.data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
+            return (best.data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute),wbiNetworkWindowBox.withLock{$0})
         }
         if !foreground{
             guard let best=result.best else{throw result.lastError ?? BiliAPIError.emptyPlayURL}
-            return (best.data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
+            return (best.data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute),wbiNetworkWindowBox.withLock{$0})
         }
         let retained=result.best?.data
         let operation:@Sendable () async throws->PlayURLData = {[self] in
@@ -2462,7 +2497,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             data=try await PendingTaskDeadline.value(within:deadline,operation:operation) ?? retained
         }else{data=try await operation()}
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
-        return (data.withoutAudioRecoveryLaneOrigin(),(CACurrentMediaTime()-started)*1000,.fallbackTransactionUnknown)
+        return (data.withoutAudioRecoveryLaneOrigin(),(CACurrentMediaTime()-started)*1000,.fallbackTransactionUnknown,wbiNetworkWindowBox.withLock{$0})
     }
     /// The existing configured/explicit web WBI and authenticated legacy lanes.
     /// No alternate identity, app access key, cross-cookie merge or webpage GET.
@@ -2482,8 +2517,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     let query=BiliSharedPlayURLQuery.standard(bvid:movie.bvid,cid:cid,qn:quality,streamSource:source,codecPreference:codec)
                     let response=try await get(BiliContentEndpoint.playURLPath,query,PlayURLData.self,auth:auth,purpose:.playback,
                         referer:referer,userAgent:BiliSharedPlayURLQuery.userAgent(for:source),extraFence:fence).0
+                    if let code=response.code,code != 0 {throw BiliAPIError.api(code:code,message:response.message)}
+                    let projection=response.canonicalVariantProjection()
                     let requested=try SharedPlayURLCodecPolicy.requireRequestedQualityIfNeeded(
-                        SharedPlayURLCodecPolicy.requirePlayablePayload(response),requestedQuality:quality)
+                        SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:projection),
+                        projection:projection,requestedQuality:quality)
                     guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
                     return(requested,())
                 }
@@ -2494,18 +2532,23 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 let query=BiliSharedPlayURLQuery.standard(bvid:movie.bvid,cid:cid,qn:quality,streamSource:source,codecPreference:codec)
                 var next=current
                 let raw:PlayURLData
+                let rawProjection:PlayURLData.CanonicalVariantProjection
                 do{
                     let response=try await get("/x/player/wbi/playurl",WBISigner.sign(query,keys:current.keys),PlayURLData.self,
                         auth:auth,purpose:.playback,referer:referer,userAgent:BiliSharedPlayURLQuery.userAgent(for:source),extraFence:fence).0
-                    raw=try SharedPlayURLCodecPolicy.requirePlayablePayload(response)
+                    if let code=response.code,code != 0 {throw BiliAPIError.api(code:code,message:response.message)}
+                    rawProjection=response.canonicalVariantProjection()
+                    raw=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:rawProjection)
                 }catch where !current.didRefreshRiskControl && SharedWBIRefreshPolicy.isRiskControlError(error){
                     next.keys=try await refreshPlaybackWBIKeysAfterRiskControl(auth,fence:fence)
                     next.didRefreshRiskControl=true
                     let response=try await get("/x/player/wbi/playurl",WBISigner.sign(query,keys:next.keys),PlayURLData.self,
                         auth:auth,purpose:.playback,referer:referer,userAgent:BiliSharedPlayURLQuery.userAgent(for:source),extraFence:fence).0
-                    raw=try SharedPlayURLCodecPolicy.requirePlayablePayload(response)
+                    if let code=response.code,code != 0 {throw BiliAPIError.api(code:code,message:response.message)}
+                    rawProjection=response.canonicalVariantProjection()
+                    raw=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:rawProjection)
                 }
-                let requested=try SharedPlayURLCodecPolicy.requireRequestedQualityIfNeeded(raw,requestedQuality:quality)
+                let requested=try SharedPlayURLCodecPolicy.requireRequestedQualityIfNeeded(raw,projection:rawProjection,requestedQuality:quality)
                 guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
                 return(requested,next)
             }
@@ -2825,14 +2868,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         func acceptable(_ data:StartupData,_ plan:MacDeclaredPlaybackPlan)->Bool{
             if plan.variant.satisfiesPreferredQuality(quality){return true}
-            guard key.scope.networkSelection.isAutomatic,!data.raw.shouldRefetchForPreferredQuality(quality),
+            guard key.scope.networkSelection.isAutomatic else{return false}
+            let projection=data.raw.canonicalVariantProjection()
+            guard !projection.shouldRefetchForPreferredQuality(quality),
                 let proof=data.raw.verifiedStartupFallback,
                 let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:data.cid,
                     authoritativeBVID:data.details.bvid,pages:data.details.pages) else{return false}
             return proof.permitsCachedFallback(data:data.raw,bvid:movie.bvid,cid:data.cid,page:page.page,
                 requestedQuality:quality,networkGeneration:key.scope.network.networkGeneration,
                 cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
-                prefersBackupAudioURL:key.scope.backupAudio,selected:plan.variant)
+                prefersBackupAudioURL:key.scope.backupAudio,selected:plan.variant,projection:projection)
         }
         var value:StartupData,plan:MacDeclaredPlaybackPlan
         if let prepared,let cached=resolve(prepared),acceptable(prepared,cached){
@@ -2949,6 +2994,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         ]
         if let count=plan.targetDASHCandidateCount{fields["builtTargetDASHCandidateCount"]=String(count)}
         if let count=plan.targetProgressiveCandidateCount{fields["builtTargetProgressiveCandidateCount"]=String(count)}
+        for (k,v) in value.networkClock.evidenceFields(tapAt:intent.at) { fields[k]=v }
         StartupTapMeasurementLedger.shared.initialRegionalEvidence(intent,
             values:plan.networkSelection.regionalPreference.diagnosticFields(data:value.raw,
                 videoStream:plan.variant.videoStream,audioStream:plan.variant.audioStream,

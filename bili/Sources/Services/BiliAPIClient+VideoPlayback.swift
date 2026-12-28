@@ -1324,9 +1324,9 @@ extension BiliAPIClient {
         }
         if let racedStartupResult {
             let racedStartupData = racedStartupResult.data
-            let racedProjection = racedStartupData.canonicalVariantProjection()
-            let racedQ = racedProjection.startupCandidateQuality(requestedQuality: requestedQuality)
-            if racedProjection.hasPlayableMediaQuality(requestedQuality) {
+            let decision = racedStartupResult.resolveDecision(requestedQuality: requestedQuality)
+            let racedQ = decision.candidateQuality
+            if decision.hasRequestedMedia {
                 recordPipeline(fullFallbackStart: nil, fullFallbackStatus: "notStarted",
                     selectedData: racedStartupData, outcome: "raceTarget", racedData: racedStartupData,
                     racedQualityOverride: .some(racedQ), selectedQualityOverride: .some(racedQ))
@@ -1339,7 +1339,7 @@ extension BiliAPIClient {
                 var verified = racedStartupData
                 // The race already verified authoritative unavailability. Do not infer proof
                 // from a lower-quality payload, deadline result or a memory alias.
-                if let fallback = racedProjection.verifiedUnavailableFallbackCandidate(requestedQuality: requestedQuality),
+                if let fallback = decision.verifiedFallbackCandidate,
                    NetworkPathSnapshot.shared.networkGeneration == proofNetworkGeneration,
                    PlaybackHardwareDecodePolicy.stored() == proofRequiresHardwareDecode,
                    PlaybackAudioURLPolicy.stored() == proofPrefersBackupAudioURL {
