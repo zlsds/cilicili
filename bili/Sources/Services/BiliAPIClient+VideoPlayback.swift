@@ -485,9 +485,10 @@ extension BiliAPIClient {
         }
         let variants = data?.playVariants ?? []
         let playableVariants = variants.filter(\.isPlayable)
+        let highest = playableVariants.map(\.quality).max() ?? 0
         let qualities = playableVariants.map { "\($0.quality)\($0.audioURL == nil ? "p" : "d")" }.joined(separator: ",")
         PlayerMetricsLog.logger.info(
-            "playURLStage stage=\(stage, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) elapsedMs=\(elapsed, format: .fixed(precision: 1), privacy: .public) variants=\(variants.count, privacy: .public) playable=\(playableVariants.count, privacy: .public) highest=\(data?.highestPlayableQuality ?? 0, privacy: .public) durl=\((data?.durl?.isEmpty == false), privacy: .public) dash=\((data?.dash?.video?.isEmpty == false), privacy: .public) qualities=\(qualities.isEmpty ? "-" : qualities, privacy: .public) raw=\(data?.rawPlayURLSummary ?? "-", privacy: .public)"
+            "playURLStage stage=\(stage, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) elapsedMs=\(elapsed, format: .fixed(precision: 1), privacy: .public) variants=\(variants.count, privacy: .public) playable=\(playableVariants.count, privacy: .public) highest=\(highest, privacy: .public) durl=\((data?.durl?.isEmpty == false), privacy: .public) dash=\((data?.dash?.video?.isEmpty == false), privacy: .public) qualities=\(qualities.isEmpty ? "-" : qualities, privacy: .public) raw=\(data?.rawPlayURLSummary ?? "-", privacy: .public)"
         )
     }
     func clearCachedPlayURLFailures(bvid: String, cid: Int? = nil) async {
