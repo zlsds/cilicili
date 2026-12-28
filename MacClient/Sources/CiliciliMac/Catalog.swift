@@ -2624,21 +2624,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         ]
         if let count=plan.targetDASHCandidateCount{fields["builtTargetDASHCandidateCount"]=String(count)}
         if let count=plan.targetProgressiveCandidateCount{fields["builtTargetProgressiveCandidateCount"]=String(count)}
-        let regional=plan.networkSelection.regionalPreference
-        if !regional.isAutomatic {
-            let allowed:(URL)->Bool={BiliDeclaredMediaPolicy.acceptsRelay($0) && plan.networkSelection.permitsDeclaredMediaURL($0)}
-            let videoDeclared:[URL]
-            if let stream=plan.variant.videoStream {
-                videoDeclared=BiliDeclaredMediaPolicy.candidates(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs)
-            } else if let items=value.raw.durl,items.count==1,let item=items.first {
-                videoDeclared=BiliDeclaredMediaPolicy.candidates(primary:URL(string:item.url),backups:item.backupURL?.compactMap(URL.init(string:)) ?? [])
-            } else {videoDeclared=[]}
-            fields["videoRegionPreferenceStatus"]=regional.status(for:videoDeclared.filter(allowed),selected:plan.variant.videoURL)
-            if let stream=plan.variant.audioStream {
-                let declared=BiliDeclaredMediaPolicy.candidates(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs)
-                fields["audioRegionPreferenceStatus"]=regional.status(for:declared.filter(allowed),selected:plan.variant.audioURL)
-            }
-        }
+        fields.merge(plan.networkSelection.regionalPreference.diagnosticFields(data:value.raw,variant:plan.variant,
+            plannedVideoURL:plan.videoCandidates.first,plannedAudioURL:plan.audioCandidates.first,
+            excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,policyApplies:plan.networkSelection.isAutomatic)){_,new in new}
         StartupTapMeasurementLedger.shared.evidence(intent,values:fields)
     }
     func generateLogin(expectedAuth:BiliAccountCredentialSnapshot) async throws->QRCodeLoginInfo{

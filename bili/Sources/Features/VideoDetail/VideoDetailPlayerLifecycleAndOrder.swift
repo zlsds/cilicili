@@ -441,6 +441,15 @@ extension VideoDetailViewModel {
         var resolvedVideoURL: URL? = isAudioOnly ? nil : variant.videoURL
         var resolvedAudioURL: URL? = listenAudioVariant?.url ?? variant.audioURL
         let resolvedCDNPreference: PlaybackCDNPreference
+        func recordRegionalEvidence() {
+            guard let measuredTap,let data=currentPlayURLData,
+                  let sourceScope=currentPlayURLContextScope,
+                  sourceScope==currentPlaybackSourceContextScope() else{return}
+            StartupTapMeasurementLedger.shared.evidence(measuredTap,
+                values:libraryStore.currentRegionalCDNPreference.diagnosticFields(data:data,variant:variant,
+                    plannedVideoURL:resolvedVideoURL,plannedAudioURL:resolvedAudioURL,
+                    excludeBiliMCDN:libraryStore.excludeBiliMCDN,policyApplies:usesMPVAutoDeclared))
+        }
         if usesMPVAutoDeclared {
             let hint = libraryStore.automaticPlaybackCDNHostHint()
             let scope = PlaybackCDNRouteHealthScope.current()
@@ -557,6 +566,7 @@ extension VideoDetailViewModel {
                 resolvedEngine = engine
             }
             resolvedCDNPreference = .automatic
+            recordRegionalEvidence()
             return PlayerStateViewModel(
                 videoURL: resolvedVideoURL, audioURL: resolvedAudioURL,
                 videoStream: isAudioOnly ? nil : variant.videoStream,
@@ -576,6 +586,7 @@ extension VideoDetailViewModel {
         } else {
             resolvedCDNPreference = libraryStore.effectivePlaybackCDNPreference
         }
+        recordRegionalEvidence()
         return PlayerStateViewModel(
             videoURL: resolvedVideoURL, audioURL: resolvedAudioURL,
             videoStream: isAudioOnly ? nil : variant.videoStream,

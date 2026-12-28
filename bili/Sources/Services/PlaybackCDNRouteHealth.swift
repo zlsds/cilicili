@@ -104,12 +104,14 @@ nonisolated struct PlaybackCDNRouteHealthSummary: Equatable, Sendable {
     let score: Double
     let isDegraded: Bool
     let isTrustedCandidate: Bool
+    // Derived from the existing bounded sample ring; not persisted or scored separately.
+    var totalFailures: Int? = nil
 
     static func empty(host: String) -> PlaybackCDNRouteHealthSummary {
         PlaybackCDNRouteHealthSummary(
             host: host, trustedSamples: 0, recentFailures: 0, goodStartups: 0, slowStartups: 0, bufferingEvents: 0,
             recentBufferingEvents: 0, averageStartupMilliseconds: nil, score: .infinity, isDegraded: false,
-            isTrustedCandidate: false)
+            isTrustedCandidate: false, totalFailures: 0)
     }
 }
 
@@ -223,7 +225,7 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             host: host, trustedSamples: samples.count, recentFailures: recentFailures, goodStartups: goodStartups,
             slowStartups: slowStartups, bufferingEvents: bufferingEvents, recentBufferingEvents: recentBuffering,
             averageStartupMilliseconds: averageStartup, score: score, isDegraded: isDegraded,
-            isTrustedCandidate: recentCandidates.count >= Self.minimumCandidateSamples)
+            isTrustedCandidate: recentCandidates.count >= Self.minimumCandidateSamples,totalFailures: failures)
     }
 
     mutating func orderedURLs(

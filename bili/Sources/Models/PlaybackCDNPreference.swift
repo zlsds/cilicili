@@ -351,15 +351,19 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
         let region,carrier:String
         static func parse(_ url:URL)->Self? {
             guard BiliDeclaredMediaPolicy.acceptsRelay(url),!url.isPCDNOrMCDNURL,
-                  !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(url),
-                  let host=url.host?.lowercased(),host.hasSuffix(".bilivideo.com")
-            else{return nil}
+                  !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(url) else{return nil}
+            return label(url)
+        }
+        // Public regional naming only, not route admission. Counting labels before
+        // policy filtering distinguishes present-but-excluded from not declared.
+        fileprivate static func label(_ url:URL)->Self? {
+            guard let host=url.host?.lowercased(),host.hasSuffix(".bilivideo.com") else{return nil}
             let label=String(host.dropLast(".bilivideo.com".count))
             // Match one exact host label, never a nested attacker-controlled
             // label or a general upos-sz mirror/provider-name heuristic.
             guard !label.contains(".") else{return nil}
             let parts=label.split(separator:"-",omittingEmptySubsequences:false).map(String.init)
-            guard parts.count>=4,parts[0]=="cn",let region=PlaybackCDNRegionalPreference.normalizedRegion(parts[1]),
+            guard parts.count>=4,["cn","ec"].contains(parts[0]),let region=PlaybackCDNRegionalPreference.normalizedRegion(parts[1]),
                   let carrier=PlaybackCDNRegionalPreference.normalizedCode(parts[2]),parts.dropFirst(3).allSatisfy({!$0.isEmpty && $0.utf8.allSatisfy(PlaybackCDNRegionalPreference.isASCIICodeByte)})
             else{return nil}
             return .init(region:region,carrier:carrier)
@@ -410,29 +414,80 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
     }
     /// Only compare candidates already in the same existing eligibility /
     /// health tier. Nonmatching/unknown regions stay usable in original order.
-    func rank(_ url:URL)->Int {
-        guard !isAutomatic,let route=DeclaredRegion.parse(url),let index=regionCodes.firstIndex(of:route.region) else{return Int.max}
+    func rank(_ url:URL)->Int { rank(DeclaredRegion.parse(url)) }
+    private func rank(_ route:DeclaredRegion?)->Int {
+        guard !isAutomatic,let route,let index=regionCodes.firstIndex(of:route.region) else{return Int.max}
         return index*2+(carrierCode==nil || carrierCode==route.carrier ? 0:1)
     }
-    func preferredUnknownOrder(_ urls:[URL],isUnobserved:(URL)->Bool={_ in true})->[URL] {
+    func preferredCleanOrder(_ urls:[URL],isEligible:(URL)->Bool)->[URL] {
         guard !isAutomatic,urls.count>1 else{return urls}
-        let unknownIndices=urls.indices.filter{isUnobserved(urls[$0])}
-        let sorted=unknownIndices.sorted{
+        let eligibleIndices=urls.indices.filter{isEligible(urls[$0])}
+        let sorted=eligibleIndices.sorted{
             let a=rank(urls[$0]),b=rank(urls[$1])
             return a==b ? $0<$1:a<b
         }
         var result=urls
-        for (target,source) in zip(unknownIndices,sorted){result[target]=urls[source]}
+        for (target,source) in zip(eligibleIndices,sorted){result[target]=urls[source]}
         return result
     }
-    func status(for urls:[URL],selected:URL?)->String {
+    func status(for urls:[URL],selected:URL?,eligible:[URL]?=nil)->String {
         guard !isAutomatic else{return "automatic"}
-        guard urls.contains(where:{rank($0) != Int.max}) else{return "unavailable"}
-        return selected.map{rank($0) != Int.max}==true ? "selectedDeclared":"availableNotSelected"
+        let labels=urls.compactMap(DeclaredRegion.label)
+        guard !labels.isEmpty else{return "noDeclaredRegional"}
+        guard labels.contains(where:{rank($0) != Int.max}) else{return "otherRegionOnly"}
+        let allowed=eligible ?? urls
+        guard allowed.contains(where:{rank($0) != Int.max}) else{return "matchedPolicyExcluded"}
+        return selected.map{allowed.contains($0) && rank($0) != Int.max}==true ? "selectedDeclared":"availableNotSelected"
     }
-    static func isUnobserved(_ health:PlaybackCDNRouteHealthSummary)->Bool{
-        health.trustedSamples==0 && health.recentFailures==0 &&
-            health.averageStartupMilliseconds==nil && !health.isDegraded
+    // Region may rank a clean route with zero/new successful observations or a
+    // clean trusted route tied on actual health. Unproved failure count is not
+    // evidence that a previously sampled route is clean.
+    static func canPreferCleanHealth(_ health:PlaybackCDNRouteHealthSummary)->Bool {
+        !health.isDegraded && health.recentFailures==0 && health.slowStartups==0 &&
+            health.bufferingEvents==0 && health.recentBufferingEvents==0 &&
+            (health.totalFailures==0 || (health.totalFailures==nil && health.trustedSamples==0))
+    }
+    static func canPreferSparseHealth(_ health:PlaybackCDNRouteHealthSummary)->Bool {
+        !health.isTrustedCandidate && (0...2).contains(health.trustedSamples) && canPreferCleanHealth(health)
+    }
+    // With all other score terms equal, 6 points is 100ms of observed startup
+    // latency at the existing 0.06 coefficient. Not a measured physical RTT.
+    static let cleanTrustedScoreBand=6.0
+
+    /// Counts distinct parsed URLs in the already-decoded response and exact
+    /// planned representation. Labels, counts, and fixed enums only; no URL,
+    /// host, signature, credential, or new request. A planned route is not
+    /// evidence of successful playback or actual final redirect destination.
+    func diagnosticFields(data:PlayURLData,variant:PlayVariant,plannedVideoURL:URL?,plannedAudioURL:URL?,
+                          excludeBiliMCDN:Bool,policyApplies:Bool=true)->[String:String] {
+        func streamURLs(_ stream:DASHStream)->[URL] {
+            [URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs
+        }
+        func durlURLs(_ item:PlayDURL)->[URL] {
+            [URL(string:item.url)].compactMap{$0}+(item.backupURL ?? []).compactMap(URL.init(string:))
+        }
+        let allVideo=(data.dash?.video ?? []).flatMap(streamURLs)+(data.durl ?? []).flatMap(durlURLs)
+        let allAudio=(data.dash?.audio ?? []).flatMap(streamURLs)
+        let selectedVideo=variant.videoStream.map(streamURLs) ??
+            (variant.isProgressiveFastStart && data.durl?.count==1 ? data.durl?.first.map(durlURLs) ?? []:[])
+        let selectedAudio=variant.audioStream.map(streamURLs) ?? []
+        var fields=[String:String]()
+        func append(_ prefix:String,all:[URL],selected:[URL],planned:URL?) {
+            let raw=Array(Set(all)),exact=Array(Set(selected))
+            let labels=raw.compactMap(DeclaredRegion.label),exactLabels=exact.compactMap(DeclaredRegion.label)
+            let eligible=exact.filter{DeclaredRegion.parse($0) != nil &&
+                SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN)}
+            fields[prefix+"RawRegionalCount"]=String(labels.count)
+            fields[prefix+"RawMatchedRegionalCount"]=String(labels.filter{rank($0) != Int.max}.count)
+            fields[prefix+"SpecRegionalCount"]=String(exactLabels.count)
+            fields[prefix+"SpecMatchedRegionalCount"]=String(exactLabels.filter{rank($0) != Int.max}.count)
+            fields[prefix+"EligibleRegionalCount"]=String(eligible.count)
+            fields[prefix+"EligibleMatchedRegionalCount"]=String(eligible.filter{rank($0) != Int.max}.count)
+            fields[prefix+"RegionPreferenceStatus"]=policyApplies ? status(for:exact,selected:planned,eligible:eligible):"policyInactive"
+        }
+        append("video",all:allVideo,selected:selectedVideo,planned:plannedVideoURL)
+        append("audio",all:allAudio,selected:selectedAudio,planned:plannedAudioURL)
+        return fields
     }
 }
 
@@ -831,7 +886,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
 
         func rankSlice(_ slice: [URL]) -> [URL] {
             guard slice.count > 1 else { return slice }
-            let entries = slice.enumerated().map { idx, url -> (index: Int, url: URL, tier: Int, score: Double) in
+            let entries = slice.enumerated().map { idx, url -> (index: Int, url: URL, tier: Int, score: Double, health:PlaybackCDNRouteHealthSummary) in
                 let host = (url.host ?? "").lowercased()
                 let summary = lookupHealth(url)
                 let tier: Int
@@ -842,9 +897,9 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 } else {
                     tier = 1
                 }
-                return (idx, url, tier, summary.score.isFinite ? summary.score : .infinity)
+                return (idx, url, tier, summary.score.isFinite ? summary.score : .infinity,summary)
             }
-            func sortGroup(_ items: [(index: Int, url: URL, tier: Int, score: Double)]) -> [URL] {
+            func sortGroup(_ items: [(index: Int, url: URL, tier: Int, score: Double, health:PlaybackCDNRouteHealthSummary)]) -> [URL] {
                 let sorted: [URL]
                 if items.first?.tier == 1 {
                     sorted = items.map(\.url)
@@ -854,34 +909,43 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                     let byScore = items.sorted { lhs, rhs in
                         lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
                     }
+                    let prefersRegion=items.first?.tier==0 && !effectiveRegionalPreference.isAutomatic &&
+                        items.contains{effectiveRegionalPreference.rank($0.url) != Int.max &&
+                            PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health)}
                     var ordered: [URL] = []
                     var first = 0
                     while first < byScore.count {
                         let anchor = byScore[first].score
+                        let anchorClean=prefersRegion && PlaybackCDNRegionalPreference.canPreferCleanHealth(byScore[first].health)
                         var end = first + 1
                         while end < byScore.count {
-                            let score = byScore[end].score
-                            guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= 0.01) else { break }
+                            let next=byScore[end],score=next.score
+                            let band=anchorClean && PlaybackCDNRegionalPreference.canPreferCleanHealth(next.health)
+                                ? PlaybackCDNRegionalPreference.cleanTrustedScoreBand:0.01
+                            guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= band) else { break }
                             end += 1
                         }
-                        ordered += byScore[first..<end].sorted { lhs, rhs in
-                            if lhs.tier == 0 {
-                                let a = effectiveRegionalPreference.rank(lhs.url), b = effectiveRegionalPreference.rank(rhs.url)
-                                if a != b { return a < b }
-                            }
-                            return lhs.index < rhs.index
+                        let group=byScore[first..<end]
+                        // Preserve exact health ordering across a wider regional band;
+                        // only eligible clean routes can trade <=6 score points for geography.
+                        let narrowGroup=group.last.map{$0.score==anchor || $0.score-anchor<=0.01} ?? true
+                        let base=group.sorted{lhs,rhs in
+                            narrowGroup || lhs.score==rhs.score ? lhs.index<rhs.index:lhs.score<rhs.score
                         }.map(\.url)
+                        if prefersRegion {
+                            let clean=Set(group.filter{PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health)}.map(\.url))
+                            ordered += effectiveRegionalPreference.preferredCleanOrder(base){clean.contains($0)}
+                        } else {ordered += base}
                         first = end
                     }
                     sorted = ordered
                 }
-                // Prefer region only among genuinely unobserved slots; a
-                // partially measured route retains its baseline position.
+                // Unknown and 1–2 successful, still-untrusted clean observations
+                // share the same regional ordering. Negative evidence never promotes.
                 let preferred:[URL]
                 if items.first?.tier==1 {
-                    preferred=effectiveRegionalPreference.preferredUnknownOrder(sorted){
-                        PlaybackCDNRegionalPreference.isUnobserved(lookupHealth($0))
-                    }
+                    let sparse=Set(items.filter{PlaybackCDNRegionalPreference.canPreferSparseHealth($0.health)}.map(\.url))
+                    preferred=effectiveRegionalPreference.preferredCleanOrder(sorted){sparse.contains($0)}
                 } else {preferred=sorted}
                 return isCellularNetwork
                     ? CellularBiliTrafficCompatibility.prioritizedURLs(preferred, isCellularNetwork: true)
@@ -1488,8 +1552,8 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         let regionalNeutral:[URL]
         if prefersBackupAudioURL {regionalNeutral=tier2UnprovenClean}
         else {
-            regionalNeutral=regionalPreference.preferredUnknownOrder(tier2UnprovenClean){
-                PlaybackCDNRegionalPreference.isUnobserved(lookupHealth(($0.host ?? "").lowercased()))
+            regionalNeutral=regionalPreference.preferredCleanOrder(tier2UnprovenClean){
+                PlaybackCDNRegionalPreference.canPreferSparseHealth(lookupHealth(($0.host ?? "").lowercased()))
             }
         }
         return Plan(
