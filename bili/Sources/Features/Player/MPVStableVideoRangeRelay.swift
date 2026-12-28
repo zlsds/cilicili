@@ -2734,6 +2734,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let now = CACurrentMediaTime()
             self.stateLock.withLock { state in
                 guard !state.isClosed, var current = state.audioRoute, current.id == route.id,
+                      current.lifetime.seekEpoch == route.lifetime.seekEpoch,
                       current.resumes > 0,
                       now - current.lastReplenishAt >= MPVStableVideoRangeRelayPolicy.budgetReplenishCooldownSeconds
                 else { return }

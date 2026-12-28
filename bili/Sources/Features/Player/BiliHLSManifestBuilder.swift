@@ -128,11 +128,13 @@ enum BiliHLSManifestBuilder {
         }
     }
     static func httpHeaders(referer: String, cookieHeader: String? = nil) -> [String: String] {
-        var headers = ["User-Agent":
+        _ = cookieHeader
+        var headers = BiliDeclaredMediaPolicy.mediaHeaders([
+            "User-Agent":
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
-            "Referer": referer, "Origin": "https://www.bilibili.com",
-            "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9", ]
-        if let cookieHeader, !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
+            "Accept": "*/*", "Accept-Language": "zh-CN,zh;q=0.9",
+        ])
+        if !referer.isEmpty { headers["Referer"] = referer }
         return headers
     }
     private static func validateHardwareDecoding(for source: PlayerStreamSource) throws {

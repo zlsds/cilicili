@@ -2270,8 +2270,23 @@ enum HLSRemoteRangeStreamer {
 
             if !didStartResponse {
                 let latestEpochForNext = identityPolicy?.currentNetworkGeneration?() ?? legEpoch
+                let canRetrySingleSourcePreResponse: Bool = {
+                    guard identityPolicy?.allowSingleSourceTransientResume == true,
+                          !hasAlternateSource,
+                          !(legError is HLSRemoteDeterministicIdentityError),
+                          !(legError is CancellationError),
+                          !(legError is HLSExperimentalPrefixResponderRefusal),
+                          (surfacedLegError as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true,
+                          identityPolicy?.expectedTotalLength != nil,
+                          identityPolicy?.expectedStrongETag != nil
+                    else { return false }
+                    if let failure = surfacedLegError as? HLSBridgeRemoteFailure {
+                        return failure.category == .network || failure.category == .timeout || failure.category == .serverUnavailable
+                    }
+                    return true
+                }()
                 if let identityPolicy,
-                   hasEligibleAlternate(latestEpochForNext),
+                   (hasEligibleAlternate(latestEpochForNext) || canRetrySingleSourcePreResponse),
                    episodeResumeCount < maxAllowedResumes,
                    HLSBridgeRemoteFailure.reason(for: surfacedLegError).category != .cancelled
                 {
@@ -2281,12 +2296,12 @@ enum HLSRemoteRangeStreamer {
                     let budget = max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25)
                     let remaining = max(0, budget - (now - lastDownstreamByteAt))
                     if remaining > 0.15 {
-                        if (surfacedLegError as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true { stalledURLs.append(currentURL) }
+                        if hasAlternateSource, (surfacedLegError as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true { stalledURLs.append(currentURL) }
                         resumeCount += 1
                         episodeResumeCount += 1
                         pendingResumeCharge = true
                         pendingResumeError = surfacedLegError
-                        activeURLIndex = (activeURLIndex + 1) % allURLs.count
+                        if hasAlternateSource { activeURLIndex = (activeURLIndex + 1) % allURLs.count }
                         continue
                     }
                 }
@@ -3365,18 +3380,28 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
     func urlSession(_:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
         newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void) {
         guard let url=request.url else { completionHandler(nil);return }
-        if !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) {
+        let origin = task.originalRequest?.url ?? response.url ?? url
+        let mcdnRejected = !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url)
+        let redirectRejected = !SharedMediaProbeRedirectFence.permitsRedirect(original: origin, target: url)
+        if mcdnRejected || redirectRejected {
             lock.lock()
             let rejected=handlers.removeValue(forKey:ObjectIdentifier(task))
             lock.unlock()
             // The exact policy result wins before URLSession can deliver a 302
             // or an ordinary cancelled error to the range caller.
-            rejected?.complete(error:HLSBridgeRemoteFailure.excludedMCDN(statusCode:response.statusCode))
+            let failure: HLSBridgeRemoteFailure = mcdnRejected
+                ? .excludedMCDN(statusCode: response.statusCode)
+                : .httpStatus(response.statusCode, url: url, range: nil)
+            rejected?.complete(error: failure)
             completionHandler(nil)
             task.cancel()
             return
         }
-        completionHandler(request)
+        var sanitized = request
+        sanitized.httpShouldHandleCookies = false
+        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        completionHandler(sanitized)
     }
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {

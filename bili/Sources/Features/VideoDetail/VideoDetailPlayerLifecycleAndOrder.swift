@@ -597,7 +597,7 @@ extension VideoDetailViewModel {
                 dynamicRange: isAudioOnly ? .sdr : variant.dynamicRange,
                 cdnPreference: resolvedCDNPreference, requestedCDNPreference: libraryStore.playbackCDNPreference, metricsID: detail.bvid,
                 httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
-                    referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
+                    referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
                 artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
                 playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
         } else {
@@ -617,7 +617,7 @@ extension VideoDetailViewModel {
             dynamicRange: isAudioOnly ? .sdr : variant.dynamicRange,
             cdnPreference: resolvedCDNPreference, requestedCDNPreference: libraryStore.playbackCDNPreference, metricsID: detail.bvid,
             httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
-                referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
+                referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
             playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
     }
@@ -722,11 +722,7 @@ extension VideoDetailViewModel {
         }
         playerViewModel.onExplicitRetryRequested = { [weak self, weak playerViewModel] in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
-            self.playbackRecoveryAttemptCount = 0
-            self.playbackRecoveryCoordinator.reset()
-            self.failedPlayVariantIDs.removeAll()
-            self.sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
-            self.noDeclaredCandidatesAttemptOwner.resetForExplicitUserRetry()
+            self.resetPlaybackRecoveryBudgetsForExplicitUserRetry()
         }
         playerViewModel.onPlaybackFailureWithReason = { [weak self, weak playerViewModel] message, reason in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
@@ -1464,6 +1460,14 @@ extension VideoDetailViewModel {
         renderStoreSyncTask = nil
         pendingRenderStoreSyncs = []
         renderStoreSyncGeneration += 1
+    }
+    func resetPlaybackRecoveryBudgetsForExplicitUserRetry() {
+        playbackRecoveryAttemptCount = 0
+        playbackRecoveryCoordinator.reset()
+        failedPlayVariantIDs.removeAll()
+        sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
+        noDeclaredCandidatesAttemptOwner.resetForExplicitUserRetry()
+        chainFailedVideoURLMemory.clear()
     }
     private func resetPlaybackRecoveryStateForNavigation() {
         pendingVideoListenPlaybackIntent = nil

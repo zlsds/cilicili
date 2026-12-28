@@ -4046,7 +4046,13 @@ struct LocalHLSBridge: Sendable {
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = timeoutInterval
         request.networkServiceType = .video
-        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+        request.httpShouldHandleCookies = false
+        let sanitizedHeaders = BiliDeclaredMediaPolicy.mediaHeaders(headers)
+        sanitizedHeaders.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+        if let referer = headers.first(where: { $0.key.caseInsensitiveCompare("Referer") == .orderedSame })?.value,
+           !referer.isEmpty {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
         request.setValue("bytes=\(range.start)-\(range.endInclusive)", forHTTPHeaderField: "Range")
         let data: Data
         let response: URLResponse

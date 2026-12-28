@@ -7015,13 +7015,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 )
                 self.didFailStandbyPiPHandoff = true
                 self.isCustomPictureInPictureStarting = false
+                self.isPictureInPictureActive = false
                 avEngine.pause()
                 self.pictureInPictureController?.stopPictureInPicture()
                 self.needsRestoreMPVOnForeground = true
+                self.syncPictureInPictureState()
                 if UIApplication.shared.applicationState != .background {
                     self.scheduleReturnFromStandbyPiPToMPV(immediate: true)
                 }
-                self.syncPictureInPictureState()
             }
         }
     }
@@ -7330,10 +7331,7 @@ extension PlayerStateViewModel: AVPictureInPictureControllerDelegate {
             )
             self.isCustomPictureInPictureStarting = false
             self.isPictureInPictureActive = false
-            if isStandbyController {
-                self.syncPictureInPictureState()
-                return
-            }
+            self.syncPictureInPictureState()
             if self.isSwappedToAVPlayerForMPVBackgroundPiP {
                 self.standbyPiPHandoffTask?.cancel()
                 self.standbyPiPHandoffTask = nil
@@ -7342,6 +7340,9 @@ extension PlayerStateViewModel: AVPictureInPictureControllerDelegate {
                 if UIApplication.shared.applicationState != .background {
                     self.scheduleReturnFromStandbyPiPToMPV(immediate: true)
                 }
+                return
+            }
+            if isStandbyController {
                 return
             }
             if self.isTrackingMiniPlayerPictureInPictureStart && self.miniPlayerPictureInPictureIssueCount < 2 {

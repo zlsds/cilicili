@@ -1099,7 +1099,7 @@ nonisolated extension PlayURLData {
             },
             resolveURL: audioURL)
         let videosByQuality = Dictionary(grouping: dash?.video ?? [], by: { $0.id ?? 0 })
-        let descriptions = Dictionary(uniqueKeysWithValues: zip(acceptQuality ?? [], acceptDescription ?? []))
+        let descriptions = Dictionary(zip(acceptQuality ?? [], acceptDescription ?? []), uniquingKeysWith: { first, _ in first })
         let supportByQuality = (supportFormats ?? []).reduce(into: [Int: PlaySupportFormat]()) { result, format in
             if let q = format.quality, result[q] == nil { result[q] = format }
         }
@@ -1196,9 +1196,9 @@ nonisolated extension PlayURLData {
         return result.isEmpty ? nil : result
     }
     nonisolated private func mergedDescriptions(metadata: PlayURLData) -> [String]? {
-        let primary = Dictionary(uniqueKeysWithValues: zip(acceptQuality ?? [], acceptDescription ?? []))
-        let secondary = Dictionary(uniqueKeysWithValues: zip(metadata.acceptQuality ?? [],
-            metadata.acceptDescription ?? []))
+        let primary = Dictionary(zip(acceptQuality ?? [], acceptDescription ?? []), uniquingKeysWith: { first, _ in first })
+        let secondary = Dictionary(zip(metadata.acceptQuality ?? [],
+            metadata.acceptDescription ?? []), uniquingKeysWith: { first, _ in first })
         guard let qualities = mergedQualities(primary: acceptQuality, secondary: metadata.acceptQuality) else {
             return acceptDescription ?? metadata.acceptDescription
         }

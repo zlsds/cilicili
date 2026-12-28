@@ -232,15 +232,39 @@ nonisolated enum BiliURLSessionFactory {
     static func makeImageConfiguration() -> URLSessionConfiguration {
         SharedBiliImageTransport.configuration(cache: imageURLCache)
     }
+    private final class PlaybackMediaRedirectFenceDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        static let shared = PlaybackMediaRedirectFenceDelegate()
+        func urlSession(
+            _: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let target = request.url,
+                  let origin = task.originalRequest?.url ?? response.url,
+                  SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target),
+                  SharedMediaProbeRedirectFence.permitsRedirect(original: origin, target: target)
+            else {
+                completionHandler(nil)
+                task.cancel()
+                return
+            }
+            var sanitized = request
+            sanitized.httpShouldHandleCookies = false
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            completionHandler(sanitized)
+        }
+    }
     static func makePlaybackResourceSession(delegateQueue: OperationQueue? = nil) -> URLSession {
         URLSession(
             configuration: makeEphemeralConfig(
                 maxConnections: 8, waits: true, serviceType: .video, requestTimeout: 12, resourceTimeout: 60,
                 headers: playbackHeaders(referer: "https://www.bilibili.com/", cookieHeader: nil)),
-            delegate: nil, delegateQueue: delegateQueue)
+            delegate: PlaybackMediaRedirectFenceDelegate.shared, delegateQueue: delegateQueue)
     }
     static func makePlaybackDataSession() -> URLSession {
-        URLSession(configuration: makePlaybackDataConfiguration(), delegate: nil, delegateQueue: nil)
+        URLSession(
+            configuration: makePlaybackDataConfiguration(),
+            delegate: PlaybackMediaRedirectFenceDelegate.shared, delegateQueue: nil)
     }
     static func makePlaybackDataConfiguration() -> URLSessionConfiguration {
         makeEphemeralConfig(maxConnections: 10, serviceType: .video, requestTimeout: 8, resourceTimeout: 20,

@@ -826,7 +826,8 @@ extension BiliAPIClient {
         return false
     }
     // MARK: - Video Playback Core & App Endpoint Rescue
-    func fetchPlayURL(bvid: String, cid: Int, qn: Int = 112, page: Int? = nil, preferredQuality: Int? = nil)
+    func fetchPlayURL(bvid: String, cid: Int, qn: Int = 112, page: Int? = nil, preferredQuality: Int? = nil,
+        allowsWebpageFallback: Bool? = nil)
         async throws -> PlayURLData {
         let context = await playbackAPIRequestContext()
         let requestedQuality = preferredQuality ?? context.effectivePreferredVideoQuality ?? qn
@@ -846,11 +847,14 @@ extension BiliAPIClient {
             cacheKey: key, scope: scope, bvid: bvid, cid: cid, requestedQuality: requestedQuality, source: "playURL",
             cachePlatform: context.playbackStreamSourcePreference.cachePlatform, isStartup: false
         ) { [self] in
-            try await fetchPlayURLUncached(bvid: bvid, cid: cid, qn: qn, page: page, preferredQuality: preferredQuality)
+            try await fetchPlayURLUncached(bvid: bvid, cid: cid, qn: qn, page: page, preferredQuality: preferredQuality,
+                allowsWebpageFallback: allowsWebpageFallback)
         }
         return await applyingConfiguredHistoryAccount(to: data, playbackUserMID: context.currentUserMID)
     }
-    func fetchPlayURLUncached(bvid:String,cid:Int,qn:Int=112,page:Int?=nil,preferredQuality:Int?=nil) async throws->PlayURLData{
+    func fetchPlayURLUncached(bvid:String,cid:Int,qn:Int=112,page:Int?=nil,preferredQuality:Int?=nil,
+        allowsWebpageFallback:Bool?=nil) async throws->PlayURLData{
+        let canUseWebpage = allowsWebpageFallback ?? (cid <= 0 || page != nil)
         let requestStart=CACurrentMediaTime(),referer="https://www.bilibili.com/video/\(bvid)"
         let snapshot=await requestSnapshot(purpose:.playback)
         let requestedQuality=preferredQuality ?? snapshot.effectivePreferredVideoQuality ?? qn
@@ -890,6 +894,7 @@ extension BiliAPIClient {
                             case .anonymousMetadata:
                                 return try await fetchAnonymousPlayURLMetadata(bvid:bvid,cid:cid,referer:referer,query:query,streamSource:source)
                             case .webpage:
+                                guard canUseWebpage else { throw BiliAPIError.emptyPlayURL }
                                 return try await fetchWebPagePlayInfo(bvid:bvid,page:page,referer:referer,cookieHeader:snapshot.cookieHeader)
                             }
                         }
@@ -1171,7 +1176,8 @@ extension BiliAPIClient {
     }
     // MARK: - Startup, PiliPlus Selection, Race & Webpage Hedge
     func fetchStartupPlayURL(bvid: String, cid: Int, page: Int? = nil, preferredQuality: Int? = nil,
-        requestLease: StartupPlayURLRequestLease? = nil, requestSource: StartupPlayURLRequestSource = .preload
+        requestLease: StartupPlayURLRequestLease? = nil, requestSource: StartupPlayURLRequestSource = .preload,
+        allowsWebpageFallback: Bool? = nil
     ) async throws -> PlayURLData {
         let snapshot = await requestSnapshot(purpose: .playback)
         let requestedQuality =
@@ -1211,14 +1217,16 @@ extension BiliAPIClient {
                 proofCachePlatform: key.platform,
                 proofNetworkGeneration: proofNetworkGeneration,
                 proofRequiresHardwareDecode: proofRequiresHardwareDecode,
-                proofPrefersBackupAudioURL: proofPrefersBackupAudioURL)
+                proofPrefersBackupAudioURL: proofPrefersBackupAudioURL,
+                allowsWebpageFallback: allowsWebpageFallback)
         }
         return await applyingConfiguredHistoryAccount(to: data, playbackUserMID: snapshot.currentUserMID)
     }
     private func fetchStartupPlayURLUncached(bvid: String, cid: Int, page: Int? = nil, preferredQuality: Int? = nil,
         requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource,
         fallbackDeadlineExperimentEnabled: Bool, proofCachePlatform: String, proofNetworkGeneration: UInt64,
-        proofRequiresHardwareDecode: Bool, proofPrefersBackupAudioURL: Bool) async throws -> PlayURLData {
+        proofRequiresHardwareDecode: Bool, proofPrefersBackupAudioURL: Bool,
+        allowsWebpageFallback: Bool? = nil) async throws -> PlayURLData {
         let storedPreferredQuality = await requestSnapshot().effectivePreferredVideoQuality
         let requestedQuality =
             (preferredQuality ?? storedPreferredQuality) ?? LibraryStore.defaultPreferredVideoQuality
@@ -1257,7 +1265,7 @@ extension BiliAPIClient {
         do {
             racedStartupResult = try await fetchRacedStartupPlayURL(
                 bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality, requestLease: requestLease,
-                requestSource: requestSource)
+                requestSource: requestSource, allowsWebpageFallback: allowsWebpageFallback)
         } catch {
             let wasCancelled =
                 Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
@@ -1306,7 +1314,8 @@ extension BiliAPIClient {
         do {
             let fullFallbackOperation: @Sendable () async throws -> PlayURLData = { [self] in
                 try await fetchPlayURLUncached(
-                    bvid: bvid, cid: cid, qn: requestedQuality, page: page, preferredQuality: requestedQuality)
+                    bvid: bvid, cid: cid, qn: requestedQuality, page: page, preferredQuality: requestedQuality,
+                    allowsWebpageFallback: allowsWebpageFallback)
             }
             let data: PlayURLData
             if let deadlineNanoseconds = effectiveDeadline {
@@ -1425,7 +1434,8 @@ extension BiliAPIClient {
     }
     nonisolated static let webpageHedgePromotionGraceNanoseconds = SharedStartupPlayURLRace.webpageHedgePromotionGraceNanoseconds
     func fetchRacedStartupPlayURL(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
-        requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource
+        requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource,
+        allowsWebpageFallback: Bool? = nil
     ) async throws -> StartupPlayURLRaceResult? {
         let raceStart = CACurrentMediaTime()
         let raceSuspensionStart = StartupPlayURLAppSuspensionTracker.shared.capture()
@@ -1451,7 +1461,7 @@ extension BiliAPIClient {
         let schedulingDecision = await StartupPlayURLRoutePerformanceStore.shared.decision(
             networkClass: playbackEnvironment.networkClass, wbiAvailable: shouldRaceWBI
         ).preferringWBIForPiliPlus(piliPlusStyleEnabled: piliPlusStyleEnabled, wbiAvailable: shouldRaceWBI)
-        let allowsWebpageForCID = cid <= 0 || page != nil
+        let allowsWebpageForCID = allowsWebpageFallback ?? (cid <= 0 || page != nil)
         let routingPlan = StartupPlayURLRoutingPlan(schedulingDecision: schedulingDecision,
             shouldRaceWBI: shouldRaceWBI, piliPlusStyleEnabled: piliPlusStyleEnabled,
             allowsDelayedHedge: allowsWebpageForCID && requestSource.recordsSchedulerFeedback && !playbackEnvironment.shouldPreferConservativePlayback)
@@ -1486,7 +1496,8 @@ extension BiliAPIClient {
                 await startupPlayURLAttempt(route:route,bvid:bvid,cid:cid,page:page,requestedQuality:requestedQuality,
                     webpageHedge:hedge,wbiStageTracker:route == .wbi ? wbiStageTracker:nil,
                     prefetchedContext:route == .wbi ? prefetchedContext:nil,
-                    prefetchedRouteHint:route == .wbi ? routeHint:nil,hasPrefetchedRouteHint:route == .wbi && piliPlusStyleEnabled)
+                    prefetchedRouteHint:route == .wbi ? routeHint:nil,hasPrefetchedRouteHint:route == .wbi && piliPlusStyleEnabled,
+                    allowsWebpageFallback:allowsWebpageForCID)
             },onObservation:{[self] observation in
                 let attempt=observation.attempt
                 if let data=attempt.data{
@@ -1556,18 +1567,22 @@ extension BiliAPIClient {
         wbiStageTracker: StartupPlayURLWBIStageTracker? = nil,
         prefetchedContext: PlaybackAPIRequestContext? = nil,
         prefetchedRouteHint: StartupWBIRouteHint? = nil,
-        hasPrefetchedRouteHint: Bool = false) async -> StartupPlayURLAttempt {
+        hasPrefetchedRouteHint: Bool = false,
+        allowsWebpageFallback: Bool = false) async -> StartupPlayURLAttempt {
         let start = CACurrentMediaTime()
         let stage = route == .wbi ? "startupWBI" : "startupWebpage"
         do {
             let data: PlayURLData
             switch route {
             case .webpage:
+                guard allowsWebpageFallback else { throw BiliAPIError.emptyPlayURL }
                 data = PiliPlusStylePlayURLSelectionExperiment.stored()
                     ? try await fetchPiliPlusStyleStartupFallbackPlayURL(
-                        bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality, webpageHedge: webpageHedge
+                        bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality, webpageHedge: webpageHedge,
+                        allowsWebpageFallback: allowsWebpageFallback
                     ) : try await fetchWebPagePlayURL(
-                        bvid: bvid, cid: cid, page: page, preferredQuality: requestedQuality)
+                        bvid: bvid, cid: cid, page: page, preferredQuality: requestedQuality,
+                        allowsWebpageFallback: allowsWebpageFallback)
             case .wbi:
                 if PiliPlusStylePlayURLSelectionExperiment.stored() {
                     data = try await fetchPiliPlusStyleStartupPlayURL(
@@ -1864,8 +1879,10 @@ extension BiliAPIClient {
         return String(describing: type(of: error)).replacingOccurrences(of: " ", with: "_")
     }
     // MARK: - Webpage PlayInfo & Hedge
-    func fetchWebPagePlayURL(bvid: String, cid: Int, page: Int? = nil, preferredQuality: Int? = nil) async throws
+    func fetchWebPagePlayURL(bvid: String, cid: Int, page: Int? = nil, preferredQuality: Int? = nil,
+        allowsWebpageFallback: Bool? = nil) async throws
         -> PlayURLData {
+        guard allowsWebpageFallback ?? (cid <= 0 || page != nil) else { throw BiliAPIError.emptyPlayURL }
         let stageStart = CACurrentMediaTime()
         let referer = "https://www.bilibili.com/video/\(bvid)"
         let snapshot = await requestSnapshot(purpose: .playback)
@@ -2018,10 +2035,10 @@ extension BiliAPIClient {
             })
     }
     func fetchPiliPlusStyleStartupFallbackPlayURL(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
-        webpageHedge: PiliPlusWebpageHedge? = nil) async throws -> PlayURLData {
+        webpageHedge: PiliPlusWebpageHedge? = nil, allowsWebpageFallback: Bool? = nil) async throws -> PlayURLData {
         // Without an authoritative page mapping, webpage HTML always returns P1's
         // __playinfo__, which would misplay and poison a multi-part target cid's cache.
-        guard cid <= 0 || page != nil else { throw BiliAPIError.emptyPlayURL }
+        guard allowsWebpageFallback ?? (cid <= 0 || page != nil) else { throw BiliAPIError.emptyPlayURL }
         let hedge = webpageHedge ?? makePiliPlusWebpageHedge(bvid: bvid, page: page, delayNanoseconds: 0)
         await hedge.triggerImmediately()
         let webpageStart = hedge.scheduledAt

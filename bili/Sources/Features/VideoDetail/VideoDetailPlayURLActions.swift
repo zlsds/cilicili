@@ -144,7 +144,7 @@ extension VideoDetailViewModel {
     func retryPlayURL() async {
         guard !isPlaybackTerminatedForNavigation else { return }
         isPlaybackInvalidatedForNavigation = false
-        noDeclaredCandidatesAttemptOwner.resetForExplicitUserRetry()
+        resetPlaybackRecoveryBudgetsForExplicitUserRetry()
         await loadPlayURL()
     }
     func loadPlayURLIfNeeded() async {
@@ -1498,7 +1498,8 @@ extension VideoDetailViewModel {
                     } catch { guard !Task.isCancelled else { throw error } }
                 }
                 return try await api.fetchPlayURL(
-                    bvid: loadBVID, cid: cid, page: page, preferredQuality: requestedQuality)
+                    bvid: loadBVID, cid: cid, page: page, preferredQuality: requestedQuality,
+                    allowsWebpageFallback: allowsWebpageFallback(bvid: loadBVID, cid: cid))
             }
             if await checkInterrupted(fullGeneration) { return .discarded }
             guard stillOwnsRecovery(), fullGeneration == expectedGeneration else { return .discarded }
@@ -1571,7 +1572,8 @@ extension VideoDetailViewModel {
         }
         return try await api.fetchStartupPlayURL(
             bvid: bvid, cid: cid, page: page, preferredQuality: adaptiveStartupPreferredQuality,
-            requestLease: requestLease, requestSource: .foreground)
+            requestLease: requestLease, requestSource: .foreground,
+            allowsWebpageFallback: allowsWebpageFallback(bvid: bvid, cid: cid))
     }
     func fetchPlayURLWithTimeout<Value: Sendable>(
         timeout: UInt64, operation: @escaping @MainActor @Sendable () async throws -> Value

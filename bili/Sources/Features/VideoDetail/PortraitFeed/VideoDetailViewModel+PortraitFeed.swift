@@ -207,7 +207,7 @@ extension VideoDetailViewModel {
                 startupResumePolicy: .deferred, dynamicRange: variant.dynamicRange,
                 cdnPreference: cdnPreference, metricsID: targetBVID,
                 httpHeaders: BiliHLSManifestBuilder.httpHeaders(
-                    referer: "https://www.bilibili.com/video/\(targetBVID)", cookieHeader: cookieHeader),
+                    referer: "https://www.bilibili.com/video/\(targetBVID)", cookieHeader: nil),
                 artworkURL: nextVideo.portraitFeedCoverURL, playbackContentMode: .video, engine: fixtureEngine)
             standbyPlayer.prepareForStandbyPrewarm()
             guard !standbyPlayer.isStandbyPrewarmFailed, !standbyPlayer.isTerminated else {

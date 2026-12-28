@@ -1628,6 +1628,40 @@ nonisolated struct MacRelatedReturnStack {
                     return
                 }
                 guard let candidate else{
+                    // Before declaring preflight exhaustion, allow automatic mode to try
+                    // a clean same-quality alternate codec (bounded to maxAlternates = 2).
+                    if !self.ready, self.catalog.isCurrentSelection(plan), plan.networkSelection.isAutomatic {
+                        for failedURL in scope.approvedURLs where evidence[failedURL]?.disposition == .confirmedUnplayable {
+                            self.confirmedUnplayableVideoURLs.insert(failedURL)
+                        }
+                        if let replacement = plan.sameQualityCleanRedirectAlternative(excludingFailedURLs: self.confirmedUnplayableVideoURLs),
+                           self.catalog.isCurrentSelection(replacement), let alternateURL = replacement.videoCandidates.first
+                        {
+                            if self.experimentalAudioOwner != nil || self.experimentalAudioSpentMediaID == mediaID {
+                                self.audioPrecheckTask?.cancel()
+                                self.audioPrecheckTask = nil
+                                self.cancelExperimentalAudioProof()
+                                if self.experimentalAudioSpentMediaID == mediaID {
+                                    self.experimentalAudioSpentMediaID = nil
+                                }
+                            }
+                            self.pendingPreNativeTrapSingleOpen = (mediaID: mediaID, variantID: replacement.variant.id)
+                            self.relayStartTask = nil
+                            self.nativeSession.reset(to:.idle)
+                            self.activePlan = replacement
+                            self.pendingNativeURL = alternateURL
+                            self.selectedRoute = .selected(url: alternateURL)
+                            self.relayStage = "线路不可用 · 同清晰度切换编码"
+                            MacPlaybackDiagLogger.write(["event":"relayDirectSkipTrap","bvid":self.current?.bvid ?? "unknown",
+                                "reason":evidence[preferred]?.reason ?? "preflightExhausted","decision":"sameQualityCleanAlternate",
+                                "mediaGeneration":mediaID.uuidString,"directCandidate":"none",
+                                "fromQuality":plan.variant.quality,"toQuality":replacement.variant.quality,
+                                "fromCodec":plan.variant.codec ?? "unknown","toCodec":replacement.variant.codec ?? "unknown",
+                                "videoHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for: alternateURL.host)])
+                            self.startNativeIfReady()
+                            return
+                        }
+                    }
                     // No native engine was submitted. End the exact tap/attempt
                     // as a preflight failure rather than leaving an orphaned timer.
                     let rejected=evidence[preferred]
@@ -3084,6 +3118,31 @@ nonisolated struct MacRelatedReturnStack {
                                 MacPlaybackDiagLogger.write(["event":"sameRepRouteRetry","bvid":movie.bvid,"code":Int(code),"reason":reason.category.rawValue,"videoOnlyProof":provenDirectURL != nil,"videoHost":self.selectedRoute?.displayText ?? "unknown"])
                                 self.startNativeIfReady()
                                 return
+                            }
+                            if !self.ready,
+                               plan.networkSelection.isAutomatic,
+                               self.recoveryAttemptCount < self.maxRecoveryReloadAttempts
+                            {
+                                if let provenDirectURL { self.confirmedUnplayableVideoURLs.insert(provenDirectURL) }
+                                let codecExcluded = excluded.union([failedURL])
+                                if let replacement = plan.sameQualityCleanRedirectAlternative(excludingFailedURLs: codecExcluded),
+                                   self.catalog.isCurrentSelection(replacement),
+                                   let alternateURL = replacement.videoCandidates.first,
+                                   BiliDeclaredMediaPolicy.acceptsRelay(alternateURL)
+                                {
+                                    self.recoveryAttemptCount += 1
+                                    self.stopRelay()
+                                    self.nativeSession.reset(to: .idle)
+                                    self.activePlan = replacement
+                                    self.pendingNativeURL = alternateURL
+                                    self.selectedRoute = .selected(url: alternateURL)
+                                    self.nativeStage = "同清晰度切换编码"
+                                    MacPlaybackDiagLogger.write(["event":"mpvSameQualityCodecFallback","bvid":movie.bvid,"code":Int(code),"reason":reason.category.rawValue,
+                                        "fromCodec":plan.variant.codec ?? "unknown","toCodec":replacement.variant.codec ?? "unknown",
+                                        "videoHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for: alternateURL.host)])
+                                    self.startNativeIfReady()
+                                    return
+                                }
                             }
                         }
                     }

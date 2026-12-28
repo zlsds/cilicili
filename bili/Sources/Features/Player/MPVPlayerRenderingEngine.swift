@@ -2021,7 +2021,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if self.pacing != nil { self.pacingBoundary(.seek, handle) }
                     if let local = self.mobileLocalAudio, self.acceptedMobileLocalAudioOwner == local.owner {
                         self.acceptedMobileLocalAudioSeekEpoch &+= 1
-                        _ = local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch)
+                        if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch) {
+                            let rawURL = local.raw.absoluteString
+                            local.discard()
+                            self.mobileLocalAudio = nil
+                            self.mobileLocalTokenURL = nil
+                            self.acceptedMobileLocalAudioOwner = nil
+                            self.acceptedMobileLocalAudioSeekEpoch = 0
+                            var batch: [MPVRuntimeEvent] = []
+                            self.finishAudioRecovery(handle, status: .exhausted, audioURL: rawURL, reason: "localAudioInconclusive", into: &batch)
+                            if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
+                            return
+                        }
                     }
                     _ = Self.runCommand(handle, ["seek", "0", "relative+exact"])
                 }
@@ -2069,7 +2080,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if let local = self.mobileLocalAudio {
                     if self.acceptedMobileLocalAudioOwner == local.owner {
                         self.acceptedMobileLocalAudioSeekEpoch &+= 1
-                        _ = local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch)
+                        if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch) {
+                            let rawURL = local.raw.absoluteString
+                            local.discard()
+                            self.mobileLocalAudio = nil
+                            self.mobileLocalTokenURL = nil
+                            self.acceptedMobileLocalAudioOwner = nil
+                            self.acceptedMobileLocalAudioSeekEpoch = 0
+                            var batch: [MPVRuntimeEvent] = []
+                            self.finishAudioRecovery(handle, status: .exhausted, audioURL: rawURL, reason: "localAudioInconclusive", into: &batch)
+                            if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
+                            return
+                        }
                     } else {
                         local.discard()
                         self.mobileLocalAudio = nil

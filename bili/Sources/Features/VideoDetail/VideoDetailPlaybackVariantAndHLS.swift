@@ -368,6 +368,10 @@ extension VideoDetailViewModel {
         }
         return page
     }
+    func allowsWebpageFallback(bvid: String, cid: Int) -> Bool {
+        SharedStartupWebpageIdentity.resolve(
+            bvid: bvid, cid: cid, authoritativeBVID: detail.bvid, pages: detail.pages) != nil
+    }
     var selectedPage: VideoPage? {
         guard let selectedCID else { return detail.pages?.first }
         return detail.pages?.first(where: { $0.cid == selectedCID }) ?? detail.pages?.first
@@ -550,6 +554,7 @@ extension VideoDetailViewModel {
         isSwitchingPlayQuality = true
         pendingPlayVariantID = variant.id
         let (bvid, page, requestedQuality) = (detail.bvid, selectedPageNumber, variant.quality)
+        let capturedContextScope = currentPlaybackSourceContextScope()
         playVariantSwitchTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             defer { self.clearPlayVariantSwitchIfCurrent(token) }
@@ -562,6 +567,7 @@ extension VideoDetailViewModel {
                 }
                 guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
                     self.isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
+                    self.currentPlaybackSourceContextScope() == capturedContextScope,
                     self.playVariantSwitchToken == token, self.pendingPlayVariantID == variant.id
                 else { return }
                 let mergedData = self.currentPlayURLData?.mergingPlayableStreams(from: requestedData) ?? requestedData
@@ -578,6 +584,7 @@ extension VideoDetailViewModel {
                     return
                 }
                 self.currentPlayURLData = mergedData
+                self.currentPlayURLContextScope = capturedContextScope
                 self.applyVideoListenAudioVariants(from: mergedData)
                 self.playVariants = mergedVariants
                 PlayerMetricsLog.record(
@@ -642,8 +649,11 @@ extension VideoDetailViewModel {
                 lastError = error
             }
         }
+        let canUseWebpage = allowsWebpageFallback(bvid: bvid, cid: cid)
         do {
-            return try await api.fetchPlayURL(bvid: bvid, cid: cid, page: page, preferredQuality: requestedQuality)
+            return try await api.fetchPlayURL(
+                bvid: bvid, cid: cid, page: page, preferredQuality: requestedQuality,
+                allowsWebpageFallback: canUseWebpage)
         } catch {
             guard !Task.isCancelled else { throw error }
             lastError = error
@@ -655,9 +665,11 @@ extension VideoDetailViewModel {
             guard !Task.isCancelled else { throw error }
             lastError = error
         }
+        guard canUseWebpage else { throw lastError ?? BiliAPIError.emptyPlayURL }
         do {
             return try await api.fetchWebPagePlayURL(
-                bvid: bvid, cid: cid, page: page, preferredQuality: requestedQuality)
+                bvid: bvid, cid: cid, page: page, preferredQuality: requestedQuality,
+                allowsWebpageFallback: canUseWebpage)
         } catch { throw lastError ?? error }
     }
 }
