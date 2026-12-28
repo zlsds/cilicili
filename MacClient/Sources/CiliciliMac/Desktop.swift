@@ -119,6 +119,10 @@ nonisolated enum MacReadyAudioHandoffPolicy {
         guard let pinned,let first,pinned.absoluteString==first.absoluteString else{return false}
         return !pinned.isPCDNOrMCDNURL && MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(pinned,now:now)
     }
+    static func permitsPinnedVideo(_ pinned:URL?,in approvedCandidates:[URL],now:Date=Date())->Bool {
+        guard let pinned,approvedCandidates.contains(where:{$0.absoluteString==pinned.absoluteString}) else{return false}
+        return !pinned.isPCDNOrMCDNURL && MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(pinned,now:now)
+    }
     static func permitsOpenForegroundReservation(surface:MacStartupSurfaceAdmissionState,
         appActive:Bool,keyWindow:Bool,windowVisible:Bool,viewVisible:Bool,retirementObserved:Bool)->Bool {
         surface == .ready && appActive && keyWindow && windowVisible && viewVisible && retirementObserved
@@ -1207,9 +1211,13 @@ nonisolated struct MacRelatedReturnStack {
             let production=MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled
             let productionSurfaceAllowed:Bool = {
                 guard production else{return true}
+                let pinnedVideo=relay.pinnedDeclaredVideoURL(for:launch.url)
+                let pinnedAllowed=MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled
+                    ? MacReadyAudioHandoffPolicy.permitsPinnedVideo(pinnedVideo,in:plan.videoCandidates)
+                    : MacReadyAudioHandoffPolicy.permitsPinnedVideo(pinnedVideo,first:plan.videoCandidates.first)
                 guard let view=nativeSurface,let window=view.window,NSApp.isActive,window.isKeyWindow,
                     window.isVisible,window.occlusionState.contains(.visible),!view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
-                    MacReadyAudioHandoffPolicy.permitsPinnedVideo(relay.pinnedDeclaredVideoURL(for:launch.url),first:plan.videoCandidates.first)
+                    pinnedAllowed
                 else{return false}
                 return true
             }()
@@ -1817,7 +1825,7 @@ nonisolated struct MacRelatedReturnStack {
                        reservation.slots.contains(where:{$0.owner==proof.owner}),
                        let life=self.experimentalAudioLease,life.isLive,
                        self.experimentalAudioOrigin(plan:plan,mediaID:mediaID,attempt:attempt)==life.origin,
-                       MacReadyAudioHandoffPolicy.permitsPinnedVideo(relay.pinnedDeclaredVideoURL(for:url),first:plan.videoCandidates.first),
+                       MacReadyAudioHandoffPolicy.permitsPinnedVideo(relay.pinnedDeclaredVideoURL(for:url),in:plan.videoCandidates),
                        let raw=result.outcome.deferredInitialPrimary.flatMap(URL.init(string:)),
                        !audioReceipt.exactFailedURLs.contains(raw) {
                         published=relay.publishOpenAudioInitialization(reservation,proof:proof,winner:raw,receipt:audioReceipt)

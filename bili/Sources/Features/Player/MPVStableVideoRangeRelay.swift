@@ -2714,7 +2714,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let primaryStart = CACurrentMediaTime()
         // Only the exact confirmed primary can claim the experiment. The
         // existing strict 0-0 probe owns failures and all backup admission.
-        let trialBudget=min(0.50,max(0,primaryTimeout-0.25))
+        let trialBudget=min(0.9,max(0,primaryTimeout-0.25))
         let trialFailure=OSAllocatedUnfairLock<(Error,Bool)?>(initialState:nil)
         var trialWasAdmitted=false
         if var auth=experimentalVideoAuthorization,scope.isAutomaticSelection,trialBudget>0.1,
@@ -3332,10 +3332,14 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         _: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard let handler = stateLock.withLock({ $0.entries[ObjectIdentifier(dataTask)]?.handler }) else {
+        guard let snapshot = stateLock.withLock({ state -> (handler: HLSRemoteRangeStreamHandler, noRedirects: Bool)? in
+            guard let entry = state.entries[ObjectIdentifier(dataTask)] else { return nil }
+            return (entry.handler, entry.redirectCount == 0)
+        }) else {
             return completionHandler(.cancel)
         }
-        handler.receive(response: response)
+        snapshot.handler.recordObservedNoRedirects(snapshot.noRedirects)
+        snapshot.handler.receive(response: response)
         completionHandler(.allow)
     }
 
@@ -3347,8 +3351,11 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         let removed = stateLock.withLock { state -> TaskEntry? in
             state.entries.removeValue(forKey: ObjectIdentifier(task))
         }
-        removed?.onComplete?(task, error == nil)
-        removed?.handler.complete(error: error)
+        if let removed {
+            removed.handler.recordObservedNoRedirects(removed.redirectCount == 0)
+            removed.onComplete?(task, error == nil)
+            removed.handler.complete(error: error)
+        }
     }
 }
 
@@ -3398,7 +3405,7 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
             }
         }
 
-        var observedNoRedirects:Bool? {owner?.pool.observedNoRedirects(task:task)}
+        var observedNoRedirects:Bool? {handler.observedNoRedirects ?? owner?.pool.observedNoRedirects(task:task)}
         var didExceedParkedLimit:Bool {handler.didExceedParkedLimit}
         func releaseParkedLimit()->Bool {handler.releaseParkedLimit()}
         func markCompleted() {

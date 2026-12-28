@@ -3394,6 +3394,17 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
     private var maximumParkedBytes:Int?
     private var parkedBytes=0
     private var parkedLimitFailed=false
+    private var observedNoRedirectsValue: Bool?
+    var observedNoRedirects: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return observedNoRedirectsValue
+    }
+    func recordObservedNoRedirects(_ value: Bool) {
+        lock.lock()
+        if observedNoRedirectsValue == nil { observedNoRedirectsValue = value }
+        lock.unlock()
+    }
     var didExceedParkedLimit: Bool {
         lock.lock()
         defer { lock.unlock() }
