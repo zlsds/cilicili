@@ -46,37 +46,55 @@ nonisolated enum StandbyPictureInPictureClipCache {
         return cachesDir.appendingPathComponent(cacheFileName)
     }
 
+    private actor GenerationCoordinator {
+        private var inFlightTask: Task<URL, Error>?
+
+        func ensureClipURL(targetURL: URL) async throws -> URL {
+            if StandbyPictureInPictureClipCache.isValidCachedClip(at: targetURL) {
+                return targetURL
+            }
+            if let existing = inFlightTask {
+                return try await existing.value
+            }
+            let task = Task.detached(priority: .utility) { () async throws -> URL in
+                if StandbyPictureInPictureClipCache.isValidCachedClip(at: targetURL) {
+                    return targetURL
+                }
+                let directory = targetURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let tempURL = directory.appendingPathComponent("mpv-pip-standby-v1-\(UUID().uuidString).mp4")
+                defer {
+                    if FileManager.default.fileExists(atPath: tempURL.path) {
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
+                }
+
+                try await StandbyPictureInPictureClipCache.writeBlackClip(to: tempURL)
+
+                do {
+                    try FileManager.default.moveItem(at: tempURL, to: targetURL)
+                } catch {
+                    if StandbyPictureInPictureClipCache.isValidCachedClip(at: targetURL) {
+                        return targetURL
+                    }
+                    _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tempURL)
+                }
+                return targetURL
+            }
+            inFlightTask = task
+            defer { inFlightTask = nil }
+            return try await task.value
+        }
+    }
+
+    private static let coordinator = GenerationCoordinator()
+
     static func ensureClipURL() async throws -> URL {
         let targetURL = try cacheFileURL()
         if isValidCachedClip(at: targetURL) {
             return targetURL
         }
-
-        return try await Task.detached(priority: .utility) {
-            if isValidCachedClip(at: targetURL) {
-                return targetURL
-            }
-            let directory = targetURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let tempURL = directory.appendingPathComponent("mpv-pip-standby-v1-\(UUID().uuidString).mp4")
-            defer {
-                if FileManager.default.fileExists(atPath: tempURL.path) {
-                    try? FileManager.default.removeItem(at: tempURL)
-                }
-            }
-
-            try await writeBlackClip(to: tempURL)
-
-            do {
-                try FileManager.default.moveItem(at: tempURL, to: targetURL)
-            } catch {
-                if isValidCachedClip(at: targetURL) {
-                    return targetURL
-                }
-                _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tempURL)
-            }
-            return targetURL
-        }.value
+        return try await coordinator.ensureClipURL(targetURL: targetURL)
     }
 
     private static func isValidCachedClip(at url: URL) -> Bool {

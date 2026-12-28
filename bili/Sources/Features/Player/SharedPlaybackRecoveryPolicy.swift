@@ -418,7 +418,7 @@ nonisolated enum PlaybackFallbackVariantSelector {
             }
             if let fallback = sdrCandidates.first
                 ?? sortedVariants().first(where: {
-                    $0.isPlayable && $0.id != failedVariant.id && $0.dynamicRange == .sdr
+                    $0.isPlayable && $0.id != failedVariant.id && !failedVariantIDs.contains($0.id) && $0.dynamicRange == .sdr
                 })
             {
                 return fallback

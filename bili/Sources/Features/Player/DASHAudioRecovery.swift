@@ -15,7 +15,7 @@ nonisolated enum DASHAudioRecovery {
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     ) -> [Track] {
         func allowed(_ url:URL)->Bool { accepts(url) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN) }
-        guard let selected, let selectedURL, allowed(selectedURL) else { return [] }
+        guard let selected, let selectedURL else { return [] }
         let listedSelected = [URL(string: selected.baseURL)].compactMap { $0 } + selected.backupPlayURLs
         guard listedSelected.contains(selectedURL) else {
             return []
@@ -30,9 +30,13 @@ nonisolated enum DASHAudioRecovery {
         for stream in [selected] + lower {
             let listed = [URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs
             if stream == selected {
-                guard seen.insert(selectedURL).inserted else { continue }
+                var urls: [URL] = []
+                if allowed(selectedURL), seen.insert(selectedURL).inserted {
+                    urls.append(selectedURL)
+                }
                 let remainder = listed.filter { allowed($0) && seen.insert($0).inserted }
-                result.append(Track(stream: stream, urls: [selectedURL] + remainder))
+                urls.append(contentsOf: remainder)
+                if !urls.isEmpty { result.append(Track(stream: stream, urls: urls)) }
             } else {
                 let urls = listed.filter { allowed($0) && seen.insert($0).inserted }
                 if !urls.isEmpty { result.append(Track(stream: stream, urls: urls)) }

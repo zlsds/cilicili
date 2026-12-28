@@ -649,6 +649,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     var isBuffering = false {
         didSet { isBufferingSubject.send(isBuffering) }
     }
+    var pictureInPictureErrorMessage: String?
     var errorMessage: String? {
         didSet { errorMessageSubject.send(errorMessage) }
     }
@@ -3368,6 +3369,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             isBuffering = hasPresentedPlayback
             playbackPhase = hasPresentedPlayback ? .buffering : .preparing
             return }
+        failedAttemptFenceActive = false
         startPausedSeekRecoveryForPlaybackIfNeeded()
         startPreparedPlayback()
         syncStandbyPictureInPictureAnchorIfNeeded()
@@ -5534,7 +5536,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if !hasPresentedPlayback, snapshot.isPlaying, hasCurrentSurface(generation: baselineSurfaceGeneration),
             acceptFirstFramePresentationFallback(currentTime: snapshot.currentTime, source: "snapshot")
         { acceptedSnapshotTime = snapshot.currentTime ?? currentTime }
-        if wantsAutoplay, !isPreparing, mediaPreparationTask == nil, engine.hasMedia, !snapshot.isPlaying, errorMessage == nil,
+        if wantsAutoplay, !isUserSeeking, !isPreparing, mediaPreparationTask == nil, engine.hasMedia, !snapshot.isPlaying, errorMessage == nil,
             canActivatePlayback(generation: baselineSurfaceGeneration) {
             engine.play()
             engine.setPlaybackRate(playbackRate.rawValue)
@@ -5543,11 +5545,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let shouldDisplayPlaying = snapshot.isPlaying || (wantsAutoplay && engine.hasMedia && errorMessage == nil)
         if isPlaying != shouldDisplayPlaying { isPlaying = shouldDisplayPlaying }
         if !clearUserSeekOverlayAfterPlaybackStartsIfNeeded(snapshot: snapshot) {
+            let enteredSeeking = playbackPhase != .seeking
             if isPlaying { isPlaying = false }
             if isPreparing { isPreparing = false }
             if !isBuffering { isBuffering = true }
-            if playbackPhase != .seeking { playbackPhase = .seeking }
-            rescheduleTimeObserverIfNeeded(force: true)
+            if enteredSeeking {
+                playbackPhase = .seeking
+                rescheduleTimeObserverIfNeeded(force: true)
+            }
             return }
         updatePhaseFromSnapshot(snapshot)
         if isSeekable != snapshot.isSeekable { isSeekable = snapshot.isSeekable }
@@ -6933,6 +6938,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         mediaPreparationTask?.cancel()
         mediaPreparationTask = nil
         mediaPreparationGeneration &+= 1
+        let handoffGeneration = mediaPreparationGeneration
         cancelActivePlaybackTracking()
 
         pictureInPictureController = handoff.controller
@@ -6988,7 +6994,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             do {
                 try await avEngine.prepare(source: source.withResumeTime(resumeTime))
-                guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine else {
+                guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine, self.mediaPreparationGeneration == handoffGeneration else {
                     anchor.disableLooping()
                     return
                 }
@@ -7009,13 +7015,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 )
             } catch {
                 anchor.disableLooping()
-                guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine else { return }
+                guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine, self.mediaPreparationGeneration == handoffGeneration else { return }
                 PlayerMetricsLog.diagnostic(
                     "mpvStandbyPiP handoffFailed id=\(self.metricsID) err=\(error.localizedDescription)"
                 )
                 self.didFailStandbyPiPHandoff = true
                 self.isCustomPictureInPictureStarting = false
                 self.isPictureInPictureActive = false
+                self.isPreparing = false
+                self.isBuffering = false
+                self.playbackPhase = .paused
                 avEngine.pause()
                 self.pictureInPictureController?.stopPictureInPicture()
                 self.needsRestoreMPVOnForeground = true
@@ -7150,7 +7159,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             guard let self, let mpvEngine else { return }
             do {
                 try await mpvEngine.prepare(source: source.withResumeTime(returnTime))
-                guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine else { return }
+                guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine, self.mediaPreparationGeneration == generation else { return }
                 mpvEngine.setVolume(targetVolume)
                 mpvEngine.setMuted(targetMuted)
                 mpvEngine.setTemporaryAudioSuppressed(false)
@@ -7165,10 +7174,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     "mpvStandbyPiP returnedToMPV id=\(self.metricsID) resume=\(String(format: "%.2fs", returnTime)) shouldResume=\(shouldResume)"
                 )
             } catch {
-                guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine else { return }
+                guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine, self.mediaPreparationGeneration == generation else { return }
                 PlayerMetricsLog.diagnostic(
                     "mpvStandbyPiP returnToMPVFailed id=\(self.metricsID) err=\(error.localizedDescription)"
                 )
+                self.isPreparing = false
+                self.isBuffering = false
+                self.playbackPhase = .failed
                 self.recordPlaybackFailure(message: error.localizedDescription, reason: mpvEngine.lastFailureReason)
             }
         }
@@ -7353,7 +7365,7 @@ extension PlayerStateViewModel: AVPictureInPictureControllerDelegate {
             if self.isTrackingMiniPlayerPictureInPictureStart && self.miniPlayerPictureInPictureIssueCount < 2 {
                 return }
             self.releasePictureInPictureControllerIfDisabled()
-            self.errorMessage = "画中画启动失败：\(error.localizedDescription)"
+            self.pictureInPictureErrorMessage = "画中画启动失败：\(error.localizedDescription)"
             let failureHandler = self.pictureInPictureMiniPlayerFailureHandler
             self.cancelMiniPlayerPictureInPictureStartTracking()
             failureHandler?()

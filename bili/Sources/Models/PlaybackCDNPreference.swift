@@ -1354,6 +1354,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             scope: scope,
             avoidedHosts: avoidedHosts,
             preferredHealthyVideoHost: preferredHealthyVideoHost,
+            prefersBackupAudioURL: true,
             healthSummary: healthSummary,
             now: now)
     }
@@ -1363,6 +1364,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         scope: PlaybackCDNRouteHealthScope,
         avoidedHosts: Set<String>,
         preferredHealthyVideoHost: String?,
+        prefersBackupAudioURL: Bool = false,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)?,
         now: Date
     ) -> [URL] {
@@ -1390,6 +1392,11 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             return (url.host ?? "").lowercased() == normalizedVideoHost
         }
         func rankHealthySlice(_ slice: [URL]) -> [URL] {
+            if prefersBackupAudioURL {
+                let trusted = slice.filter { lookupHealth($0).isTrustedCandidate }
+                let neutral = slice.filter { !lookupHealth($0).isTrustedCandidate }
+                return trusted + neutral
+            }
             let common = slice.filter(isCommonHealthyVideoHost)
             let trusted = slice.filter { !isCommonHealthyVideoHost($0) && lookupHealth($0).isTrustedCandidate }
             let neutral = slice.filter { !isCommonHealthyVideoHost($0) && !lookupHealth($0).isTrustedCandidate }
@@ -1552,7 +1559,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
                 }
             } else if url.isPCDNOrMCDNURL {
                 tier4UnprovenMCDN.append(url)
-            } else if let normalizedVideoHost, host == normalizedVideoHost {
+            } else if !prefersBackupAudioURL, let normalizedVideoHost, host == normalizedVideoHost {
                 tier0Common.append(url)
             } else if summary.isTrustedCandidate {
                 tier1TrustedClean.append((index, url, summary.score.isFinite ? summary.score : .infinity))
@@ -2239,7 +2246,9 @@ nonisolated final class PlaybackURLPreferenceStore: @unchecked Sendable {
         let persisted = (try? Data(contentsOf: storeURL))
             .flatMap { try? JSONDecoder.bili.decode([String: HostScore].self, from: $0) } ?? [:]
         lock.withLock {
-            scores = persisted
+            for (key, value) in persisted where scores[key] == nil {
+                scores[key] = value
+            }
             trimExpiredLocked()
             trimIfNeededLocked()
         }

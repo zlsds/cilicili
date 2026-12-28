@@ -269,6 +269,7 @@ import UIKit
         asyncFirstFrameSeedTask?.cancel()
         recoveryFrameCacheTask?.cancel()
         idleVideoOutputDetachTask?.cancel()
+        hlsBridge?.stop()
         liveHLSProxy?.stop()
     }
     func attachSurface(_ surface: UIView) {
@@ -5750,8 +5751,12 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     }
     deinit {
         cancelAllRemoteTasks()
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
         listener.cancel()
-        activeConnections.values.forEach {
+        let connections = Array(activeConnections.values)
+        activeConnections.removeAll(keepingCapacity: false)
+        connections.forEach {
             $0.stateUpdateHandler = nil
             $0.cancel()
         }
@@ -5847,43 +5852,57 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     }
     nonisolated func start(renderPlaylists: @escaping @Sendable (URL) -> HLSBridgeRenderedPlaylists) async throws
         -> HLSBridgeRenderedPlaylists {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
-                    return }
-                guard !self.isStarted, !self.isClosed else {
-                    continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
-                    return }
-                self.isStarted = true
-                let resumeGate = HLSContinuationResumeGate()
-                self.listener.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        self.listenerAliveState.withLock { $0 = true }
-                        guard resumeGate.claim() else { return }
-                        guard let port = self.listener.port,
-                            let baseURL = URL(string: "http://127.0.0.1:\(port.rawValue)") else {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
+                        return }
+                    guard !Task.isCancelled else {
+                        continuation.resume(throwing: CancellationError())
+                        return }
+                    guard !self.isStarted, !self.isClosed else {
+                        continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
+                        return }
+                    self.isStarted = true
+                    let resumeGate = HLSContinuationResumeGate()
+                    self.listener.stateUpdateHandler = { [weak self] state in
+                        guard let self else { return }
+                        switch state {
+                        case .ready:
+                            self.listenerAliveState.withLock { $0 = true }
+                            guard resumeGate.claim() else { return }
+                            guard !Task.isCancelled, !self.isClosed else {
+                                self.listenerAliveState.withLock { $0 = false }
+                                self.listener.cancel()
+                                continuation.resume(throwing: CancellationError())
+                                return }
+                            guard let port = self.listener.port,
+                                let baseURL = URL(string: "http://127.0.0.1:\(port.rawValue)") else {
+                                self.listenerAliveState.withLock { $0 = false }
+                                self.listener.cancel()
+                                continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
+                                return }
+                            let renderedPlaylists = renderPlaylists(baseURL)
+                            self.routes = renderedPlaylists.routes
+                            continuation.resume(returning: renderedPlaylists)
+                        case .failed(let error):
                             self.listenerAliveState.withLock { $0 = false }
-                            self.listener.cancel()
-                            continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
-                            return }
-                        let renderedPlaylists = renderPlaylists(baseURL)
-                        self.routes = renderedPlaylists.routes
-                        continuation.resume(returning: renderedPlaylists)
-                    case .failed(let error):
-                        self.listenerAliveState.withLock { $0 = false }
-                        guard resumeGate.claim() else { return }
-                        continuation.resume(throwing: error)
-                    case .cancelled:
-                        self.listenerAliveState.withLock { $0 = false }
-                    default: break
+                            guard resumeGate.claim() else { return }
+                            continuation.resume(throwing: error)
+                        case .cancelled:
+                            self.listenerAliveState.withLock { $0 = false }
+                            guard resumeGate.claim() else { return }
+                            continuation.resume(throwing: CancellationError())
+                        default: break
+                        }
                     }
+                    self.listener.newConnectionHandler = { [weak self] connection in self?.handleConnection(connection) }
+                    self.listener.start(queue: self.queue)
                 }
-                self.listener.newConnectionHandler = { [weak self] connection in self?.handleConnection(connection) }
-                self.listener.start(queue: self.queue)
             }
+        } onCancel: {
+            self.stop()
         }
     }
     nonisolated private func handleConnection(_ connection: NWConnection) {

@@ -156,7 +156,8 @@ nonisolated struct SharedAudioStartupState {
         self.mediaURL = mediaURL
         expectedURL = deferred ?? primary
         deferredPrimary = deferred
-        remaining = fallback.filter { deferred == nil || $0 != expectedURL }
+        var seenRemaining = Set<String>()
+        remaining = fallback.filter { $0 != expectedURL && seenRemaining.insert($0).inserted }
         initialPending = deferred != nil
         self.outerBudget = outerBudget
         self.isPrimary = isPrimary
@@ -259,7 +260,8 @@ nonisolated struct SharedAudioStartupState {
         let base = loadStart ?? now
         let target = base + MPVAudioRecoveryTiming.totalFromLoad
         let grace = now + MPVAudioRecoveryTiming.minimumPostFileLoadedGrace(hasBackup: !remaining.isEmpty)
-        let value = deferredFloor.map { max(min(max(target, grace), base + outerBudget), $0) } ?? max(target, grace)
+        let rawValue = deferredFloor.map { max(max(target, grace), $0) } ?? max(target, grace)
+        let value = min(rawValue, base + outerBudget)
         let bounded=experimentalHardDeadline.map{min(value,$0)} ?? value
         deadline = bounded
         return bounded
@@ -460,7 +462,11 @@ nonisolated struct SharedAudioStartupState {
                 attemptReceipt?.submitted(expectedURL)
                 initialCommand = id
                 isPrimary = true
-                deadline = experimentalHardDeadline
+                if let hard = experimentalHardDeadline {
+                    deadline = hard
+                } else {
+                    _ = arm(now: now, deferredFloor: now + MPVAudioRecoveryTiming.attachCommandTimeout)
+                }
                 return .wait
             }
             let reason = "err=\(status)"
@@ -517,11 +523,13 @@ nonisolated struct SharedAudioStartupState {
             return .receipt(failedURL: nil, reason: nil, disposeLease: false, deadline: nil)
 
         case let .initialTimeout(id, now, verifiedBackup):
-            guard awaitingInitial(id), let verifiedBackup, verifiedBackup != expectedURL else { return .ignore }
+            guard awaitingInitial(id), !initialAbortRequested else { return .ignore }
             // A positive COMMAND_REPLY can still win the abort race. Do not
             // mark failure until a negative reply arrives on the owned command.
             initialAbortRequested = true
-            promote(verifiedBackup)
+            if let verifiedBackup, verifiedBackup != expectedURL {
+                promote(verifiedBackup)
+            }
             let floor = now + MPVAudioRecoveryTiming.attachCommandTimeout + MPVAudioRecoveryTiming.backupVerification
             return .abort(id: id, deadline: arm(now: now, deferredFloor: floor), failedURL: nil)
 

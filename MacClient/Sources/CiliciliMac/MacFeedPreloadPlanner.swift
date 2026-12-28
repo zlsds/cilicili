@@ -20,13 +20,19 @@ nonisolated enum MacPersistedWBIKeyStore {
         return "guest"
     }
 
+    private static func scopedStorageKey(base: String, accountScopeKey: String) -> String {
+        "\(base).\(accountScopeKey)"
+    }
+
     static func load(
         accountScopeKey: String,
         userDefaults: UserDefaults = .standard,
         storageKey: String = defaultStorageKey,
         now: Date = Date()
     ) -> (keys: WBIKeys, storedAt: Date)? {
-        guard let data = userDefaults.data(forKey: storageKey),
+        let resolvedKey = scopedStorageKey(base: storageKey, accountScopeKey: accountScopeKey)
+        let data = userDefaults.data(forKey: resolvedKey) ?? userDefaults.data(forKey: storageKey)
+        guard let data,
               let entry = try? JSONDecoder().decode(StoredEntry.self, from: data),
               entry.accountScopeKey == accountScopeKey,
               entry.imgKey.count == 32,
@@ -50,14 +56,25 @@ nonisolated enum MacPersistedWBIKeyStore {
             storedAt: storedAt,
             accountScopeKey: accountScopeKey)
         guard let data = try? JSONEncoder().encode(entry) else { return }
-        userDefaults.set(data, forKey: storageKey)
+        let resolvedKey = scopedStorageKey(base: storageKey, accountScopeKey: accountScopeKey)
+        userDefaults.set(data, forKey: resolvedKey)
     }
 
     static func clear(
+        accountScopeKey: String? = nil,
         userDefaults: UserDefaults = .standard,
         storageKey: String = defaultStorageKey
     ) {
-        userDefaults.removeObject(forKey: storageKey)
+        if let accountScopeKey {
+            userDefaults.removeObject(forKey: scopedStorageKey(base: storageKey, accountScopeKey: accountScopeKey))
+            if let legacyData = userDefaults.data(forKey: storageKey),
+               let legacyEntry = try? JSONDecoder().decode(StoredEntry.self, from: legacyData),
+               legacyEntry.accountScopeKey == accountScopeKey {
+                userDefaults.removeObject(forKey: storageKey)
+            }
+        } else {
+            userDefaults.removeObject(forKey: storageKey)
+        }
     }
 }
 

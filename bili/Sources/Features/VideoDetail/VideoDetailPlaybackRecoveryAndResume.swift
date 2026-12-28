@@ -266,6 +266,13 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
         cancelActiveRefresh = nil
     }
 
+    func refundUnstartedRefresh(for token: MPVNoDeclaredCandidatesRefreshToken) {
+        guard token.ownerID == ownerID, token.generation == activeGeneration else { return }
+        hasConsumedRefresh = false
+        isInFlight = false
+        cancelActiveRefresh = nil
+    }
+
     /// Capture the initial response proof before clearing the old playback
     /// manifest for the single existing fresh recovery request.
     func noteInitialExhaustionOrigin(for token:MPVNoDeclaredCandidatesRefreshToken,failed:DASHStream,
@@ -846,10 +853,10 @@ extension VideoDetailViewModel {
                         preservedPlaybackIntent: preservedPlaybackIntent,
                         noDeclaredCandidatesToken: token)
                     if !didSchedule {
-                        noDeclaredCandidatesAttemptOwner.finishRefresh(for: token)
                         if let receipt = reason?.audioAttemptReceipt,
                            let audio = failedVariant.audioStream,
                            receipt.authorizesCompatibleAudio(for: audio) {
+                            noDeclaredCandidatesAttemptOwner.finishRefresh(for: token)
                             noDeclaredCandidatesAttemptOwner.markFreshExactAudio(
                                 for: token.key,
                                 scope: currentPlaybackSourceContextScope(),
@@ -862,6 +869,8 @@ extension VideoDetailViewModel {
                                 preservedPlaybackIntent: preservedPlaybackIntent) {
                                 return
                             }
+                        } else {
+                            noDeclaredCandidatesAttemptOwner.refundUnstartedRefresh(for: token)
                         }
                         playbackFallbackMessage = DASHAudioRecovery.exhausted
                     }
@@ -896,7 +905,7 @@ extension VideoDetailViewModel {
                     preservedPlaybackIntent: preservedPlaybackIntent,
                     noDeclaredCandidatesToken: token)
                 if !didSchedule {
-                    noDeclaredCandidatesAttemptOwner.finishRefresh(for: token)
+                    noDeclaredCandidatesAttemptOwner.refundUnstartedRefresh(for: token)
                     playbackFallbackMessage = MPVNoDeclaredCandidatesError.exhausted.localizedDescription
                 }
             case .exhausted(let terminalError):
@@ -1245,13 +1254,23 @@ extension VideoDetailViewModel {
                     && (self.selectedPlayVariant?.id == failedVariantID || self.selectedPlayVariant == nil)
                     && self.isCurrentVideoContext(aid: aid, bvid: bvid)
             }
-            guard isStillCurrent() else { return }
-            await PlayURLCache.shared.invalidate(bvid: bvid)
-            await VideoPreloadCenter.shared.invalidatePlayURLCache(for: bvid)
+            guard isStillCurrent() else {
+                if !self.isPlaybackInvalidatedForNavigation, self.selectedPlayVariant == nil, self.playURLState == .idle {
+                    self.playURLState = .failed(message)
+                }
+                return
+            }
+            await PlayURLCache.shared.invalidate(bvid: bvid, cid: cid)
+            await VideoPreloadCenter.shared.invalidatePlayURLCache(for: bvid, cid: cid)
             await self.api.clearCachedPlayURLFailures(bvid: bvid)
             self.recordPlaybackRecoveryStage(
                 "cacheInvalidated", status: "done", attempt: attempt, failedVariant: failedVariant, reason: reason)
-            guard isStillCurrent() else { return }
+            guard isStillCurrent() else {
+                if !self.isPlaybackInvalidatedForNavigation, self.selectedPlayVariant == nil, self.playURLState == .idle {
+                    self.playURLState = .failed(message)
+                }
+                return
+            }
             self.cancelStartupPlayURLTask()
             self.recordPlaybackRecoveryStage(
                 "playURLReloadStart", status: "started", attempt: attempt, failedVariant: failedVariant, reason: reason)
@@ -1511,6 +1530,7 @@ extension VideoDetailViewModel {
         }
         pendingPlaybackHistoryResumeTime = nil
         pendingPlaybackHistoryResumeCID = nil
+        pendingCloudHistoryIdentity = nil
     }
     @discardableResult func applyResumeTimeToCurrentPlayerIfPossible(
         _ resumeTime: TimeInterval, reason: String, shouldResumePlayback: Bool?, playbackRateOverride: BiliPlaybackRate?

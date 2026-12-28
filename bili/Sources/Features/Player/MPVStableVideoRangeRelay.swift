@@ -777,6 +777,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     private let deadline:CFTimeInterval
     private enum Delivery:Sendable,Equatable {case pending,replayed,cold,cancelled}
     private let delivery=OSAllocatedUnfairLock(initialState:Delivery.pending)
+    private let expiryTask=OSAllocatedUnfairLock<Task<Void,Never>?>(initialState:nil)
     private let onDecision:@Sendable (Int64)->Void
     var didClaim:Bool{delivery.withLock{$0 == .replayed}}
     fileprivate var hasUnclaimedPreparedStream:Bool {
@@ -790,8 +791,9 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         self.initialBodyBytes=initialBodyBytes;self.initialOnly=initialOnly
         pending=OSAllocatedUnfairLock(initialState:Optional(replay));deadline=authorization.leaseClock()+(initialOnly ? 2.5:1.0)
     }
-    deinit {cancelUnused()}
-    func cancelUnused(reason:Int64=4){if let stream=pending.withLock({state in let stream=state;state=nil;return stream}){onDecision(reason);stream.cancel()}}
+    private func cancelExpiryTask(){expiryTask.withLock{task in let current=task;task=nil;return current}?.cancel()}
+    deinit {cancelExpiryTask();cancelUnused()}
+    func cancelUnused(reason:Int64=4){cancelExpiryTask();if let stream=pending.withLock({state in let stream=state;state=nil;return stream}){onDecision(reason);stream.cancel()}}
     static func prepare(url:URL,headers:[String:String],base:any HLSRemoteRangeTransport,
                         authorization:Authorization,deadlineAt:CFTimeInterval,
                         probeTransport:(any HLSRemoteRangeTransport)?=nil,approvedURLs:Set<URL>?=nil,
@@ -800,6 +802,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                         onDecision:@escaping @Sendable (Int64)->Void={_ in},
                         minimumInitialBytes:Int=1,maximumParkedBytes:Int=maximumInitialBytes,
                         initialOnly:Bool=false,onStarted:@Sendable ()->Void={},
+                        onResponseHeaders:(@Sendable ()->Void)?=nil,
                         onRejection:(@Sendable (String)->Void)?=nil) async -> Self? {
         guard minimumInitialBytes>0,minimumInitialBytes<=maximumParkedBytes,
               maximumParkedBytes<=maximumInitialBytes,
@@ -869,6 +872,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     }
                 }
                 guard response.statusCode==206 else{reportDeterministicIfExact();onRejection?("statusNot206");return nil}
+                onResponseHeaders?()
                 guard let parsed=HLSRemoteObjectIdentityValidator.strictContentRange(response.value(forHTTPHeaderField:"Content-Range")),
                       parsed.range.start==0,parsed.range.endInclusive==parsed.totalLength-1 else{
                     reportDeterministicIfExact();onRejection?("invalidContentRange");return nil
@@ -925,7 +929,13 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     replay:.init(stream,header:response,iterator:iterator,first:first,audioClaimIsCurrent:audioClaimIsCurrent),
                     initialBodyBytes:first.count,initialOnly:initialOnly,onDecision:onDecision)
                 onDecision(0)
-                Task.detached{[weak lease] in try? await Task.sleep(for:.seconds(1));lease?.cancelUnused(reason:3)}
+                let expiryDelay:Double=initialOnly ? 2.5 : 1.0
+                let scheduledExpiry=Task.detached{[weak lease] in
+                    try? await Task.sleep(for:.seconds(expiryDelay))
+                    guard !Task.isCancelled else{return}
+                    lease?.cancelUnused(reason:3)
+                }
+                lease.expiryTask.withLock{$0=scheduledExpiry}
                 return lease
             }catch let error as URLError{
                 if stream.didExceedParkedLimit{onRejection?("parkedLimitExceeded")}
@@ -986,6 +996,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         return cold(request)
     }
     func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
+        cancelExpiryTask()
         let replay=pending.withLock{state in let replay=state;state=nil;return replay}
         guard let replay else {
             if initialOnly{return Cancelled()} // Do not disturb another actual claimant.
@@ -2822,6 +2833,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         // existing strict 0-0 probe owns failures and all backup admission.
         let trialBudget=min(0.9,max(0,primaryTimeout-0.25))
         let trialFailure=OSAllocatedUnfairLock<(Error,Bool)?>(initialState:nil)
+        var trialPrimaryTransport: MPVRelayHealthTransport?
         var trialWasAdmitted=false
         if var auth=experimentalVideoAuthorization,scope.isAutomaticSelection,trialBudget>0.1,
            auth.permits(primaryURL),!Task.isCancelled,
@@ -2842,6 +2854,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             auth.relayAlive={ [weak self] in self?.stateLock.withLock{!$0.isClosed} ?? false }
             let ownerAuth=auth
             trialWasAdmitted=true
+            let primaryProbeTransport = MPVRelayHealthTransport(upstream: transport.upstream)
+            let backupProbeTransport = MPVRelayHealthTransport(upstream: transport.upstream)
+            trialPrimaryTransport = primaryProbeTransport
+            let primaryHeadersReceived = OSAllocatedUnfairLock(initialState: false)
+            let hedgeBackupFailure = OSAllocatedUnfairLock<(Error, Bool)?>(initialState: nil)
             let trialSample=metricsID.map{MPVRelayStartupRangeSample(metricsID:$0,index:0,requestAt:primaryStart,requestSinceRelayMilliseconds:0)}
             let hedgeBackupURL: URL? = {
                 guard let candidate = backupURL,
@@ -2852,30 +2869,32 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 return candidate
             }()
             do {
-                let trialResult=try await PendingTaskDeadline.value(within:UInt64(trialBudget*1_000_000_000),operation:{[upstreamHeaders,transport,scope] () async -> (URL, MPVVideoOpenRangeHandoff)? in
+                let trialResult=try await PendingTaskDeadline.value(within:UInt64(trialBudget*1_000_000_000),operation:{[upstreamHeaders,transport,scope,primaryProbeTransport,backupProbeTransport] () async -> (URL, MPVVideoOpenRangeHandoff)? in
                     guard let hedgeBackupURL else {
                         guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
-                            base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
+                            base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:primaryProbeTransport,approvedURLs:Set(scope.approvedURLs),
                             onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
-                            onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])})
+                            onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])},
+                            onResponseHeaders:{primaryHeadersReceived.withLock{$0=true}})
                         else { return nil }
                         return (primaryURL, lease)
                     }
                     return await withTaskGroup(of: (URL, MPVVideoOpenRangeHandoff)?.self) { group in
                         group.addTask {
                             guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
-                                base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
+                                base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:primaryProbeTransport,approvedURLs:Set(scope.approvedURLs),
                                 onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
-                                onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])})
+                                onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])},
+                                onResponseHeaders:{primaryHeadersReceived.withLock{$0=true}})
                             else { return nil }
                             return (primaryURL, lease)
                         }
                         group.addTask {
                             try? await Task.sleep(nanoseconds: 150_000_000)
-                            guard !Task.isCancelled, ownerAuth.permits(hedgeBackupURL), ownerAuth.canOffer() else { return nil }
+                            guard !Task.isCancelled, !primaryHeadersReceived.withLock({ $0 }), ownerAuth.permits(hedgeBackupURL), ownerAuth.canOffer() else { return nil }
                             guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:hedgeBackupURL,headers:upstreamHeaders,
-                                base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
-                                onFailure:{_,_ in },
+                                base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:backupProbeTransport,approvedURLs:Set(scope.approvedURLs),
+                                onFailure:{error,deterministic in hedgeBackupFailure.withLock{$0=(error,deterministic)}},
                                 onDecision:{decision in
                                     if decision == 1 {
                                         trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":1,"claimed":1,"hedgedBackup":1])
@@ -2897,6 +2916,17 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         return winner
                     }
                 })
+                if let hedgeBackupURL,
+                   trialResult?.0 != hedgeBackupURL,
+                   let (backupErr, backupDeterministic) = hedgeBackupFailure.withLock({ $0 }),
+                   !backupDeterministic,
+                   !(backupErr is CancellationError),
+                   (backupErr as? URLError)?.code != .cancelled
+                {
+                    if let leg = backupProbeTransport.probeLeg(url: hedgeBackupURL, requiresDelivery: false) {
+                        recordRouteHealth(leg, .upstreamError(backupErr), isStartup: true)
+                    }
+                }
                 if let trialResult, let (winURL, lease) = trialResult {
                     let published=stateLock.withLock {state ->Bool in
                         guard !state.isClosed,state.videoStartupHandoffState == .available,state.telemetry.getCount==0 else{return false}
@@ -2908,6 +2938,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         let elapsed=Int(((CACurrentMediaTime()-primaryStart)*1000).rounded())
                         if winURL != primaryURL {
                             trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":0,"claimed":0,"hedgedBackup":1])
+                        }
+                        let winningTransport = winURL == primaryURL ? primaryProbeTransport : backupProbeTransport
+                        if let leg = winningTransport.probeLeg(url: winURL, requiresDelivery: false) {
+                            recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: elapsed)
                         }
                         recordCandidateEvidence(url:winURL,disposition:.confirmedPlayable,reason:"openRangeFirstBytes",statusCode:206,elapsedMilliseconds:elapsed)
                         return ProbeResult(descriptor:lease.descriptor,failureCategory:"none",
@@ -2976,7 +3010,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let primaryCategory = isDeterministicIdentity ? "deterministicIdentity" : Self.fallbackReasonCategory(for: error)
             let primaryStatusCode = primaryClass.statusCode
             let primaryURLErrorCode = Self.redactedURLErrorCode(for: error)
-            let primaryLeg = transport.probeLeg(url: primaryURL, requiresDelivery: false)
+            let primaryLeg = (exactTrialFailure != nil ? trialPrimaryTransport : nil)?.probeLeg(url: primaryURL, requiresDelivery: false) ?? transport.probeLeg(url: primaryURL, requiresDelivery: false)
             guard exactTrialFailure==nil || currentTrialOwner() else{return ProbeResult(failureCategory:"cancelled")}
             if !isDeterministicIdentity, let primaryLeg {
                 recordRouteHealth(primaryLeg, .upstreamError(error), isStartup: true)

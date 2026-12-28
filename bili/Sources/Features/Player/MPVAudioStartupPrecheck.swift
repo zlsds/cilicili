@@ -527,6 +527,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         var winnerFrozen = false
         var frozenWinner: (index: Int, url: URL, completedAt: ContinuousClock.Instant)?
         var nextIndex = 0
+        var deferredMCDNIndices: [Int] = []
         var inFlight = 0
         var activeCleanIndices = Set<Int>()
         var inFlightURLs: [Int: URL] = [:]
@@ -658,29 +659,42 @@ nonisolated enum MPVAudioStartupPrecheck {
         }
 
         func launchNext() {
-            var toLaunch: [(index: Int, url: URL)] = []
             lock.withLock {
                 guard !winnerFrozen, !probesCompleted, !deadlineExpired, !lease.isActiveDisposed() else { return }
-                while inFlight+(compatibleInFlight ? 1:0) < limit, nextIndex < runnableURLs.count {
-                    let url = runnableURLs[nextIndex]
-                    if url.isPCDNOrMCDNURL, inFlight > 0, !activeCleanIndices.isEmpty { break }
-                    let idx = nextIndex
-                    nextIndex += 1
-                    inFlight += 1
-                    inFlightURLs[idx] = url
-                    if !url.isPCDNOrMCDNURL {
-                        activeCleanIndices.insert(idx)
+                var toLaunch: [(index: Int, url: URL)] = []
+                while inFlight + (compatibleInFlight ? 1 : 0) < limit {
+                    if nextIndex < runnableURLs.count {
+                        let idx = nextIndex
+                        let url = runnableURLs[idx]
+                        nextIndex += 1
+                        if url.isPCDNOrMCDNURL, inFlight > 0, !activeCleanIndices.isEmpty {
+                            deferredMCDNIndices.append(idx)
+                            continue
+                        }
+                        inFlight += 1
+                        inFlightURLs[idx] = url
+                        if !url.isPCDNOrMCDNURL {
+                            activeCleanIndices.insert(idx)
+                        }
+                        toLaunch.append((idx, url))
+                    } else if !deferredMCDNIndices.isEmpty, activeCleanIndices.isEmpty {
+                        let idx = deferredMCDNIndices.removeFirst()
+                        let url = runnableURLs[idx]
+                        inFlight += 1
+                        inFlightURLs[idx] = url
+                        toLaunch.append((idx, url))
+                    } else {
+                        break
                     }
-                    toLaunch.append((idx, url))
                 }
-            }
-            for item in toLaunch {
-                let task = Task.detached(priority: .userInitiated) {
-                    let disposition = await self.probe(item.url)
-                    let completedAt = ContinuousClock.now
-                    self.handleProbeCompletion(index: item.index, url: item.url, disposition: disposition, completedAt: completedAt)
+                for item in toLaunch {
+                    let task = Task.detached(priority: .userInitiated) {
+                        let disposition = await self.probe(item.url)
+                        let completedAt = ContinuousClock.now
+                        self.handleProbeCompletion(index: item.index, url: item.url, disposition: disposition, completedAt: completedAt)
+                    }
+                    lease.registerTask(task, forIndex: item.index)
                 }
-                lease.registerTask(task, forIndex: item.index)
             }
             launchCompatibleIfSpare()
         }
@@ -690,7 +704,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         /// one for the hedge. It can never delay a primary probe or winner.
         private func canLaunchCompatibleLocked()->Bool {
             compatibleHedge != nil && !compatibleStarted && !winnerFrozen && !probesCompleted && !deadlineExpired
-                && nextIndex==runnableURLs.count && inFlight>0 && inFlight<limit
+                && nextIndex==runnableURLs.count && deferredMCDNIndices.isEmpty && inFlight>0 && inFlight<limit
                 && (runnableURLs.count<maxConcurrency || !deadIndices.isEmpty)
         }
         private func launchCompatibleIfSpare(){
@@ -917,7 +931,7 @@ nonisolated enum MPVAudioStartupPrecheck {
                     unconfirmedCount += 1
                 }
 
-                if nextIndex < runnableURLs.count || canLaunchCompatibleLocked() {
+                if nextIndex < runnableURLs.count || (!deferredMCDNIndices.isEmpty && activeCleanIndices.isEmpty) || canLaunchCompatibleLocked() {
                     shouldLaunchMore = true
                 }
                 if inFlight == 0 && !shouldLaunchMore {

@@ -236,7 +236,7 @@ extension VideoDetailViewModel {
         let resolvedReason = reason ?? stablePlayerViewModel?.lastBufferingPressureReason ?? "rebuffer"
         guard !isPlaybackInvalidatedForNavigation,
             PlaybackBufferingAccountingPolicy.shouldTriggerPressure(
-                count: count, reason: resolvedReason, isAppInBackground: false),
+                count: count, reason: resolvedReason, isAppInBackground: UIApplication.shared.applicationState == .background),
             count != lastBufferingCDNRefreshCount
         else { return }
         lastBufferingCDNRefreshCount = count
@@ -552,7 +552,8 @@ extension VideoDetailViewModel {
     }
     private func resolveAdvertisedPlayVariant(_ variant: PlayVariant) {
         guard let cid = selectedCID else { return }
-        let token = beginManualPlayVariantSelection(for: variant)
+        cancelPlayVariantSwitchTask()
+        let token = UUID()
         playVariantSwitchToken = token
         isSwitchingPlayQuality = true
         pendingPlayVariantID = variant.id
@@ -678,6 +679,9 @@ extension VideoDetailViewModel {
             return try await api.fetchWebPagePlayURL(
                 bvid: bvid, cid: cid, page: page, preferredQuality: requestedQuality,
                 allowsWebpageFallback: canUseWebpage)
-        } catch { throw lastError ?? error }
+        } catch {
+            guard !Task.isCancelled else { throw error }
+            throw lastError ?? error
+        }
     }
 }

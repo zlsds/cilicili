@@ -775,32 +775,39 @@ extension BiliAPIClient {
             allowsCodecFallbackAfterAnyError:allowsCodecFallbackAfterAnyError){[self] codec,current in
                 let stage="\(stagePrefix)\(codec.stageSuffix)"
                 let currentKeys=current.keys,allowRiskRefresh = !current.didRefreshRiskControl
-                let data=try await runCachedPlayURLStage(stage,bvid:bvid,cid:cid,qn:requestedQuality,
-                    cookieMode:"\(cookieModePrefix)-\(codec.rawValue)",credentialVersion:credentialVersion,start:CACurrentMediaTime()){[self] in
-                        let query=Self.playURLQuery(bvid:bvid,cid:cid,qn:requestedQuality,streamSource:streamSource,
-                            codecPreference:codec,tryLook:tryLook)
-                        let base:PlayURLData
-                        let requestStartedAt=DispatchTime.now().uptimeNanoseconds
-                        do{
-                            let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
-                                query:WBISigner.sign(query,keys:currentKeys),referer:referer,userAgent:userAgent(for:streamSource),
-                                cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh)
-                            base=try requirePlayURLData(response,requirePlayablePayload:true)
-                        }catch where allowRiskRefresh && Self.isWBIRiskControlError(error){
-                            let refreshedKeys=try await refreshWBIKeysAfterRiskControl()
-                            let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
-                                query:WBISigner.sign(query,keys:refreshedKeys),referer:referer,userAgent:userAgent(for:streamSource),
-                                cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh)
-                            base=try requirePlayURLData(response,requirePlayablePayload:true)
-                        }
-                        var requested=requiresRequestedQuality ? try requireRequestedQualityIfNeeded(base,requestedQuality:requestedQuality):base
-                        guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
-                        if let scope=actualAuthenticatedScope,scope.configured==streamSource {
-                            requested.audioRecoveryLaneOrigin = .init(scope:scope,profile:.standardWBI(streamSource),
-                                requestStartedAt:requestStartedAt,transportUncoalesced:uncoalescedFresh)
-                        }
-                        return requested
+                let fetchStage: @Sendable () async throws -> PlayURLData = { [self] in
+                    let query=Self.playURLQuery(bvid:bvid,cid:cid,qn:requestedQuality,streamSource:streamSource,
+                        codecPreference:codec,tryLook:tryLook)
+                    let base:PlayURLData
+                    let requestStartedAt=DispatchTime.now().uptimeNanoseconds
+                    do{
+                        let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
+                            query:WBISigner.sign(query,keys:currentKeys),referer:referer,userAgent:userAgent(for:streamSource),
+                            cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh)
+                        base=try requirePlayURLData(response,requirePlayablePayload:true)
+                    }catch where allowRiskRefresh && Self.isWBIRiskControlError(error){
+                        let refreshedKeys=try await refreshWBIKeysAfterRiskControl()
+                        let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
+                            query:WBISigner.sign(query,keys:refreshedKeys),referer:referer,userAgent:userAgent(for:streamSource),
+                            cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh)
+                        base=try requirePlayURLData(response,requirePlayablePayload:true)
                     }
+                    var requested=requiresRequestedQuality ? try requireRequestedQualityIfNeeded(base,requestedQuality:requestedQuality):base
+                    guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
+                    if let scope=actualAuthenticatedScope,scope.configured==streamSource {
+                        requested.audioRecoveryLaneOrigin = .init(scope:scope,profile:.standardWBI(streamSource),
+                            requestStartedAt:requestStartedAt,transportUncoalesced:uncoalescedFresh)
+                    }
+                    return requested
+                }
+                let data: PlayURLData
+                if uncoalescedFresh {
+                    data = try await fetchStage()
+                } else {
+                    data = try await runCachedPlayURLStage(stage,bvid:bvid,cid:cid,qn:requestedQuality,
+                        cookieMode:"\(cookieModePrefix)-\(codec.rawValue)",credentialVersion:credentialVersion,start:CACurrentMediaTime(),
+                        operation:fetchStage)
+                }
                 var next=current
                 if allowRiskRefresh,let latest=await state.freshCachedWBIKeys(),
                     latest.imgKey != currentKeys.imgKey || latest.subKey != currentKeys.subKey{
@@ -817,7 +824,6 @@ extension BiliAPIClient {
         guard let biliError = error as? BiliAPIError else { return false }
         switch biliError {
         case .emptyPlayURL, .unsupportedHardwarePlayback: return true
-        case .api(let code, _) where code == -351: return true
         default: return false
         }
     }
@@ -834,7 +840,8 @@ extension BiliAPIClient {
         let key = PlayURLCacheKey(
             bvid: bvid, cid: cid, requestedQuality: requestedQuality, audioLanguage: "default", fnval: "4048",
             fnver: "0", platform: Self.playURLCachePlatform(
-                context.playbackStreamSourcePreference.cachePlatform, requestedQuality: requestedQuality))
+                context.playbackStreamSourcePreference.cachePlatform, requestedQuality: requestedQuality),
+            startupPage: page)
         let scope = PlayURLCacheLoginScope(isLoggedIn: context.isLoggedIn, userMID: context.currentUserMID,
             guestModeEnabled: context.guestModeEnabled, credentialVersion: context.playbackCredentialVersion)
         if let cached = await cachedPlayURL(for: key, scope: scope, requiredQuality: requestedQuality) {
@@ -1396,7 +1403,7 @@ extension BiliAPIClient {
             return try await runStage(
                 "startupWBI", keys: keys, cookie: authCookie, modePrefix: "auth-wbi-cached", codecs: primaryOrder,authenticated:true)
         } catch { lastError = error }
-        if let error = lastError, shouldRetryWBIAnonymously(after: error) {
+        if let error = lastError, shouldRetryWBIAnonymously(after: error), anonCookie != authCookie {
             do {
                 return try await runStage("startupWBIAnonymous", keys: keys, cookie: anonCookie,
                     modePrefix: "anon-wbi-cached", codecs: primaryOrder)
@@ -1410,17 +1417,21 @@ extension BiliAPIClient {
             return try await runStage("startupWBIRefreshed", keys: refreshedKeys, cookie: authCookie,
                 modePrefix: "auth-wbi-refreshed", codecs: primaryOrder,authenticated:true)
         } catch { lastError = error }
-        if let error = lastError, shouldRetryWBIAnonymously(after: error) {
+        if let error = lastError, shouldRetryWBIAnonymously(after: error), anonCookie != authCookie {
             do {
                 return try await runStage("startupWBIRefreshedAnonymous", keys: refreshedKeys, cookie: anonCookie,
                     modePrefix: "anon-wbi-refreshed", codecs: primaryOrder)
             } catch { lastError = error }
         }
         if let error = lastError, shouldTryExtendedPlayURLCodecFallback(after: error) {
+            let useAuthForExtended = snapshot.isLoggedIn && !snapshot.guestModeEnabled && !authCookie.isEmpty
+            let extendedCookie = useAuthForExtended ? authCookie : (anonCookie.isEmpty ? authCookie : anonCookie)
+            let extendedPrefix = useAuthForExtended || anonCookie.isEmpty ? "auth-wbi-extended" : "anon-wbi-extended"
             return try await runStage("startupWBIExtended", keys: refreshedKeys,
-                cookie: anonCookie.isEmpty ? authCookie : anonCookie,
-                modePrefix: anonCookie.isEmpty ? "auth-wbi-extended" : "anon-wbi-extended",
-                codecs: PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality))
+                cookie: extendedCookie,
+                modePrefix: extendedPrefix,
+                codecs: PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality),
+                authenticated: useAuthForExtended)
         }
         throw lastError ?? BiliAPIError.emptyPlayURL
     }

@@ -552,6 +552,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
     }
     deinit {
+        audioTimer?.cancel()
         loadDeadline?.cancel()
         resizeWork?.cancel()
         cropRestoreWork?.cancel()
@@ -948,7 +949,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if args.first=="seek"{
                 // Preserve the original raw route/authorization. Its late
                 // local proposal is canceled; a seek cannot claim old bytes.
-                experimentalAudioLateTake?.discard()
+                if let late = experimentalAudioLateTake {
+                    retainLateDirectAuthorization(late.authorization)
+                    late.discard()
+                    experimentalAudioLateTake = nil
+                }
                 if experimentalStartupFenced && audioStartup.active {finishExperimentalAudioInconclusive();return}
                 audioEvidenceSeekEpoch &+= 1;audioPendingEventTiming=nil
                 backupProbeLease?.dispose();backupProbeLease=nil
@@ -976,7 +981,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             guard self.generation==generation else{return}
             // Leave the now-canceled proposal's current-owner fence until
             // that exact FILE_LOADED event chooses a raw attach or retirement.
-            experimentalAudioLateTake?.discard()
+            if let late = experimentalAudioLateTake {
+                retainLateDirectAuthorization(late.authorization)
+                late.discard()
+                experimentalAudioLateTake = nil
+            }
         }
     }
     // Keep the native audio gate authoritative. User commands only reach a ready owned handle.
@@ -1018,9 +1027,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     }
     /// Patched libmpv: cili_speed_cmd (generation-gated, continuous clock) + iOS framedrop policy.
     /// Stock MPVKit: unchanged raw `set speed`, no framedrop change.
-    func setSpeed(_ rate:Double){
+    func setSpeed(_ rate:Double,expected:UUID?=nil){
         queue.async{[self] in
-            guard let handle else{return}
+            guard expected==nil || generation==expected,let handle else{return}
             applyRate(rate,to:handle)
         }
     }
@@ -1348,7 +1357,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 mpv_abort_async_command(h,id)
                 self.scheduleAudioCheck()
             }
-            if audioStartup.experimentalOriginalDeadline != nil {scheduleAudioCheck()}
+            if audioStartup.deadline != nil {scheduleAudioCheck()}
         }
     }
 

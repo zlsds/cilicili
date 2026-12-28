@@ -1427,7 +1427,7 @@ extension VideoDetailViewModel {
             return .failed(owner.replacingGeneration(expectedGeneration))
         }
         let message = error.localizedDescription
-        if case BiliAPIError.api(let code, _) = error, code == -351 {
+        if case BiliAPIError.api(let code, _) = error, code == -351 || code == -352 {
             PlayerMetricsLog.record(
                 .network, metricsID: loadBVID, title: detail.title,
                 message: "skip immediate retry after rate limit \(message)")
@@ -1491,11 +1491,9 @@ extension VideoDetailViewModel {
             let fullData = try await fetchPlayURLWithTimeout(timeout: playURLFullRecoveryTimeoutNanoseconds) { [self] in
                 guard ownsPlayURLLoad(owner.replacingGeneration(fullGeneration)) else { throw CancellationError() }
                 if pgc {
-                    do {
-                        return try await api.fetchPgcPlayURL(
-                            bvid: loadBVID, cid: cid, seasonID: seasonID, epID: episodeID,
-                            preferredQuality: requestedQuality)
-                    } catch { guard !Task.isCancelled else { throw error } }
+                    return try await api.fetchPgcPlayURL(
+                        bvid: loadBVID, cid: cid, seasonID: seasonID, epID: episodeID,
+                        preferredQuality: requestedQuality)
                 }
                 return try await api.fetchPlayURL(
                     bvid: loadBVID, cid: cid, page: page, preferredQuality: requestedQuality,
@@ -1564,11 +1562,9 @@ extension VideoDetailViewModel {
         async throws -> PlayURLData
     {
         if detail.isPGCEpisode {
-            do {
-                return try await api.fetchPgcPlayURL(
-                    bvid: bvid, cid: cid, seasonID: detail.pgcSeasonID, epID: detail.pgcEpisodeID,
-                    preferredQuality: adaptiveStartupPreferredQuality)
-            } catch { guard !Task.isCancelled else { throw error } }
+            return try await api.fetchPgcPlayURL(
+                bvid: bvid, cid: cid, seasonID: detail.pgcSeasonID, epID: detail.pgcEpisodeID,
+                preferredQuality: adaptiveStartupPreferredQuality)
         }
         return try await api.fetchStartupPlayURL(
             bvid: bvid, cid: cid, page: page, preferredQuality: adaptiveStartupPreferredQuality,

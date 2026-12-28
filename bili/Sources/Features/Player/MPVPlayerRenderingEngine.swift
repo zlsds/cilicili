@@ -254,7 +254,12 @@ nonisolated struct MPVBoundedTelemetryWindow: Sendable {
 final class MPVDrainingRuntimeRegistry {
     static let shared = MPVDrainingRuntimeRegistry()
 
-    private var entries: [UUID: @MainActor () -> Void] = [:]
+    private enum Entry {
+        case synchronous(@MainActor () -> Void)
+        case asynchronous(@MainActor (@escaping @Sendable () -> Void) -> Void)
+    }
+
+    private var entries: [UUID: Entry] = [:]
     private nonisolated(unsafe) let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
 
@@ -282,7 +287,14 @@ final class MPVDrainingRuntimeRegistry {
     @discardableResult
     func register(suspendSynchronously: @escaping @MainActor () -> Void) -> UUID {
         let token = UUID()
-        entries[token] = suspendSynchronously
+        entries[token] = .synchronous(suspendSynchronously)
+        return token
+    }
+
+    @discardableResult
+    func register(suspendAsync: @escaping @MainActor (@escaping @Sendable () -> Void) -> Void) -> UUID {
+        let token = UUID()
+        entries[token] = .asynchronous(suspendAsync)
         return token
     }
 
@@ -290,10 +302,31 @@ final class MPVDrainingRuntimeRegistry {
         entries.removeValue(forKey: token)
     }
 
-    func suspendAllSynchronously() {
-        let suspendActions = Array(entries.values)
-        for suspend in suspendActions {
-            suspend()
+    func suspendAllSynchronously(timeoutSeconds: TimeInterval = 0.5) {
+        let snapshot = Array(entries.values)
+        guard !snapshot.isEmpty else { return }
+        let group = DispatchGroup()
+        var hasAsync = false
+        for entry in snapshot {
+            switch entry {
+            case .synchronous(let suspend):
+                suspend()
+            case .asynchronous(let suspendAsync):
+                hasAsync = true
+                group.enter()
+                let completed = OSAllocatedUnfairLock(initialState: false)
+                suspendAsync {
+                    let shouldLeave = completed.withLock { done -> Bool in
+                        guard !done else { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldLeave { group.leave() }
+                }
+            }
+        }
+        if hasAsync {
+            _ = group.wait(timeout: .now() + max(0.05, timeoutSeconds))
         }
     }
 }
@@ -1514,7 +1547,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         continuation.resume(returning: ())
                         return
                     }
-                    setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 1)
+                    _ = Self.configureMoltenVKEnvOnce
                     guard let handle = mpv_create() else {
                         continuation.resume(throwing: MPVRuntimeError.createFailed)
                         return
@@ -1771,10 +1804,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     name: "stream-lavf-o",
                     entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs())
                 Self.setPropertyString(handle, "referrer", request.headers.referrer ?? "")
-                if let userAgent = request.headers.userAgent {
-                    Self.setPropertyString(handle, "user-agent", userAgent)
-                }
-                Self.setStringArray(handle, name: "http-header-fields", values: request.headers.headerFields)
+                Self.setPropertyString(handle, "user-agent", request.headers.userAgent ?? "")
+                let headerFieldsStatus = Self.setStringArray(handle, name: "http-header-fields", values: request.headers.headerFields)
                 let audioFilesStatus = Self.setStringArray(handle, name: "audio-files", values: hasDeferredPrimary ? [] : request.audioFiles)
 
                 let startValue: String
@@ -1799,6 +1830,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "video-crop", "")
 
                 let loadSubmittedAt = CACurrentMediaTime()
+                if headerFieldsStatus < 0 || (!hasDeferredPrimary && !request.audioFiles.isEmpty && audioFilesStatus < 0) {
+                    let status = headerFieldsStatus < 0 ? headerFieldsStatus : audioFilesStatus
+                    self.fileLoadedGeneration = nil
+                    self.audioStartupTrace = nil
+                    self.positionCacheLock.withLock { $0.markFileEnded(generation: request.generation) }
+                    self.eventHandler(request.generation, [.loadCommandResult(code: status, message: Self.errorString(status), submittedAt: loadSubmittedAt)])
+                    return
+                }
                 self.audioStartup.loadStart = self.audioStartup.active ? DispatchTime.now() : nil
                 if self.audioStartup.active,request.isVideoEnabled {
                     self.audioStartupTrace=MPVAudioStartupTrace(generation:request.generation,seekEpoch:0,loadAt:loadSubmittedAt)
@@ -2039,9 +2078,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        func suspendVideoOutputSynchronously(pausePlayback: Bool, timeoutSeconds: TimeInterval = 1.5) {
-            let work = {
-                guard !self.isShutDown, let handle = self.mpv else { return }
+        private static let configureMoltenVKEnvOnce: Void = {
+            setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 1)
+        }()
+
+        func suspendVideoOutputAsync(pausePlayback: Bool, completion: @escaping @Sendable () -> Void) {
+            let work = { [weak self] in
+                defer { completion() }
+                guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 if pausePlayback {
                     self.audioStartupTrace = nil
                     Self.setFlagProperty(handle, "pause", true)
@@ -2051,13 +2095,21 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if DispatchQueue.getSpecific(key: Self.queueKey) == Self.queueValue {
                 work()
             } else {
-                let semaphore = DispatchSemaphore(value: 0)
-                queue.async { [weak self] in
-                    defer { semaphore.signal() }
-                    guard self != nil else { return }
+                queue.async {
                     work()
                 }
-                _ = semaphore.wait(timeout: .now() + timeoutSeconds)
+            }
+        }
+
+        func suspendVideoOutputSynchronously(pausePlayback: Bool, timeoutSeconds: TimeInterval = 0.5) {
+            if DispatchQueue.getSpecific(key: Self.queueKey) == Self.queueValue {
+                suspendVideoOutputAsync(pausePlayback: pausePlayback, completion: {})
+            } else {
+                let semaphore = DispatchSemaphore(value: 0)
+                suspendVideoOutputAsync(pausePlayback: pausePlayback) {
+                    semaphore.signal()
+                }
+                _ = semaphore.wait(timeout: .now() + max(0.05, timeoutSeconds))
             }
         }
 
@@ -5211,8 +5263,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
 
                 let drainBarrierToken = MPVRuntimeDrainCoordinator.shared.beginDrain()
-                let drainToken = MPVDrainingRuntimeRegistry.shared.register {
-                    activeRuntime.suspendVideoOutputSynchronously(pausePlayback: true)
+                let drainToken = MPVDrainingRuntimeRegistry.shared.register { done in
+                    activeRuntime.suspendVideoOutputAsync(pausePlayback: true, completion: done)
                 }
                 activeRuntime.shutdownAsync {
                     MPVDrainingRuntimeRegistry.shared.unregister(drainToken)
@@ -6085,41 +6137,23 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         let resignObserver = center.addObserver(
             forName: UIApplication.willResignActiveNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.handleAppWillResignActive() }
-            } else {
-                DispatchQueue.main.sync {
-                    MainActor.assumeIsolated { self?.handleAppWillResignActive() }
-                }
-            }
+            MainActor.assumeIsolated { self?.handleAppWillResignActive() }
         }
         let backgroundObserver = center.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.handleAppDidEnterBackground() }
-            } else {
-                DispatchQueue.main.sync {
-                    MainActor.assumeIsolated { self?.handleAppDidEnterBackground() }
-                }
-            }
+            MainActor.assumeIsolated { self?.handleAppDidEnterBackground() }
         }
         let activeObserver = center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
-            queue: nil
+            queue: .main
         ) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated { self?.handleAppDidBecomeActive() }
-            } else {
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated { self?.handleAppDidBecomeActive() }
-                }
-            }
+            MainActor.assumeIsolated { self?.handleAppDidBecomeActive() }
         }
         lifecycleObservers = [resignObserver, backgroundObserver, activeObserver]
     }

@@ -20,11 +20,19 @@ nonisolated struct PlayURLCacheLoginScope: Hashable, Sendable {
     let userMID: Int?
     let guestModeEnabled: Bool
     let credentialVersion: Int
-    init(isLoggedIn: Bool, userMID: Int?, guestModeEnabled: Bool, credentialVersion: Int = 0) {
+    let networkGeneration: UInt64
+    init(
+        isLoggedIn: Bool,
+        userMID: Int?,
+        guestModeEnabled: Bool,
+        credentialVersion: Int = 0,
+        networkGeneration: UInt64 = NetworkPathSnapshot.shared.networkGeneration
+    ) {
         self.isLoggedIn = isLoggedIn
         self.userMID = userMID
         self.guestModeEnabled = guestModeEnabled
         self.credentialVersion = credentialVersion
+        self.networkGeneration = networkGeneration
     }
 }
 
@@ -120,9 +128,9 @@ actor PlayURLCache {
         hits += 1
         return entry.data
     }
-    func invalidate(bvid: String) {
+    func invalidate(bvid: String, cid: Int? = nil) {
         let oldCount = entries.count
-        entries = entries.filter { $0.key.bvid != bvid }
+        entries = entries.filter { !($0.key.bvid == bvid && (cid == nil || $0.key.cid == cid)) }
         invalidations += max(0, oldCount - entries.count)
     }
     func mediaURLs(for bvid: String) -> Set<String> {

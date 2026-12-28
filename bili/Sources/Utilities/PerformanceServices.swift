@@ -1376,11 +1376,15 @@ actor VideoPreloadCenter {
         await relatedBroker.invalidate()
     }
     private func clearPlayURLTasksAndState() { startupBroker.cancelAllPending() }
-    func invalidatePlayURLCache(for bvid: String) {
+    func invalidatePlayURLCache(for bvid: String, cid: Int? = nil) {
         guard !bvid.isEmpty else { return }
-        relatedEarlyPlayURLPrefetchTraces[bvid] = nil
-        relatedStartupPackageWarmupTraces[bvid] = nil
-        for key in startupBroker.allKeys where key.bvid == bvid { startupBroker.remove(key) }
+        if cid == nil {
+            relatedEarlyPlayURLPrefetchTraces[bvid] = nil
+            relatedStartupPackageWarmupTraces[bvid] = nil
+        }
+        for key in startupBroker.allKeys where key.bvid == bvid && (cid == nil || key.cid == cid) {
+            startupBroker.remove(key)
+        }
     }
     func invalidatePerformanceTestCaches(for bvid: String) async {
         guard !bvid.isEmpty else { return }
