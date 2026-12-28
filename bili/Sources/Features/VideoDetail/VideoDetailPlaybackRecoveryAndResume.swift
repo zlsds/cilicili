@@ -310,6 +310,25 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
         return true
     }
 
+    func commitImmediateRedirectCompatibility(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,
+        previous:PlayVariant,replacement:PlayVariant,receipt:SharedAudioAttemptReceipt)->Bool {
+        let isSameKey = (activeKey == key)
+        var candidateHistory = isSameKey ? audioCompatibilityHistory : MPVAudioCompatibilityHistory()
+        guard !isInFlight,candidateHistory.attempts==0,
+              let failed=previous.audioStream,let next=replacement.audioStream,let url=replacement.audioURL,
+              previous.replacingAudio(stream:next,url:url)==replacement,
+              candidateHistory.mayCommit(failed:failed,replacement:next,receipt:receipt) else{return false}
+        candidateHistory.noteInitialRefreshExhaustion(failed:failed,receipt:receipt)
+        guard candidateHistory.commit(failed:failed,replacement:next,receipt:receipt) else{return false}
+        if !isSameKey {
+            activeKey = key
+            hasConsumedRefresh = false
+        }
+        audioCompatibilityHistory = candidateHistory
+        confirmedFreshAudio=(scope,replacement)
+        return true
+    }
+
     func markFreshAudioCompatibility(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,
         previous:PlayVariant,variant:PlayVariant,receipt:SharedAudioAttemptReceipt)->Bool {
         guard activeKey==key,hasConsumedRefresh,audioCompatibilityHistory.attempts==0,
@@ -808,6 +827,11 @@ extension VideoDetailViewModel {
         {
             guard audioDecision.shouldHandleFailure else { return }
             if audioDecision.action == .reloadPlayURL {
+                if let receipt = reason?.audioAttemptReceipt,
+                   tryImmediateRedirectAudioCompatibility(failedVariant: failedVariant, receipt: receipt, preservedPlaybackIntent: preservedPlaybackIntent)
+                {
+                    return
+                }
                 let refreshKey = currentNoDeclaredCandidatesAttemptKey(cid: selectedCID ?? 0)
                 switch noDeclaredCandidatesAttemptOwner.consumeRefresh(for: refreshKey) {
                 case .allowRefresh(let token):
@@ -1536,13 +1560,56 @@ extension VideoDetailViewModel {
             requireDisjointFailedAddresses:requireDisjointFailedAddresses,reportEligibility:reportEligibility)
     }
 
-    func recordSelectedAudioCompatibility(_ variant:PlayVariant,reason:String) {
+    func recordSelectedAudioCompatibility(_ variant:PlayVariant,reason:String,previousBitrate:Int?=nil) {
         guard let audio=variant.audioStream else{return}
         let label=audio.codecLabel ?? "音频"
-        let bitrate=(audio.bandwidth ?? 0)/1000
-        playbackFallbackMessage="原音轨不可用，兼容音轨：\(label) \(bitrate) kbps（ID \(audio.id ?? 0)）"
+        let newBitrate=audio.bandwidth ?? 0
+        let bitrate=newBitrate/1000
+        if let previousBitrate,previousBitrate>0,newBitrate>=previousBitrate {
+            playbackFallbackMessage=nil
+        } else {
+            playbackFallbackMessage="原音轨不可用，兼容音轨：\(label) \(bitrate) kbps（ID \(audio.id ?? 0)）"
+        }
         PlayerMetricsLog.record(.playbackRecovery,metricsID:detail.bvid,title:detail.title,
-            message:"audioCompatibility reason=\(reason) selectedAudioID=\(audio.id ?? -1) codec=\(label) bandwidth=\(audio.bandwidth ?? -1) q=\(variant.quality)")
+            message:"audioCompatibility reason=\(reason) selectedAudioID=\(audio.id ?? -1) codec=\(label) bandwidth=\(audio.bandwidth ?? -1) prevBandwidth=\(previousBitrate ?? -1) q=\(variant.quality)")
+    }
+
+    /// When all permitted URLs of the primary audio track fail strictly via pre-native
+    /// 302 redirect denial and the current PlayURL already declares a healthy disjoint-host
+    /// compatible track, switch directly once instead of spending a futile same-API refresh
+    /// and recreating the player twice.
+    private func tryImmediateRedirectAudioCompatibility(failedVariant:PlayVariant,receipt:SharedAudioAttemptReceipt,
+        preservedPlaybackIntent:Bool?)->Bool {
+        let scope=currentPlaybackSourceContextScope()
+        let key=currentNoDeclaredCandidatesAttemptKey(cid:selectedCID ?? 0)
+        guard isMPVAutoDeclaredMode,hasCurrentRecoveryOwner,!isPlaybackInvalidatedForNavigation,
+            !hasPendingNavigationInterruption,!playURLState.isLoading,
+            currentPlayURLContextScope==scope,selectedPlayVariant==failedVariant,
+            let data=currentPlayURLData,let audio=failedVariant.audioStream,
+            receipt.authorizesSecondCompatibleAudio(for:audio) else{return false}
+        let failedHosts=Set(receipt.confirmedRedirectFailures.compactMap{$0.host?.lowercased()})
+        guard !failedHosts.isEmpty,
+            let replacement=confirmedAudioCompatibilityCandidate(in:data,excluding:audio,videoHost:failedVariant.videoURL?.host,
+                excludedExactURLs:receipt.exactFailedURLs,excludedSpecs:[],requireDisjointFailedAddresses:true,
+                reportEligibility:{message in
+                    PlayerMetricsLog.record(.manifestStage,metricsID:self.detail.bvid,title:self.detail.title,
+                        message:"audioSpecEligibility "+message)
+                }),
+            let replacementHost=replacement.url.host?.lowercased(),!failedHosts.contains(replacementHost)
+        else{return false}
+        let variant=failedVariant.replacingAudio(stream:replacement.stream,url:replacement.url)
+        guard noDeclaredCandidatesAttemptOwner.commitImmediateRedirectCompatibility(for:key,scope:scope,
+            previous:failedVariant,replacement:variant,receipt:receipt) else{return false}
+        let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
+        let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
+        let audioControls=PlaybackRecoveryLoad.AudioControls(stablePlayerViewModel)
+        stopAndClearStablePlayer()
+        selectedPlayVariant=variant
+        playVariants=playVariants.map{$0.id==variant.id ? variant:$0}
+        recordSelectedAudioCompatibility(variant,reason:"immediateRedirectDisjointHost",previousBitrate:audio.bandwidth)
+        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:time,shouldResumePlayback:intent,playbackRateOverride:rate,
+            audioControlsOverride:audioControls)
+        return true
     }
 
     private func tryConfirmedAudioCompatibility(failedVariant:PlayVariant,receipt:SharedAudioAttemptReceipt,
@@ -1571,7 +1638,7 @@ extension VideoDetailViewModel {
         stopAndClearStablePlayer()
         selectedPlayVariant=variant
         playVariants=playVariants.map{$0.id==variant.id ? variant:$0}
-        recordSelectedAudioCompatibility(variant,reason:history.attempts==1 ? "secondDistinctProbeExhausted":"freshExactConfirmedExhausted")
+        recordSelectedAudioCompatibility(variant,reason:history.attempts==1 ? "secondDistinctProbeExhausted":"freshExactConfirmedExhausted",previousBitrate:audio.bandwidth)
         updateStablePlayerViewModelIfNeeded(resumeTimeOverride:time,shouldResumePlayback:intent,playbackRateOverride:rate,
             audioControlsOverride:audioControls)
         return true

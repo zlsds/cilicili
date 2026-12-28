@@ -25,9 +25,12 @@ nonisolated enum MPVAudioStartupPrecheck {
         return false
         #endif
     }
-    /// Separate explicit Debug readback, no historical experiment mask bit.
+    /// Mac Release uses multi-candidate single-open audio handoff by default;
+    /// Debug keeps explicit opt-in A/B control via UserDefaults.
     static var experimentalSingleOpenAudioEnabled:Bool {
-        #if DEBUG && os(macOS)
+        #if os(macOS) && !DEBUG
+        return true
+        #elseif DEBUG && os(macOS)
         return UserDefaults.standard.bool(forKey:"experimentalAudioSingleOpenInitializer")
         #else
         return false
@@ -44,12 +47,12 @@ nonisolated enum MPVAudioStartupPrecheck {
             debugOptIn:experimentalAudioLateReadyHandoffEnabled || experimentalSingleOpenAudioEnabled)
     }
 
-    /// Proof producer only. No transport or native token enabled.
+    /// Proof producer only. Disabled when single-open audio owns the route.
     static var experimentalPrefixRetentionEnabled:Bool {
         #if DEBUG
         return !experimentalSingleOpenAudioEnabled && (readyAudioHandoffEnabled || UserDefaults.standard.bool(forKey:"experimentalAudioPrefixRetention"))
         #else
-        return productionReadyAudioHandoffEnabled
+        return !experimentalSingleOpenAudioEnabled && productionReadyAudioHandoffEnabled
         #endif
     }
 

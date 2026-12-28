@@ -111,7 +111,9 @@ nonisolated enum MacRetainedAudioCompatibilityPolicy {
 /// before video preflight finishes. No incomplete/timeout/native evidence.
 nonisolated enum MacEarlyTerminalAudioFirstPolicy {
     static var enabled:Bool {
-#if DEBUG
+#if os(macOS) && !DEBUG
+        true
+#elseif DEBUG
         UserDefaults.standard.bool(forKey:"experimentalEarlyTerminalAudioFirst")
 #else
         false

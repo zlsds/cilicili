@@ -4380,6 +4380,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     audioAttemptReceipt = .init(admitted:plan.runnableURLs,scopedExcluded:plan.knownFailedURLs,
                         confirmed:outcome.confirmedFailedURLs.union(prior),redirects:outcome.confirmedRedirectFailures,
                         unconfirmed:outcome.unconfirmedProbeURLs)
+                    if !audioRecoveryScope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true {
+                        for redirected in outcome.confirmedRedirectFailures {
+                            MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:audioRecoveryScope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
+                        }
+                    }
                 }
                 if outcome.allConfirmedUnavailable {
                     if let plan=audioCandidatePlan {

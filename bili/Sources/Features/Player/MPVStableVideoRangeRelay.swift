@@ -702,7 +702,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     static func prepareAudioInitialization(slot:AudioInitializationSlot,videoScope:MPVStableVideoRangeRelayScope,
         requiredBytes:Int,headers:[String:String],base:any HLSRemoteRangeTransport,
         authorization:Authorization,deadlineAt:CFTimeInterval,enabled:Bool=false) async -> AudioPreparationResult {
-        #if !DEBUG
+        #if !DEBUG && !os(macOS)
         return .notStarted
         #else
         // A duplicate call must never masquerade as a new ordinary probe.
@@ -797,7 +797,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                         minimumInitialBytes:Int=1,maximumParkedBytes:Int=maximumInitialBytes,
                         initialOnly:Bool=false,onStarted:@Sendable ()->Void={},
                         onRejection:(@Sendable (String)->Void)?=nil) async -> Self? {
-        #if !DEBUG
+        #if !DEBUG && !os(macOS)
         guard !initialOnly,minimumInitialBytes==1,maximumParkedBytes==maximumInitialBytes else{return nil}
         #endif
         guard minimumInitialBytes>0,minimumInitialBytes<=maximumParkedBytes,
@@ -1643,7 +1643,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     func reserveOpenAudioInitializations(owners:[MPVAudioRelayBindingExperiment.Owner],
         isCurrentOwner:@escaping @Sendable ()->Bool,isCurrentAdmission:@escaping @Sendable ()->Bool,
         enabled:Bool=MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled)->OpenAudioReservation? {
-        #if DEBUG && os(macOS)
+        #if os(macOS)
         guard enabled,!owners.isEmpty,owners.count<=MPVAudioStartupPrecheck.maxConcurrency,
               isCurrentOwner(),isCurrentAdmission(),
               let firstOwner=owners.first,

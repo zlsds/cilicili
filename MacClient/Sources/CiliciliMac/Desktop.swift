@@ -1449,7 +1449,8 @@ nonisolated struct MacRelatedReturnStack {
         let videoAuthorization:MPVVideoOpenRangeHandoff.Authorization? = {
             guard MPVVideoOpenRangeHandoff.enabled,NSApp.isActive,
                   MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
-                  scope.approvedURLs.first?.absoluteString==preferred.absoluteString,!preferred.isPCDNOrMCDNURL,excluded.isEmpty,
+                  scope.approvedURLs.first?.absoluteString==preferred.absoluteString,!preferred.isPCDNOrMCDNURL,
+                  !excluded.contains(preferred),
                   MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(preferred),
                   let accountMID=plan.accountMID,accountMID>0,
                   recoveryAttemptCount==0,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
@@ -1457,7 +1458,7 @@ nonisolated struct MacRelatedReturnStack {
                   let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
                   manifest.bvid==movie.bvid,manifest.cid==cid,
                   let tap=startupTapIntent,let measurement=startupTapAttempt,
-                  StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement),
+                  (StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) || !excluded.isEmpty),
                   StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid),
                   PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
             let account=catalog.account
@@ -1556,8 +1557,14 @@ nonisolated struct MacRelatedReturnStack {
                    let replacement = plan.sameQualityCleanRedirectAlternative(excludingFailedURLs: self.confirmedUnplayableVideoURLs),
                    self.catalog.isCurrentSelection(replacement), let alternateURL = replacement.videoCandidates.first
                 {
-                    // No native handle was submitted for this attempt. Keep the exact
-                    // in-flight original audio precheck and current resume/pause/rate.
+                    // No native handle was submitted for this attempt. If the in-flight
+                    // audio precheck held single-open slots bound to the stopped relay,
+                    // reset it so the replacement relay starts its own bound precheck.
+                    if self.experimentalAudioOwner != nil {
+                        self.audioPrecheckTask?.cancel()
+                        self.audioPrecheckTask = nil
+                        self.cancelExperimentalAudioProof()
+                    }
                     self.relayStartTask = nil
                     self.nativeSession.reset(to:.idle)
                     self.activePlan = replacement
@@ -1597,7 +1604,7 @@ nonisolated struct MacRelatedReturnStack {
             if !singleOpenEnabled,let origin=experimentalOrigin,let precheck=audioPrecheckTask {
                 beginExperimentalAudioProof(origin:origin,precheck:precheck,relay:relay)
             }
-            if !singleOpenEnabled,createsInitialAudioPrecheck,let precheck=audioPrecheckTask {
+            if createsInitialAudioPrecheck,let precheck=audioPrecheckTask {
                 beginEarlyTerminalAudioFirst(plan:plan,relay:relay,mediaID:mediaID,attempt:attempt,precheck:precheck,
                     deadline:started+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000)
             }
@@ -1817,6 +1824,9 @@ nonisolated struct MacRelatedReturnStack {
                 MacPlaybackDiagLogger.write(fields)
                 if !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
                     for (host,reason) in result.transportFailures{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason,isConfirmedTransportFailure:true)}
+                    for redirected in audioReceipt.confirmedRedirectFailures {
+                        MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:plan.scope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
+                    }
                 }
                 let deferredPrimary=result.outcome.deferredInitialPrimary.flatMap(URL.init(string:))
                 let audio=result.outcome.audioFiles.first.flatMap(URL.init(string:))
