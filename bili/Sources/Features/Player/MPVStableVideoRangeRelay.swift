@@ -3289,6 +3289,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
     static let shared = MPVRelaySharedSessionPool()
 
     private struct TaskEntry {
+        let task: URLSessionDataTask
         let handler: HLSRemoteRangeStreamHandler
         var redirectCount: Int = 0
         let onComplete: (@Sendable (URLSessionTask, Bool) -> Void)?
@@ -3306,17 +3307,18 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
     private let stateLock: OSAllocatedUnfairLock<State>
     private let delegateQueue: OperationQueue
 
-    private override init() {
+    private let networkGeneration: @Sendable () -> UInt64
+
+    init(networkGeneration: @escaping @Sendable () -> UInt64 = { NetworkPathSnapshot.shared.networkGeneration }) {
+        self.networkGeneration = networkGeneration
         let queue = OperationQueue()
         // Serialize URLSession delegate delivery, not the transfers themselves.
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInitiated
         self.delegateQueue = queue
-        let initialEpoch = NetworkPathSnapshot.shared.networkGeneration
+        let initialEpoch = networkGeneration()
         self.stateLock = OSAllocatedUnfairLock(initialState: State(sessionEpoch: initialEpoch, session: nil))
         super.init()
-        let initialSession = makeSession()
-        stateLock.withLock { $0.session = initialSession }
     }
 
     private func makeSession() -> URLSession {
@@ -3328,6 +3330,36 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         config.timeoutIntervalForRequest = MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds
         config.timeoutIntervalForResource = MPVStableVideoRangeRelayPolicy.streamingResourceTimeoutSeconds
         return URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
+    }
+
+    /// Entries and preconnects always belong to exactly one live session. Whichever
+    /// path first sees the newer generation retires the previous one; a delayed
+    /// observer never tears down the replacement (or reverts a newer generation).
+    private func withCurrentSession<T: Sendable>(
+        _ body: @Sendable (URLSession, inout State) -> T
+    ) -> T {
+        let epoch = networkGeneration()
+        let (value, oldSession, oldEntries) = stateLock.withLock { state in
+            if let session = state.session, state.sessionEpoch >= epoch {
+                return (body(session, &state), nil as URLSession?, [] as [TaskEntry])
+            }
+            let oldSession = state.session
+            let oldEntries = Array(state.entries.values)
+            let session = makeSession()
+            state.session = session
+            state.sessionEpoch = epoch
+            state.entries.removeAll()
+            state.lastPreconnectAtByOrigin.removeAll()
+            return (body(session, &state), oldSession, oldEntries)
+        }
+        // Removing entries under the lock transfers completion ownership from the
+        // delegate. Notify each owner once, and cancel even untracked HEAD tasks.
+        for entry in oldEntries {
+            entry.handler.complete(error: URLError(.networkConnectionLost))
+            entry.onComplete?(entry.task, false)
+        }
+        oldSession?.invalidateAndCancel()
+        return value
     }
 
     func preconnectOrigins(_ urls: [URL]) {
@@ -3358,40 +3390,10 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         guard !candidates.isEmpty else { return }
         let approvedCandidates=candidates
 
-        let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
         let now = CACurrentMediaTime()
-
-        let needsSessionSwap: Bool = stateLock.withLock { state in
-            guard let existing = state.session, state.sessionEpoch >= currentEpoch else {
-                return true
-            }
-            Self.startPreconnectTasksLocked(candidates:approvedCandidates, on: existing, now: now, state: &state)
-            return false
+        withCurrentSession { session, state in
+            Self.startPreconnectTasksLocked(candidates:approvedCandidates, on: session, now: now, state: &state)
         }
-        guard needsSessionSwap else { return }
-
-        let candidate = makeSession()
-        let cleanup: (retired: URLSession?, unusedCandidate: URLSession?) = stateLock.withLock { state in
-            let activeSession: URLSession
-            let retired: URLSession?
-            let unusedCandidate: URLSession?
-            if let existing = state.session, state.sessionEpoch >= currentEpoch {
-                activeSession = existing
-                retired = nil
-                unusedCandidate = candidate
-            } else {
-                retired = state.session
-                state.session = candidate
-                state.sessionEpoch = currentEpoch
-                state.lastPreconnectAtByOrigin.removeAll(keepingCapacity: false)
-                activeSession = candidate
-                unusedCandidate = nil
-            }
-            Self.startPreconnectTasksLocked(candidates:approvedCandidates, on: activeSession, now: now, state: &state)
-            return (retired, unusedCandidate)
-        }
-        cleanup.retired?.finishTasksAndInvalidate()
-        cleanup.unusedCandidate?.invalidateAndCancel()
     }
 
     private static func startPreconnectTasksLocked(
@@ -3423,47 +3425,12 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         request: URLRequest,maximumParkedBytes:Int?=nil,
         onComplete: (@Sendable (URLSessionTask, Bool) -> Void)? = nil
     ) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
-        let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
-        if let fast = stateLock.withLock({ state -> (URLSessionDataTask, HLSRemoteRangeStreamHandler)? in
-            guard let existing = state.session, state.sessionEpoch >= currentEpoch else { return nil }
-            let task = existing.dataTask(with: request)
+        withCurrentSession { session, state in
+            let task = session.dataTask(with: request)
             let handler = HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:maximumParkedBytes)
-            state.entries[ObjectIdentifier(task)] = TaskEntry(handler: handler, redirectCount: 0, onComplete: onComplete)
+            state.entries[ObjectIdentifier(task)] = TaskEntry(task: task, handler: handler, onComplete: onComplete)
             return (task, handler)
-        }) {
-            return fast
         }
-
-        let candidate = makeSession()
-        let created = stateLock.withLock { state -> (
-            task: URLSessionDataTask,
-            handler: HLSRemoteRangeStreamHandler,
-            retired: URLSession?,
-            unusedCandidate: URLSession?
-        ) in
-            let activeSession: URLSession
-            let retired: URLSession?
-            let unusedCandidate: URLSession?
-            if let existing = state.session, state.sessionEpoch >= currentEpoch {
-                activeSession = existing
-                retired = nil
-                unusedCandidate = candidate
-            } else {
-                retired = state.session
-                state.session = candidate
-                state.sessionEpoch = currentEpoch
-                state.lastPreconnectAtByOrigin.removeAll(keepingCapacity: false)
-                activeSession = candidate
-                unusedCandidate = nil
-            }
-            let task = activeSession.dataTask(with: request)
-            let handler = HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:maximumParkedBytes)
-            state.entries[ObjectIdentifier(task)] = TaskEntry(handler: handler, redirectCount: 0, onComplete: onComplete)
-            return (task, handler, retired, unusedCandidate)
-        }
-        created.retired?.finishTasksAndInvalidate()
-        created.unusedCandidate?.invalidateAndCancel()
-        return (created.task, created.handler)
     }
 
     func observedNoRedirects(task:URLSessionTask)->Bool? {
@@ -3477,25 +3444,8 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         removed?.handler.cancelStream()
     }
 
-    /// Immediately cycles the shared `URLSession` and tears down dead-interface tasks via
-    /// `invalidateAndCancel()` outside `stateLock` so Wi-Fi<->5G transitions recover promptly.
     nonisolated func invalidateForNetworkTransition() {
-        let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
-        let replacement = makeSession()
-        let retired: (session: URLSession?, entries: [TaskEntry]) = stateLock.withLock { state in
-            let oldSession = state.session
-            let oldEntries = Array(state.entries.values)
-            state.session = replacement
-            state.sessionEpoch = currentEpoch
-            state.entries.removeAll(keepingCapacity: false)
-            state.lastPreconnectAtByOrigin.removeAll(keepingCapacity: false)
-            return (oldSession, oldEntries)
-        }
-        let transitionError = URLError(.networkConnectionLost)
-        for entry in retired.entries {
-            entry.handler.complete(error: transitionError)
-        }
-        retired.session?.invalidateAndCancel()
+        withCurrentSession { _, _ in () }
     }
 
     func urlSession(
@@ -3622,13 +3572,18 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
     private final class WeakStreamHandleBox: @unchecked Sendable {
         private struct Storage {
             weak var handle: StreamHandle?
+            var completed = false
         }
 
         private let lock = OSAllocatedUnfairLock(initialState: Storage())
         func set(_ handle: StreamHandle) { lock.withLock { $0.handle = handle } }
-        func markCompleted() {
-            let handle = lock.withLock { $0.handle }
-            handle?.markCompleted()
+        var hasCompleted: Bool { lock.withLock { $0.completed } }
+        func complete(succeeded: Bool) {
+            let handle = lock.withLock { state in
+                state.completed = true
+                return state.handle
+            }
+            if succeeded { handle?.markCompleted() }
         }
     }
 
@@ -3645,9 +3600,7 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
         }
         let handleBox = WeakStreamHandleBox()
         let (task, handler) = pool.createTask(request:request,maximumParkedBytes:maximumParkedBytes) { [weak self, handleBox] completedTask, succeeded in
-            if succeeded {
-                handleBox.markCompleted()
-            }
+            handleBox.complete(succeeded: succeeded)
             self?.removeTask(forKey: ObjectIdentifier(completedTask))
         }
         let handle = StreamHandle(task: task, handler: handler, owner: self)
@@ -3655,7 +3608,8 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
         let key = ObjectIdentifier(task)
         let rejected = registry.withLock { state -> Bool in
             guard !state.isInvalidated else { return true }
-            state.activeTasks[key] = (task, handler)
+            // The epoch can retire this suspended task before owner registration.
+            if !handleBox.hasCompleted { state.activeTasks[key] = (task, handler) }
             return false
         }
         if rejected {
@@ -3663,7 +3617,7 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
             handler.cancelStream()
             task.cancel()
             handle.markCompleted()
-        } else {
+        } else if !handleBox.hasCompleted {
             task.resume()
         }
         return handle
