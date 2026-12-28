@@ -1451,9 +1451,10 @@ extension BiliAPIClient {
         let schedulingDecision = await StartupPlayURLRoutePerformanceStore.shared.decision(
             networkClass: playbackEnvironment.networkClass, wbiAvailable: shouldRaceWBI
         ).preferringWBIForPiliPlus(piliPlusStyleEnabled: piliPlusStyleEnabled, wbiAvailable: shouldRaceWBI)
+        let allowsWebpageForCID = cid <= 0 || page != nil
         let routingPlan = StartupPlayURLRoutingPlan(schedulingDecision: schedulingDecision,
             shouldRaceWBI: shouldRaceWBI, piliPlusStyleEnabled: piliPlusStyleEnabled,
-            allowsDelayedHedge: requestSource.recordsSchedulerFeedback && !playbackEnvironment.shouldPreferConservativePlayback)
+            allowsDelayedHedge: allowsWebpageForCID && requestSource.recordsSchedulerFeedback && !playbackEnvironment.shouldPreferConservativePlayback)
         let schedulerBaseMessage = shouldRaceWBI
             ? (routingPlan.defersWebpageFallbackUntilWBIFailure && !routingPlan.startsWebpageHedge
                 ? "startupScheduler=adaptive mode=serial primary=wbi fallback=webpage"
@@ -2018,7 +2019,9 @@ extension BiliAPIClient {
     }
     func fetchPiliPlusStyleStartupFallbackPlayURL(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
         webpageHedge: PiliPlusWebpageHedge? = nil) async throws -> PlayURLData {
-        _ = cid
+        // Without an authoritative page mapping, webpage HTML always returns P1's
+        // __playinfo__, which would misplay and poison a multi-part target cid's cache.
+        guard cid <= 0 || page != nil else { throw BiliAPIError.emptyPlayURL }
         let hedge = webpageHedge ?? makePiliPlusWebpageHedge(bvid: bvid, page: page, delayNanoseconds: 0)
         await hedge.triggerImmediately()
         let webpageStart = hedge.scheduledAt

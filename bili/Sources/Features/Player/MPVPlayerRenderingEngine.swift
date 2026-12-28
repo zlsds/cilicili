@@ -4674,6 +4674,27 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 let toHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(alternateURL.host)
                                 relayDirectSkipLabel = "\(fromHost)->\(toHost)"
                             } else {
+                                // Match macOS: when all clean UPOS routes fail via disallowedRedirect
+                                // and no direct candidate remains (e.g. excludeBiliMCDN=true), switch
+                                // straight to a same-quality clean alternate codec instead of reloading.
+                                if MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(
+                                    primaryURL: primaryURL, directURL: nil, approvedURLs: approvedOrder,
+                                    evidence: evidence, excludedURLs: confirmedFailedDirectVideoURLs,
+                                    isAutomaticSelection: source.usesAutomaticCDNSelection,
+                                    hasSameQualityCleanAlternative: true), redirectTrapCleanAlternativeProvider?() == true
+                                {
+                                    let message = "当前首选线路重定向不符合播放策略，尝试同清晰度其他编码"
+                                    hasFailedCurrentMedia = true
+                                    lastErrorMessage = message
+                                    lastPlaybackFailureReason = HLSBridgeFailureReason(
+                                        layer: .remoteRange, category: .openFailureUnknownTrack,
+                                        statusCode: evidence[primaryURL]?.statusCode, urlHost: nil, rangeDescription: nil,
+                                        underlyingDescription: MPVStableVideoRangeRelay.redirectMCDNTrapReason)
+                                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
+                                        message: "relayDirectSkipTrap reason=disallowedRedirect mcdn=none decision=sameQualityCleanAlternate failedCount=\(failedURLs.count)")
+                                    publishPlaybackState(.failed(message))
+                                    throw PlayerEngineError.unsupportedMedia
+                                }
                                 let fromHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host)
                                 let failureInfo = evidence[primaryURL]
                                 let failureCategory: HLSBridgeRemoteFailureCategory = failureInfo?.statusCode.map {

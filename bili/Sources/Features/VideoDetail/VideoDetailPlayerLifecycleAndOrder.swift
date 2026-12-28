@@ -723,6 +723,9 @@ extension VideoDetailViewModel {
         playerViewModel.onExplicitRetryRequested = { [weak self, weak playerViewModel] in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
             self.playbackRecoveryAttemptCount = 0
+            self.playbackRecoveryCoordinator.reset()
+            self.failedPlayVariantIDs.removeAll()
+            self.sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
             self.noDeclaredCandidatesAttemptOwner.resetForExplicitUserRetry()
         }
         playerViewModel.onPlaybackFailureWithReason = { [weak self, weak playerViewModel] message, reason in
@@ -1469,6 +1472,7 @@ extension VideoDetailViewModel {
         clearManualPlayVariantSelection()
         failedPlayVariantIDs.removeAll()
         sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
+        chainFailedVideoURLMemory.clear()
         noDeclaredCandidatesAttemptOwner.invalidate()
         playbackRecoveryAttemptCount = 0
         playbackRecoveryCoordinator.reset()

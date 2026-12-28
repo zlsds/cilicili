@@ -860,14 +860,22 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     }
                     return nil
                 }
-                guard response.statusCode==206 else{onRejection?("statusNot206");return nil}
+                func reportDeterministicIfExact() {
+                    if exactResponder, stream.observedNoRedirects == true,
+                       !Task.isCancelled, authorization.permits(url), authorization.canOffer(),
+                       CACurrentMediaTime() < deadlineAt {
+                        onFailure(HLSRemoteDeterministicIdentityError(
+                            underlying: .invalidRangeResponse(statusCode: response.statusCode, url: responderURL ?? url, range: .init(start: 0, endInclusive: 0))), true)
+                    }
+                }
+                guard response.statusCode==206 else{reportDeterministicIfExact();onRejection?("statusNot206");return nil}
                 guard let parsed=HLSRemoteObjectIdentityValidator.strictContentRange(response.value(forHTTPHeaderField:"Content-Range")),
                       parsed.range.start==0,parsed.range.endInclusive==parsed.totalLength-1 else{
-                    onRejection?("invalidContentRange");return nil
+                    reportDeterministicIfExact();onRejection?("invalidContentRange");return nil
                 }
                 guard let valid=try? HLSRemoteObjectIdentityValidator.validateStrict(response,requestedRange:parsed.range,
                     expectedTotalLength:parsed.totalLength,expectedStrongETag:nil,requireStrongETag:true),
-                      let etag=valid.strongETag else{onRejection?("invalidIdentityOrETag");return nil}
+                      let etag=valid.strongETag else{reportDeterministicIfExact();onRejection?("invalidIdentityOrETag");return nil}
                 var iterator=stream.chunks.makeAsyncIterator()
                 guard let initial=try await iterator.next(),!initial.isEmpty else{
                     onRejection?(stream.didExceedParkedLimit ? "parkedLimitExceeded":"shortBody")

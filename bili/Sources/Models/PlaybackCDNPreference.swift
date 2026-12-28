@@ -973,7 +973,10 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 let matchedAll = matchedClean + matchedPCDN
                 preferredHostMissing = matchedAll.isEmpty
                 let isHealthy: (URL) -> Bool = { url in
-                    !normalizedFailedHosts.contains((url.host ?? "").lowercased()) && !lookupHealth(url).isDegraded
+                    let host = (url.host ?? "").lowercased()
+                    return !normalizedFailedHosts.contains(host)
+                        && !redirectDemotedHosts.contains(host)
+                        && !lookupHealth(url).isDegraded
                 }
                 let healthyMatchedClean = matchedClean.filter(isHealthy)
                 let matchedCleanHasTrusted = healthyMatchedClean.contains { lookupHealth($0).isTrustedCandidate }

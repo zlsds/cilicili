@@ -1453,6 +1453,8 @@ extension VideoDetailViewModel {
         clearManualPlayVariantSelection()
         failedPlayVariantIDs.removeAll()
         sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
+        chainFailedVideoURLMemory.clear()
+        noDeclaredCandidatesAttemptOwner.invalidate()
         playbackRecoveryAttemptCount = 0
         playbackRecoveryCoordinator.reset()
         lastBufferingCDNRefreshCount = 0

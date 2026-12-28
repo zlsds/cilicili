@@ -630,7 +630,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     func cancelLiveCDNProbe(source:UUID){
         guard liveCDNProbeSource==source else{return}
+        let hadInFlight = liveCDNProbeTask != nil
         retireLiveCDNProbe(invalidateEvidence:false)
+        // Canceling an unfinished background probe on quick navigation must not
+        // lock out CDN speed probing for the next 15 minutes.
+        if hadInFlight { lastLiveCDNProbeAttempt = nil }
     }
     func refreshLiveCDNProbeAfterPresentation(plan:MacDeclaredPlaybackPlan,source:UUID,bvid:String,cid:Int){
         guard liveCDNProbeTask==nil,isCurrentSelection(plan),plan.networkSelection.isAutomatic,

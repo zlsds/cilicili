@@ -5137,10 +5137,18 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     message: "\(self.elapsedMessage()) \(error.localizedDescription)")
                 self.prepareElapsedMilliseconds = self.elapsedMilliseconds()
                 self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
-                self.recordPlaybackFailure(message: error.localizedDescription, reason: self.engine.lastFailureReason)
-                self.isPreparing = false
-                self.onPlaybackFailureWithReason?(self.errorMessage, self.lastFailureReason)
-                self.onPlaybackFailure?(self.errorMessage)
+                let engineAlreadyPublishedFailure: Bool = {
+                    if case .failed = self.playbackPhase, self.errorMessage != nil { return true }
+                    return false
+                }()
+                if !engineAlreadyPublishedFailure {
+                    self.recordPlaybackFailure(message: error.localizedDescription, reason: self.engine.lastFailureReason)
+                    self.isPreparing = false
+                    self.onPlaybackFailureWithReason?(self.errorMessage, self.lastFailureReason)
+                    self.onPlaybackFailure?(self.errorMessage)
+                } else {
+                    self.isPreparing = false
+                }
                 signpostMessage = "id=\(self.metricsID) failed \(error.localizedDescription)"
             }
         }
@@ -7010,6 +7018,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 avEngine.pause()
                 self.pictureInPictureController?.stopPictureInPicture()
                 self.needsRestoreMPVOnForeground = true
+                if UIApplication.shared.applicationState != .background {
+                    self.scheduleReturnFromStandbyPiPToMPV(immediate: true)
+                }
                 self.syncPictureInPictureState()
             }
         }

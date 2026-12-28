@@ -34,6 +34,7 @@ extension MacDeclaredPlaybackPlan {
               variant.audioURL != nil, !audioCandidates.isEmpty || !knownFailedAudioCandidates.isEmpty
         else { return nil }
 
+        let avoidedHosts = MPVVideoRedirectHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
         let rendition = HLSVideoRenditionSelection.codecFallbackRenditions(
             startupVariant: variant, playURLData: context.data, codecPreference: context.codec,
             limit: 1, allowsHDRStartupFallback: false
@@ -47,7 +48,7 @@ extension MacDeclaredPlaybackPlan {
                           BiliDeclaredMediaPolicy.acceptsRelay(url), let host = url.host,
                           !context.probeEvidence.failedHosts.contains(host.lowercased()) else { return false }
                     let summary = health(host, scope)
-                    return !summary.isDegraded && summary.recentFailures == 0
+                    return !summary.isDegraded && !avoidedHosts.contains(host.lowercased())
                 }
             }
         }.first
@@ -62,7 +63,7 @@ extension MacDeclaredPlaybackPlan {
               let host = url.host else { return nil }
 
         let summary = health(host, scope)
-        guard !summary.isDegraded, summary.recentFailures == 0 else { return nil }
+        guard !summary.isDegraded, !avoidedHosts.contains(host.lowercased()) else { return nil }
         let route = MPVDeclaredAutoRoutePlan.resolve(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs,
             requestedPreference: .automatic, hint: context.probeEvidence.hint, scope: scope,
             liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)

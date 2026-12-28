@@ -1576,10 +1576,14 @@ extension VideoDetailViewModel {
 
     func confirmedAudioCompatibilityCandidate(in data:PlayURLData,excluding failed:DASHStream,videoHost:String?,
         excludedExactURLs:Set<URL>=[],excludedSpecs:Set<MPVAudioCompatibilityPolicy.SpecKey>=[],
+        extraExcludedHosts:Set<String>=[],
         requireDisjointFailedAddresses:Bool=false,reportEligibility:((String)->Void)?=nil) -> (stream:DASHStream,url:URL)? {
         let scope=PlaybackCDNRouteHealthScope.current()
+        let knownFailed=libraryStore.liveFailedRealProbeHosts()
+            .union(MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope))
+            .union(extraExcludedHosts)
         return MPVAudioCompatibilityPolicy.candidate(in:data,excluding:failed,scope:scope,
-            knownFailedHosts:libraryStore.liveFailedRealProbeHosts().union(MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope)),
+            knownFailedHosts:knownFailed,
             softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),
             preferredVideoHost:videoHost,prefersBackupAudioURL:libraryStore.prefersBackupAudioURL,
             isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
@@ -1617,7 +1621,8 @@ extension VideoDetailViewModel {
         let failedHosts=Set(receipt.confirmedRedirectFailures.compactMap{$0.host?.lowercased()})
         guard !failedHosts.isEmpty,
             let replacement=confirmedAudioCompatibilityCandidate(in:data,excluding:audio,videoHost:failedVariant.videoURL?.host,
-                excludedExactURLs:receipt.exactFailedURLs,excludedSpecs:[],requireDisjointFailedAddresses:true,
+                excludedExactURLs:receipt.exactFailedURLs,excludedSpecs:[],extraExcludedHosts:failedHosts,
+                requireDisjointFailedAddresses:true,
                 reportEligibility:{message in
                     PlayerMetricsLog.record(.manifestStage,metricsID:self.detail.bvid,title:self.detail.title,
                         message:"audioSpecEligibility "+message)
