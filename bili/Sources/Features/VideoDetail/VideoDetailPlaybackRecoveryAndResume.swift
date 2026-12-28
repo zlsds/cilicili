@@ -430,6 +430,43 @@ enum MPVNoDeclaredCandidatesRefreshExecutor {
     }
 }
 
+@MainActor
+enum PlaybackRecoveryReloadExecutor {
+    enum StepOutcome: Equatable, Sendable {
+        case proceed
+        case aborted
+    }
+
+    static func invalidateForReload(
+        isStillCurrent: () -> Bool,
+        onStale: () -> Void,
+        invalidatePlayURLCache: () async -> Void,
+        invalidatePreloadCache: () async -> Void,
+        clearPlayURLFailures: () async -> Void
+    ) async -> StepOutcome {
+        guard isStillCurrent() else {
+            onStale()
+            return .aborted
+        }
+        await invalidatePlayURLCache()
+        guard isStillCurrent() else {
+            onStale()
+            return .aborted
+        }
+        await invalidatePreloadCache()
+        guard isStillCurrent() else {
+            onStale()
+            return .aborted
+        }
+        await clearPlayURLFailures()
+        guard isStillCurrent() else {
+            onStale()
+            return .aborted
+        }
+        return .proceed
+    }
+}
+
 nonisolated struct PlaybackReconnectFence: Equatable, Sendable {
     let account: String
     let bvid: String
@@ -473,6 +510,7 @@ nonisolated enum PlaybackRecoveryLoad {
     }
     struct Request: Sendable {
         let account: String
+        var aid: Int? = nil
         let bvid: String
         let cid: Int?
         let generation: Int
@@ -1200,6 +1238,7 @@ extension VideoDetailViewModel {
         cancelPlaybackRecoveryReloadTask(advancesGeneration: false)
         playbackRecoveryReloadGeneration += 1
         let generation = playbackRecoveryReloadGeneration
+        let videoGeneration = startupPlayURLGeneration
         playbackFallbackMessage = {
             if let category = reason?.category {
                 switch category {
@@ -1247,39 +1286,41 @@ extension VideoDetailViewModel {
                 } else {
                     matchesNoCandidateToken = true
                 }
-                return matchesNoCandidateToken
-                    && !self.isPlaybackInvalidatedForNavigation && self.playbackRecoveryReloadGeneration == generation
+                return !Task.isCancelled && matchesNoCandidateToken
+                    && !self.isPlaybackInvalidatedForNavigation
+                    && self.playbackRecoveryReloadGeneration == generation
+                    && self.startupPlayURLGeneration == videoGeneration
                     && self.selectedCID == cid && self.playbackAccountScope == account
                     && self.hasCurrentRecoveryOwner && self.stablePlayerViewModel == nil
                     && (self.selectedPlayVariant?.id == failedVariantID || self.selectedPlayVariant == nil)
                     && self.isCurrentVideoContext(aid: aid, bvid: bvid)
             }
-            guard isStillCurrent() else {
-                if !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid,
-                    self.playbackAccountScope == account, self.isCurrentVideoContext(aid: aid, bvid: bvid),
-                    self.selectedPlayVariant == nil, self.playURLState == .idle {
+            let failIfAbandonedInPlace = {
+                if !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
+                    self.playbackRecoveryReloadGeneration == generation,
+                    self.startupPlayURLGeneration == videoGeneration,
+                    self.selectedCID == cid, self.playbackAccountScope == account,
+                    self.isCurrentVideoContext(aid: aid, bvid: bvid),
+                    self.selectedPlayVariant == nil, self.playURLState == .idle
+                {
                     self.playURLState = .failed(message)
                 }
-                return
             }
-            await PlayURLCache.shared.invalidate(bvid: bvid, cid: cid)
-            await VideoPreloadCenter.shared.invalidatePlayURLCache(for: bvid, cid: cid)
-            await self.api.clearCachedPlayURLFailures(bvid: bvid)
+            let invalidationOutcome = await PlaybackRecoveryReloadExecutor.invalidateForReload(
+                isStillCurrent: isStillCurrent,
+                onStale: failIfAbandonedInPlace,
+                invalidatePlayURLCache: { await PlayURLCache.shared.invalidate(bvid: bvid, cid: cid) },
+                invalidatePreloadCache: { await VideoPreloadCenter.shared.invalidatePlayURLCache(for: bvid, cid: cid) },
+                clearPlayURLFailures: { await self.api.clearCachedPlayURLFailures(bvid: bvid, cid: cid) }
+            )
+            guard invalidationOutcome == .proceed else { return }
             self.recordPlaybackRecoveryStage(
                 "cacheInvalidated", status: "done", attempt: attempt, failedVariant: failedVariant, reason: reason)
-            guard isStillCurrent() else {
-                if !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid,
-                    self.playbackAccountScope == account, self.isCurrentVideoContext(aid: aid, bvid: bvid),
-                    self.selectedPlayVariant == nil, self.playURLState == .idle {
-                    self.playURLState = .failed(message)
-                }
-                return
-            }
             self.cancelStartupPlayURLTask()
             self.recordPlaybackRecoveryStage(
                 "playURLReloadStart", status: "started", attempt: attempt, failedVariant: failedVariant, reason: reason)
             let request = PlaybackRecoveryLoad.Request(
-                account: account, bvid: bvid, cid: cid, generation: generation,
+                account: account, aid: aid, bvid: bvid, cid: cid, generation: generation,
                 autoplay: shouldResumePlayback, resumeTime: resumeTime, rate: playbackRate.rawValue,
                 audioExhaustionStream:audioExhaustionStream,audioExhaustionScope:audioExhaustionScope,
                 confirmedAudioExhaustionVariant:confirmedAudioExhaustionVariant,
@@ -1368,7 +1409,13 @@ extension VideoDetailViewModel {
             return false
         }
         guard pendingPlaybackHistoryResumeTime == nil else { return false }
+        let loadStartedAt = playURLLoadStartTime
+        let aid = detail.aid
+        let bvid = detail.bvid
         await prepareCloudHistoryResumeIfNeeded(currentCID: cid, allowsCIDRedirect: allowsCIDRedirect)
+        guard !Task.isCancelled, playURLLoadStartTime == loadStartedAt,
+            isCurrentVideoContext(aid: aid, bvid: bvid)
+        else { return false }
         return allowsCIDRedirect && selectedCID != cid
     }
     func consumePendingPlaybackHistoryResumeTime(for cid: Int?) -> TimeInterval? {
@@ -1594,7 +1641,8 @@ extension VideoDetailViewModel {
     var isCurrentRecoveryLoad: Bool {
         guard let request = PlaybackRecoveryLoad.request else { return true }
         return !Task.isCancelled && request.generation == playbackRecoveryReloadGeneration
-            && request.account == playbackAccountScope && request.bvid == detail.bvid
+            && request.account == playbackAccountScope
+            && isCurrentVideoContext(aid: request.aid, bvid: request.bvid)
             && request.cid == selectedCID && stablePlayerViewModel == nil && hasCurrentRecoveryOwner
     }
 
@@ -1745,6 +1793,7 @@ extension VideoDetailViewModel {
             let ownsMedia = {
                 self.playbackRecoveryReloadGeneration==generation && self.startupPlayURLGeneration==videoGeneration
                     && self.isCurrentVideoContext(aid:aid,bvid:bvid) && self.selectedCID==cid
+                    && self.playbackAccountScope==scope.accountScope
                     && !self.isPlaybackInvalidatedForNavigation && self.stablePlayerViewModel==nil
                     && self.selectedPlayVariant==nil && !self.hasPendingNavigationInterruption
                     && self.hasCurrentRecoveryOwner
@@ -1790,7 +1839,7 @@ extension VideoDetailViewModel {
                 self.updateStablePlayerViewModelIfNeeded(resumeTimeOverride:time,shouldResumePlayback:intent,
                     playbackRateOverride:rate,audioControlsOverride:audioControls)
             } catch {
-                guard !Task.isCancelled,ownsMedia() else{return}
+                guard !Task.isCancelled,!(error is CancellationError),ownsMedia() else{return}
                 self.currentPlayURLData=nil;self.currentPlayURLContextScope=nil
                 self.clearVideoListenAudioVariants();self.playVariants=[]
                 self.playURLState = .failed(DASHAudioRecovery.exhausted)
