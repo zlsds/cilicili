@@ -656,7 +656,7 @@ extension BiliAPIClient {
         stage: String, bvid: String, cid: Int, qn: Int, cookieMode: String, credentialVersion: Int
     ) -> String { "\(stage)|\(bvid)|\(cid)|\(qn)|\(cookieMode)|credential=\(credentialVersion)" }
     nonisolated static func cacheablePlayURLFailure(_ error: Error) -> BiliAPIError? {
-        guard !(error is CancellationError), let biliError = error as? BiliAPIError,
+        guard let biliError = SharedFullPlayURLFallbackTransaction.serviceDenial(error),
             case .api(let code, _) = biliError, code == -351
         else { return nil }
         return biliError
@@ -839,7 +839,7 @@ extension BiliAPIClient {
     }
     // MARK: - Video Playback Core & App Endpoint Rescue
     func fetchPlayURL(bvid: String, cid: Int, qn: Int = 112, page: Int? = nil, preferredQuality: Int? = nil,
-        allowsWebpageFallback: Bool? = nil)
+        allowsWebpageFallback: Bool? = nil,preservesServiceDenialWithCandidate: Bool = false)
         async throws -> PlayURLData {
         let context = await playbackAPIRequestContext()
         let requestedQuality = preferredQuality ?? context.effectivePreferredVideoQuality ?? qn
@@ -856,17 +856,26 @@ extension BiliAPIClient {
             )
             return await applyingConfiguredHistoryAccount(to: cached, playbackUserMID: context.currentUserMID)
         }
-        let data = try await fetchPlayURLWithPendingRequest(
+        let data:PlayURLData
+        do {
+            data = try await fetchPlayURLWithPendingRequest(
             cacheKey: key, scope: scope, bvid: bvid, cid: cid, requestedQuality: requestedQuality, source: "playURL",
             cachePlatform: context.playbackStreamSourcePreference.cachePlatform, isStartup: false
         ) { [self] in
             try await fetchPlayURLUncached(bvid: bvid, cid: cid, qn: qn, page: page, preferredQuality: preferredQuality,
-                allowsWebpageFallback: allowsWebpageFallback)
+                allowsWebpageFallback: allowsWebpageFallback,preservesServiceDenialWithCandidate:true)
+            }
+        } catch let held as SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate {
+            if preservesServiceDenialWithCandidate {
+                let candidate=await applyingConfiguredHistoryAccount(to:held.candidate,playbackUserMID:context.currentUserMID)
+                throw SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate(denial:held.denial,candidate:candidate)
+            }
+            data=held.candidate
         }
         return await applyingConfiguredHistoryAccount(to: data, playbackUserMID: context.currentUserMID)
     }
     func fetchPlayURLUncached(bvid:String,cid:Int,qn:Int=112,page:Int?=nil,preferredQuality:Int?=nil,
-        allowsWebpageFallback:Bool?=nil) async throws->PlayURLData{
+        allowsWebpageFallback:Bool?=nil,preservesServiceDenialWithCandidate:Bool=false) async throws->PlayURLData{
         let canUseWebpage = allowsWebpageFallback ?? (cid <= 0 || page != nil)
         let requestStart=CACurrentMediaTime(),referer="https://www.bilibili.com/video/\(bvid)"
         let snapshot=await requestSnapshot(purpose:.playback)
@@ -880,7 +889,8 @@ extension BiliAPIClient {
         logPlayURLStage("start",bvid:bvid,cid:cid,start:requestStart)
         do{
             return try await SharedFullPlayURLFallbackTransaction.run(source:streamSource,requestedQuality:requestedQuality,
-                admission:.establishedMobile,request:{[self] stage in
+                admission:.establishedMobile,preservesServiceDenialWithCandidate:preservesServiceDenialWithCandidate,
+                request:{[self] stage in
                     let source=stage.source(configured:streamSource)
                     let started=CACurrentMediaTime(),mode:String
                     switch stage{
@@ -1221,7 +1231,9 @@ extension BiliAPIClient {
         let proofNetworkGeneration = NetworkPathSnapshot.shared.networkGeneration
         let proofRequiresHardwareDecode = PlaybackHardwareDecodePolicy.stored()
         let proofPrefersBackupAudioURL = PlaybackAudioURLPolicy.stored()
-        let data = try await fetchPlayURLWithPendingRequest(
+        let data:PlayURLData
+        do {
+            data=try await fetchPlayURLWithPendingRequest(
             cacheKey: key, scope: scope, bvid: bvid, cid: cid, requestedQuality: requestedQuality, source: "startup",
             cachePlatform: snapshot.playbackStreamSourcePreference.cachePlatform, isStartup: true
         ) { [self] in
@@ -1233,6 +1245,13 @@ extension BiliAPIClient {
                 proofRequiresHardwareDecode: proofRequiresHardwareDecode,
                 proofPrefersBackupAudioURL: proofPrefersBackupAudioURL,
                 allowsWebpageFallback: allowsWebpageFallback)
+            }
+        } catch let held as SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate {
+            if requestSource == .foreground {
+                let candidate=await applyingConfiguredHistoryAccount(to:held.candidate,playbackUserMID:snapshot.currentUserMID)
+                throw SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate(denial:held.denial,candidate:candidate)
+            }
+            data=held.candidate
         }
         return await applyingConfiguredHistoryAccount(to: data, playbackUserMID: snapshot.currentUserMID)
     }
@@ -1283,8 +1302,20 @@ extension BiliAPIClient {
         } catch {
             let wasCancelled =
                 Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+            if wasCancelled {
+                recordPipeline(fullFallbackStart:nil,fullFallbackStatus:"notStarted",selectedData:nil,
+                    outcome:"raceCancelled",racedData:nil)
+                throw CancellationError()
+            }
+            if let held = error as? SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate,
+               Self.startupCandidateQuality(in:held.candidate,requestedQuality:requestedQuality) != nil {
+                recordPipeline(fullFallbackStart:nil,fullFallbackStatus:"serviceDenied",selectedData:held.candidate,
+                    outcome:"bestFallback",racedData:held.candidate)
+                throw SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate(
+                    denial:held.denial,candidate:held.candidate.withoutAudioRecoveryLaneOrigin())
+            }
             recordPipeline(fullFallbackStart: nil, fullFallbackStatus: "notStarted", selectedData: nil,
-                outcome: wasCancelled ? "raceCancelled" : "raceFailure", racedData: nil)
+                outcome:"raceFailure", racedData: nil)
             throw error
         }
         if let racedStartupResult {
@@ -1329,7 +1360,7 @@ extension BiliAPIClient {
             let fullFallbackOperation: @Sendable () async throws -> PlayURLData = { [self] in
                 try await fetchPlayURLUncached(
                     bvid: bvid, cid: cid, qn: requestedQuality, page: page, preferredQuality: requestedQuality,
-                    allowsWebpageFallback: allowsWebpageFallback)
+                    allowsWebpageFallback: allowsWebpageFallback,preservesServiceDenialWithCandidate:true)
             }
             let data: PlayURLData
             if let deadlineNanoseconds = effectiveDeadline {
@@ -1358,16 +1389,23 @@ extension BiliAPIClient {
             logPreferredQualityMiss(
                 stage: "startupFullFallback", bvid: bvid, cid: cid, requestedQuality: requestedQuality, data: data)
         } catch {
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, !(error is CancellationError), (error as? URLError)?.code != .cancelled else {
                 recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus: "cancelled",
                     selectedData: bestStartupData, outcome: "fullFallbackCancelled",
                     racedData: racedStartupResult?.data, effectiveDeadline: effectiveDeadline)
                 throw error
             }
-            if bestStartupData == nil, let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
-                recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus: "serviceDenied",
-                    selectedData: nil, outcome: "serviceDenied", racedData: racedStartupResult?.data,
-                    effectiveDeadline: effectiveDeadline)
+            if let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
+                if let held=error as? SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate {
+                    bestStartupData=preferredStartupCandidate(bestStartupData,held.candidate,requestedQuality:requestedQuality)
+                }
+                recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus:"serviceDenied",
+                    selectedData:bestStartupData,outcome:bestStartupData == nil ? "serviceDenied":"bestFallback",
+                    racedData:racedStartupResult?.data,effectiveDeadline:effectiveDeadline)
+                if let bestStartupData {
+                    throw SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate(
+                        denial:denial,candidate:bestStartupData.withoutAudioRecoveryLaneOrigin())
+                }
                 throw denial
             }
             fullFallbackStatus = "failure"
@@ -1578,6 +1616,10 @@ extension BiliAPIClient {
             onCancellation:{emitHedgeDiagnostic("externalCancel",$0)})
         try Task.checkCancellation()
         if let error = outcome.lastError, let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
+            if let held = outcome.best,
+               Self.startupCandidateQuality(in:held.data,requestedQuality:requestedQuality) != nil {
+                throw SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate(denial:denial,candidate:held.data)
+            }
             throw denial
         }
         var best=outcome.best

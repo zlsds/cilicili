@@ -2246,8 +2246,11 @@ nonisolated enum SharedPlayURLCodecFallbackTransaction {
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled{throw CancellationError()}
                 lastError=error
                 if let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
-                    // This is an inner stage; returning best here would hide the
-                    // denial from the outer transaction and start another route.
+                    // Preserve a playable candidate without hiding the terminal
+                    // denial from the enclosing transaction. Desktop callers opt out.
+                    if !terminalErrorsStayTerminal, let best {
+                        throw SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate(denial: denial, candidate: best)
+                    }
                     throw denial
                 }
                 guard allowsCodecFallbackAfterAnyError || SharedPlayURLCodecPolicy.shouldTryAlternatePlayURLCodec(after:error) else{
@@ -2264,9 +2267,17 @@ nonisolated enum SharedPlayURLCodecFallbackTransaction {
 /// admission deliberately excludes legacy cross-credential DASH merges and
 /// extra webpage GET; the established mobile path keeps its original stages.
 nonisolated enum SharedFullPlayURLFallbackTransaction {
+    /// Internal terminal outcome: the candidate is from this very transaction,
+    /// not a fresh request, account switch, or proof of target unavailability.
+    struct ServiceDeniedWithCandidate: LocalizedError, Sendable {
+        let denial: BiliAPIError
+        let candidate: PlayURLData
+        var errorDescription: String? { denial.localizedDescription }
+    }
     /// A final service rejection isn't a missing manifest or a codec miss.
     static func serviceDenial(_ error: Error) -> BiliAPIError? {
-        guard let api = error as? BiliAPIError, case .api(let code, _) = api, code == -351 || code == -352 else { return nil }
+        let api = (error as? ServiceDeniedWithCandidate)?.denial ?? (error as? BiliAPIError)
+        guard let api, case .api(let code, _) = api, code == -351 || code == -352 else { return nil }
         return api
     }
     enum Stage:String,Sendable,CaseIterable {
@@ -2313,7 +2324,7 @@ nonisolated enum SharedFullPlayURLFallbackTransaction {
         }
     }
     static func run(source:PlaybackStreamSourcePreference,requestedQuality:Int,admission:Admission,
-        initialBest:PlayURLData?=nil,request:@Sendable (Stage) async throws->PlayURLData,
+        initialBest:PlayURLData?=nil,preservesServiceDenialWithCandidate:Bool=false,request:@Sendable (Stage) async throws->PlayURLData,
         onFeedback:@Sendable (Feedback)->Void={_ in}) async throws->PlayURLData{
         var best=initialBest,lastError:Error?
         for stage in stages(source:source,admission:admission){
@@ -2356,10 +2367,16 @@ nonisolated enum SharedFullPlayURLFallbackTransaction {
                 if let denial = serviceDenial(error) {
                     // Only an already obtained playable candidate can finish a mobile
                     // transaction. Never request another profile, codec or webpage.
-                    if case .establishedMobile = admission, let best,
-                       SharedPlayURLCodecPolicy.startupCandidateQuality(in: best, requestedQuality: requestedQuality) != nil {
-                        onFeedback(.init(stage:stage,disposition:.bestFallback,data:best,error:denial))
-                        return best.withoutAudioRecoveryLaneOrigin()
+                    if case .establishedMobile = admission {
+                        if let held = error as? ServiceDeniedWithCandidate {
+                            best = SharedPlayURLCodecPolicy.preferredStartupCandidate(best, held.candidate, requestedQuality: requestedQuality)
+                        }
+                        if let best, SharedPlayURLCodecPolicy.startupCandidateQuality(in: best, requestedQuality: requestedQuality) != nil {
+                            onFeedback(.init(stage:stage,disposition:.bestFallback,data:best,error:denial))
+                            let data = best.withoutAudioRecoveryLaneOrigin()
+                            if preservesServiceDenialWithCandidate {throw ServiceDeniedWithCandidate(denial:denial,candidate:data)}
+                            return data
+                        }
                     }
                     throw denial
                 }

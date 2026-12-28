@@ -471,8 +471,11 @@ extension VideoDetailViewModel {
             guard !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad, playURLLoadStartTime == now,
                   startupPlayURLGeneration == requestGeneration, isCurrentPlaybackContext(bvid: loadBVID, cid: cid)
             else { return }
-            if let result = finishServiceDenial(error, owner: rootOwner.replacingGeneration(requestGeneration)) {
-                signpostMessage = result
+            if SharedFullPlayURLFallbackTransaction.serviceDenial(error) != nil {
+                let owner = rootOwner.replacingGeneration(requestGeneration)
+                signpostMessage = await retainServiceDenialCachedCandidate(error, owner:owner, scopeToken:preloadScopeToken,
+                    deferredPlayableFallback:deferredPlayableFallback)
+                    ?? finishServiceDenial(error, owner:owner) ?? "service denied"
                 return
             }
             if await restartIfPageHydrated(requestGeneration) {
@@ -804,6 +807,8 @@ extension VideoDetailViewModel {
         let applyStageStart=CACurrentMediaTime()
         var historyGateElapsedMs=0
         if !skipsHistoryResumeCheck,let cid {
+            if let resolutionError,SharedFullPlayURLFallbackTransaction.serviceDenial(resolutionError) != nil,
+               !hasLocalServiceDenialHistoryGate(cid:cid) { return .discarded }
             let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(data, cid: cid,
                 allowsCIDRedirect: loadOwner?.entryIntent.allowsHistoryCIDRedirect ?? allowsHistoryCIDRedirect)
             historyGateElapsedMs=max(0,Int(((CACurrentMediaTime()-applyStageStart)*1_000).rounded()))
@@ -1309,7 +1314,11 @@ extension VideoDetailViewModel {
             _ = await discardIfScopeChanged(loadOwner.context.playbackScope, expectedGeneration)
             return "bvid=\(bvid) noDeclaredCandidates cancelled"
         case .failed(let refreshError):
-            if let result = finishServiceDenial(refreshError, owner: loadOwner.replacingGeneration(expectedGeneration)) { return result }
+            if SharedFullPlayURLFallbackTransaction.serviceDenial(refreshError) != nil {
+                let owner=loadOwner.replacingGeneration(expectedGeneration)
+                return await retainServiceDenialCachedCandidate(refreshError,owner:owner,scopeToken:scopeToken,deferredPlayableFallback:nil)
+                    ?? finishServiceDenial(refreshError,owner:owner) ?? "service denied"
+            }
             if await restartIfPageHydrated(expectedGeneration) {
                 return "bvid=\(bvid) noDeclaredCandidates page hydrated"
             }
@@ -1410,6 +1419,45 @@ extension VideoDetailViewModel {
             return nil
         }
     }
+    private func hasLocalServiceDenialHistoryGate(cid:Int) -> Bool {
+        stablePlayerViewModel != nil || !playbackOptions.resumesPlaybackHistory
+            || VideoDetailPlaybackHistorySelectionPolicy.preservesManualPage(
+                manuallySelectedCID:manuallySelectedPageCID,currentCID:cid)
+    }
+    /// Only an existing, entry-intent-permitted receipt may satisfy the same
+    /// load after a service denial. Skip the history gate (it can request a new
+    /// manifest for a redirected CID) and never reopen/recover from the network.
+    private func retainServiceDenialCachedCandidate(_ error:Error,owner:PlayURLLoadOwner,
+        scopeToken:VideoPreloadCenter.ScopeToken,deferredPlayableFallback:VideoDetailPlayURLFallback?) async -> String? {
+        guard SharedFullPlayURLFallbackTransaction.serviceDenial(error) != nil,ownsPlayURLLoad(owner),
+              owner.context.matches(scopeToken) else {return nil}
+        // The existing history gate is guaranteed local in these cases only.
+        // Never change resume semantics or start history/manifest work on denial.
+        guard hasLocalServiceDenialHistoryGate(cid:owner.cid) else {return nil}
+        let identity = StartupPlayURLLookupIdentity(bvid:owner.bvid,cid:owner.cid,page:owner.page)
+        func apply(_ data:PlayURLData,cacheOwner:VideoDetailCachePlaybackOwner?,source:String) async -> String? {
+            guard ownsPlayURLLoad(owner),isPlayablePlayURLData(data) else{return nil}
+            let result = await applyPlayURLDataResult(data,cid:owner.cid,page:owner.page,source:source,
+                capturedContextScope:owner.context.playbackScope,cacheOwner:cacheOwner,requiredCacheContext:owner.context,
+                loadOwner:owner,resolutionNote:"serviceDenialCachedCandidate",resolutionError:error)
+            if result != .redirected {recordPlayURLApplyOutcome(result,owner:owner,source:source)}
+            guard result == .applied else{return nil}
+            if ownsCommittedPlayURL(owner){playbackFallbackMessage="播放接口暂时受限，已使用缓存线路"}
+            return "bvid=\(owner.bvid) cached candidate after service denial"
+        }
+        if let held=error as? SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate,
+           let handled=await apply(held.candidate,cacheOwner:nil,source:"networkCandidateAfterServiceDenial"){return handled}
+        guard owner.entryIntent.allowsNetworkFailureCacheFallback else{return nil}
+        if let fallback=deferredPlayableFallback,
+           let data=await VideoPreloadCenter.shared.reopenStartupPlayURL(fallback.owner.receipt,expected:identity),
+           let handled=await apply(data,cacheOwner:fallback.owner,source:fallback.source){return handled}
+        if ownsPlayURLLoad(owner),
+           let stale=await VideoPreloadCenter.shared.ownedCachedPlayablePlayURL(for:owner.bvid,cid:owner.cid,
+                page:owner.page,preferredQuality:nil,scopeToken:scopeToken),
+           let handled=await apply(stale.data,cacheOwner:.init(receipt:stale.receipt,context:owner.context),
+                source:"stalePlayableCacheAfterServiceDenial"){return handled}
+        return nil
+    }
     /// Do not let page hydration, cache eviction, or an additional network recovery
     /// turn a final service denial into another request. A retired load has no UI rights.
     private func finishServiceDenial(_ error: Error, owner: PlayURLLoadOwner) -> String? {
@@ -1488,7 +1536,14 @@ extension VideoDetailViewModel {
                 return .failed(owner.replacingGeneration(expectedGeneration))
             }
         } catch {
-            if finishServiceDenial(error, owner: owner.replacingGeneration(expectedGeneration)) != nil { return .serviceDenied }
+            if SharedFullPlayURLFallbackTransaction.serviceDenial(error) != nil {
+                let current=owner.replacingGeneration(expectedGeneration)
+                if await retainServiceDenialCachedCandidate(error,owner:current,scopeToken:scopeToken,deferredPlayableFallback:nil) != nil {
+                    return .recovered
+                }
+                _=finishServiceDenial(error,owner:current)
+                return .serviceDenied
+            }
             if await checkInterrupted(expectedGeneration) { return .discarded }
             guard stillOwnsRecovery(), !Self.isExpectedPlayURLCancellation(error) else { return .discarded }
             PlayerMetricsLog.record(
@@ -1515,7 +1570,8 @@ extension VideoDetailViewModel {
                 }
                 return try await api.fetchPlayURL(
                     bvid: loadBVID, cid: cid, page: page, preferredQuality: requestedQuality,
-                    allowsWebpageFallback: allowsWebpageFallback(bvid: loadBVID, cid: cid))
+                    allowsWebpageFallback: allowsWebpageFallback(bvid: loadBVID, cid: cid),
+                    preservesServiceDenialWithCandidate:true)
             }
             if await checkInterrupted(fullGeneration) { return .discarded }
             guard stillOwnsRecovery(), fullGeneration == expectedGeneration else { return .discarded }
@@ -1534,7 +1590,14 @@ extension VideoDetailViewModel {
                 throw BiliAPIError.emptyPlayURL
             }
         } catch {
-            if finishServiceDenial(error, owner: owner.replacingGeneration(expectedGeneration)) != nil { return .serviceDenied }
+            if SharedFullPlayURLFallbackTransaction.serviceDenial(error) != nil {
+                let current=owner.replacingGeneration(expectedGeneration)
+                if await retainServiceDenialCachedCandidate(error,owner:current,scopeToken:scopeToken,deferredPlayableFallback:nil) != nil {
+                    return .recovered
+                }
+                _=finishServiceDenial(error,owner:current)
+                return .serviceDenied
+            }
             if await checkInterrupted(expectedGeneration) { return .discarded }
             guard stillOwnsRecovery(), !Self.isExpectedPlayURLCancellation(error) else { return .discarded }
             PlayerMetricsLog.record(

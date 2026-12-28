@@ -784,7 +784,7 @@ nonisolated enum SharedStartupPlayURLRace {
             !(error is SharedPlayURLTargetUnavailableError)
         else { return nil }
         if let urlError = error as? URLError { return "network.\(urlError.code.rawValue)" }
-        guard let apiError = error as? BiliAPIError else { return "unknown" }
+        guard let apiError = SharedFullPlayURLFallbackTransaction.serviceDenial(error) ?? (error as? BiliAPIError) else { return "unknown" }
         switch apiError {
         case .unsupportedHardwarePlayback, .emptyPlayURL: return nil
         case .invalidURL: return "invalidURL"
@@ -895,6 +895,10 @@ nonisolated enum SharedStartupPlayURLRace {
                 if let error=attempt.error{
                     lastError=error;observedErrors.append(error)
                     if let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
+                        if let held = error as? SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate {
+                            best = prefer(best, .init(data:held.candidate,isVerifiedUnavailablePreferredFallback:false,
+                                responseRoute:attempt.route),requestedQuality:requestedQuality)
+                        }
                         webpageHedge?.task.cancel()
                         queue.finishAndCancelRemaining()
                         await onObservation(.init(attempt:attempt,hasRequestedMedia:false,accepted:false,fallbackStatus:await status()))
