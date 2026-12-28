@@ -1138,6 +1138,17 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return stateLock.withLock{!$0.isClosed}
     }
 
+    /// Exact current anchor for the already authorized local video listener.
+    /// No host inference or URL rewrite; callers use it only for admission.
+    func pinnedDeclaredVideoURL(for localURL:URL)->URL? {
+        guard authorizesLocalPlaybackURL(localURL) else{return nil}
+        return stateLock.withLock {state in
+            guard !state.isClosed,let anchor=state.pinnedDescriptor?.anchorURL,
+                  scope.approvedURLs.contains(where:{$0.absoluteString==anchor.absoluteString}) else{return nil}
+            return anchor
+        }
+    }
+
     static func experimentalAudioRepresentationID(_ stream:DASHStream)->String {
         "audio;id=\(stream.id.map(String.init) ?? "-");codecs=\(stream.codecs ?? "-");bw=\(stream.bandwidth.map(String.init) ?? "-")"
     }

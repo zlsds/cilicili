@@ -180,6 +180,7 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
         var historyAccountPolicy: WatchHistoryAccountPolicy = .main
         var playbackCredentialVersion = 0
         var playbackAccountCredentialVersion = 0
+        var accountConfigurationVersion = 0
         var dynamicFeedAccountCredentialVersion = 0
         var interactionAccountCredentialVersion = 0
         var historyAccountCredentialVersion = 0
@@ -306,6 +307,13 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
         }
         return isLoggedIn ? "auth-cookie|\(credentialSuffix)" : "anon-\(buvid3())"
     }
+    /// Same version identity as the detail's existing playbackAccountScope,
+    /// read from the already synchronized request snapshot, never its secrets.
+    nonisolated func threadSafePlaybackAccountScopeKey(multiAccountEnabled:Bool,guestModeEnabled:Bool)->String {
+        threadSafeState.withLock {state in
+            "\(guestModeEnabled ? "guest":"acct")-\(state.playbackCredentialVersion)-\(state.playbackAccountCredentialVersion)-\(state.accountConfigurationVersion)-\(multiAccountEnabled ? 1:0)"
+        }
+    }
     nonisolated func requestAccountScope(for purpose: BiliAccountPurpose, multiAccountEnabled: Bool,
         guestModeEnabled: Bool) -> BiliRequestAccountScope {
         BiliRequestAccountScope(purpose: purpose,
@@ -391,6 +399,7 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
             dynamicFeedAccountMID: dynamicFeedAccountMID, interactionAccountMID: interactionAccountMID,
             historyAccountPolicy: historyAccountPolicy, playbackCredentialVersion: playbackCredentialVersion,
             playbackAccountCredentialVersion: playbackAccountCredentialVersion,
+            accountConfigurationVersion: accountConfigurationVersion,
             dynamicFeedAccountCredentialVersion: dynamicFeedAccountCredentialVersion,
             interactionAccountCredentialVersion: interactionAccountCredentialVersion,
             historyAccountCredentialVersion: historyAccountCredentialVersion, fallbackBuvid3: fallbackBuvid,

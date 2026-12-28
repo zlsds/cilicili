@@ -641,29 +641,41 @@ extension VideoDetailViewModel {
         let credential=session.requestAccountScope(for:.playback,multiAccountEnabled:settings.multiAccountEnabled,
             guestModeEnabled:settings.guestModeEnabled).credential
         // No guessed anonymous scope or retained credentials in the seed.
-        guard !settings.guestModeEnabled,credential.isLoggedIn,credential.isPurposeEnabled,let mid=credential.accountMID,mid>0 else{return nil}
+        guard !settings.guestModeEnabled,credential.isLoggedIn,credential.isPurposeEnabled,let mid=credential.accountMID,mid>0,
+              session.threadSafePlaybackAccountScopeKey(multiAccountEnabled:settings.multiAccountEnabled,
+                  guestModeEnabled:settings.guestModeEnabled)==context.accountScope else{return nil}
         let version=credential.version,codec=VideoCodecPreference.stored()
         let hardware=PlaybackHardwareDecodePolicy.stored(),backup=PlaybackAudioURLPolicy.stored()
+        let currentSecurityOwner:@Sendable ()->Bool = {
+            let currentNetwork=SharedDeclaredPlaybackNetworkSelection.current()
+            // A changed path alone may retire the optimized lease. Source policy,
+            // account and actual signed validity are independent of that choice.
+            guard currentNetwork.mode==network.mode,currentNetwork.customHost==network.customHost,
+                  currentNetwork.protocolFamily==network.protocolFamily,currentNetwork.excludeBiliMCDN==network.excludeBiliMCDN,
+                  VideoCodecPreference.stored()==codec,PlaybackHardwareDecodePolicy.stored()==hardware,
+                  PlaybackAudioURLPolicy.stored()==backup else{return false}
+            let current=library.threadSafeRequestSettings()
+            guard !current.guestModeEnabled,current.multiAccountEnabled==settings.multiAccountEnabled,
+                  current.preferredVideoQuality==settings.preferredVideoQuality,
+                  current.cellularPreferredVideoQuality==settings.cellularPreferredVideoQuality,
+                  current.playbackStreamSourcePreference==settings.playbackStreamSourcePreference,
+                  current.playbackPlayableFallbackDeadlineExperimentEnabled==settings.playbackPlayableFallbackDeadlineExperimentEnabled,
+                  session.threadSafePlaybackAccountScopeKey(multiAccountEnabled:current.multiAccountEnabled,
+                      guestModeEnabled:current.guestModeEnabled)==context.accountScope
+            else{return false}
+            let owner=session.requestAccountScope(for:.playback,multiAccountEnabled:current.multiAccountEnabled,
+                guestModeEnabled:current.guestModeEnabled).credential
+            return owner.accountMID==mid && owner.version==version && owner.isLoggedIn && owner.isPurposeEnabled
+        }
         let authorization=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:scope.networkGeneration,
             reusableUntil:expiration,isCurrent:{
-                guard MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network),
-                      SharedDeclaredPlaybackNetworkSelection.current()==network,
-                      VideoCodecPreference.stored()==codec,PlaybackHardwareDecodePolicy.stored()==hardware,
-                      PlaybackAudioURLPolicy.stored()==backup else{return false}
-                let current=library.threadSafeRequestSettings()
-                guard !current.guestModeEnabled,current.multiAccountEnabled==settings.multiAccountEnabled,
-                      current.preferredVideoQuality==settings.preferredVideoQuality,
-                      current.cellularPreferredVideoQuality==settings.cellularPreferredVideoQuality,
-                      current.playbackStreamSourcePreference==settings.playbackStreamSourcePreference,
-                      current.playbackPlayableFallbackDeadlineExperimentEnabled==settings.playbackPlayableFallbackDeadlineExperimentEnabled
-                else{return false}
-                let owner=session.requestAccountScope(for:.playback,multiAccountEnabled:current.multiAccountEnabled,
-                    guestModeEnabled:current.guestModeEnabled).credential
-                return owner.accountMID==mid && owner.version==version && owner.isLoggedIn && owner.isPurposeEnabled
+                currentSecurityOwner() &&
+                    MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network) &&
+                    SharedDeclaredPlaybackNetworkSelection.current()==network
             })
         return .init(bvid:detail.bvid,cid:cid,tapID:tap.id,video:video,selectedURL:selectedURL,
             dynamicRange:variant.dynamicRange,accountScope:context.accountScope,scope:scope,selection:network,
-            authorization:authorization)
+            authorization:authorization,isSecurityOwnerCurrent:currentSecurityOwner)
     }
     func configureStablePlayerStartupCallbacks(_ playerViewModel: PlayerStateViewModel) {
         playerViewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)

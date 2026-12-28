@@ -3051,6 +3051,21 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     let scope:PlaybackCDNRouteHealthScope
     let selection:SharedDeclaredPlaybackNetworkSelection
     let authorization:MPVVideoOpenRangeHandoff.Authorization
+    let isSecurityOwnerCurrent:@Sendable ()->Bool
+
+    func matchesChain(_ key:MPVChainFailedVideoURLMemory.Key?)->Bool {
+        guard let key else{return false}
+        return key==MPVChainFailedVideoURLMemory.Key.make(bvid:bvid,cid:cid,videoStream:video,
+            accountScope:accountScope,networkGeneration:scope.networkGeneration)
+    }
+    func securityPermits(_ url:URL,chain:MPVChainFailedVideoURLMemory.Key?,now:Date=Date())->Bool {
+        matchesChain(chain) && isSecurityOwnerCurrent() &&
+            ([video.baseURL]+(video.backupURL ?? [])).contains(url.absoluteString) &&
+            BiliDeclaredMediaPolicy.acceptsRelay(url) && !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(url) &&
+            SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) &&
+            PlayURLMediaExpiration.isReusable(expirationDate:authorization.reusableUntil,now:now) &&
+            MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(url,now:now)
+    }
 
     func matches(bvid:String,cid:Int,tapID:UUID,video:DASHStream?,url:URL,
                  dynamicRange:BiliVideoDynamicRange,scope:PlaybackCDNRouteHealthScope)->Bool {
@@ -4076,11 +4091,33 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let approvedRescueURLs: [URL] = (resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue == true)
                 ? (resolvedAutoPlan?.approvedRescueURLs ?? [])
                 : []
+            var admittedVideoSeed:MPVMobileVideoStartupAuthorizationSeed?
+            func validateAdmittedVideoSource(_ url:URL?) throws {
+                guard let seed=admittedVideoSeed else{return}
+                guard let url,seed.securityPermits(url,chain:failedVideoChainKey) else{
+                    // Do not turn an obsolete signed/account owner into raw direct
+                    // playback or a transport/codec penalty.
+                    let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
+                        rangeDescription:nil,underlyingDescription:"startupSignedOwnerRetired")
+                    lastPlaybackFailureReason=reason
+                    hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
+                    throw CancellationError()
+                }
+            }
+            // If the exact authoritative chain still matches but its signed
+            // owner expired before relay creation, never start it as raw media.
+            if MPVVideoOpenRangeHandoff.enabled,let seed=videoStartupSeed,seed.matchesChain(failedVideoChainKey) {
+                admittedVideoSeed=seed
+                try validateAdmittedVideoSource(primaryURL)
+                admittedVideoSeed=nil
+            }
             let authorizedVideoSeed:MPVMobileVideoStartupAuthorizationSeed? = {
-                guard MPVVideoOpenRangeHandoff.enabled,let seed=videoStartupSeed,
+                guard MPVVideoOpenRangeHandoff.enabled,let seed=videoStartupSeed,let actualKey=failedVideoChainKey,
+                      seed.matchesChain(actualKey),
+                      seed.securityPermits(primaryURL,chain:actualKey),
                       let tap=source.startupTapIntent,let attempt=tapAttempt,
                       StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:attempt),
-                      StartupTapMeasurementLedger.shared.matches(tap,bvid:seed.bvid,cid:seed.cid),
+                      StartupTapMeasurementLedger.shared.matches(tap,bvid:actualKey.bvid,cid:actualKey.cid),
                       !isAudioOnly,!source.isLiveStream,source.resumeTime==0,source.usesAutomaticCDNSelection,
                       !primaryURL.isFileURL,!primaryURL.isPCDNOrMCDNURL,confirmedFailedDirectVideoURLs.isEmpty,
                       resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue != true,
@@ -4089,7 +4126,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                       UIApplication.shared.applicationState == .active,
                       MPVVideoOpenRangeHandoff.permitsPath(scope:audioRecoveryScope,selection:seed.selection),
                       source.videoURL?.absoluteString==primaryURL.absoluteString,
-                      seed.matches(bvid:source.metricsID,cid:seed.cid,tapID:tap.id,video:source.videoStream,url:primaryURL,
+                      seed.matches(bvid:source.metricsID,cid:actualKey.cid,tapID:tap.id,video:source.videoStream,url:primaryURL,
                           dynamicRange:source.dynamicRange,scope:audioRecoveryScope) else{return nil}
                 return seed
             }()
@@ -4122,6 +4159,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID,
                     experimentalVideoAuthorization:videoAuthorization)
                 {
+                    if videoAuthorization != nil {admittedVideoSeed=authorizedVideoSeed}
                     startedRelay = relay
                     self.videoRangeRelay = relay
                     let preflightStart = CACurrentMediaTime()
@@ -4201,6 +4239,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 prepareRelayPreflightMs = relayOutcome.elapsedMs
                 guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+                // A locally retired optimization may continue through ordinary
+                // current signed routes. An obsolete account/media cannot.
+                try validateAdmittedVideoSource(relayOutcome.url.flatMap{relay.pinnedDeclaredVideoURL(for:$0)} ?? primaryURL)
                 if let localRelayURL = relayOutcome.url {
                     resolvedPrimaryURLString = localRelayURL.absoluteString
                     attemptedDirectVideoURL = nil
@@ -4459,6 +4500,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     prepareRelayPreflightMs: prepareRelayPreflightMs)
             }
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+            // Audio precheck awaited; validate the actual selected signed video
+            // again (including an ordinary fallback anchor), not the loopback URL.
+            if admittedVideoSeed != nil {
+                let finalURL=URL(string:resolvedPrimaryURLString)
+                let declared=finalURL.flatMap{url in startedRelay?.pinnedDeclaredVideoURL(for:url) ?? url}
+                try validateAdmittedVideoSource(declared)
+            }
             if startedRelay != nil, self.videoRangeRelay === startedRelay {
                 relayCommitted = true
             }
