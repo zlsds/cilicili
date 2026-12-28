@@ -883,6 +883,8 @@ nonisolated struct MPVPresentationWindowOwnerContext: Equatable, Sendable {
 /// failing closed on cache observations whenever exact entry identity cannot be proven.
 nonisolated struct MPVPlaylistLoadEpochState: Sendable {
     private(set) var highestPriorEntryID: Int64 = 0
+    // Frozen before the current load: an unconfirmed START_FILE can advance the live watermark.
+    private var priorEntryCeilingAtLoad: Int64 = 0
     private(set) var currentGeneration: Int = 0
     private(set) var expectedMediaPath: String?
     private(set) var expectedEntryID: Int64?
@@ -902,6 +904,7 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
             activeEntryID ?? 0,
             loadedEntryID ?? 0,
             priorEntryIDHint ?? 0)
+        priorEntryCeilingAtLoad = highestPriorEntryID
         currentGeneration = generation
         expectedMediaPath = expectedPath.isEmpty ? nil : expectedPath
         expectedEntryID = nil
@@ -981,6 +984,10 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
               playingEntryID == expected
         else { return false }
         return true
+    }
+
+    func isPriorTerminalEvent(playlistEntryID id: Int64) -> Bool {
+        id > 0 && (id <= priorEntryCeilingAtLoad || expectedEntryID.map { id < $0 } == true)
     }
 
     mutating func handleEndFile(playlistEntryID: Int64) -> Bool {
@@ -1375,7 +1382,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
         let queue = DispatchQueue(label: "cc.bili.mpv-engine", qos: .userInitiated)
         private let drainStateLock = OSAllocatedUnfairLock(initialState: false)
         private let positionCacheLock = OSAllocatedUnfairLock(initialState: MPVPositionCacheState())
-        private let immediateUnpauseLock = OSAllocatedUnfairLock(initialState: (generation: 0, allowed: false))
+        private let immediateUnpauseLock = OSAllocatedUnfairLock(
+            initialState: (generation: 0, permit: Optional<PlaybackAudioSessionPermit>.none, immediate: false))
         private let eventHandler: EventBatchHandler
 
         // Accessed exclusively on `queue`.
@@ -1450,8 +1458,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             positionCacheLock.withLock { $0.generation == generation ? $0 : nil }
         }
 
-        func setImmediateUnpauseAllowed(_ allowed: Bool, forGeneration generation: Int) {
-            immediateUnpauseLock.withLock { $0 = (generation, allowed) }
+        func setUnpausePermit(_ permit: PlaybackAudioSessionPermit?, immediate: Bool, forGeneration generation: Int) {
+            immediateUnpauseLock.withLock { $0 = (generation, permit, immediate) }
         }
 
         func consumeStartupTapPositionSignal(forGeneration generation: Int, attempt: UUID) -> MPVPositionCacheState? {
@@ -1948,10 +1956,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        func setPaused(_ paused: Bool) {
+        func setPaused(_ paused: Bool, generation: Int? = nil) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
-                guard paused || (!self.audioStartup.active && !self.exhaustedAudioRecovery) else { return }
+                guard paused || (!self.audioStartup.active && !self.exhaustedAudioRecovery
+                    && generation == self.currentGeneration && self.immediateUnpauseLock.withLock({
+                        $0.generation == self.currentGeneration && $0.permit?.isValid == true
+                    })) else { return }
                 if !paused, self.lastSpeedStatus < 0 {
                     _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
                 }
@@ -2544,8 +2555,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             let didUnpauseImmediately:Bool
             if isReady,immediateUnpauseLock.withLock({state in
-                guard state.generation==currentGeneration,state.allowed else{return false}
-                state.allowed=false
+                guard state.generation==currentGeneration,state.immediate,state.permit?.isValid==true else{return false}
+                state.immediate=false
                 return true
             }) {
                 if lastSpeedStatus < 0 { _ = applySpeedLocked(handle, rate: lastRequestedSpeed) }
@@ -2990,6 +3001,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 case MPV_EVENT_END_FILE:
                     let endFile = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                     let entryID = endFile?.playlist_entry_id ?? 0
+                    guard !playlistLoadEpoch.isPriorTerminalEvent(playlistEntryID: entryID) else { continue }
                     let videoReceipt = endFile.flatMap { end -> MPVDirectVideoOpenReceipt? in
                         guard end.reason == MPV_END_FILE_REASON_ERROR,
                               playlistLoadEpoch.currentGeneration == currentGeneration else { return nil }
@@ -3000,8 +3012,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             externalAttachPending: audioStartup.pendingCommand != nil)
                     }
                     if playlistLoadEpoch.expectedEntryID == entryID { directVideoOnlyOpenCandidate = nil }
-                    // Gate cache invalidation by exact entry ID, while preserving 1088's
-                    // normal `.endFileEOF` / `.endFileError` delivery without swallowing events.
+                    // Cache ownership is stricter than terminal delivery. The current open may
+                    // fail before START_FILE or without a readable single-entry playlist.
                     if playlistLoadEpoch.handleEndFile(playlistEntryID: entryID) {
                         fileLoadedGeneration = nil
                         audioStartupTrace = nil
@@ -3410,6 +3422,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var audioReadyTelemetryAt: CFTimeInterval?
     private var audioSessionActivationGeneration = 0
     private var isAwaitingAudioSessionActivation = false
+    private var isBlockedByAudioSessionActivation = false
 
     private var isStopped = true
     private var hasLoadedOrLoadingMedia = false
@@ -4240,11 +4253,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         cachedHwdecCurrent = nil
 
-        if (surfaceView != nil && canActivatePlaybackAudio)
-            || (viewModel?.wantsAutoplay == true && viewModel?.isStandbyPrewarm == false && viewModel?.isTerminated == false
-                && viewModel.map({ ActivePlaybackCoordinator.shared.isActive($0) }) == true)
-        {
-            audioSession.prewarmIfNeeded()
+        audioSession.prewarmIfNeeded { [weak self] in
+            guard let self, self.isCurrentGeneration(generation), let owner = self.viewModel,
+                  !owner.isStandbyPrewarm, !owner.isTerminated, ActivePlaybackCoordinator.shared.isActive(owner)
+            else { return false }
+            return self.surfaceView != nil || owner.wantsAutoplay
         }
         onLoadingProgressChange?(0.18)
         publishPlaybackState(.preparing)
@@ -5123,13 +5136,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         wantsPlayback = true
         onPlaybackIntentChange?(true)
         configureAudioSession()
-        syncImmediateUnpauseAllowed()
-
-        guard !isAwaitingAudioSessionActivation else {
-            publishPlaybackState(.buffering)
-            return
-        }
-        startMPVPlaybackNow()
+        if isAwaitingAudioSessionActivation { publishPlaybackState(.buffering) }
     }
 
     func pause() {
@@ -5689,7 +5696,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     syncImmediateUnpauseAllowed()
                     disposeActiveBackupProbeLease()
                     if wantsPlayback {
-                        if report.didUnpauseImmediately {
+                        if report.didUnpauseImmediately && audioSession.isActiveForPlayback {
                             applyAudioStateToMPV()
                             startupMilestones?.record(.unpauseRequested, at: CACurrentMediaTime())
                             if source?.playbackContentMode != .audioOnly {
@@ -6210,7 +6217,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             return
         }
         if wantsPlayback {
-            if isPausedForCache || isAwaitingAudioSessionActivation || isMPVPaused || isCoreIdle {
+            if isPausedForCache || isAwaitingAudioSessionActivation || isBlockedByAudioSessionActivation || isMPVPaused || isCoreIdle {
                 publishPlaybackState(.buffering)
             } else {
                 onLoadingProgressChange?(1.0)
@@ -6403,6 +6410,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     private func startMPVPlaybackNow() {
         guard canActivatePlaybackAudio, hasMedia, wantsPlayback, !hasFailedCurrentMedia, !isAwaitingAudioSessionActivation else { return }
+        guard audioSession.isActiveForPlayback else {
+            isBlockedByAudioSessionActivation = true
+            publishPlaybackState(.buffering)
+            return
+        }
+        isBlockedByAudioSessionActivation = false
+        syncImmediateUnpauseAllowed()
         applyAudioStateToMPV()
         guard !isWaitingForExternalAudio else {
             publishPlaybackState(.buffering)
@@ -6410,7 +6424,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         #if canImport(Libmpv)
             startupMilestones?.record(.unpauseRequested, at: CACurrentMediaTime())
-            runtime?.setPaused(false)
+            runtime?.setPaused(false, generation: playbackGeneration)
         #endif
         if source?.playbackContentMode != .audioOnly {
             if !didReportFirstFrame {
@@ -6646,23 +6660,24 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private func syncImmediateUnpauseAllowed() {
         #if canImport(Libmpv)
             let allowed = !isStopped && !hasFailedCurrentMedia && wantsPlayback && canActivatePlaybackAudio
-                && !isAwaitingAudioSessionActivation && audioSession.isActiveForPlayback
-                && isWaitingForExternalAudio
-            runtime?.setImmediateUnpauseAllowed(allowed, forGeneration: playbackGeneration)
+                && !isAwaitingAudioSessionActivation
+            runtime?.setUnpausePermit(allowed ? audioSession.playbackPermit : nil,
+                immediate: isWaitingForExternalAudio, forGeneration: playbackGeneration)
         #endif
     }
 
     private func invalidateAudioSessionActivation() {
         audioSessionActivationGeneration &+= 1
         isAwaitingAudioSessionActivation = false
+        isBlockedByAudioSessionActivation = false
         #if canImport(Libmpv)
-            runtime?.setImmediateUnpauseAllowed(false, forGeneration: playbackGeneration)
+            runtime?.setUnpausePermit(nil, immediate: false, forGeneration: playbackGeneration)
         #endif
     }
 
-    private func configureAudioSession() {
+    private func configureAudioSession(mayRetry: Bool = true) {
         if audioSession.isActiveForPlayback, !isAwaitingAudioSessionActivation {
-            syncImmediateUnpauseAllowed()
+            startMPVPlaybackNow()
             return
         }
         if wantsPlayback && isAwaitingAudioSessionActivation {
@@ -6670,7 +6685,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         audioSessionActivationGeneration &+= 1
         let generation = audioSessionActivationGeneration
-        var isReturningSynchronously = true
+        let sessionEpoch = audioSession.activationEpoch
         isAwaitingAudioSessionActivation = true
         syncImmediateUnpauseAllowed()
 
@@ -6693,11 +6708,25 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 self.isAwaitingAudioSessionActivation = false
                 self.syncImmediateUnpauseAllowed()
-                if !isReturningSynchronously, self.wantsPlayback {
-                    self.startMPVPlaybackNow()
+                guard self.wantsPlayback else { return }
+                guard succeeded && self.audioSession.isActiveForPlayback else {
+                    self.isBlockedByAudioSessionActivation = true
+                    self.publishPlaybackState(.buffering)
+                    // One retry for a transient system failure, never across a pause, handoff,
+                    // output loss, interruption or media-services reset. A new play can try again.
+                    if mayRetry && self.audioSession.activationEpoch == sessionEpoch {
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(250))
+                            guard let self, self.audioSessionActivationGeneration == generation,
+                                  self.audioSession.activationEpoch == sessionEpoch, self.wantsPlayback,
+                                  self.canActivatePlaybackAudio, self.hasMedia, !self.hasFailedCurrentMedia else { return }
+                            self.configureAudioSession(mayRetry: false)
+                        }
+                    }
+                    return
                 }
+                self.startMPVPlaybackNow()
             })
-        isReturningSynchronously = false
     }
 
     func deactivateAudioSessionImmediatelyForRouteLoss() {

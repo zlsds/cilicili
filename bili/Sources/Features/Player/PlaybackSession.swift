@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import QuartzCore
 import UIKit
+import os
 
 @MainActor final class AVPlayerLayoutCoordinator {
     static let shared = AVPlayerLayoutCoordinator()
@@ -285,6 +286,13 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
     }
 }
 
+/// A grant can cross to mpv's serial queue without crossing back to the main actor.
+nonisolated final class PlaybackAudioSessionPermit: Sendable {
+    private let valid = OSAllocatedUnfairLock(initialState: true)
+    var isValid: Bool { valid.withLock { $0 } }
+    fileprivate func revoke() { valid.withLock { $0 = false } }
+}
+
 /// AVAudioSession is process-wide: a new player must wait for the old player's
 /// deactivation before activating. Only the blocking system call leaves MainActor.
 @MainActor final class PlaybackAudioSession {
@@ -298,7 +306,14 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
     private let asyncActivateOperation: (@Sendable () -> Bool)?
     private let deactivationGraceNanoseconds: UInt64
     private var pendingDeactivation, pendingActivation, pendingGraceDeactivation: Task<Void, Never>?
-    private var isSessionActive = false
+    private var activePermit: PlaybackAudioSessionPermit?
+    private(set) var activationEpoch: UInt64 = 0
+    private var isSessionActive: Bool { activePermit != nil }
+    var playbackPermit: PlaybackAudioSessionPermit? { isActiveForPlayback ? activePermit : nil }
+    private func clearActivePermit() {
+        activePermit?.revoke()
+        activePermit = nil
+    }
     private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
     var isDeactivating: Bool { pendingDeactivation != nil }
     var isActiveForPlayback: Bool { isSessionActive && pendingDeactivation == nil && pendingGraceDeactivation == nil }
@@ -411,11 +426,12 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
     func invalidateActiveState() {
         pendingGraceDeactivation?.cancel()
         pendingGraceDeactivation = nil
-        isSessionActive = false
+        activationEpoch &+= 1
+        clearActivePermit()
     }
-    func prewarmIfNeeded() {
+    func prewarmIfNeeded(when isCurrent: @escaping @MainActor () -> Bool = { true }) {
         guard asyncActivateOperation != nil, !isSessionActive, !isDeactivating, pendingActivation == nil else { return }
-        activate(when: { true }, completion: { _ in })
+        activate(when: isCurrent, completion: { _ in })
     }
     private func flushPendingGraceDeactivationImmediately() {
         guard let graceTask = pendingGraceDeactivation else { return }
@@ -424,8 +440,9 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
         performSystemDeactivation(completion: { _, _ in })
     }
     private func performSystemDeactivation(completion: @escaping @MainActor (Double, Bool) -> Void) {
-        isSessionActive = false
         guard pendingDeactivation == nil else { return }
+        activationEpoch &+= 1
+        clearActivePermit()
         let operation = deactivateOperation
         pendingDeactivation = Task {
             let result: (Double, Bool) = await withCheckedContinuation { continuation in
@@ -454,6 +471,13 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
             return
         }
         guard pendingDeactivation == nil, pendingGraceDeactivation == nil else { return }
+        // Preserve the foreground handoff optimization, but revoke already-issued queue
+        // grants and attempts. A new eligible play can reclaim the still-active session.
+        activationEpoch &+= 1
+        if let previous = activePermit {
+            previous.revoke()
+            activePermit = PlaybackAudioSessionPermit()
+        }
         let graceNanoseconds = deactivationGraceNanoseconds
         pendingGraceDeactivation = Task { [weak self] in
             try? await Task.sleep(nanoseconds: graceNanoseconds)
@@ -464,6 +488,12 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
     }
     func activate(force: Bool = false, when isCurrent: @escaping @MainActor () -> Bool,
         completion: @escaping @MainActor (Bool) -> Void) {
+        activate(epoch: activationEpoch, force: force, when: isCurrent, completion: completion)
+    }
+    private func activate(epoch: UInt64, force: Bool, when isCurrent: @escaping @MainActor () -> Bool,
+        completion: @escaping @MainActor (Bool) -> Void) {
+        guard isCurrent() else { return }
+        guard epoch == activationEpoch else { completion(false); return }
         if let graceTask = pendingGraceDeactivation {
             graceTask.cancel()
             pendingGraceDeactivation = nil
@@ -471,35 +501,50 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
         if let pendingDeactivation {
             Task {
                 await pendingDeactivation.value
-                activate(force: force, when: isCurrent, completion: completion)
+                activate(epoch: epoch, force: force, when: isCurrent, completion: completion)
             }
             return }
         if !force, isSessionActive {
             guard isCurrent() else { return }
             completion(true)
             return }
+        func finish(_ succeeded: Bool) {
+            guard isCurrent() else { return }
+            guard epoch == activationEpoch, !isDeactivating, pendingGraceDeactivation == nil else {
+                completion(false)
+                return
+            }
+            if succeeded {
+                if activePermit == nil { activePermit = PlaybackAudioSessionPermit() }
+            } else {
+                clearActivePermit()
+            }
+            completion(succeeded)
+        }
         if let asyncActivateOperation {
             if let pendingActivation {
                 Task {
                     await pendingActivation.value
-                    activate(force: force, when: isCurrent, completion: completion)
+                    activate(epoch: epoch, force: force, when: isCurrent, completion: completion)
                 }
                 return }
             guard isCurrent() else { return }
             let task = Task {
+                guard isCurrent(), epoch == activationEpoch else {
+                    pendingActivation = nil
+                    if isCurrent() { completion(false) }
+                    return
+                }
                 let succeeded: Bool = await withCheckedContinuation { continuation in
                     Self.systemAudioSessionQueue.async { continuation.resume(returning: asyncActivateOperation()) }
                 }
                 pendingActivation = nil
-                if !isDeactivating { isSessionActive = succeeded }
-                guard isCurrent() else { return }
-                completion(succeeded)
+                finish(succeeded)
             }
             pendingActivation = task
             return }
         guard isCurrent() else { return }
         let succeeded = activateOperation?() ?? false
-        isSessionActive = succeeded
-        completion(succeeded)
+        finish(succeeded)
     }
 }
