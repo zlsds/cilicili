@@ -3038,6 +3038,28 @@ nonisolated struct MPVStartupMilestones {
     }
 }
 
+/// One selected, authoritative mobile manifest from the existing confirmed
+/// navigation. No media is fetched here; prepare consumes it even on mismatch.
+nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
+    let bvid:String
+    let cid:Int
+    let tapID:UUID
+    let video:DASHStream
+    let selectedURL:URL
+    let dynamicRange:BiliVideoDynamicRange
+    let accountScope:String
+    let scope:PlaybackCDNRouteHealthScope
+    let selection:SharedDeclaredPlaybackNetworkSelection
+    let authorization:MPVVideoOpenRangeHandoff.Authorization
+
+    func matches(bvid:String,cid:Int,tapID:UUID,video:DASHStream?,url:URL,
+                 dynamicRange:BiliVideoDynamicRange,scope:PlaybackCDNRouteHealthScope)->Bool {
+        self.bvid==bvid && self.cid==cid && cid>0 && self.tapID==tapID && self.video==video &&
+            selectedURL.absoluteString==url.absoluteString && self.dynamicRange==dynamicRange &&
+            self.scope==scope && !accountScope.isEmpty && selection.isAutomatic && selection.excludeBiliMCDN &&
+            authorization.permits(url)
+    }
+}
 @MainActor final class MPVPlayerRenderingEngine: PlayerRenderingEngine {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
@@ -3129,6 +3151,10 @@ nonisolated struct MPVStartupMilestones {
     private var cachedHwdecCurrent: String?
     private var lastAudioRouteSignature: String?
     private var declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan?
+    private var videoStartupAuthorizationSeed:MPVMobileVideoStartupAuthorizationSeed?
+    func configureVideoStartupAuthorization(_ seed:MPVMobileVideoStartupAuthorizationSeed?){
+        videoStartupAuthorizationSeed=seed
+    }
     private var redirectTrapCleanAlternativeProvider: (() -> Bool)?
     func configureRedirectTrapCleanAlternative(_ provider: @escaping () -> Bool) {
         redirectTrapCleanAlternativeProvider = provider
@@ -3733,6 +3759,8 @@ nonisolated struct MPVStartupMilestones {
     // MARK: - Media Preparation
 
     func prepare(source: PlayerStreamSource) async throws {
+        let videoStartupSeed=videoStartupAuthorizationSeed
+        videoStartupAuthorizationSeed=nil
         let tapPrepareStartedAt=CACurrentMediaTime()
         let isAudioOnly = source.playbackContentMode == .audioOnly
         let primaryURL: URL
@@ -4048,12 +4076,30 @@ nonisolated struct MPVStartupMilestones {
             let approvedRescueURLs: [URL] = (resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue == true)
                 ? (resolvedAutoPlan?.approvedRescueURLs ?? [])
                 : []
+            let authorizedVideoSeed:MPVMobileVideoStartupAuthorizationSeed? = {
+                guard MPVVideoOpenRangeHandoff.enabled,let seed=videoStartupSeed,
+                      let tap=source.startupTapIntent,let attempt=tapAttempt,
+                      StartupTapMeasurementLedger.shared.active(tap,attempt:attempt),
+                      StartupTapMeasurementLedger.shared.matches(tap,bvid:seed.bvid,cid:seed.cid),
+                      !isAudioOnly,!source.isLiveStream,source.resumeTime==0,source.usesAutomaticCDNSelection,
+                      !primaryURL.isFileURL,!primaryURL.isPCDNOrMCDNURL,confirmedFailedDirectVideoURLs.isEmpty,
+                      resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue != true,
+                      let viewModel,!viewModel.isStandbyPrewarm,!viewModel.isPictureInPictureActive,
+                      viewModel.wantsAutoplay,ActivePlaybackCoordinator.shared.isActive(viewModel),
+                      UIApplication.shared.applicationState == .active,
+                      MPVVideoOpenRangeHandoff.permitsPath(scope:audioRecoveryScope,selection:seed.selection),
+                      source.videoURL?.absoluteString==primaryURL.absoluteString,
+                      seed.matches(bvid:source.metricsID,cid:seed.cid,tapID:tap.id,video:source.videoStream,url:primaryURL,
+                          dynamicRange:source.dynamicRange,scope:audioRecoveryScope) else{return nil}
+                return seed
+            }()
             let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection> =
                 MPVStableVideoRangeRelayPolicy.stored()
                 ? MPVStableVideoRangeRelayScope.resolve(
                     source: source,
                     selectedVideoURL: primaryURL,
                     sessionID: "\(source.metricsID)-\(generation)",
+                    accountScope:authorizedVideoSeed?.accountScope,
                     approvedDeclaredOrder: resolvedAutoPlan?.orderedURLs,
                     approvedUPOSAllDeclaredFailedRescueURLs: approvedRescueURLs,
                     routeSummary: relayRouteSummary,
@@ -4067,8 +4113,14 @@ nonisolated struct MPVStartupMilestones {
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
                         message: "relayScope state=declaredAnchorRestored selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0)")
                 }
+                let videoAuthorization=authorizedVideoSeed.flatMap{seed -> MPVVideoOpenRangeHandoff.Authorization? in
+                    guard relayScope.approvedURLs.first?.absoluteString==seed.selectedURL.absoluteString,
+                          relayScope.accountScope==seed.accountScope else{return nil}
+                    return seed.authorization
+                }
                 if let relay = try? MPVStableVideoRangeRelay(
-                    scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID)
+                    scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID,
+                    experimentalVideoAuthorization:videoAuthorization)
                 {
                     startedRelay = relay
                     self.videoRangeRelay = relay
@@ -4418,6 +4470,11 @@ nonisolated struct MPVStartupMilestones {
                StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) {
                 startupTapSignal = MPVStartupTapPositionSignal(attempt:attempt,expiresAt:intent.at+30)
             } else { startupTapSignal=nil }
+            if startupTapSignal==nil || source.resumeTime != 0 || !request.isVideoEnabled ||
+                viewModel?.wantsAutoplay != true || viewModel?.isPictureInPictureActive != false ||
+                UIApplication.shared.applicationState != .active {
+                startedRelay?.discardVideoStartupHandoff()
+            }
             if startupTapSignal != nil,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
                UIApplication.shared.applicationState == .active,
                let relay=startedRelay,self.videoRangeRelay===relay,let localURL=URL(string:resolvedPrimaryURLString) {
@@ -4537,6 +4594,8 @@ nonisolated struct MPVStartupMilestones {
 
     func pauseForNavigation() {
         videoRangeRelay?.cancelNativeBodyHealthSample()
+        videoRangeRelay?.discardVideoStartupHandoff()
+        videoStartupAuthorizationSeed=nil
         pauseInternal(deactivatesAudioSession: false, notifiesStateChange: true)
     }
 
@@ -4551,6 +4610,8 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func stop(synchronousVideoSuspend: Bool) {
+        videoStartupAuthorizationSeed=nil
+        videoRangeRelay?.discardVideoStartupHandoff()
         clearTapDrawableMeasurement()
         if let stalledDurationMs = stallSummaryTracker.finishIfActive(at: CACurrentMediaTime()) {
             emitCacheStallSummary(durationMs: stalledDurationMs, sample: .empty, terminalReason: "stop")
@@ -4799,6 +4860,8 @@ nonisolated struct MPVStartupMilestones {
 
     func scrubLivePreview(toProgress progress: Double, duration: TimeInterval?) {
         videoRangeRelay?.cancelNativeBodyHealthSample()
+        videoRangeRelay?.discardVideoStartupHandoff()
+        videoStartupAuthorizationSeed=nil
         guard hasMedia else { return }
         disposeActiveBackupProbeLease()
         let resolvedDuration = effectiveDuration(durationHint: duration)
@@ -4824,6 +4887,8 @@ nonisolated struct MPVStartupMilestones {
 
     func seekAfterUserScrub(toProgress progress: Double, duration: TimeInterval?) async -> TimeInterval? {
         videoRangeRelay?.cancelNativeBodyHealthSample()
+        videoRangeRelay?.discardVideoStartupHandoff()
+        videoStartupAuthorizationSeed=nil
         guard hasMedia else { return nil }
         cancelLiveScrubPreview()
         disposeActiveBackupProbeLease()
@@ -5611,6 +5676,8 @@ nonisolated struct MPVStartupMilestones {
     }
     private func invalidateTapMeasurement(reason:String){
         videoRangeRelay?.cancelNativeBodyHealthSample()
+        videoRangeRelay?.discardVideoStartupHandoff()
+        videoStartupAuthorizationSeed=nil
         if let intent=source?.startupTapIntent,tapAttempt != nil{
             StartupTapMeasurementLedger.shared.evidence(intent,values:["qualificationGate":tapLastGate])
             StartupTapMeasurementLedger.shared.invalidate(intent,reason:reason)

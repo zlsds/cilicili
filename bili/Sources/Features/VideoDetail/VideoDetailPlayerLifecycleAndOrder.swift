@@ -568,6 +568,13 @@ extension VideoDetailViewModel {
                 engine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
+                // Initial newly-created player only; force/recovery paths
+                // deliberately leave the original strict anchor unchanged.
+                if let tap=measuredTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                   !isAudioOnly,PlaybackRecoveryLoad.request==nil {
+                    engine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
+                        tap:tap,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
+                }
                 resolvedEngine = engine
             }
             resolvedCDNPreference = .automatic
@@ -608,6 +615,57 @@ extension VideoDetailViewModel {
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
             playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
+    }
+    private func makeVideoStartupAuthorizationSeed(tap:StartupTapIntent,variant:PlayVariant,selectedURL:URL,
+        resumeTime:TimeInterval,scope:PlaybackCDNRouteHealthScope)->MPVMobileVideoStartupAuthorizationSeed? {
+        guard MPVVideoOpenRangeHandoff.enabled,resumeTime==0,!detail.isPGCEpisode,
+              !isPlaybackInvalidatedForNavigation,!hasPendingNavigationInterruption,
+              UIApplication.shared.applicationState == .active,
+              let cid=selectedCID,cid>0,tap.matches(bvid:detail.bvid,cid:cid,now:CACurrentMediaTime()),
+              StartupTapMeasurementLedger.shared.matches(tap,bvid:detail.bvid,cid:cid),
+              let context=currentPlayURLContextScope,context==currentPlaybackSourceContextScope(),
+              context.networkGeneration==scope.networkGeneration,
+              let data=currentPlayURLData,let video=variant.videoStream,
+              data.dash?.video?.contains(video)==true,
+              ([video.baseURL]+(video.backupURL ?? [])).contains(selectedURL.absoluteString),
+              !selectedURL.isPCDNOrMCDNURL,
+              let timestamp=PlayURLMediaExpiration.expirationTimestamp(in:selectedURL.absoluteString),
+              timestamp.isFinite else{return nil}
+        let now=Date()
+        let expiration=PlayURLMediaExpiration.expirationDate(for:data,storedAt:now,
+            fallbackTTL:StartupSpeculationPolicy.readyTTL)
+        guard timestamp-now.timeIntervalSince1970>PlayURLMediaExpiration.safetyMargin,
+              PlayURLMediaExpiration.isReusable(expirationDate:expiration,now:now) else{return nil}
+        let network=SharedDeclaredPlaybackNetworkSelection.current()
+        guard MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network) else{return nil}
+        let library=libraryStore,session=sessionStore
+        let settings=library.threadSafeRequestSettings()
+        let credential=session.requestAccountScope(for:.playback,multiAccountEnabled:settings.multiAccountEnabled,
+            guestModeEnabled:settings.guestModeEnabled).credential
+        // No guessed anonymous scope or retained credentials in the seed.
+        guard !settings.guestModeEnabled,credential.isLoggedIn,credential.isPurposeEnabled,let mid=credential.accountMID else{return nil}
+        let version=credential.version,codec=VideoCodecPreference.stored()
+        let hardware=PlaybackHardwareDecodePolicy.stored(),backup=PlaybackAudioURLPolicy.stored()
+        let authorization=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:scope.networkGeneration,
+            reusableUntil:expiration,isCurrent:{
+                guard MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network),
+                      SharedDeclaredPlaybackNetworkSelection.current()==network,
+                      VideoCodecPreference.stored()==codec,PlaybackHardwareDecodePolicy.stored()==hardware,
+                      PlaybackAudioURLPolicy.stored()==backup else{return false}
+                let current=library.threadSafeRequestSettings()
+                guard !current.guestModeEnabled,current.multiAccountEnabled==settings.multiAccountEnabled,
+                      current.preferredVideoQuality==settings.preferredVideoQuality,
+                      current.cellularPreferredVideoQuality==settings.cellularPreferredVideoQuality,
+                      current.playbackStreamSourcePreference==settings.playbackStreamSourcePreference,
+                      current.playbackPlayableFallbackDeadlineExperimentEnabled==settings.playbackPlayableFallbackDeadlineExperimentEnabled
+                else{return false}
+                let owner=session.requestAccountScope(for:.playback,multiAccountEnabled:current.multiAccountEnabled,
+                    guestModeEnabled:current.guestModeEnabled).credential
+                return owner.accountMID==mid && owner.version==version && owner.isLoggedIn && owner.isPurposeEnabled
+            })
+        return .init(bvid:detail.bvid,cid:cid,tapID:tap.id,video:video,selectedURL:selectedURL,
+            dynamicRange:variant.dynamicRange,accountScope:context.accountScope,scope:scope,selection:network,
+            authorization:authorization)
     }
     func configureStablePlayerStartupCallbacks(_ playerViewModel: PlayerStateViewModel) {
         playerViewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
