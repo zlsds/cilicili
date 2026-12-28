@@ -443,7 +443,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let key:StartupWarmKey
         private let state=OSAllocatedUnfairLock(initialState:(cancelled:false,
             preflight:Optional<Task<PreflightResult,Never>>.none,
-            http:Optional<Task<OffMainWBIHTTPOutcome,Never>>.none))
+            httpCancel:Optional<@Sendable () -> Void>.none))
         init(cid:Int,queryQuality:Int,keys:WBIKeys,key:StartupWarmKey) {
             self.cid=cid;self.queryQuality=queryQuality;self.keys=keys;self.key=key
         }
@@ -457,7 +457,14 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         func attachHTTP(_ task:Task<OffMainWBIHTTPOutcome,Never>) {
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
-                s.http=task;return false
+                s.httpCancel={task.cancel()};return false
+            }
+            if shouldCancel{task.cancel()}
+        }
+        func attachHTTP(_ task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>) {
+            let shouldCancel=state.withLock{s -> Bool in
+                if s.cancelled{return true}
+                s.httpCancel={task.cancel()};return false
             }
             if shouldCancel{task.cancel()}
         }
@@ -474,14 +481,14 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             return value
         }
         func cancel() {
-            let tasks=state.withLock{s -> (Task<PreflightResult,Never>?,Task<OffMainWBIHTTPOutcome,Never>?) in
+            let tasks=state.withLock{s -> (Task<PreflightResult,Never>?,(@Sendable () -> Void)?) in
                 s.cancelled=true
-                let p=s.preflight,h=s.http
-                s.preflight=nil;s.http=nil
+                let p=s.preflight,h=s.httpCancel
+                s.preflight=nil;s.httpCancel=nil
                 return (p,h)
             }
             tasks.0?.cancel()
-            tasks.1?.cancel()
+            tasks.1?()
         }
         deinit { cancel() }
     }
