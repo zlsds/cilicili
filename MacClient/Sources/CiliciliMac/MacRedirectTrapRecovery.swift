@@ -78,6 +78,7 @@ extension MacDeclaredPlaybackPlan {
             knownFailedAudioCandidates: knownFailedAudioCandidates, audioProbePrefixBytes: audioProbePrefixBytes,
             requiresHardwareDecode: requiresHardwareDecode, variant: alternate, redirectTrapContext: context.consumedAlternates < MacRedirectTrapContext.maxAlternates ? context : nil,
             manualManifest: manualManifest,audioCompatibilityFallbackStreamIDs:audioCompatibilityFallbackStreamIDs,
-            audioContinuitySettings:audioContinuitySettings,networkSelection:networkSelection,streamSource:streamSource)
+            audioContinuitySettings:audioContinuitySettings,networkSelection:networkSelection,streamSource:streamSource,
+            confirmedColdAudioCapability:confirmedColdAudioCapability)
     }
 }

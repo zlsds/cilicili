@@ -4574,12 +4574,20 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     // A locally retired optimization may continue through ordinary
                     // current signed routes. An obsolete account/media cannot.
                     try validateAdmittedVideoSource(relayOutcome.url.flatMap{relay.pinnedDeclaredVideoURL(for:$0)} ?? primaryURL)
+                    let preflightEvidence = relay.startCandidateEvidenceSnapshot()
+                    let preflightScopeCurrent = audioRecoveryScope.isCurrent()
+                    if relay.scope.isAutomaticSelection && preflightScopeCurrent && !audioRecoveryScope.isUnknown,
+                       NetworkPathSnapshot.shared.networkUnavailable != true {
+                        for entry in preflightEvidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                            MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: audioRecoveryScope, ttl: 180)
+                        }
+                    }
                     if let localRelayURL = relayOutcome.url {
                         resolvedPrimaryURLString = localRelayURL.absoluteString
                         attemptedDirectVideoURL = nil
                     } else {
-                        let evidence = relay.startCandidateEvidenceSnapshot()
-                        let scopeIsCurrent = audioRecoveryScope.isCurrent()
+                        let evidence = preflightEvidence
+                        let scopeIsCurrent = preflightScopeCurrent
                         let failedURLs = Set(
                             evidence.values
                                 .filter { $0.disposition == .confirmedUnplayable }
@@ -4588,7 +4596,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             confirmedFailedDirectVideoURLs.formUnion(failedURLs)
                             if !audioRecoveryScope.isUnknown, NetworkPathSnapshot.shared.networkUnavailable != true {
                                 for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
-                                    MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: audioRecoveryScope, ttl: 180)
                                     PlaybackCDNRouteHealthStore.shared.record(
                                         url: entry.url, scope: audioRecoveryScope, succeeded: false, isStartup: true,
                                         slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,

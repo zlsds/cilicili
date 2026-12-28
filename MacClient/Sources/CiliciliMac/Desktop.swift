@@ -793,7 +793,7 @@ nonisolated struct MacRelatedReturnStack {
     private var pendingReadyAudioAdmission:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?
     private var experimentalAudioPrepareTask:Task<Void,Never>?
     private var experimentalAudioSpentMediaID:UUID?
-    private var preNativeTrapSingleOpenMediaID:UUID?
+    private var preNativeTrapSingleOpenAllowed:(mediaID:UUID,variantID:String,tapAttemptID:UUID)?
     private var experimentalAudioLease:HLSVerifiedStartupPrefix.MacWinnerLease?
     private var experimentalAudioOwner:MPVAudioRelayBindingExperiment.Owner?
     private var experimentalAudioProofObservation:MacAudioProofObservation?
@@ -1040,7 +1040,9 @@ nonisolated struct MacRelatedReturnStack {
                     bvid:movie.bvid,cid:cid,requestedCID:requestedPlaybackCID,now:CACurrentMediaTime())==true,
                   let measurement=startupTapAttempt,
                   (StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) ||
-                    preNativeTrapSingleOpenMediaID==mediaID),
+                    (preNativeTrapSingleOpenAllowed?.mediaID == mediaID
+                        && preNativeTrapSingleOpenAllowed?.variantID == plan.variant.id
+                        && preNativeTrapSingleOpenAllowed?.tapAttemptID == measurement)),
                   StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid) else{
                 record("coldCapabilityIneligible");return nil
             }
@@ -1544,6 +1546,12 @@ nonisolated struct MacRelatedReturnStack {
                 MacPlaybackDiagLogger.write(["event":"relayPreflightV1","bvid":self.current?.bvid ?? "local",
                     "nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","totalMs":elapsed,"approvedCount":scope.approvedURLs.count,"cdnMode":plan.networkSelection.mode,
                     "probes":probeRows,"relayStarted":localURL != nil])
+                if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
+                   NetworkPathSnapshot.shared.networkUnavailable != true {
+                    for entry in observedEvidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                        MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: plan.scope, ttl: 180)
+                    }
+                }
                 if let localURL {
                     self.relayStage="中继已接管 · \(elapsed) ms"
                     self.launchNative(url:localURL,relay:relay,mediaID:mediaID,attempt:attempt)
@@ -1554,7 +1562,6 @@ nonisolated struct MacRelatedReturnStack {
                 if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
                    NetworkPathSnapshot.shared.networkUnavailable != true {
                     for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
-                        MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: plan.scope, ttl: 180)
                         PlaybackCDNRouteHealthStore.shared.record(
                             url: entry.url, scope: plan.scope, succeeded: false, isStartup: true,
                             slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,
@@ -1587,7 +1594,9 @@ nonisolated struct MacRelatedReturnStack {
                             self.experimentalAudioSpentMediaID = nil
                         }
                     }
-                    self.preNativeTrapSingleOpenMediaID = mediaID
+                    if let tapAttempt = self.startupTapAttempt {
+                        self.preNativeTrapSingleOpenAllowed = (mediaID: mediaID, variantID: replacement.variant.id, tapAttemptID: tapAttempt)
+                    }
                     self.relayStartTask = nil
                     self.nativeSession.reset(to:.idle)
                     self.activePlan = replacement

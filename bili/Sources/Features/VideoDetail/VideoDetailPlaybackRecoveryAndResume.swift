@@ -851,7 +851,7 @@ extension VideoDetailViewModel {
                            let audio = failedVariant.audioStream,
                            receipt.authorizesCompatibleAudio(for: audio) {
                             noDeclaredCandidatesAttemptOwner.markFreshExactAudio(
-                                for: refreshKey,
+                                for: token.key,
                                 scope: currentPlaybackSourceContextScope(),
                                 variant: failedVariant,
                                 initialPrevious: audio,
