@@ -4106,7 +4106,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             }
             // If the exact authoritative chain still matches but its signed
             // owner expired before relay creation, never start it as raw media.
-            if MPVVideoOpenRangeHandoff.enabled,let seed=videoStartupSeed,seed.matchesChain(failedVideoChainKey) {
+            if MPVVideoOpenRangeHandoff.enabled,let seed=videoStartupSeed,seed.matchesChain(failedVideoChainKey),
+               source.videoStream==seed.video,source.dynamicRange==seed.dynamicRange,
+               primaryURL.absoluteString==seed.selectedURL.absoluteString,
+               !isAudioOnly,!source.isLiveStream,source.resumeTime==0,source.usesAutomaticCDNSelection {
                 admittedVideoSeed=seed
                 try validateAdmittedVideoSource(primaryURL)
                 admittedVideoSeed=nil
