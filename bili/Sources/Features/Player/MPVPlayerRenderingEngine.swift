@@ -5643,7 +5643,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     cancelPresentationWindow()
                     invalidateAudioSessionActivation()
                     deactivateAudioSessionIfPossible(immediate: true)
-                    onPlaybackIntentChange?(false)
                     lastErrorMessage = DASHAudioRecovery.exhausted
                     // Keep layer=.local and typed .externalAudioExhausted with actual audio host (never video host)
                     // so exhausted external audio never triggers video codec/host fallback.
@@ -5668,7 +5667,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         sawPlaybackRestart: hasObservedPlaybackRestart,
                         failureType: "externalAudioExhausted",
                         recoveryAction: "none")
+                    // Publish `.failed` BEFORE clearing playback intent so recovery
+                    // snapshots the real pre-failure autoplay intent instead of pausing.
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
+                    onPlaybackIntentChange?(false)
                 }
             case .fileLoaded:
                 syncCachedPositionsFromRuntime()

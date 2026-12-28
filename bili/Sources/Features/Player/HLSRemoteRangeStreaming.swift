@@ -621,6 +621,10 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     /// Optional dynamic remote-only stall timeout evaluated live by the watchdog
     /// (e.g., 0.40s before startup audio acceptance, relaxing to 1.6s mid-playback).
     var dynamicStallTimeoutSeconds: (@Sendable () -> TimeInterval)? = nil
+    /// Permits post-acceptance single-source streams (e.g. pinned local audio relay)
+    /// to resume on the same verified origin across transient stalls and network
+    /// generation transitions, still bounded by ETag/length/budget/silent-deadline.
+    var allowSingleSourceTransientResume: Bool = false
     /// Optional per-request URLRequest timeout (overrides hardcoded 2.0/3.2s when provided).
     var requestTimeoutSeconds: TimeInterval? = nil
     /// Captures the current network path generation per actual upstream leg attempt.
@@ -2324,7 +2328,21 @@ enum HLSRemoteRangeStreamer {
                 && !sameOriginRetriedURLs.contains(currentURL)
                 && HLSRemoteObjectIdentityValidator.shouldRetrySameOriginOnce(
                     error: legError, didDeliverVerifiedBytes: didNotifyVerifiedLeg, sameEpoch: sameEpochForResume)
-            let hasAnyEligibleNext = identityPolicy == nil || canRetrySameOrigin || hasEligibleAlternate(latestEpochForResume)
+            let canRetrySingleSourceTransient: Bool = {
+                guard identityPolicy?.allowSingleSourceTransientResume == true,
+                      !hasAlternateSource,
+                      didNotifyVerifiedLeg,
+                      !(legError is HLSRemoteDeterministicIdentityError),
+                      !(legError is CancellationError),
+                      !(legError is HLSExperimentalPrefixResponderRefusal),
+                      (surfacedLegError as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true
+                else { return false }
+                if let failure = surfacedLegError as? HLSBridgeRemoteFailure {
+                    return failure.category == .network || failure.category == .timeout || failure.category == .serverUnavailable
+                }
+                return true
+            }()
+            let hasAnyEligibleNext = identityPolicy == nil || canRetrySameOrigin || canRetrySingleSourceTransient || hasEligibleAlternate(latestEpochForResume)
 
             let canResume = withinIdentityBudget && hasAnyEligibleNext && HLSMidStreamResumePolicy.canResumeMidStream(
                 didStartResponse: didStartResponse,

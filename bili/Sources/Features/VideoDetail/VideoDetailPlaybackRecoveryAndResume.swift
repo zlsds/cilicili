@@ -1630,6 +1630,7 @@ extension VideoDetailViewModel {
         let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
         let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
         let audioControls=PlaybackRecoveryLoad.AudioControls(stablePlayerViewModel)
+        playbackRecoveryCoordinator.reset()
         stopAndClearStablePlayer()
         selectedPlayVariant=variant
         playVariants=playVariants.map{$0.id==variant.id ? variant:$0}
@@ -1662,6 +1663,7 @@ extension VideoDetailViewModel {
         let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
         let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
         let audioControls=PlaybackRecoveryLoad.AudioControls(stablePlayerViewModel)
+        playbackRecoveryCoordinator.reset()
         stopAndClearStablePlayer()
         selectedPlayVariant=variant
         playVariants=playVariants.map{$0.id==variant.id ? variant:$0}
@@ -1749,6 +1751,7 @@ extension VideoDetailViewModel {
                 self.currentPlayURLData=selection.data;self.currentPlayURLContextScope=scope
                 self.applyVideoListenAudioVariants(from:selection.data)
                 self.playVariants=[variant];self.selectedPlayVariant=variant;self.lastPlayURLSource="network"
+                self.playbackRecoveryCoordinator.reset()
                 self.playURLState = .loaded
                 self.playbackFallbackMessage="已切换官方取流接口，正在验证音频"
                 PlaybackCDNProbeCoordinator.shared.bindPlaybackSource(self)

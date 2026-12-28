@@ -1150,15 +1150,24 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 return MPVStableVideoRangeRelay.permitsNewExperimentalAudioRequest(prefix,
                     currentNetworkGeneration:NetworkPathSnapshot.shared.networkGeneration,isCurrentOwner:isCurrentOwner())
             case .openRange(let lease):
-                // Before native acceptance, require the original startup network
-                // generation. Once accepted for ongoing playback, allow mid-stream
-                // resumes and seeks across normal Wi-Fi/path ticks while retaining
-                // account/owner, policy, and signed-URL expiry fences.
-                let networkMatches = !lifetime.mayAdmitStartupPrefix ||
-                    NetworkPathSnapshot.shared.networkGeneration==owner.sourceScope.networkGeneration
-                return isCurrentOwner() && networkMatches &&
-                    HLSVerifiedStartupPrefix.Owner(scope:owner.relayScope,networkGeneration:owner.sourceScope.networkGeneration,
-                        seekGeneration:owner.seekEpoch,reusableUntil:owner.reusableUntil).permits(lease.descriptor.anchorURL)
+                let anchor=lease.descriptor.anchorURL
+                if lifetime.mayAdmitStartupPrefix {
+                    // Before native acceptance, enforce the startup network generation
+                    // and startup cache freshness fence.
+                    return isCurrentOwner() && NetworkPathSnapshot.shared.networkGeneration==owner.sourceScope.networkGeneration &&
+                        HLSVerifiedStartupPrefix.Owner(scope:owner.relayScope,networkGeneration:owner.sourceScope.networkGeneration,
+                            seekGeneration:owner.seekEpoch,reusableUntil:owner.reusableUntil).permits(anchor)
+                }
+                // Once accepted for ongoing playback, authorize against the actual
+                // signed media URL expiry (typically 1-2h), not the 90s startup cache
+                // TTL, and allow mid-playback resumes/seeks across network ticks.
+                return isCurrentOwner() &&
+                    !owner.relayScope.sessionID.isEmpty && !owner.relayScope.representationID.isEmpty &&
+                    !(owner.relayScope.accountScope ?? "").isEmpty &&
+                    owner.relayScope.approvedURLs.contains(where:{$0.absoluteString==anchor.absoluteString}) &&
+                    DASHAudioRecovery.accepts(anchor) &&
+                    SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(anchor) &&
+                    MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(anchor)
             }
         }
     }
@@ -2734,6 +2743,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
             stallTimeoutSeconds: preAcceptedOpen ? 0.40 : MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
             dynamicStallTimeoutSeconds: dynamicStall,
+            allowSingleSourceTransientResume: isOpenRange,
             requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
             currentNetworkGeneration: { NetworkPathSnapshot.shared.networkGeneration },
             onBeforeResumeAttempt: chargeAudioResume,

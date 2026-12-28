@@ -305,7 +305,7 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
     private var isSessionActive = false
     private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
     var isDeactivating: Bool { pendingDeactivation != nil }
-    var isActiveForPlayback: Bool { isSessionActive && pendingDeactivation == nil }
+    var isActiveForPlayback: Bool { isSessionActive && pendingDeactivation == nil && pendingGraceDeactivation == nil }
     private nonisolated static func defaultDeactivate() -> Bool {
         (try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])) != nil
     }
