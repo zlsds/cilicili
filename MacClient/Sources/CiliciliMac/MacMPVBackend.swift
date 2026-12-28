@@ -286,10 +286,14 @@ nonisolated struct MacNativeStartupMilestones: Sendable {
         case videoReconfig = "nativeFirstVideoReconfigMs", audioReconfig = "nativeFirstAudioReconfigMs"
         case cacheEnter = "nativeCacheStallEnterMs", cacheExit = "nativeCacheStallExitMs"
     }
+    let attemptID: UUID?
     private var times:[Boundary:Double]=[:]
     private var ackRC:Int32?
     var directSingleDURLMilestones: MacDirectSingleDURLMilestones?
     var audioPostVerifyTiming: MacAudioPostVerifyTiming?
+    init(attemptID: UUID? = nil) {
+        self.attemptID = attemptID
+    }
     mutating func record(_ boundary:Boundary,at:Double,rc:Int32?=nil) {
         guard at.isFinite,at>=0,times[boundary]==nil,
             boundary != .cacheExit || times[.cacheEnter] != nil else{return}
@@ -299,16 +303,38 @@ nonisolated struct MacNativeStartupMilestones: Sendable {
             directSingleDURLMilestones?.startFileAt = at
         } else if boundary == .fileLoaded, directSingleDURLMilestones?.fileLoadedAt == nil {
             directSingleDURLMilestones?.fileLoadedAt = at
+        } else if boundary == .restart, directSingleDURLMilestones?.restartAt == nil {
+            directSingleDURLMilestones?.restartAt = at
         }
     }
-    func fields(tapAt:Double)->[String:String] {
+    @discardableResult
+    mutating func recordDirectSingleDURLDemuxCache(at: Double, attemptID: UUID?, sawRestart: Bool) -> Bool {
+        if let bound = self.attemptID, attemptID != bound { return false }
+        return directSingleDURLMilestones?.recordFirstDemuxCache(
+            at: at,
+            attemptID: attemptID,
+            sawRestart: sawRestart
+        ) ?? false
+    }
+    func fields(
+        tapAt:Double,
+        expectedAttemptID: UUID? = nil,
+        expectedRouteKind: String? = nil
+    )->[String:String] {
         guard tapAt.isFinite else{return [:]}
+        if let expectedAttemptID, let attemptID, attemptID != expectedAttemptID {
+            return [:]
+        }
         var result:[String:String]=[:]
         for (boundary,at) in times where at>=tapAt {
             result[boundary.rawValue]=String(format:"%.1f",(at-tapAt)*1000)
         }
         if result[Boundary.loadfileAck.rawValue] != nil,let ackRC {result["nativeAsyncLoadfileAckRC"]=String(ackRC)}
-        if let directSingleDURLMilestones {
+        if let directSingleDURLMilestones,
+           directSingleDURLMilestones.matches(
+               attemptID: expectedAttemptID ?? attemptID,
+               expectedRouteKind: expectedRouteKind
+           ) {
             for (k, v) in directSingleDURLMilestones.evidenceFields(tapAt: tapAt) {
                 result[k] = v
             }
@@ -522,7 +548,10 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             || phase == .abortRequested || phase == .commandReply
         if attachesRelayProgress {
             if let experiment = experimentalAudioAttachment,
-               let progress = experiment.relay.experimentalAudioByteProgressSnapshot(for: experiment.owner) {
+               let progress = experiment.relay.experimentalAudioByteProgressSnapshot(
+                   for: experiment.owner,
+                   seekEpoch: audioEvidenceSeekEpoch
+               ) {
                 evidence.audioRelayByteProgress = "observed"
                 evidence.audioRelayPhase = progress.phase
                 evidence.audioRelayRequestCount = progress.requestCount
@@ -732,9 +761,13 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 rawRebuild:absoluteAudioDeadline != nil,localTrial:false) ? rawRebuildAuthorization:nil
             self.audioPostVerifyObserver = onAudioPostVerify
             self.pendingAudioPostVerifyTiming = nil
-            nativeStartupMilestones=(onStartupTiming != nil || isDirectSingleDURL) ? MacNativeStartupMilestones():nil
+            nativeStartupMilestones=(onStartupTiming != nil || isDirectSingleDURL)
+                ? MacNativeStartupMilestones(attemptID: generation) : nil
             if isDirectSingleDURL {
-                nativeStartupMilestones?.directSingleDURLMilestones = MacDirectSingleDURLMilestones(routeKind: "directSingleDURL")
+                nativeStartupMilestones?.directSingleDURLMilestones = MacDirectSingleDURLMilestones(
+                    routeKind: MacDirectSingleDURLMilestones.directSingleDURLRouteKind,
+                    attemptID: generation
+                )
                 observesDirectSingleDURLCache = true
             } else {
                 observesDirectSingleDURLCache = false
@@ -1648,6 +1681,10 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }else if event.event_id==MPV_EVENT_FILE_LOADED{
                 directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
                 startupFileLoaded=true
+                if observesDirectSingleDURLCache {
+                    observesDirectSingleDURLCache = false
+                    mpv_unobserve_property(h, 6)
+                }
                 if audioStartup.active{emitAudioEvidence(.fileLoaded,raw:audioStartup.expectedURL)}
                 if let generation,let handler{handler(generation,.loaded(nativeStartupMilestones))}
                 let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && stringProperty(h,"current-tracks/audio/selected")=="yes",now:.now()))
@@ -1731,6 +1768,10 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 }
                 scheduleSurfaceResize()
             }else if event.event_id==MPV_EVENT_PLAYBACK_RESTART{
+                if observesDirectSingleDURLCache {
+                    observesDirectSingleDURLCache = false
+                    mpv_unobserve_property(h, 6)
+                }
                 if !sawRestart,let generation,let handler{handler(generation,.restart(nativeStartupMilestones))};sawRestart=true;checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
                 scheduleSurfaceResize()
             }else if event.event_id==MPV_EVENT_VIDEO_RECONFIG{
@@ -1773,13 +1814,18 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                     observeStartupVideoProgression(h, position: pos)
                 }
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==6,observesDirectSingleDURLCache{
-                if let raw=event.data?.assumingMemoryBound(to:mpv_event_property.self).pointee,
+                if sawRestart || startupFileLoaded {
+                    observesDirectSingleDURLCache = false
+                    mpv_unobserve_property(h, 6)
+                } else if let raw=event.data?.assumingMemoryBound(to:mpv_event_property.self).pointee,
                    raw.format==MPV_FORMAT_DOUBLE,let value=raw.data {
                     let duration=value.assumingMemoryBound(to:Double.self).pointee
-                    if duration.isFinite,duration>0 {
-                        if nativeStartupMilestones?.directSingleDURLMilestones?.firstDemuxCacheAt == nil {
-                            nativeStartupMilestones?.directSingleDURLMilestones?.firstDemuxCacheAt = CACurrentMediaTime()
-                        }
+                    if duration.isFinite,duration>0,let activeGeneration=generation {
+                        _ = nativeStartupMilestones?.recordDirectSingleDURLDemuxCache(
+                            at: CACurrentMediaTime(),
+                            attemptID: activeGeneration,
+                            sawRestart: sawRestart
+                        )
                         observesDirectSingleDURLCache = false
                         mpv_unobserve_property(h, 6)
                     }

@@ -181,43 +181,59 @@ nonisolated enum MacDiagJSONValue: Equatable, Sendable {
     case object([String: MacDiagJSONValue])
 
     static func capture(_ raw: Any) -> MacDiagJSONValue? {
+        if raw is NSNull {
+            return .null
+        }
+        // Match exact Swift scalar metatypes first so Objective-C NSNumber bridging
+        // cannot coerce numeric 0/1 to Bool or Bool true/false to Int/Double.
+        switch type(of: raw) {
+        case is Bool.Type:
+            return .bool(raw as! Bool)
+        case is Int.Type:
+            return .int64(Int64(raw as! Int))
+        case is Int64.Type:
+            return .int64(raw as! Int64)
+        case is Int32.Type:
+            return .int64(Int64(raw as! Int32))
+        case is Int16.Type:
+            return .int64(Int64(raw as! Int16))
+        case is Int8.Type:
+            return .int64(Int64(raw as! Int8))
+        case is UInt.Type:
+            return .uint64(UInt64(raw as! UInt))
+        case is UInt64.Type:
+            return .uint64(raw as! UInt64)
+        case is UInt32.Type:
+            return .uint64(UInt64(raw as! UInt32))
+        case is UInt16.Type:
+            return .uint64(UInt64(raw as! UInt16))
+        case is UInt8.Type:
+            return .uint64(UInt64(raw as! UInt8))
+        case is Double.Type:
+            let value = raw as! Double
+            return value.isFinite ? .double(value) : nil
+        case is Float.Type:
+            let value = raw as! Float
+            return value.isFinite ? .double(Double(value)) : nil
+        default:
+            break
+        }
         switch raw {
         case let value as String:
             return .string(value)
-        case let value as Bool:
-            return .bool(value)
-        case let value as Int:
-            return .int64(Int64(value))
-        case let value as Int64:
-            return .int64(value)
-        case let value as Int32:
-            return .int64(Int64(value))
-        case let value as Int16:
-            return .int64(Int64(value))
-        case let value as Int8:
-            return .int64(Int64(value))
-        case let value as UInt:
-            return .uint64(UInt64(value))
-        case let value as UInt64:
-            return .uint64(value)
-        case let value as UInt32:
-            return .uint64(UInt64(value))
-        case let value as UInt16:
-            return .uint64(UInt64(value))
-        case let value as UInt8:
-            return .uint64(UInt64(value))
-        case let value as Double:
-            return value.isFinite ? .double(value) : nil
-        case let value as Float:
-            return value.isFinite ? .double(Double(value)) : nil
-        case is NSNull:
-            return .null
         case let number as NSNumber:
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
                 return .bool(number.boolValue)
             }
-            let d = number.doubleValue
-            return d.isFinite ? .double(d) : nil
+            switch String(cString: number.objCType) {
+            case "d", "f":
+                let d = number.doubleValue
+                return d.isFinite ? .double(d) : nil
+            case "C", "S", "I", "L", "Q":
+                return .uint64(number.uint64Value)
+            default:
+                return .int64(number.int64Value)
+            }
         case let array as [Any]:
             var result: [MacDiagJSONValue] = []
             result.reserveCapacity(array.count)
@@ -242,10 +258,10 @@ nonisolated enum MacDiagJSONValue: Equatable, Sendable {
     func toJSONObject() -> Any {
         switch self {
         case .string(let v): return v
-        case .bool(let v): return v
-        case .int64(let v): return v
-        case .uint64(let v): return v
-        case .double(let v): return v
+        case .bool(let v): return NSNumber(value: v)
+        case .int64(let v): return NSNumber(value: v)
+        case .uint64(let v): return NSNumber(value: v)
+        case .double(let v): return NSNumber(value: v)
         case .null: return NSNull()
         case .array(let items): return items.map { $0.toJSONObject() }
         case .object(let dict): return dict.mapValues { $0.toJSONObject() }
@@ -424,12 +440,27 @@ nonisolated struct MacAudioPostVerifyTiming: Equatable, Sendable {
 }
 
 /// Passive SF-06 milestone observation for `directSingleDURL` opens.
-/// Any sub-milestone not passively observable from libmpv emits explicit `"unknown"`.
+/// `firstDemuxCacheAt` (`durlFirstDemuxCacheMs`) is strictly a passive libmpv
+/// demuxer-cache marker (`demuxer-cache-duration > 0`), NOT a network first-byte
+/// timestamp. Any sub-milestone not passively observable from libmpv—or any demux
+/// cache observation arriving after `FILE_LOADED` or `PLAYBACK_RESTART`—emits
+/// explicit `"unknown"`.
 nonisolated struct MacDirectSingleDURLMilestones: Equatable, Sendable {
     static let unobservableValue = "unknown"
+    static let directSingleDURLRouteKind = "directSingleDURL"
+    static let demuxCacheMarkerSemantics = "demuxerCacheDurationPositiveNotNetworkFirstByte"
+
+    static func routeKind(hasRelay: Bool, isProgressiveFastStart: Bool, isLocalFile: Bool = false) -> String {
+        if hasRelay { return "relayDASH" }
+        if !isLocalFile, isProgressiveFastStart { return directSingleDURLRouteKind }
+        return "directDASH"
+    }
+
     let routeKind: String
+    let attemptID: UUID?
     var startFileAt: Double? = nil
     var fileLoadedAt: Double? = nil
+    var restartAt: Double? = nil
     var firstDemuxCacheAt: Double? = nil
     var connectAt: Double? = nil
     var firstByteAt: Double? = nil
@@ -437,9 +468,11 @@ nonisolated struct MacDirectSingleDURLMilestones: Equatable, Sendable {
     var retryCount: Int? = nil
 
     init(
-        routeKind: String = "directSingleDURL",
+        routeKind: String = directSingleDURLRouteKind,
+        attemptID: UUID? = nil,
         startFileAt: Double? = nil,
         fileLoadedAt: Double? = nil,
+        restartAt: Double? = nil,
         firstDemuxCacheAt: Double? = nil,
         connectAt: Double? = nil,
         firstByteAt: Double? = nil,
@@ -447,13 +480,57 @@ nonisolated struct MacDirectSingleDURLMilestones: Equatable, Sendable {
         retryCount: Int? = nil
     ) {
         self.routeKind = routeKind
+        self.attemptID = attemptID
         self.startFileAt = startFileAt
         self.fileLoadedAt = fileLoadedAt
+        self.restartAt = restartAt
         self.firstDemuxCacheAt = firstDemuxCacheAt
         self.connectAt = connectAt
         self.firstByteAt = firstByteAt
         self.tailIndexAt = tailIndexAt
         self.retryCount = retryCount
+    }
+
+    func matches(attemptID expectedAttemptID: UUID?, expectedRouteKind: String? = nil) -> Bool {
+        guard routeKind == Self.directSingleDURLRouteKind else { return false }
+        if let expectedRouteKind, routeKind != expectedRouteKind {
+            return false
+        }
+        if let expectedAttemptID {
+            guard self.attemptID == expectedAttemptID else { return false }
+        }
+        return true
+    }
+
+    /// Records the first passive `demuxer-cache-duration > 0` demux-cache marker for
+    /// this bound attempt strictly before `FILE_LOADED` and `PLAYBACK_RESTART`.
+    @discardableResult
+    mutating func recordFirstDemuxCache(
+        at: Double,
+        attemptID: UUID?,
+        sawRestart: Bool = false
+    ) -> Bool {
+        guard routeKind == Self.directSingleDURLRouteKind,
+              at.isFinite,
+              firstDemuxCacheAt == nil,
+              !sawRestart,
+              restartAt == nil,
+              fileLoadedAt == nil else { return false }
+        if let boundAttempt = self.attemptID, attemptID != boundAttempt {
+            return false
+        }
+        firstDemuxCacheAt = at
+        return true
+    }
+
+    /// Validated startup demux-cache marker. Any timestamp at/after `restartAt`
+    /// or after `fileLoadedAt` is treated as post-startup steady-state and emits `"unknown"`.
+    var validFirstDemuxCacheAt: Double? {
+        guard routeKind == Self.directSingleDURLRouteKind,
+              let at = firstDemuxCacheAt, at.isFinite else { return nil }
+        if let restartAt, at >= restartAt { return nil }
+        if let fileLoadedAt, at > fileLoadedAt { return nil }
+        return at
     }
 
     private static func formattedOffset(_ at: Double?, since tapAt: Double) -> String {
@@ -466,7 +543,8 @@ nonisolated struct MacDirectSingleDURLMilestones: Equatable, Sendable {
             "durlRouteKind": routeKind,
             "durlStartFileMs": Self.formattedOffset(startFileAt, since: tapAt),
             "durlFileLoadedMs": Self.formattedOffset(fileLoadedAt, since: tapAt),
-            "durlFirstDemuxCacheMs": Self.formattedOffset(firstDemuxCacheAt, since: tapAt),
+            "durlFirstDemuxCacheMs": Self.formattedOffset(validFirstDemuxCacheAt, since: tapAt),
+            "durlFirstDemuxCacheKind": Self.demuxCacheMarkerSemantics,
             "durlConnectMs": Self.formattedOffset(connectAt, since: tapAt),
             "durlFirstByteMs": Self.formattedOffset(firstByteAt, since: tapAt),
             "durlTailIndexMs": Self.formattedOffset(tailIndexAt, since: tapAt),
@@ -487,7 +565,8 @@ nonisolated struct MacDirectSingleDURLMilestones: Equatable, Sendable {
             "durlRouteKind": routeKind,
             "durlStartFileMs": valueOrUnknown(startFileAt),
             "durlFileLoadedMs": valueOrUnknown(fileLoadedAt),
-            "durlFirstDemuxCacheMs": valueOrUnknown(firstDemuxCacheAt),
+            "durlFirstDemuxCacheMs": valueOrUnknown(validFirstDemuxCacheAt),
+            "durlFirstDemuxCacheKind": Self.demuxCacheMarkerSemantics,
             "durlConnectMs": valueOrUnknown(connectAt),
             "durlFirstByteMs": valueOrUnknown(firstByteAt),
             "durlTailIndexMs": valueOrUnknown(tailIndexAt),

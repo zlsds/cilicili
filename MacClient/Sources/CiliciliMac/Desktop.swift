@@ -2823,8 +2823,17 @@ nonisolated struct MacRelatedReturnStack {
             plan.networkSelection.isAutomatic && SameRepresentationRouteCandidateSelector.declaresExactVideoURL(
                 url,stream:plan.variant.videoStream)
         } ?? false)
-        if let intent=startupTapIntent,let measurementID=startupTapAttempt,let plan=activePlan {
-            let routeKind=relay != nil ? "relayDASH" : (plan.variant.isProgressiveFastStart ? "directSingleDURL" : "directDASH")
+        let launchRouteKind: String? = launchPlan.map { plan in
+            MacDirectSingleDURLMilestones.routeKind(
+                hasRelay: relay != nil,
+                isProgressiveFastStart: plan.variant.isProgressiveFastStart,
+                isLocalFile: url.isFileURL
+            )
+        }
+        let isDirectSingleDURL = launchRouteKind == MacDirectSingleDURLMilestones.directSingleDURLRouteKind
+        let launchTapIntent = startupTapIntent
+        let launchTapAttempt = startupTapAttempt
+        if let intent=launchTapIntent,let measurementID=launchTapAttempt,let plan=launchPlan,let routeKind=launchRouteKind {
             var fields=[
                 "nativeRouteKind":routeKind,"nativeSubmittedQuality":String(plan.variant.quality),
                 "nativeSubmittedCodecFamily":plan.variant.videoStream?.videoCodecFamily.storageToken ?? "unknown",
@@ -2902,7 +2911,6 @@ nonisolated struct MacRelatedReturnStack {
             StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,
                 values:capturedPreflightJoin.evidenceFields(tapAt:intent.at))
         }
-        let isDirectSingleDURL = relay == nil && activePlan?.variant.isProgressiveFastStart == true
         let postVerifyObserver: MacMPVBackend.AudioPostVerifyObserver? = {
             let capturedIntent = startupTapIntent
             let capturedMeasurement = startupTapAttempt
@@ -3034,16 +3042,37 @@ nonisolated struct MacRelatedReturnStack {
                     self.experimentalAudioUnavailable()
                 case .loaded(let milestones):
                     self.startupStage("fileLoadedMs")
-                    if let intent=self.startupTapIntent,let id=self.startupTapAttempt,let milestones{
-                        StartupTapMeasurementLedger.shared.evidence(intent,attempt:id,values:milestones.fields(tapAt:intent.at))
+                    let matchesLaunchPlanRoute = self.activePlan?.variant == launchPlan?.variant
+                    let expectedDURLRoute = matchesLaunchPlanRoute ? (launchRouteKind ?? "none") : "none"
+                    if resultID == attempt,
+                       let intent = launchTapIntent, let id = launchTapAttempt,
+                       self.startupTapIntent?.id == intent.id,
+                       self.startupTapAttempt == id,
+                       let milestones {
+                        StartupTapMeasurementLedger.shared.evidence(
+                            intent,
+                            attempt: id,
+                            values: milestones.fields(
+                                tapAt: intent.at,
+                                expectedAttemptID: resultID,
+                                expectedRouteKind: expectedDURLRoute
+                            )
+                        )
                     }
-                    if let durlMilestones = milestones?.directSingleDURLMilestones {
-                        var durlPayload = durlMilestones.diagPayload(tapAt: self.startupTapIntent?.at)
+                    if isDirectSingleDURL,
+                       matchesLaunchPlanRoute,
+                       resultID == attempt,
+                       launchTapAttempt == nil
+                           || self.startupTapAttempt == launchTapAttempt
+                           || self.startupMediaSnapshotEligibleNativeID == attempt,
+                       let durlMilestones = milestones?.directSingleDURLMilestones,
+                       durlMilestones.matches(attemptID: resultID, expectedRouteKind: expectedDURLRoute) {
+                        var durlPayload = durlMilestones.diagPayload(tapAt: launchTapIntent?.at)
                         durlPayload["event"] = "directSingleDURLMilestonesV1"
                         durlPayload["clockBasis"] = "tapMonotonic"
-                        durlPayload["bvid"] = self.current?.bvid ?? "local"
-                        durlPayload["tapID"] = self.startupTapIntent?.id.uuidString ?? "-"
-                        durlPayload["tapAttemptID"] = self.startupTapAttempt?.uuidString ?? "-"
+                        durlPayload["bvid"] = evidenceBVID
+                        durlPayload["tapID"] = evidenceTapID
+                        durlPayload["tapAttemptID"] = evidenceTapAttempt
                         durlPayload["mediaGeneration"] = mediaID.uuidString
                         durlPayload["nativeAttemptID"] = resultID.uuidString
                         MacPlaybackDiagLogger.write(durlPayload)
@@ -3052,8 +3081,22 @@ nonisolated struct MacRelatedReturnStack {
                     if let submitted=self.mpvSubmitClock{self.fileLoadedMilliseconds=(CACurrentMediaTime()-submitted)*1000}
                 case .restart(let milestones):
                     self.startupStage("restartMarkerMs")
-                    if let intent=self.startupTapIntent,let id=self.startupTapAttempt,let milestones{
-                        StartupTapMeasurementLedger.shared.evidence(intent,attempt:id,values:milestones.fields(tapAt:intent.at))
+                    let matchesLaunchPlanRoute = self.activePlan?.variant == launchPlan?.variant
+                    let expectedDURLRoute = matchesLaunchPlanRoute ? (launchRouteKind ?? "none") : "none"
+                    if resultID == attempt,
+                       let intent = launchTapIntent, let id = launchTapAttempt,
+                       self.startupTapIntent?.id == intent.id,
+                       self.startupTapAttempt == id,
+                       let milestones {
+                        StartupTapMeasurementLedger.shared.evidence(
+                            intent,
+                            attempt: id,
+                            values: milestones.fields(
+                                tapAt: intent.at,
+                                expectedAttemptID: resultID,
+                                expectedRouteKind: expectedDURLRoute
+                            )
+                        )
                     }
                     if let submitted=self.mpvSubmitClock{self.rawRestartMilliseconds=(CACurrentMediaTime()-submitted)*1000}
                 case .advancing(let readyAt):

@@ -1175,8 +1175,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
+    /// Exact `(routeID, seekEpoch, connectionID)` fence for passive audio byte progress.
+    nonisolated struct ExperimentalAudioProgressKey: Equatable, Hashable, Sendable {
+        let routeID: UUID
+        let seekEpoch: UInt64
+        let connectionID: UInt64
+    }
+
     /// Passive byte-delivery progress observed on the local experimental audio route.
     nonisolated struct ExperimentalAudioByteProgress: Equatable, Sendable {
+        var routeID: UUID? = nil
+        var seekEpoch: UInt64 = 0
+        var connectionID: UInt64? = nil
         var requestCount: Int = 0
         var requestedStartByte: Int64? = nil
         var requestedLengthBytes: Int64? = nil
@@ -1187,18 +1197,196 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var phase: String = "awaitingRequest"
     }
 
-    nonisolated private struct ObservingAudioRangeSink: HLSRangeOutputSink {
-        let inner: NWConnectionRangeSink
-        let headerWritten = OSAllocatedUnfairLock(initialState: false)
+    /// Lightweight per-request byte accumulator kept off relay `stateLock` on steady-state chunks.
+    nonisolated final class ExperimentalAudioProgressBox: Sendable {
+        struct LocalCounts: Equatable, Sendable {
+            var firstChunkBytes: Int? = nil
+            var totalDeliveredBytes: Int64 = 0
+            var firstByteDeliveredAt: CFTimeInterval? = nil
+            var lastByteDeliveredAt: CFTimeInterval? = nil
+        }
+
+        let key: ExperimentalAudioProgressKey
+        private let lock = OSAllocatedUnfairLock(initialState: LocalCounts())
+
+        init(key: ExperimentalAudioProgressKey) {
+            self.key = key
+        }
+
+        /// Records a successfully written body chunk locally without touching relay `stateLock`.
+        /// Returns `true` strictly for the very first body chunk so the caller flushes the
+        /// first-byte milestone once.
+        @discardableResult
+        func recordBodyChunk(_ byteCount: Int, at now: CFTimeInterval) -> Bool {
+            guard byteCount > 0 else { return false }
+            return lock.withLock { counts in
+                let isFirst = counts.firstByteDeliveredAt == nil
+                if isFirst {
+                    counts.firstByteDeliveredAt = now
+                    counts.firstChunkBytes = byteCount
+                }
+                counts.lastByteDeliveredAt = now
+                counts.totalDeliveredBytes += Int64(byteCount)
+                return isFirst
+            }
+        }
+
+        func snapshot() -> LocalCounts {
+            lock.withLock { $0 }
+        }
+
+        static func merge(_ local: LocalCounts, key: ExperimentalAudioProgressKey, onto base: ExperimentalAudioByteProgress) -> ExperimentalAudioByteProgress {
+            guard base.routeID == key.routeID,
+                  base.seekEpoch == key.seekEpoch,
+                  base.connectionID == key.connectionID else {
+                return base
+            }
+            guard local.totalDeliveredBytes > 0 || local.firstByteDeliveredAt != nil else {
+                return base
+            }
+            var merged = base
+            if merged.firstByteDeliveredAt == nil {
+                merged.firstByteDeliveredAt = local.firstByteDeliveredAt
+                merged.firstChunkBytes = local.firstChunkBytes
+            }
+            if local.totalDeliveredBytes > merged.totalDeliveredBytes {
+                merged.totalDeliveredBytes = local.totalDeliveredBytes
+            }
+            if let lastAt = local.lastByteDeliveredAt {
+                if let existing = merged.lastByteDeliveredAt {
+                    merged.lastByteDeliveredAt = max(existing, lastAt)
+                } else {
+                    merged.lastByteDeliveredAt = lastAt
+                }
+            }
+            if merged.phase == "headersReceived", merged.firstByteDeliveredAt != nil {
+                merged.phase = "firstBytesDelivered"
+            }
+            return merged
+        }
+
+        func overlay(onto base: ExperimentalAudioByteProgress) -> ExperimentalAudioByteProgress {
+            Self.merge(snapshot(), key: key, onto: base)
+        }
+    }
+
+    /// Scoped progress state embedded in `ExperimentalAudioRoute`.
+    /// Prevents an old seek epoch or superseded connection from polluting the active GET.
+    nonisolated struct ExperimentalAudioScopedByteProgress: Sendable {
+        private(set) var routeID: UUID
+        private(set) var seekEpoch: UInt64
+        private(set) var progress: ExperimentalAudioByteProgress
+        private(set) var activeKey: ExperimentalAudioProgressKey?
+        private(set) var activeBox: ExperimentalAudioProgressBox?
+
+        init(routeID: UUID, seekEpoch: UInt64) {
+            self.routeID = routeID
+            self.seekEpoch = seekEpoch
+            self.progress = ExperimentalAudioByteProgress(routeID: routeID, seekEpoch: seekEpoch)
+            self.activeKey = nil
+            self.activeBox = nil
+        }
+
+        mutating func resetForSeekEpoch(_ nextSeekEpoch: UInt64) {
+            seekEpoch = nextSeekEpoch
+            progress = ExperimentalAudioByteProgress(routeID: routeID, seekEpoch: nextSeekEpoch)
+            activeKey = nil
+            activeBox = nil
+        }
+
+        mutating func beginGET(
+            connectionID: UInt64,
+            seekEpoch: UInt64,
+            requestedStartByte: Int64,
+            requestedLengthBytes: Int64
+        ) -> ExperimentalAudioProgressBox? {
+            guard seekEpoch == self.seekEpoch else { return nil }
+            let key = ExperimentalAudioProgressKey(
+                routeID: routeID,
+                seekEpoch: seekEpoch,
+                connectionID: connectionID
+            )
+            let box = ExperimentalAudioProgressBox(key: key)
+            let nextCount = (progress.routeID == routeID && progress.seekEpoch == seekEpoch)
+                ? progress.requestCount + 1 : 1
+            progress = ExperimentalAudioByteProgress(
+                routeID: routeID,
+                seekEpoch: seekEpoch,
+                connectionID: connectionID,
+                requestCount: nextCount,
+                requestedStartByte: requestedStartByte,
+                requestedLengthBytes: requestedLengthBytes,
+                firstChunkBytes: nil,
+                totalDeliveredBytes: 0,
+                firstByteDeliveredAt: nil,
+                lastByteDeliveredAt: nil,
+                phase: "headersReceived"
+            )
+            activeKey = key
+            activeBox = box
+            return box
+        }
+
+        @discardableResult
+        mutating func flushFirstBodyByte(
+            key: ExperimentalAudioProgressKey,
+            counts: ExperimentalAudioProgressBox.LocalCounts
+        ) -> Bool {
+            guard activeKey == key,
+                  key.routeID == routeID,
+                  key.seekEpoch == seekEpoch else { return false }
+            progress = ExperimentalAudioProgressBox.merge(counts, key: key, onto: progress)
+            return true
+        }
+
+        @discardableResult
+        mutating func finish(
+            key: ExperimentalAudioProgressKey,
+            counts: ExperimentalAudioProgressBox.LocalCounts,
+            phase: String
+        ) -> Bool {
+            guard activeKey == key,
+                  key.routeID == routeID,
+                  key.seekEpoch == seekEpoch else { return false }
+            progress = ExperimentalAudioProgressBox.merge(counts, key: key, onto: progress)
+            progress.phase = phase
+            activeKey = nil
+            activeBox = nil
+            return true
+        }
+
+        func captureForSnapshot(expectedSeekEpoch: UInt64? = nil) -> (ExperimentalAudioByteProgress, ExperimentalAudioProgressBox?)? {
+            if let expectedSeekEpoch, seekEpoch != expectedSeekEpoch { return nil }
+            return (progress, activeBox)
+        }
+    }
+
+    nonisolated struct ObservingAudioRangeSink: HLSRangeOutputSink {
+        let inner: any HLSRangeOutputSink
+        private let remainingHeaderBytes: OSAllocatedUnfairLock<Int>
         let onBodyChunk: @Sendable (Int) -> Void
+
+        init(
+            inner: any HLSRangeOutputSink,
+            headerByteCount: Int,
+            onBodyChunk: @escaping @Sendable (Int) -> Void
+        ) {
+            self.inner = inner
+            self.remainingHeaderBytes = OSAllocatedUnfairLock(initialState: max(0, headerByteCount))
+            self.onBodyChunk = onBodyChunk
+        }
+
         func write(_ data: Data) async throws {
             try await inner.write(data)
-            let isHeader = headerWritten.withLock { written -> Bool in
-                if !written { written = true; return true }
-                return false
+            let n = data.count
+            guard n > 0 else { return }
+            let bodyBytes = remainingHeaderBytes.withLock { remaining -> Int in
+                let headerConsumed = min(remaining, n)
+                remaining -= headerConsumed
+                return n - headerConsumed
             }
-            if !isHeader, !data.isEmpty {
-                onBodyChunk(data.count)
+            if bodyBytes > 0 {
+                onBodyChunk(bodyBytes)
             }
         }
         func close() { inner.close() }
@@ -1300,7 +1488,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var exposed=false
         var resumes=0
         var lastReplenishAt:CFTimeInterval=0
-        var byteProgress = ExperimentalAudioByteProgress()
+        var scopedByteProgress: ExperimentalAudioScopedByteProgress
         func permitsNewRequest()->Bool {
             switch body{
             case .prefix(let prefix,_):
@@ -1784,7 +1972,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         published=stateLock.withLock {state in
             guard !state.isClosed,state.audioReservation?.id==id,state.audioRoute==nil else{return false}
             state.audioRoute=ExperimentalAudioRoute(id:id,owner:owner,path:path,body:.prefix(prefix,tail),isCurrentOwner:current,
-                lifetime:.init(seekEpoch:owner.seekEpoch))
+                lifetime:.init(seekEpoch:owner.seekEpoch),
+                scopedByteProgress:.init(routeID:id,seekEpoch:owner.seekEpoch))
             return true
         }
         if !published {tail.cancelUnused()}
@@ -1910,7 +2099,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.audioReservation=(reservation.id,owner)
             state.audioReservedOpenOwners=[]
             state.audioRoute = .init(id:reservation.id,owner:owner,path:reservation.path,body:.openRange(lease),
-                isCurrentOwner:current,lifetime:.init(seekEpoch:owner.seekEpoch))
+                isCurrentOwner:current,lifetime:.init(seekEpoch:owner.seekEpoch),
+                scopedByteProgress:.init(routeID:reservation.id,seekEpoch:owner.seekEpoch))
             return true
         }
         if !published{lease.cancelUnused();return false}
@@ -2015,6 +2205,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                   state.audioReservation?.owner==owner,state.audioRoute?.exposed==true,
                   state.audioRoute?.lifetime==route.lifetime,
                   state.audioRoute?.lifetime.advanceSeek(to:seekEpoch)==true else{return nil}
+            state.audioRoute?.scopedByteProgress.resetForSeekEpoch(seekEpoch)
             let ids=Array(state.audioConnections)
             state.audioConnections.removeAll()
             return ids
@@ -2122,11 +2313,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     }
 
     /// Passive snapshot of bytes already served to local mpv on this audio route.
-    func experimentalAudioByteProgressSnapshot(for owner: MPVAudioRelayBindingExperiment.Owner) -> ExperimentalAudioByteProgress? {
-        stateLock.withLock { state in
+    /// When `seekEpoch` is specified, only returns progress matching that exact seek epoch.
+    func experimentalAudioByteProgressSnapshot(
+        for owner: MPVAudioRelayBindingExperiment.Owner,
+        seekEpoch: UInt64? = nil
+    ) -> ExperimentalAudioByteProgress? {
+        let captured: (ExperimentalAudioByteProgress, ExperimentalAudioProgressBox?)? = stateLock.withLock { state in
             guard !state.isClosed, let route = state.audioRoute, route.owner == owner else { return nil }
-            return route.byteProgress
+            let expectedEpoch = seekEpoch ?? route.lifetime.seekEpoch
+            guard route.lifetime.seekEpoch == expectedEpoch else { return nil }
+            return route.scopedByteProgress.captureForSnapshot(expectedSeekEpoch: expectedEpoch)
         }
+        guard let (base, activeBox) = captured else { return nil }
+        if let activeBox {
+            return activeBox.overlay(onto: base)
+        }
+        return base
     }
 
     private struct ProbeResult: Sendable {
@@ -2811,20 +3013,25 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         // Register only this seek's request. If native selection completed
         // since the route snapshot, use its current cold-only phase.
-        let admitted=stateLock.withLock{state -> ExperimentalAudioRoute? in
+        let admitted=stateLock.withLock{state -> (ExperimentalAudioRoute, ExperimentalAudioProgressBox?)? in
             guard !state.isClosed,let current=state.audioRoute,current.id==route.id,
                   current.exposed,current.lifetime.seekEpoch==route.lifetime.seekEpoch,
                   state.activeConnections[id] != nil else{return nil}
             state.audioConnections.insert(id)
-            state.audioRoute?.byteProgress.requestCount += 1
-            state.audioRoute?.byteProgress.requestedStartByte = range.start
-            state.audioRoute?.byteProgress.requestedLengthBytes = range.length
-            if state.audioRoute?.byteProgress.firstByteDeliveredAt == nil {
-                state.audioRoute?.byteProgress.phase = "headersReceived"
+            let progressBox: ExperimentalAudioProgressBox?
+            if request.method == "GET" {
+                progressBox = state.audioRoute?.scopedByteProgress.beginGET(
+                    connectionID: id,
+                    seekEpoch: current.lifetime.seekEpoch,
+                    requestedStartByte: range.start,
+                    requestedLengthBytes: range.length
+                )
+            } else {
+                progressBox = nil
             }
-            return current
+            return (current, progressBox)
         }
-        guard let route=admitted else{connection.cancel();return}
+        guard let (route, progressBox) = admitted else{connection.cancel();return}
         let ownsRequest:@Sendable ()->Bool={ [weak self] in
             guard let self,route.isCurrentOwner() else{return false}
             return self.stateLock.withLock {state in
@@ -2945,49 +3152,70 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 },
                 allowPermittedRedirects:true)
         }
-        let observingSink = ObservingAudioRangeSink(inner: sink) { [weak self] byteCount in
-            guard let self else { return }
+        let observingSink = ObservingAudioRangeSink(
+            inner: sink,
+            headerByteCount: header.count
+        ) { [weak self] byteCount in
+            guard let self, let progressBox else { return }
             let now = CACurrentMediaTime()
-            self.stateLock.withLock { state in
-                guard !state.isClosed, state.audioRoute?.id == route.id else { return }
-                if state.audioRoute?.byteProgress.firstByteDeliveredAt == nil {
-                    state.audioRoute?.byteProgress.firstByteDeliveredAt = now
-                    state.audioRoute?.byteProgress.firstChunkBytes = byteCount
-                    state.audioRoute?.byteProgress.phase = "firstBytesDelivered"
+            let isFirstBodyByte = progressBox.recordBodyChunk(byteCount, at: now)
+            if isFirstBodyByte {
+                let local = progressBox.snapshot()
+                self.stateLock.withLock { state in
+                    guard !state.isClosed,
+                          state.audioRoute?.id == progressBox.key.routeID,
+                          state.audioRoute?.lifetime.seekEpoch == progressBox.key.seekEpoch,
+                          state.audioConnections.contains(id),
+                          state.activeConnections[id] != nil else { return }
+                    _ = state.audioRoute?.scopedByteProgress.flushFirstBodyByte(key: progressBox.key, counts: local)
                 }
-                state.audioRoute?.byteProgress.lastByteDeliveredAt = now
-                state.audioRoute?.byteProgress.totalDeliveredBytes += Int64(byteCount)
             }
         }
         do {
             _=try await HLSRemoteRangeStreamer.streamResilient(range:range,from:descriptor.anchorURL,
                 headers:upstreamHeaders,responseHeader:header,sink:observingSink,cacheLimit:0,transport:requestTransport,
                 identityPolicy:policy,experimentalPrefix:startupPrefix)
+            let finalCounts = progressBox?.snapshot()
             stateLock.withLock { state in
-                if !state.isClosed, state.audioRoute?.id == route.id {
-                    state.audioRoute?.byteProgress.phase = "completed"
+                if !state.isClosed,
+                   let progressBox, let finalCounts,
+                   state.audioRoute?.id == progressBox.key.routeID,
+                   state.audioRoute?.lifetime.seekEpoch == progressBox.key.seekEpoch {
+                    _ = state.audioRoute?.scopedByteProgress.finish(key: progressBox.key, counts: finalCounts, phase: "completed")
                 }
             }
         } catch HLSRangeStreamError.responseAlreadyStarted {
+            let finalCounts = progressBox?.snapshot()
             let snap=stateLock.withLock{ state -> (Bool, Int, UInt64) in
-                if !state.isClosed, state.audioRoute?.id == route.id {
-                    state.audioRoute?.byteProgress.phase = "abortedAfterResponse"
+                if !state.isClosed,
+                   let progressBox, let finalCounts,
+                   state.audioRoute?.id == progressBox.key.routeID,
+                   state.audioRoute?.lifetime.seekEpoch == progressBox.key.seekEpoch {
+                    _ = state.audioRoute?.scopedByteProgress.finish(key: progressBox.key, counts: finalCounts, phase: "abortedAfterResponse")
                 }
                 return (state.audioRoute?.lifetime.accepted==true,state.audioRoute?.resumes ?? 0,state.audioRoute?.lifetime.seekEpoch ?? 0)
             }
             Self.emitLog(metricsID:metricsID,message:"relayAudioDiagV1 phase=abortedAfterResponse accepted=\(snap.0 ? 1:0) seekEpoch=\(snap.2) resumes=\(snap.1)")
             sink.close()
         } catch is CancellationError {
+            let finalCounts = progressBox?.snapshot()
             stateLock.withLock { state in
-                if !state.isClosed, state.audioRoute?.id == route.id {
-                    state.audioRoute?.byteProgress.phase = "cancelled"
+                if !state.isClosed,
+                   let progressBox, let finalCounts,
+                   state.audioRoute?.id == progressBox.key.routeID,
+                   state.audioRoute?.lifetime.seekEpoch == progressBox.key.seekEpoch {
+                    _ = state.audioRoute?.scopedByteProgress.finish(key: progressBox.key, counts: finalCounts, phase: "cancelled")
                 }
             }
             sink.close()
         } catch {
+            let finalCounts = progressBox?.snapshot()
             let snap=stateLock.withLock{ state -> (Bool, Int, UInt64) in
-                if !state.isClosed, state.audioRoute?.id == route.id {
-                    state.audioRoute?.byteProgress.phase = "failedBeforeResponse"
+                if !state.isClosed,
+                   let progressBox, let finalCounts,
+                   state.audioRoute?.id == progressBox.key.routeID,
+                   state.audioRoute?.lifetime.seekEpoch == progressBox.key.seekEpoch {
+                    _ = state.audioRoute?.scopedByteProgress.finish(key: progressBox.key, counts: finalCounts, phase: "failedBeforeResponse")
                 }
                 return (state.audioRoute?.lifetime.accepted==true,state.audioRoute?.resumes ?? 0,state.audioRoute?.lifetime.seekEpoch ?? 0)
             }
