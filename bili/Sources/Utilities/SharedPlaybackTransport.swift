@@ -325,7 +325,7 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
             if !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target) {result["strictLocationPolicyReason"]="excludedBiliMCDN"}
             else if target.scheme?.lowercased() != "https" {result["strictLocationPolicyReason"]="nonHTTPS"}
             else if target.user != nil || target.password != nil {result["strictLocationPolicyReason"]="userinfo"}
-            else if !BiliDeclaredMediaPolicy.acceptsRelay(target) {result["strictLocationPolicyReason"]="outsideMediaAllowlist"}
+            else if !BiliDeclaredMediaPolicy.acceptsSignedRedirectTarget(target, from: original) {result["strictLocationPolicyReason"]="outsideMediaAllowlist"}
             else {result["strictLocationPolicyReason"]="unknown"}
         }else{result["strictLocationPolicyReason"]="missingOrInvalid"}
         return result
@@ -409,11 +409,13 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
     }
 
     enum RedirectVerdict:String,Sendable {
-        case allowedSameOrigin,allowedBiliDefaultPort,missingURL,nonHTTPS,userinfo,missingHost,portMismatch,nonDefaultCrossOrigin,outsideMediaAllowlist,excludedBiliMCDN
-        var allowed:Bool{self == .allowedSameOrigin || self == .allowedBiliDefaultPort}
+        case allowedSameOrigin,allowedBiliDefaultPort,allowedBiliPartnerDefaultPort,missingURL,nonHTTPS,userinfo,missingHost,portMismatch,nonDefaultCrossOrigin,outsideMediaAllowlist,excludedBiliMCDN
+        var allowed:Bool{self == .allowedSameOrigin || self == .allowedBiliDefaultPort || self == .allowedBiliPartnerDefaultPort}
     }
-    /// Preserve the existing allowlist exactly; the typed verdict explains why
-    /// a hop was rejected, but does not broaden the set of approved targets.
+    /// Typed redirect verdict. Permits same-origin, default-port Bilibili media
+    /// hosts, and default-port HTTPS signed edge partner hops from approved
+    /// Bilibili origins while keeping MCDN/PCDN, userinfo, non-HTTPS, and
+    /// unapproved external hosts strictly denied.
     static func redirectVerdict(original:URL?,target:URL?,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN())->RedirectVerdict {
         guard let original,let target else{return .missingURL}
         guard original.scheme?.lowercased()=="https",target.scheme?.lowercased()=="https" else{return .nonHTTPS}
@@ -425,6 +427,9 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
         let originalPort=original.port ?? 443,targetPort=target.port ?? 443
         if BiliDeclaredMediaPolicy.acceptsRelay(original),BiliDeclaredMediaPolicy.acceptsRelay(target),
            originalPort==443,targetPort==443{return .allowedBiliDefaultPort}
+        if BiliDeclaredMediaPolicy.acceptsSignedRedirectTarget(target,from:original) {
+            return .allowedBiliPartnerDefaultPort
+        }
         if originalHost==targetHost {return originalPort==targetPort ? .allowedSameOrigin:.portMismatch}
         if BiliDeclaredMediaPolicy.acceptsRelay(original),BiliDeclaredMediaPolicy.acceptsRelay(target){return .nonDefaultCrossOrigin}
         return .outsideMediaAllowlist

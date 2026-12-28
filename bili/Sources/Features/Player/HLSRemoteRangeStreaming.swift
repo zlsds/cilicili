@@ -618,6 +618,9 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     var stableProgressResetSeconds: TimeInterval = 3.0
     /// Optional remote-only stall timeout (bypasses `.startupDefault` 1.4s urgency).
     var stallTimeoutSeconds: TimeInterval? = 1.6
+    /// Optional dynamic remote-only stall timeout evaluated live by the watchdog
+    /// (e.g., 0.40s before startup audio acceptance, relaxing to 1.6s mid-playback).
+    var dynamicStallTimeoutSeconds: (@Sendable () -> TimeInterval)? = nil
     /// Optional per-request URLRequest timeout (overrides hardcoded 2.0/3.2s when provided).
     var requestTimeoutSeconds: TimeInterval? = nil
     /// Captures the current network path generation per actual upstream leg attempt.
@@ -1207,6 +1210,10 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
         // Only the new actual-open audio route supplies the request owner.
         // Preserve legacy C3 cold semantics when absent.
         var ownsRequest:(@Sendable ()->Bool)?=nil
+        /// When enabled, permits responses delivered after a policy-allowed signed redirect
+        /// (e.g., official Bilibili UPOS -> approved edge partner), while still rejecting
+        /// any unapproved/foreign responder URL.
+        var allowPermittedRedirects:Bool=false
         private func checkOwner() throws {
             if let ownsRequest,Task.isCancelled || !ownsRequest(){upstream.cancel();throw CancellationError()}
         }
@@ -1214,7 +1221,11 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
             try checkOwner()
             let response=try await upstream.response()
             try checkOwner()
-            guard response.url?.absoluteString==expectedURL.absoluteString else {
+            let responderURL=response.url
+            let exactMatch=responderURL?.absoluteString==expectedURL.absoluteString
+            let permittedRedirect=allowPermittedRedirects && upstream.observedNoRedirects==false &&
+                SharedMediaProbeRedirectFence.permitsRedirect(original:expectedURL,target:responderURL)
+            guard exactMatch || permittedRedirect else {
                 upstream.cancel()
                 throw HLSExperimentalPrefixResponderRefusal()
             }
@@ -1814,10 +1825,12 @@ enum HLSRemoteRangeStreamer {
                         nextSleepNanos = baseSleepNanos
                         continue
                     }
+                    let currentBaseStall = identityPolicy?.dynamicStallTimeoutSeconds?() ?? baseStallTimeout
+                    let effectiveStallTimeout = remainingSilence.map { min(currentBaseStall, max(0.25, $0)) } ?? currentBaseStall
                     let elapsedSinceActivity = now - state.lastActivityAt
                     let hitSilentDeadline = silentBudget.map { now - state.lastDownstreamByteAt >= $0 } ?? false
-                    if hitSilentDeadline || (elapsedSinceActivity >= stallTimeout) {
-                        let reportedTimeout = hitSilentDeadline ? (silentBudget ?? stallTimeout) : stallTimeout
+                    if hitSilentDeadline || (elapsedSinceActivity >= effectiveStallTimeout) {
+                        let reportedTimeout = hitSilentDeadline ? (silentBudget ?? effectiveStallTimeout) : effectiveStallTimeout
                         if watchdogState.triggerIfUnset(.stall(reportedTimeout)) {
                             legStream.cancel()
                         }
@@ -1837,8 +1850,8 @@ enum HLSRemoteRangeStreamer {
                         }
                         return
                     }
-                    if baseSleepNanos >= 100_000_000, elapsedSinceActivity < stallTimeout * 0.5 {
-                        let halfStallNanos = UInt64(max(0.1, min(0.5, stallTimeout * 0.5)) * 1_000_000_000)
+                    if baseSleepNanos >= 100_000_000, elapsedSinceActivity < effectiveStallTimeout * 0.5 {
+                        let halfStallNanos = UInt64(max(0.1, min(0.5, effectiveStallTimeout * 0.5)) * 1_000_000_000)
                         nextSleepNanos = max(baseSleepNanos, min(maxAdaptiveSleepNanos, halfStallNanos))
                     } else {
                         nextSleepNanos = baseSleepNanos

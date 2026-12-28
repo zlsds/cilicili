@@ -1372,6 +1372,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var backupProbeLease: MPVAudioStartupPrecheck.BackupProbeLease?
         private var mobileLocalAudio: MobileExperimentalAudioAttachment?
         private var mobileLocalTokenURL: URL?
+        /// Tracks accepted local-relay audio ownership across `audioStartup.reset()`
+        /// so post-startup seeks advance the relay epoch instead of discarding it.
+        private var acceptedMobileLocalAudioOwner: MPVAudioRelayBindingExperiment.Owner?
+        private var acceptedMobileLocalAudioSeekEpoch: UInt64 = 0
         private var speedGeneration = MPVSpeedGenerationState()
         private var lastRequestedSpeed: Double = 1.0
         private var lastSpeedStatus: Int32 = 0
@@ -1728,11 +1732,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 let priorEntryIDHint = max(drainedPriorEntryID, currentPlayingEntryID, pendingFirstEntryID)
 
                 self.startPacingIfEnabled(handle, rate: request.playbackRate)
-                self.cancelAudioRecovery(handle)
+                self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                 let hasDeferredPrimary = request.deferredInitialPrimary != nil
                 self.backupProbeLease = request.backupProbeLease
                 self.mobileLocalAudio = request.mobileLocalAudio
                 self.mobileLocalTokenURL = nil
+                self.acceptedMobileLocalAudioOwner = nil
+                self.acceptedMobileLocalAudioSeekEpoch = 0
                 let verifiesExternalAudio = request.fallbackAudio != nil || hasDeferredPrimary
                 self.audioStartup.begin(mediaURL: verifiesExternalAudio ? request.primaryURL : nil,
                     primary: request.fallbackAudio == nil ? nil : request.audioFiles.first,
@@ -2013,6 +2019,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "video-crop", cropOption)
                 if refreshPausedFrame {
                     if self.pacing != nil { self.pacingBoundary(.seek, handle) }
+                    if let local = self.mobileLocalAudio, self.acceptedMobileLocalAudioOwner == local.owner {
+                        self.acceptedMobileLocalAudioSeekEpoch &+= 1
+                        _ = local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch)
+                    }
                     _ = Self.runCommand(handle, ["seek", "0", "relative+exact"])
                 }
             }
@@ -2056,6 +2066,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }) else { return }
                 if self.pacing != nil { self.pacingBoundary(.seek, handle) }
                 self.gateSpeedLocked(handle)
+                if let local = self.mobileLocalAudio {
+                    if self.acceptedMobileLocalAudioOwner == local.owner {
+                        self.acceptedMobileLocalAudioSeekEpoch &+= 1
+                        _ = local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch)
+                    } else {
+                        local.discard()
+                        self.mobileLocalAudio = nil
+                        self.mobileLocalTokenURL = nil
+                        self.acceptedMobileLocalAudioOwner = nil
+                        self.acceptedMobileLocalAudioSeekEpoch = 0
+                    }
+                }
                 let status = Self.runCommand(handle, ["seek", targetString, mode])
                 self.positionCacheLock.withLock { state in
                     guard state.generation == self.currentGeneration else { return }
@@ -2085,7 +2107,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.cancelAutoBench()
                 if let handle = self.mpv {
                     if self.pacing != nil { self.pacingBoundary(.stop, handle) }
-                    self.cancelAudioRecovery(handle)
+                    self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                     // Foreground stop is intentionally asynchronous. The
                     // runtime queue performs the GPU detach operations before
                     // destroying mpv, while the main actor stays responsive.
@@ -2115,14 +2137,19 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        private func cancelAudioRecovery(_ handle: OpaquePointer,preservesStartupTrace:Bool=false) {
+        private func cancelAudioRecovery(_ handle: OpaquePointer,preservesStartupTrace:Bool=false,discardAcceptedLocalAudio:Bool=false) {
             if !preservesStartupTrace{audioStartupTrace=nil}
             audioPendingEventTiming=nil
             if let pendingAudioCommand=audioStartup.pendingCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
-            if audioStartup.acceptedExperimentalRelay == nil {
+            let preservesAccepted = !discardAcceptedLocalAudio
+                && mobileLocalAudio != nil
+                && acceptedMobileLocalAudioOwner == mobileLocalAudio?.owner
+            if !preservesAccepted {
                 mobileLocalAudio?.discard()
                 mobileLocalAudio = nil
                 mobileLocalTokenURL = nil
+                acceptedMobileLocalAudioOwner = nil
+                acceptedMobileLocalAudioSeekEpoch = 0
             }
             audioStartup.reset()
             audioReceiptFence=nil
@@ -2141,7 +2168,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 self.exhaustedAudioRecovery = false
                 Self.setFlagProperty(handle, "pause", true)
-                self.cancelAudioRecovery(handle)
+                self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
             }
         }
 
@@ -2544,10 +2571,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 submitMobileDeferredRaw(handle,raw:raw,id:id,into:&batch)
             case .ready(let raw):
                 guard local.authorization(),local.relay.markExperimentalAudioAccepted(for:local.owner) else {
-                    local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
+                    local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil;acceptedMobileLocalAudioOwner=nil;acceptedMobileLocalAudioSeekEpoch=0
                     finishAudioRecovery(handle,status:.exhausted,audioURL:raw,reason:"localAudioInconclusive",into:&batch)
                     return
                 }
+                acceptedMobileLocalAudioOwner=local.owner
+                acceptedMobileLocalAudioSeekEpoch=local.owner.seekEpoch
                 logAudioStartup("experimentalLocalVerified",fields:"candidateHost=\(Self.diagnosticAudioHost(raw))",into:&batch)
                 finishAudioRecovery(handle,status:.primaryReady,audioURL:raw,into:&batch)
             case .rebuildInconclusive:
@@ -2852,19 +2881,22 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     audioPendingEventTiming=nil
                     backupProbeLease?.dispose()
                     backupProbeLease = nil
-                    let newSeekEpoch = positionCacheLock.withLock { state -> UInt64 in
+                    _ = positionCacheLock.withLock { state -> UInt64 in
                         guard state.generation == currentGeneration else { return state.seekGeneration }
                         state.seekStarted()
                         return state.seekGeneration
                     }
                     if let local=mobileLocalAudio {
-                        if audioStartup.acceptedExperimentalRelay != nil {
-                            _ = local.relay.advanceExperimentalAudioSeek(for:local.owner,to:newSeekEpoch)
+                        if acceptedMobileLocalAudioOwner == local.owner {
+                            // Seek epoch was already advanced before submitting the mpv seek command;
+                            // do not tear down or discard the active accepted local audio route here.
                         } else {
-                            local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
+                            local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil;acceptedMobileLocalAudioOwner=nil;acceptedMobileLocalAudioSeekEpoch=0
                         }
                     }
-                    audioStartup.clearAbortIntent()
+                    if audioStartup.active {
+                        audioStartup.clearAbortIntent()
+                    }
                 case MPV_EVENT_PLAYBACK_RESTART:
                     // An older restart can already be queued while a newer seek is still running.
                     guard Self.flagProperty(handle, "seeking") != true else { continue }
@@ -4359,13 +4391,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             selectedAudio: audioStream,
                             reusableUntil: seed.authorization.reusableUntil))
                     }
-                    let ownerAuth: @Sendable () -> Bool = { seed.isSecurityOwnerCurrent() && capturedScope.isCurrent() }
+                    let ownerAuth: @Sendable () -> Bool = { seed.isSecurityOwnerCurrent() }
                     if !openOwners.isEmpty,
                        let reserved = relay.reserveOpenAudioInitializations(
                         owners: openOwners,
                         isCurrentOwner: ownerAuth,
                         isCurrentAdmission: {
-                            ownerAuth() && MPVVideoOpenRangeHandoff.permitsPath(scope: capturedScope, selection: seed.selection)
+                            ownerAuth() && capturedScope.isCurrent() && MPVVideoOpenRangeHandoff.permitsPath(scope: capturedScope, selection: seed.selection)
                         },
                         enabled: true)
                     {

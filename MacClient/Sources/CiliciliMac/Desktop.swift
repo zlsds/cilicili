@@ -1166,7 +1166,7 @@ nonisolated struct MacRelatedReturnStack {
         let accountStore=catalog.account
         let production=MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled
         return {
-            guard origin.network.isCurrent(),origin.networkSelection == .current(),
+            guard (!lateStrict || origin.network.isCurrent()),origin.networkSelection == .current(),
                   origin.streamSource == .stored(),!NetworkPathSnapshot.shared.usesCellular,
                   !NetworkPathSnapshot.shared.isLowDataModeEnabled,
                   (!lateStrict || (NetworkPathSnapshot.shared.networkUnavailable != true &&

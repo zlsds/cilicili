@@ -534,6 +534,24 @@ nonisolated enum BiliDeclaredMediaPolicy {
               let host = url.host?.lowercased() else { return false }
         return ["bilivideo.com", "bilivideo.cn"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
+    /// Official Bilibili UPOS hosts routinely issue signed HTTPS 302 redirects to
+    /// Bilibili's third-party edge delivery partners. Permit only default-port
+    /// HTTPS, no-userinfo redirects originating from an approved Bilibili media
+    /// host; never broaden direct declared-origin admission (`acceptsRelay`).
+    static func acceptsSignedRedirectTarget(_ target: URL, from original: URL) -> Bool {
+        guard acceptsRelay(original),
+              (original.port ?? 443) == 443,
+              target.scheme?.lowercased() == "https",
+              target.user == nil, target.password == nil,
+              (target.port ?? 443) == 443,
+              let host = target.host?.lowercased(), !host.isEmpty
+        else { return false }
+        if acceptsRelay(target) { return true }
+        let normalized = host.hasSuffix(".") ? String(host.dropLast()) : host
+        return ["yirujs.com", "nexitech.cn", "smtcdns.com", "smtcdns.net"].contains {
+            normalized == $0 || normalized.hasSuffix("." + $0)
+        }
+    }
     static func mediaHeaders(_ original: [String: String]) -> [String: String] {
         var result = original.filter { ["user-agent", "accept", "accept-language"].contains($0.key.lowercased()) }
         result["Referer"] = "https://www.bilibili.com/"
