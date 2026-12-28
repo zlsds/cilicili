@@ -3974,6 +3974,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
         for (index, url) in sourceURLs.enumerated() {
             try Task.checkCancellation()
             let fetchStart = CACurrentMediaTime()
+            let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: [url, primaryURL])
             do {
                 let cacheResult = try await VideoRangeCache.shared.cachedOrFetchWithSource(url: url, range: range) {
                     try await fetchRemoteByteRangeWithRetry(
@@ -3992,7 +3993,12 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                         await HLSSourcePreferenceCache.shared.recordPreferredURL(
                             url, for: sourceURLs, networkClass: networkClass, scope: healthScope)
                     }
-                    await VideoRangeCache.shared.store(data, url: primaryURL, range: range)
+                    if VideoRangeCache.canonicalMediaIdentity(for: url)
+                        != VideoRangeCache.canonicalMediaIdentity(for: primaryURL)
+                    {
+                        await VideoRangeCache.shared.store(
+                            data, url: primaryURL, range: range, admission: admission)
+                    }
                     PlayerMetricsLog.logger.info(
                         "hlsBridgeByteRangeFallbackSuccess fallbackIndex=\(index, privacy: .public) range=\(range.start, privacy: .public)-\(range.endInclusive, privacy: .public)"
                     )
@@ -4018,6 +4024,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
         onFirstByte: (@Sendable (URL, Int, Double, CFTimeInterval) async -> Void)?,
         onComplete: (@Sendable (VideoRangeCacheFetchSource, URL, Int, Double) async -> Void)?) async throws -> Data {
         let fallbackStart = CACurrentMediaTime()
+        let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
         let result: Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource), Error> = await withTaskGroup(
             of: Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource), Error>.self) { group in
             for (index, url) in sourceURLs.enumerated() {
@@ -4090,7 +4097,13 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                     preferredURL, for: sourceURLs, networkClass: networkClass, scope: healthScope)
             }
             if payload.index > 0 {
-                await VideoRangeCache.shared.store(payload.data, url: primaryURL, range: range)
+                let winnerURL = sourceURLs[safe: payload.index]
+                if winnerURL.map({ VideoRangeCache.canonicalMediaIdentity(for: $0) })
+                    != VideoRangeCache.canonicalMediaIdentity(for: primaryURL)
+                {
+                    await VideoRangeCache.shared.store(
+                        payload.data, url: primaryURL, range: range, admission: admission)
+                }
                 PlayerMetricsLog.logger.info(
                     "hlsBridgeByteRangeFastFallbackSuccess fallbackIndex=\(payload.index, privacy: .public) range=\(range.start, privacy: .public)-\(range.endInclusive, privacy: .public)"
                 )
@@ -6532,12 +6545,19 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     #endif
     nonisolated private static func persistUnreservedStreamCachePayload(
         _ cacheData: VideoRangeStreamCachePayload?, url: URL, primaryURL: URL, range: HTTPByteRange, path: String,
-        isHedge: Bool) async {
+        isHedge: Bool, admission: VideoRangeCacheAdmissionReceipt) async {
         guard let cacheData else { return }
         do {
             let data = try cacheData.loadData()
-            await VideoRangeCache.shared.store(data, url: url, range: range)
-            if url != primaryURL { await VideoRangeCache.shared.store(data, url: primaryURL, range: range) }
+            let storedSource = await VideoRangeCache.shared.store(
+                data, url: url, range: range, admission: admission)
+            if storedSource, url != primaryURL,
+                VideoRangeCache.canonicalMediaIdentity(for: url)
+                    != VideoRangeCache.canonicalMediaIdentity(for: primaryURL)
+            {
+                await VideoRangeCache.shared.store(
+                    data, url: primaryURL, range: range, admission: admission)
+            }
         } catch {
             if isHedge {
                 PlayerMetricsLog.logger.error(
@@ -6562,6 +6582,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         #endif
         let networkClass = environment.networkClass
         let streamStart = CACurrentMediaTime()
+        let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
         let closesConnection = request.shouldCloseConnection || transform != nil
         let responseHeader = streamingHeaderData(
             contentType: contentType, request: request, responseLength: range.length, totalLength: totalLength,
@@ -6678,7 +6699,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 traceBytes: receivedBytesForDiagnostics, cdnHost: selectedURL.host)
             await Self.persistUnreservedStreamCachePayload(
                 cachePayload, url: selectedURL, primaryURL: primaryURL, range: range, path: requestPath,
-                isHedge: true)
+                isHedge: true, admission: admission)
             await PlayerMetricsLog.record(.network, metricsID: metricsID ?? requestPath, message:
                     "deadlineHedge winner=\(selectedURL.host ?? "-") index=\(sourceIndex) delay=\(Int(adaptiveHedgeDelay / 1_000_000))ms first=\(Int(firstChunkElapsedMilliseconds.rounded()))ms total=\(Int(elapsedMilliseconds.rounded()))ms resumes=\(resumedCount)"
             )
@@ -6696,6 +6717,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         #endif
         let networkClass = environment.networkClass
         let streamStart = CACurrentMediaTime()
+        let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
         let closesConnection = request.shouldCloseConnection || transform != nil
         let responseHeader = streamingHeaderData(
             contentType: contentType, request: request, responseLength: range.length, totalLength: totalLength,
@@ -6749,7 +6771,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 traceBytes: receivedBytesForDiagnostics, cdnHost: resolvedURL.host)
             await Self.persistUnreservedStreamCachePayload(
                 cachePayload, url: resolvedURL, primaryURL: primaryURL, range: range, path: requestPath,
-                isHedge: false)
+                isHedge: false, admission: admission)
             await PlayerMetricsLog.record(
                 .network, metricsID: metricsID ?? requestPath,
                 message:
@@ -6865,6 +6887,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             }
             do {
                 let streamStart = CACurrentMediaTime()
+                let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
                 let closesConnection = request.shouldCloseConnection || transform != nil
                 let responseHeader = streamingHeaderData(
                     contentType: contentType, request: request, responseLength: range.length, totalLength: totalLength,
@@ -6916,10 +6939,8 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                         if let cacheData {
                             do {
                                 let data = try cacheData.loadData()
-                                await VideoRangeCache.shared.finishExternalFetch(token, data: data)
-                                if resolvedURL != url {
-                                    await VideoRangeCache.shared.store(data, url: resolvedURL, range: range)
-                                }
+                                await VideoRangeCache.shared.finishExternalFetch(
+                                    token, data: data, aliasURL: resolvedURL, aliasAdmission: admission)
                             } catch { await VideoRangeCache.shared.failExternalFetch(token, error: error) }
                         } else {
                             await VideoRangeCache.shared.failExternalFetch(token, error: HLSRangeStreamError.notCacheable)
@@ -6928,7 +6949,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                     } else {
                         await Self.persistUnreservedStreamCachePayload(
                             cacheData, url: resolvedURL, primaryURL: primaryURL, range: range, path: requestPath,
-                            isHedge: false)
+                            isHedge: false, admission: admission)
                     }
                     for stalledURL in stalledURLs where stalledURL != resolvedURL {
                         await HLSSourcePreferenceCache.shared.recordSessionAvoidance(

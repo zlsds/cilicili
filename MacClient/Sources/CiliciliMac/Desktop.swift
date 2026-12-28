@@ -719,6 +719,7 @@ nonisolated struct MacRelatedReturnStack {
     private let startupMeasurementOwner=UUID()
     private var searchResolveTapIntent:StartupTapIntent?
     private var startupTapIntent:StartupTapIntent?
+    private var activeDiagnosticsTapID:UUID?
     private var startupTapAttempt:UUID?
     private var startupMediaSnapshotEligibleNativeID:UUID?
     private var startupSubphaseKeys=Set<String>()
@@ -764,7 +765,18 @@ nonisolated struct MacRelatedReturnStack {
         nativeRelay?.cancelNativeBodyHealthSample()
         nativeRelay?.discardVideoStartupHandoff()
 #endif
-        if let startupTapIntent{StartupTapMeasurementLedger.shared.invalidate(startupTapIntent,reason:reason)}
+        if let startupTapIntent{
+            StartupTapMeasurementLedger.shared.invalidate(startupTapIntent,reason:reason)
+            if activeDiagnosticsTapID == startupTapIntent.id,
+               StartupTapMeasurementLedger.shared.snapshot(
+                   ownerID:startupMeasurementOwner,
+                   tapID:startupTapIntent.id,
+                   bvid:current?.bvid ?? startupTapIntent.bvid,
+                   cid:currentCID ?? startupTapIntent.cid) == nil
+            {
+                activeDiagnosticsTapID=nil
+            }
+        }
         startupTapIntent=nil;startupTapAttempt=nil;startupSubphaseKeys.removeAll(keepingCapacity:true)
         #if canImport(Libmpv)
         nativeSurface?.metalLayer.cancelQualified()
@@ -4392,6 +4404,8 @@ nonisolated struct MacRelatedReturnStack {
     private func closePlayback(preservingStartupWarmFor bvid: String?, preservingPlayerFullscreen: Bool = false) {
         cancelStartupSidecarGate()
         invalidateStartupTap("closed")
+        activeDiagnosticsTapID=nil
+        StartupTapMeasurementLedger.shared.clearSnapshot(ownerID:startupMeasurementOwner)
         closeDrainReceipt=nil
 #if canImport(Libmpv)
         earlyAdmissionSurfaceOwner=nil;attachedSurfaceOwner=nil
@@ -4543,6 +4557,12 @@ nonisolated struct MacRelatedReturnStack {
                let claimed=StartupTapMeasurementLedger.shared.claim(bvid:movie.bvid,cid:preferredCID,
                     ownerID:startupMeasurementOwner),claimed.id==measurement.id {
                 startupTapIntent=claimed
+                activeDiagnosticsTapID=claimed.id
+                #if canImport(Libmpv)
+                StartupTapMeasurementLedger.shared.recordEngine(claimed,engine:.mpv)
+                #else
+                StartupTapMeasurementLedger.shared.recordEngine(claimed,engine:.avplayer)
+                #endif
                 noteStartupSubphase("macCloseReturnedMs",at:closeReturnedAt,
                     extra:["macStartupExperimentFlags":String(MacStartupExperimentFlagSnapshot.current()),
                         "macStartupExperimentSingleOpenAudio":MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled ? "1":"0"])
@@ -4844,6 +4864,27 @@ nonisolated struct MacRelatedReturnStack {
         submitHistoryProgress(movie:movie,aid:detailAID,cid:cid,pos:position,duration:duration,
             owner:owner,playbackID:generation,force:force)
     }
+    var startupDiagnosticsPresentation:StartupDiagnosticsPresentation{
+#if canImport(Libmpv)
+        let fallbackEngine:StartupLaunchEngineMarker = .mpv
+        let isResume = nativeResumeTime > 0.25
+#else
+        let fallbackEngine:StartupLaunchEngineMarker = .avplayer
+        let isResume = false
+#endif
+        let didFail = playbackIssue != nil
+        guard let bvid=current?.bvid,!bvid.isEmpty,let tapID=activeDiagnosticsTapID else{
+            return StartupDiagnosticsPresentation.make(
+                snapshot:nil,legacyFirstFrameTotalMs:nil,fallbackEngine:fallbackEngine,
+                isPending:false,didFail:didFail,isResume:isResume)
+        }
+        let matched=StartupTapMeasurementLedger.shared.snapshot(
+            ownerID:startupMeasurementOwner,tapID:tapID,bvid:bvid,cid:currentCID,attemptID:startupTapAttempt)
+        let isPending = matched != nil && loadingPlayback && !didFail
+        return StartupDiagnosticsPresentation.make(
+            snapshot:matched,legacyFirstFrameTotalMs:nil,fallbackEngine:fallbackEngine,
+            isPending:isPending,didFail:didFail,isResume:isResume)
+    }
     var diagnosticsText:String{
         func ms(_ value:Double?)->String{value.map{String(format:"%.0f ms",$0)} ?? "未观测"}
         let variant=activePlan?.variant
@@ -4854,19 +4895,19 @@ nonisolated struct MacRelatedReturnStack {
 #else
         let relay="未链接 MPV"
 #endif
-        return ["取流 "+ms(apiMilliseconds),"CDN 设置 "+(activePlan?.networkSelection.mode ?? "未知"),"视频线路 "+route,
+        return (startupDiagnosticsPresentation.exportLines + [
+                "CDN 设置 "+(activePlan?.networkSelection.mode ?? "未知"),"视频线路 "+route,
                 "音频线路 "+(audioHost.map{MPVStableVideoRangeRelay.strictCDNHostLabel(for:$0)} ?? "未知"),
                 "实际音轨（解码） "+(selectedAudioSpecification?.label ?? "未观测"),
                 "画质 "+(variant.map{BiliVideoQuality.title(for:$0.quality)} ?? "未知"),
                 "编码 "+(variant?.codec ?? "未知"),relay,
-                "音频 precheck "+ms(audioPrecheckMilliseconds),"音频就绪（已解码输入，非可闻输出） "+ms(audioReadyMilliseconds),"音轨切换 \(audioSwitchCount)","FILE_LOADED "+ms(fileLoadedMilliseconds),"PLAYBACK_RESTART 原始引擎标记 "+ms(rawRestartMilliseconds),"引擎重启且音频门控通过 "+ms(restartMilliseconds),
-                "Restart 后首次观测展示（非视频PTS） "+ms(drawableMilliseconds),
+                "音轨切换 \(audioSwitchCount)",
                 "掉帧(VO/解码) \(playbackDiagnostics.voDrop.map(String.init) ?? "未观测") / \(playbackDiagnostics.decDrop.map(String.init) ?? "未观测")",
                 "缓冲暂停 \(playbackDiagnostics.pausedForCache ? "是":"否")（累计 \(playbackDiagnostics.cacheStallCount) 次）",
                 "缓存 \(playbackDiagnostics.cacheBuffering.map{String(format:"%.0f%%",$0)} ?? "未观测") / \(playbackDiagnostics.cacheDuration.map{String(format:"%.1fs",$0)} ?? "未观测")",
                 "avsync \(ms(playbackDiagnostics.avsyncMs))（峰值 \(ms(playbackDiagnostics.maxAvsyncMs))）",
                 "硬解 \(playbackDiagnostics.hwdecCurrent ?? "未观测") · 源/渲染fps \(playbackDiagnostics.containerFps.map{String(format:"%.2f",$0)} ?? "-") / \(playbackDiagnostics.estimatedVfFps.map{String(format:"%.2f",$0)} ?? "-")",
-                "展示fps/p50/p95/max/g40/g60 "+(playbackDiagnostics.presentStats.map{String(format:"%.1f / %@ / %@ / %@ / %d / %d",$0.fps,ms($0.p50Ms),ms($0.p95Ms),ms($0.maxMs),$0.ge40,$0.ge60)} ?? "未观测")].joined(separator:"\n")
+                "展示fps/p50/p95/max/g40/g60 "+(playbackDiagnostics.presentStats.map{String(format:"%.1f / %@ / %@ / %@ / %d / %d",$0.fps,ms($0.p50Ms),ms($0.p95Ms),ms($0.maxMs),$0.ge40,$0.ge60)} ?? "未观测")]).joined(separator:"\n")
     }
 #if canImport(Libmpv)
     private func cancelPlaybackCompletion(){
