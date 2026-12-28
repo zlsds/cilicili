@@ -588,6 +588,7 @@ nonisolated struct MacRelatedReturnStack {
         // before native playback is ready. Do not let its tail open after invalidation.
         cancelExperimentalAudioProof()
         nativeRelay?.cancelNativeBodyHealthSample()
+        nativeRelay?.discardVideoStartupHandoff()
 #endif
         if let startupTapIntent{StartupTapMeasurementLedger.shared.invalidate(startupTapIntent,reason:reason)}
         startupTapIntent=nil;startupTapAttempt=nil;startupSubphaseKeys.removeAll(keepingCapacity:true)
@@ -1086,18 +1087,19 @@ nonisolated struct MacRelatedReturnStack {
             isAutomaticSelection:rawScope.isAutomaticSelection,routeSummary:rawScope.routeSummary)
         let started=CACurrentMediaTime()
         let videoAuthorization:MPVVideoOpenRangeHandoff.Authorization? = {
-            guard MPVVideoOpenRangeHandoff.enabled,plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",
-                  !plan.scope.isUnknown,!NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
+            guard MPVVideoOpenRangeHandoff.enabled,NSApp.isActive,
+                  MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
+                  scope.approvedURLs.first?.absoluteString==preferred.absoluteString,!preferred.isPCDNOrMCDNURL,
                   recoveryAttemptCount==0,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
-                  !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime<=0.25,
+                  !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime==0,
                   let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
                   manifest.bvid==movie.bvid,manifest.cid==cid,
                   let tap=startupTapIntent,tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
                   PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
             let account=catalog.account
             return .init(networkGeneration:plan.scope.networkGeneration,reusableUntil:manifest.expiresAt,isCurrent:{
-                guard plan.scope.isCurrent(),plan.networkSelection == .current(),plan.streamSource == .stored(),
-                      !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled else{return false}
+                guard MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
+                      plan.networkSelection == .current(),plan.streamSource == .stored() else{return false}
                 let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
                 return auth.accountMID==plan.accountMID && auth.version==plan.credentialVersion
             })
@@ -2122,7 +2124,7 @@ nonisolated struct MacRelatedReturnStack {
         }
         // A history/seek intent arriving during preparation cannot claim a
         // speculative from-zero body. Keep the existing pinned video route.
-        if nativeResumeTime>0.25 || nativeResumePaused || editingSeek {relay?.discardVideoStartupHandoff()}
+        if nativeResumeTime != 0 || nativeResumePaused || editingSeek || !NSApp.isActive {relay?.discardVideoStartupHandoff()}
         let timingObserver:MacMPVBackend.StartupTimingObserver?
         if let intent=startupTapIntent,let measurementID=startupTapAttempt{
             timingObserver={nativeID,timing in
