@@ -477,11 +477,19 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         guard let session = performanceObserver.session, session.metricsID == diagnosticsStore.metricsID else { return nil }
         return session
     }
-    private var startupPresentation: StartupDiagnosticsPresentation {
-        _ = startupSnapshotRevision
-        let player = diagnosticsStore.playerViewModel
+    @MainActor
+    static func makeStartupPresentation(
+        ownerID: UUID?,
+        tapID: UUID?,
+        metricsID: String,
+        selectedCID: Int?,
+        playerViewModel: PlayerStateViewModel?,
+        resumeTargetTime: TimeInterval?,
+        currentSession: PlayerPerformanceSession?,
+        ledger: StartupTapMeasurementLedger = .shared
+    ) -> StartupDiagnosticsPresentation {
         let fallbackEngine: StartupLaunchEngineMarker = {
-            guard let diag = player?.engineDiagnostics else { return .unknown }
+            guard let diag = playerViewModel?.engineDiagnostics else { return .unknown }
             switch diag.playbackPipeline {
             case .mpvDirect:
                 return .mpv
@@ -491,35 +499,57 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                 return StartupLaunchEngineMarker.from(rawValue: diag.engineName)
             }
         }()
-        let isResume = (diagnosticsStore.resumeDiagnostics.targetTime ?? 0) > 0.25
-        let didFail = player?.errorMessage != nil
-        guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID,
-              let tapID = diagnosticsStore.startupTapID
-        else {
+        guard let ownerID, let tapID else {
             return StartupDiagnosticsPresentation.make(
                 snapshot: nil,
                 legacyFirstFrameTotalMs: nil,
                 fallbackEngine: fallbackEngine,
                 isPending: false,
-                didFail: didFail,
-                isResume: isResume)
+                didFail: false,
+                isResume: false,
+                playURLSourceFormatter: PlaybackNetworkDiagnosticFormat.playURLSourceTitle)
         }
-        let matchedSnapshot = StartupTapMeasurementLedger.shared.snapshot(
+        let matchedSnapshot = ledger.snapshot(
             ownerID: ownerID,
             tapID: tapID,
-            bvid: diagnosticsStore.metricsID,
-            cid: diagnosticsStore.selectedCID)
-        let legacyFirstFrameTotalMs: Int? = (matchedSnapshot != nil && matchedSnapshot?.isResumeExcluded == false)
+            bvid: metricsID,
+            cid: selectedCID)
+        guard let matchedSnapshot else {
+            return StartupDiagnosticsPresentation.make(
+                snapshot: nil,
+                legacyFirstFrameTotalMs: nil,
+                fallbackEngine: fallbackEngine,
+                isPending: false,
+                didFail: false,
+                isResume: false,
+                playURLSourceFormatter: PlaybackNetworkDiagnosticFormat.playURLSourceTitle)
+        }
+        let isResume = (resumeTargetTime ?? 0) > 0.25
+        let didFail = playerViewModel?.errorMessage != nil
+        let legacyFirstFrameTotalMs: Int? = !matchedSnapshot.isResumeExcluded
             ? currentSession?.firstFrameTotalMilliseconds
             : nil
-        let isPending = matchedSnapshot != nil && (player?.hasPresentedPlayback == false) && !didFail
+        let isPending = (playerViewModel?.hasPresentedPlayback == false) && !didFail
         return StartupDiagnosticsPresentation.make(
             snapshot: matchedSnapshot,
             legacyFirstFrameTotalMs: legacyFirstFrameTotalMs,
             fallbackEngine: fallbackEngine,
             isPending: isPending,
             didFail: didFail,
-            isResume: isResume)
+            isResume: isResume,
+            playURLSourceFormatter: PlaybackNetworkDiagnosticFormat.playURLSourceTitle)
+    }
+    private var startupPresentation: StartupDiagnosticsPresentation {
+        _ = startupSnapshotRevision
+        return Self.makeStartupPresentation(
+            ownerID: diagnosticsStore.startupDiagnosticsOwnerID,
+            tapID: diagnosticsStore.startupTapID,
+            metricsID: diagnosticsStore.metricsID,
+            selectedCID: diagnosticsStore.selectedCID,
+            playerViewModel: diagnosticsStore.playerViewModel,
+            resumeTargetTime: diagnosticsStore.resumeDiagnostics.targetTime,
+            currentSession: currentSession,
+            ledger: .shared)
     }
     private var routeSummary: PlaybackDiagnosticsRouteSummary {
         let diag = diagnosticsStore.playerViewModel?.engineDiagnostics
@@ -608,10 +638,10 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                 networkRefreshGeneration = NetworkPathSnapshot.shared.networkGeneration
             }
             .onReceive(NotificationCenter.default.publisher(for: StartupTapMeasurementLedger.snapshotDidChangeNotification)) { notification in
-                guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID,
-                      let updatedOwnerID = notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDUserInfoKey] as? UUID,
-                      updatedOwnerID == ownerID
-                else { return }
+                guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID else { return }
+                let matchesSingle = (notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDUserInfoKey] as? UUID) == ownerID
+                let matchesBatch = (notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDsUserInfoKey] as? Set<UUID>)?.contains(ownerID) == true
+                guard matchesSingle || matchesBatch else { return }
                 startupSnapshotRevision &+= 1
             }
         }.onDisappear {
@@ -633,7 +663,6 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             ForEach(startup.stageRows, id: \.title) { diagnosticRow($0.title, $0.value) }
             ForEach(startup.contextRows, id: \.title) { diagnosticRow($0.title, $0.value) }
-            diagnosticRow("取流来源", PlaybackNetworkDiagnosticFormat.playURLSourceTitle(diagnosticsStore.lastPlayURLSource))
         } header: { Text("启动速度") }
     }
     private var cdnSection: some View {
@@ -971,7 +1000,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             "帧率：\(PlaybackNetworkDiagnosticFormat.frameRateTitle(for: variant))",
             "带宽：\(PlaybackNetworkDiagnosticFormat.bandwidthTitle(for: variant))",
             "相关推荐耗时：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(diagnosticsStore.relatedElapsedMilliseconds))",
-            "取流来源：\(PlaybackNetworkDiagnosticFormat.playURLSourceTitle(diagnosticsStore.lastPlayURLSource))",
+            "当前流取流来源：\(PlaybackNetworkDiagnosticFormat.playURLSourceTitle(diagnosticsStore.lastPlayURLSource))",
             "续播来源：\(resume.sourceTitle)",
             "续播目标：\(PlaybackNetworkDiagnosticFormat.formattedResumeTime(resume.targetTime))",
             "续播 CID：\(resume.cid.map(String.init) ?? "未确定")", "续播状态：\(resume.statusTitle)", "续播原因：\(resume.reason)",

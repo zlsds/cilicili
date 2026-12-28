@@ -415,7 +415,16 @@ extension VideoDetailViewModel {
                 }
                 throw BiliAPIError.emptyPlayURL
             }
+            let networkResolvedAt = CACurrentMediaTime()
             recordPlayURLResolution(data, bvid: loadBVID, source: "network")
+            capturePendingStartupAPIReady(
+                bvid: loadBVID,
+                cid: cid,
+                loadStartedAt: now,
+                playURLGeneration: networkGeneration,
+                source: "network",
+                cacheDisposition: "miss",
+                at: networkResolvedAt)
             let networkResolvedElapsed = elapsedMilliseconds(since: playURLLoadStartTime)
             let historyGateStart = CACurrentMediaTime()
             let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(
@@ -800,8 +809,25 @@ extension VideoDetailViewModel {
                 && (loadOwner == nil || selectedPageNumber == loadOwner?.page)
         }
         guard await validate() else{return .discarded}
+        var didCommitManifest = false
+        defer {
+            if !didCommitManifest {
+                clearPendingStartupAPIReadyIfMatching(
+                    bvid: bvid, cid: cid, loadStartedAt: applyLoadStartedAt, playURLGeneration: applyGeneration)
+            }
+        }
         if !skipsHistoryResumeCheck {
+            let resolvedAt = CACurrentMediaTime()
             recordPlayURLResolution(data, bvid: bvid, source: source, note: resolutionNote, error: resolutionError)
+            if let cid {
+                capturePendingStartupAPIReady(
+                    bvid: bvid,
+                    cid: cid,
+                    loadStartedAt: applyLoadStartedAt,
+                    playURLGeneration: applyGeneration,
+                    source: source,
+                    at: resolvedAt)
+            }
         }
         let cachedPlayURLElapsed=elapsedMilliseconds(since:playURLLoadStartTime)
         let applyStageStart=CACurrentMediaTime()
@@ -900,9 +926,16 @@ extension VideoDetailViewModel {
                 selectedVariant,targetVariant:selectedVariant,cid:cid,page:page,source:source,cacheOwner:cacheOwner,validate:validate) else{return .discarded}
         }
         let afterPrebuildWait=CACurrentMediaTime()
-        guard await validate() else{return .discarded}
+        guard await validate() else { return .discarded }
         // No await follows until the entire player state and probe lease are
         // committed on MainActor. A rejected transaction leaves prior state intact.
+        if let pending = pendingStartupAPIReady,
+           pending.bvid != bvid || pending.cid != cid
+               || pending.loadStartedAt != applyLoadStartedAt
+               || pending.playURLGeneration != applyGeneration
+        {
+            pendingStartupAPIReady = nil
+        }
         if historyGateElapsedMs>0{Self.recordStartupHistoryGateElapsed(historyGateElapsedMs,for:self)}
         currentPlayURLData=data
         currentPlayURLContextScope=cacheOwner?.context.playbackScope ?? capturedContextScope
@@ -999,6 +1032,7 @@ extension VideoDetailViewModel {
             scheduleHLSRenditionPrebuildAfterFirstFrameIfNeeded(
                 startupVariant: selectedVariant, targetVariant: selectedVariant, cid: cid, page: page)
         }
+        didCommitManifest = true
         return .applied
     }
     private func scheduleSelectedStartupPackageWarmupBeforeFirstFrame(
@@ -1232,7 +1266,16 @@ extension VideoDetailViewModel {
             else {
                 return "bvid=\(bvid) noDeclaredCandidates stale"
             }
+            let networkResolvedAt = CACurrentMediaTime()
             recordPlayURLResolution(payload.data, bvid: bvid, source: "network")
+            capturePendingStartupAPIReady(
+                bvid: bvid,
+                cid: cid,
+                loadStartedAt: payload.owner.context.loadStartedAt,
+                playURLGeneration: payload.owner.generation,
+                source: "network",
+                cacheDisposition: "miss",
+                at: networkResolvedAt)
             let networkResolvedElapsed = elapsedMilliseconds(since: playURLLoadStartTime)
             let historyGateStart = CACurrentMediaTime()
             let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(
