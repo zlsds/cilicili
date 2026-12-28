@@ -358,7 +358,8 @@ struct SIDXParser {
                 }
                 let (startTimeTicks, startTicksOverflow) = earliestPresentationTime.addingReportingOverflow(elapsedTicks)
                 let (nextElapsedTicks, elapsedOverflow) = elapsedTicks.addingReportingOverflow(UInt64(durationTicks))
-                guard !startTicksOverflow, !elapsedOverflow else {
+                let (_, endTicksOverflow) = earliestPresentationTime.addingReportingOverflow(nextElapsedTicks)
+                guard !startTicksOverflow, !elapsedOverflow, !endTicksOverflow else {
                     throw PlayerEngineError.unsupportedMedia
                 }
                 let startTime = TimeInterval(startTimeTicks) / timescale

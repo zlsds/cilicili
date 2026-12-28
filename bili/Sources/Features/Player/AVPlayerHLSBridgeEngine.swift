@@ -500,10 +500,15 @@ import UIKit
         player.replaceCurrentItem(with: item)
         ensurePeriodicTimeObserver()
         observeCurrentItem(item)
-        scheduleItemReadinessTimeout(for: item, generation: generation)
-        publishPlaybackState(.buffering)
+        let didFailAudioSessionActivation = shouldPlay && !wantsPlayback
+        if !didFailAudioSessionActivation {
+            scheduleItemReadinessTimeout(for: item, generation: generation)
+            publishPlaybackState(wantsPlayback ? .buffering : .paused)
+        }
         if item.status == .readyToPlay {
-            handleCurrentItemReadyToPlay(item)
+            if !didFailAudioSessionActivation {
+                handleCurrentItemReadyToPlay(item)
+            }
         } else if wantsPlayback {
             beginPlayback()
         }
@@ -824,8 +829,7 @@ import UIKit
             }
         }
         guard canActivateAudioSession else {
-            wantsPlayback = false
-            invalidateAudioSessionActivation()
+            handleAudioSessionActivationFailure()
             return
         }
         shouldPrerollPausedRecoveryAfterSeek = false
@@ -1639,7 +1643,7 @@ import UIKit
                 _ = seek(toTime: pendingResume)
             }
         }
-        if wantsPlayback || player.rate > 0 || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+        if wantsPlayback || player.rate > 0 {
             if player.rate > 0 || player.timeControlStatus == .playing {
                 publishPlaybackState(.playing)
                 reportFirstFrameIfPossible()
@@ -1650,7 +1654,9 @@ import UIKit
                 scheduleTerminalStallWatchdog(reason: "item-ready-waiting")
             }
         } else {
-            publishPlaybackState(.ready)
+            if lastPlaybackState != .paused {
+                publishPlaybackState(.ready)
+            }
             if isStandbyPrewarmMode && !wantsPlayback && !isStopped {
                 player.preroll(atRate: 1.0) { _ in }
             }
@@ -1858,17 +1864,39 @@ import UIKit
         }
         var debugWantsPlaybackForTest: Bool { wantsPlayback }
         var debugIsAwaitingAudioSessionActivationForTest: Bool { isAwaitingAudioSessionActivation }
+        var debugLastPlaybackStateForTest: PlayerEnginePlaybackState { lastPlaybackState }
+        var debugHasActiveWatchdogForTest: Bool {
+            itemReadinessTimeoutTask != nil || firstFrameWatchdogTask != nil || terminalStallTask != nil
+        }
+        func debugHandleTimeControlStatusForTest(_ status: AVPlayer.TimeControlStatus) {
+            handleTimeControlStatus(status)
+        }
     #endif
     private func invalidateAudioSessionActivation() {
         audioSessionActivationGeneration &+= 1
         isAwaitingAudioSessionActivation = false
     }
+    private func handleAudioSessionActivationFailure() {
+        invalidateAudioSessionActivation()
+        hasObservedActivePlaybackForCurrentIntent = false
+        cancelFirstFrameWatchdog()
+        cancelTerminalStallWatchdog()
+        itemReadinessTimeoutTask?.cancel()
+        itemReadinessTimeoutTask = nil
+        player.pause()
+        if wantsPlayback {
+            updatePlaybackIntent(false)
+        } else {
+            playbackIntentResetGeneration &+= 1
+            onPlaybackIntentChange?(false)
+        }
+        publishPlaybackState(.paused)
+    }
     private func configureAudioSession() {
         guard canActivateAudioSession else {
             invalidateAudioSessionActivation()
             if wantsPlayback {
-                wantsPlayback = false
-                player.pause()
+                handleAudioSessionActivationFailure()
             }
             return
         }
@@ -1905,12 +1933,10 @@ import UIKit
                     RecoveryTraceStore.shared.event(traceID, "audioSessionActivationComplete",
                         fields: ["phase": phase, "succeeded": String(succeeded)])
                 #endif
-                guard !self.isStopped, self.canActivateAudioSession else { return }
-                guard succeeded else {
+                guard !self.isStopped else { return }
+                guard self.canActivateAudioSession, succeeded else {
                     if self.wantsPlayback {
-                        self.wantsPlayback = false
-                        self.player.pause()
-                        self.publishPlaybackState(.paused)
+                        self.handleAudioSessionActivationFailure()
                     }
                     return
                 }

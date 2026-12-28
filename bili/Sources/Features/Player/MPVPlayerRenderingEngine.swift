@@ -1009,6 +1009,30 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
         return true
     }
 
+    /// Verifies that an incoming `MPV_EVENT_FILE_LOADED` belongs to the exact
+    /// active load attempt (`currentGeneration`, confirmed `expectedEntryID`,
+    /// matching `activeEntryID`, single-entry playlist, and expected path).
+    func matchesCurrentEntry(
+        generation: Int,
+        observedPath: String?,
+        playlistCount: Int64?,
+        playingEntryID: Int64?
+    ) -> Bool {
+        guard currentGeneration == generation,
+              !awaitingStartFile,
+              let expected = expectedEntryID,
+              activeEntryID == expected,
+              playlistCount == 1,
+              playingEntryID == expected,
+              let expectedMediaPath,
+              let observedPath,
+              observedPath == expectedMediaPath
+        else {
+            return false
+        }
+        return true
+    }
+
     mutating func handleFileLoaded(
         observedPath: String?,
         playlistCount: Int64?,
@@ -1492,9 +1516,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private let eventHandler: EventBatchHandler
 
         // Accessed exclusively on `queue`.
+        private struct HandleConfiguration {
+            let widValue: Int64
+            let forceHardwareDecode: Bool
+            let displayFPSOverride: String
+        }
         private var mpv: OpaquePointer?
         private var wakeupToken: UnsafeMutableRawPointer?
         private var retainedLayerBox: RetainedMPVLayerBox?
+        private var handleConfig: HandleConfiguration?
         private var currentGeneration: Int = 0
         private var fileLoadedGeneration: Int?
         private var playlistLoadEpoch = MPVPlaylistLoadEpochState()
@@ -1527,6 +1557,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var speedGeneration = MPVSpeedGenerationState()
         private var lastRequestedSpeed: Double = 1.0
         private var lastSpeedStatus: Int32 = 0
+        private var lastVolumePercent: Double = 100
+        private var lastMuted: Bool = false
+        private var lastAspect: MPVVideoAspectConfiguration?
+        private var lastVideoTrackMode: String?
         private var lastAppliedCacheSecs: Int = 0
         private var lastAppliedHysteresisSecs: Int = 0
         private var isShutDown = false
@@ -1644,6 +1678,110 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        private func createHandleLocked(config: HandleConfiguration) -> Result<OpaquePointer, MPVRuntimeError> {
+            _ = Self.configureMoltenVKEnvOnce
+            guard let handle = mpv_create() else {
+                return .failure(MPVRuntimeError.createFailed)
+            }
+
+            var wid = config.widValue
+            mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
+
+            // Metal via MoltenVK + gpu-next
+            Self.setOptionString(handle, "vo", "gpu-next")
+            Self.setOptionString(handle, "gpu-api", "vulkan")
+            Self.setOptionString(handle, "gpu-context", "moltenvk")
+            Self.setOptionString(handle, "gpu-shader-cache", "yes")
+            if let shaderCacheDir = Self.ensureShaderCacheDirectoryPath() {
+                Self.setOptionString(handle, "gpu-shader-cache-dir", shaderCacheDir)
+            }
+            for (option, value) in MPVGPUNextEfficiencyPolicy.startupOptions {
+                Self.setOptionString(handle, option, value)
+            }
+            Self.setOptionString(handle, "video-sync", MPVDisplaySyncPolicy.videoSync)
+            Self.setOptionString(handle, "display-fps-override", config.displayFPSOverride)
+            Self.setOptionString(handle, "hwdec", config.forceHardwareDecode ? "videotoolbox" : "auto")
+            Self.setOptionString(handle, "video-rotate", "no")
+            Self.setOptionString(handle, "keep-open", "yes")
+            Self.setOptionString(handle, "terminal", "no")
+            Self.setOptionString(handle, "osc", "no")
+            Self.setOptionString(handle, "osd-level", "0")
+            Self.setOptionString(handle, "input-default-bindings", "no")
+            Self.setOptionString(handle, "input-vo-keyboard", "no")
+            Self.setOptionString(handle, "ytdl", "no")
+            Self.setOptionString(handle, "load-scripts", "no")
+
+            // Smooth rate changes up to 4.0x with scaletempo2 (keeps 3.0x pitch-preserved).
+            Self.setOptionString(handle, "audio-pitch-correction", "yes")
+            Self.setOptionString(handle, "af", MPVPlayerRenderingEngine.audioFilterOption)
+
+            // Buffering & responsive high-resolution seeking
+            let demuxerBuffer = MPVDemuxerBufferPolicy.configuration(
+                prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
+            Self.setOptionString(handle, "cache", "yes")
+            Self.setOptionString(handle, "demuxer-max-bytes", String(demuxerBuffer.maxBytes))
+            Self.setOptionString(handle, "demuxer-max-back-bytes", String(demuxerBuffer.maxBackBytes))
+            Self.setOptionString(handle, "cache-secs", String(demuxerBuffer.cacheSecs))
+            Self.setOptionString(handle, "demuxer-hysteresis-secs", String(demuxerBuffer.hysteresisSecs))
+            Self.setOptionString(handle, "network-timeout", MPVPlayerRenderingEngine.networkTimeoutOption)
+            Self.setStringMap(
+                handle,
+                name: "stream-lavf-o",
+                entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs(),
+                asOption: true)
+            self.lastAppliedCacheSecs = demuxerBuffer.cacheSecs
+            self.lastAppliedHysteresisSecs = demuxerBuffer.hysteresisSecs
+            Self.setOptionString(handle, "hr-seek", "yes")
+            Self.setOptionString(handle, "hr-seek-framedrop", "yes")
+
+            // Always enable target-colorspace-hint once before mpv_initialize (never toggle at runtime).
+            Self.setOptionString(
+                handle,
+                "target-colorspace-hint",
+                MPVPlayerRenderingEngine.initialTargetColorspaceHintOption)
+
+            // Start paused until `play()` is explicitly invoked.
+            Self.setOptionString(handle, "pause", "yes")
+
+            let initStatus = mpv_initialize(handle)
+            guard initStatus >= 0 else {
+                let message = Self.errorString(initStatus)
+                mpv_terminate_destroy(handle)
+                return .failure(MPVRuntimeError.initializeFailed(initStatus, message))
+            }
+
+            self.mpv = handle
+            for property in MPVObservedProperty.allCases {
+                mpv_observe_property(handle, property.rawValue, property.name, property.format)
+            }
+            MPVSharedCommands.observeAdditionalAudioReadiness(handle)
+
+            let box = MPVWakeupBox(self)
+            let token = Unmanaged.passRetained(box).toOpaque()
+            self.wakeupToken = token
+            mpv_set_wakeup_callback(handle, { context in
+                guard let context else { return }
+                let wakeup = Unmanaged<MPVWakeupBox>.fromOpaque(context).takeUnretainedValue()
+                wakeup.bridge?.scheduleEventDrain()
+            }, token)
+            return .success(handle)
+        }
+
+        private func destroyHandleForRetirementLocked(_ handle: OpaquePointer) {
+            if pacing != nil { pacingBoundary(.stop, handle) }
+            Self.setFlagProperty(handle, "pause", true)
+            Self.setPropertyString(handle, "vid", "no")
+            mpv_set_wakeup_callback(handle, nil, nil)
+            if mpv == handle {
+                mpv = nil
+            }
+            mpv_terminate_destroy(handle)
+            if let token = wakeupToken {
+                wakeupToken = nil
+                Unmanaged<MPVWakeupBox>.fromOpaque(token).release()
+            }
+        }
+
         func initializeIfNeeded(
             layerBox: RetainedMPVLayerBox,
             widValue: Int64,
@@ -1662,99 +1800,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         continuation.resume(returning: ())
                         return
                     }
-                    _ = Self.configureMoltenVKEnvOnce
-                    guard let handle = mpv_create() else {
-                        continuation.resume(throwing: MPVRuntimeError.createFailed)
-                        return
-                    }
-
+                    let config = HandleConfiguration(
+                        widValue: widValue,
+                        forceHardwareDecode: forceHardwareDecode,
+                        displayFPSOverride: displayFPSOverride)
                     // Keep the CAMetalLayer strongly retained until after `mpv_terminate_destroy`.
                     self.retainedLayerBox = layerBox
-
-                    var wid = widValue
-                    mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
-
-                    // Metal via MoltenVK + gpu-next
-                    Self.setOptionString(handle, "vo", "gpu-next")
-                    Self.setOptionString(handle, "gpu-api", "vulkan")
-                    Self.setOptionString(handle, "gpu-context", "moltenvk")
-                    Self.setOptionString(handle, "gpu-shader-cache", "yes")
-                    if let shaderCacheDir = Self.ensureShaderCacheDirectoryPath() {
-                        Self.setOptionString(handle, "gpu-shader-cache-dir", shaderCacheDir)
-                    }
-                    for (option, value) in MPVGPUNextEfficiencyPolicy.startupOptions {
-                        Self.setOptionString(handle, option, value)
-                    }
-                    Self.setOptionString(handle, "video-sync", MPVDisplaySyncPolicy.videoSync)
-                    Self.setOptionString(handle, "display-fps-override", displayFPSOverride)
-                    Self.setOptionString(handle, "hwdec", forceHardwareDecode ? "videotoolbox" : "auto")
-                    Self.setOptionString(handle, "video-rotate", "no")
-                    Self.setOptionString(handle, "keep-open", "yes")
-                    Self.setOptionString(handle, "terminal", "no")
-                    Self.setOptionString(handle, "osc", "no")
-                    Self.setOptionString(handle, "osd-level", "0")
-                    Self.setOptionString(handle, "input-default-bindings", "no")
-                    Self.setOptionString(handle, "input-vo-keyboard", "no")
-                    Self.setOptionString(handle, "ytdl", "no")
-                    Self.setOptionString(handle, "load-scripts", "no")
-
-                    // Smooth rate changes up to 4.0x with scaletempo2 (keeps 3.0x pitch-preserved).
-                    Self.setOptionString(handle, "audio-pitch-correction", "yes")
-                    Self.setOptionString(handle, "af", MPVPlayerRenderingEngine.audioFilterOption)
-
-                    // Buffering & responsive high-resolution seeking
-                    let demuxerBuffer = MPVDemuxerBufferPolicy.configuration(
-                        prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
-                    Self.setOptionString(handle, "cache", "yes")
-                    Self.setOptionString(handle, "demuxer-max-bytes", String(demuxerBuffer.maxBytes))
-                    Self.setOptionString(handle, "demuxer-max-back-bytes", String(demuxerBuffer.maxBackBytes))
-                    Self.setOptionString(handle, "cache-secs", String(demuxerBuffer.cacheSecs))
-                    Self.setOptionString(handle, "demuxer-hysteresis-secs", String(demuxerBuffer.hysteresisSecs))
-                    Self.setOptionString(handle, "network-timeout", MPVPlayerRenderingEngine.networkTimeoutOption)
-                    Self.setStringMap(
-                        handle,
-                        name: "stream-lavf-o",
-                        entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs(),
-                        asOption: true)
-                    self.lastAppliedCacheSecs = demuxerBuffer.cacheSecs
-                    self.lastAppliedHysteresisSecs = demuxerBuffer.hysteresisSecs
-                    Self.setOptionString(handle, "hr-seek", "yes")
-                    Self.setOptionString(handle, "hr-seek-framedrop", "yes")
-
-                    // Always enable target-colorspace-hint once before mpv_initialize (never toggle at runtime).
-                    Self.setOptionString(
-                        handle,
-                        "target-colorspace-hint",
-                        MPVPlayerRenderingEngine.initialTargetColorspaceHintOption)
-
-                    // Start paused until `play()` is explicitly invoked.
-                    Self.setOptionString(handle, "pause", "yes")
-
-                    let initStatus = mpv_initialize(handle)
-                    guard initStatus >= 0 else {
-                        let message = Self.errorString(initStatus)
-                        mpv_terminate_destroy(handle)
+                    self.handleConfig = config
+                    switch self.createHandleLocked(config: config) {
+                    case .success:
+                        continuation.resume(returning: ())
+                    case .failure(let error):
                         self.releaseLayerBoxOnMain()
-                        continuation.resume(throwing: MPVRuntimeError.initializeFailed(initStatus, message))
-                        return
+                        continuation.resume(throwing: error)
                     }
-
-                    self.mpv = handle
-                    for property in MPVObservedProperty.allCases {
-                        mpv_observe_property(handle, property.rawValue, property.name, property.format)
-                    }
-                    MPVSharedCommands.observeAdditionalAudioReadiness(handle)
-
-                    let box = MPVWakeupBox(self)
-                    let token = Unmanaged.passRetained(box).toOpaque()
-                    self.wakeupToken = token
-                    mpv_set_wakeup_callback(handle, { context in
-                        guard let context else { return }
-                        let wakeup = Unmanaged<MPVWakeupBox>.fromOpaque(context).takeUnretainedValue()
-                        wakeup.bridge?.scheduleEventDrain()
-                    }, token)
-
-                    continuation.resume(returning: ())
                 }
             }
         }
@@ -1914,7 +1973,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
                 Self.setFlagProperty(handle, "pause", true)
                 Self.setPropertyString(handle, "hwdec", request.forceHardwareDecode ? "videotoolbox" : "auto")
-                Self.setPropertyString(handle, "vid", request.isVideoEnabled ? "auto" : "no")
+                let videoMode = request.isVideoEnabled ? "auto" : "no"
+                self.lastVideoTrackMode = videoMode
+                Self.setPropertyString(handle, "vid", videoMode)
 
                 Self.setStringMap(
                     handle,
@@ -1940,6 +2001,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 // the audio route; the generation lives on this mpv handle.
                 self.gateSpeedLocked(handle)
                 _ = self.applySpeedLocked(handle, rate: request.playbackRate)
+                self.lastVolumePercent = request.volumePercent
+                self.lastMuted = request.isMuted
+                self.lastAspect = request.aspect
                 Self.setDoubleProperty(handle, "volume", request.volumePercent)
                 Self.setFlagProperty(handle, "mute", request.isMuted)
                 Self.setFlagProperty(handle, "keepaspect", request.aspect.keepAspect)
@@ -2154,7 +2218,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         func setAudioState(volumePercent: Double, isMuted: Bool) {
             queue.async { [weak self] in
-                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                guard let self, !self.isShutDown else { return }
+                self.lastVolumePercent = volumePercent
+                self.lastMuted = isMuted
+                guard let handle = self.mpv else { return }
                 Self.setDoubleProperty(handle, "volume", volumePercent)
                 Self.setFlagProperty(handle, "mute", isMuted)
             }
@@ -2162,7 +2229,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         func setAspect(_ aspect: MPVVideoAspectConfiguration) {
             queue.async { [weak self] in
-                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                guard let self, !self.isShutDown else { return }
+                self.lastAspect = aspect
+                guard let handle = self.mpv else { return }
                 Self.setFlagProperty(handle, "keepaspect", aspect.keepAspect)
                 Self.setDoubleProperty(handle, "panscan", aspect.panscan)
             }
@@ -2170,7 +2239,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         func setVideoTrackMode(_ mode: String) {
             queue.async { [weak self] in
-                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                guard let self, !self.isShutDown else { return }
+                self.lastVideoTrackMode = mode
+                guard let handle = self.mpv else { return }
                 Self.setPropertyString(handle, "vid", mode)
             }
         }
@@ -2846,6 +2917,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                   let baseRequest,
                   baseRequest.generation == currentGeneration,
                   localAuthorized,
+                  let rebuildConfig = handleConfig,
+                  retainedLayerBox != nil,
                   URL(string: baseRequest.primaryURL).map { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) } == true
             else {
                 finishAudioRecovery(handle, status: .exhausted, audioURL: fallbackAudioURL, reason: "localAudioInconclusive", into: &batch)
@@ -2866,45 +2939,90 @@ nonisolated private struct MPVLoadRequest: Sendable {
             exhaustedAudioRecovery = false
             directVideoOnlyOpenCandidate = nil
 
-            let currentPlayingEntryID: Int64 = Self.int64Property(handle, "playlist-playing-pos").flatMap { pos in
-                guard pos >= 0 else { return nil }
-                return Self.int64Property(handle, "playlist/\(pos)/id")
-            } ?? 0
-            let pendingFirstEntryID: Int64 = (Self.int64Property(handle, "playlist-count") == 1)
-                ? (Self.int64Property(handle, "playlist/0/id") ?? 0) : 0
-            let priorEntryIDHint = max(currentPlayingEntryID, pendingFirstEntryID)
+            // Satisfy SharedAudioStartupState's whole-handle retirement invariant:
+            // destroy the old mpv handle synchronously on `queue` so any in-flight
+            // local audio-add command or stale playlist entry is physically retired
+            // before creating a clean replacement handle for constrained raw fallback.
+            destroyHandleForRetirementLocked(handle)
 
-            audioStartup.beginConstrainedExperimentalRawFallback(
+            let replacementConfig = HandleConfiguration(
+                widValue: rebuildConfig.widValue,
+                forceHardwareDecode: baseRequest.forceHardwareDecode,
+                displayFPSOverride: rebuildConfig.displayFPSOverride)
+            guard case .success(let newHandle) = createHandleLocked(config: replacementConfig) else {
+                audioStartup.reset()
+                backupProbeLease?.dispose()
+                backupProbeLease = nil
+                recoveryHeaders = nil
+                audioRecoveryScope = nil
+                playlistLoadEpoch = MPVPlaylistLoadEpochState()
+                fileLoadedGeneration = nil
+                cacheObservationWorkItem?.cancel()
+                cacheObservationWorkItem = nil
+                positionCacheLock.withLock { state in
+                    guard state.generation == currentGeneration else { return }
+                    state.markFileEnded(generation: currentGeneration)
+                }
+                batch.append(.audioRecovery(MPVAudioRecoveryReport(
+                    .exhausted,
+                    url: fallbackPlan.primaryRawURL,
+                    reason: "localAudioInconclusive",
+                    attemptReceipt: nil)))
+                return
+            }
+
+            guard audioStartup.beginConstrainedExperimentalRawFallback(
                 mediaURL: baseRequest.primaryURL,
                 plan: fallbackPlan,
+                retiredPriorHandle: true,
                 now: now)
+            else {
+                finishAudioRecovery(newHandle, status: .exhausted, audioURL: fallbackPlan.primaryRawURL, reason: "localAudioInconclusive", into: &batch)
+                return
+            }
             backupProbeLease = preservedLease
             recoveryHeaders = preservedHeaders
             audioRecoveryScope = baseRequest.audioRecoveryScope
+            playlistLoadEpoch = MPVPlaylistLoadEpochState()
             playlistLoadEpoch.beginLoad(
                 generation: currentGeneration,
                 expectedPath: baseRequest.primaryURL,
-                priorEntryIDHint: priorEntryIDHint > 0 ? priorEntryIDHint : nil)
+                priorEntryIDHint: nil)
             fileLoadedGeneration = nil
             cacheObservationWorkItem?.cancel()
             cacheObservationWorkItem = nil
+            speedGeneration = MPVSpeedGenerationState()
 
-            Self.setFlagProperty(handle, "pause", true)
-            Self.setPropertyString(handle, "referrer", baseRequest.headers.referrer ?? "")
-            Self.setPropertyString(handle, "user-agent", baseRequest.headers.userAgent ?? "")
-            let headerFieldsStatus = Self.setStringArray(handle, name: "http-header-fields", values: baseRequest.headers.headerFields)
-            let audioFilesStatus = Self.setStringArray(handle, name: "audio-files", values: [])
+            startPacingIfEnabled(newHandle, rate: lastRequestedSpeed)
+            Self.setFlagProperty(newHandle, "pause", true)
+            Self.setPropertyString(newHandle, "hwdec", baseRequest.forceHardwareDecode ? "videotoolbox" : "auto")
+            Self.setPropertyString(newHandle, "vid", lastVideoTrackMode ?? (baseRequest.isVideoEnabled ? "auto" : "no"))
+            Self.setStringMap(
+                newHandle,
+                name: "stream-lavf-o",
+                entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs())
+            Self.setPropertyString(newHandle, "referrer", baseRequest.headers.referrer ?? "")
+            Self.setPropertyString(newHandle, "user-agent", baseRequest.headers.userAgent ?? "")
+            let headerFieldsStatus = Self.setStringArray(newHandle, name: "http-header-fields", values: baseRequest.headers.headerFields)
+            let audioFilesStatus = Self.setStringArray(newHandle, name: "audio-files", values: [])
             let startValue = targetTime > 0.1 ? String(format: "%.3f", targetTime) : "none"
-            Self.setPropertyString(handle, "start", startValue)
+            Self.setPropertyString(newHandle, "start", startValue)
+            _ = applySpeedLocked(newHandle, rate: lastRequestedSpeed)
+            Self.setDoubleProperty(newHandle, "volume", lastVolumePercent)
+            Self.setFlagProperty(newHandle, "mute", lastMuted)
+            let effectiveAspect = lastAspect ?? baseRequest.aspect
+            Self.setFlagProperty(newHandle, "keepaspect", effectiveAspect.keepAspect)
+            Self.setDoubleProperty(newHandle, "panscan", effectiveAspect.panscan)
+            Self.setPropertyString(newHandle, "video-crop", "")
 
             let loadStatus = (headerFieldsStatus >= 0 && audioFilesStatus >= 0)
-                ? Self.runCommand(handle, ["loadfile", baseRequest.primaryURL, "replace"]) : -1
+                ? Self.runCommand(newHandle, ["loadfile", baseRequest.primaryURL, "replace"]) : -1
             guard loadStatus >= 0 else {
-                finishAudioRecovery(handle, status: .exhausted, audioURL: fallbackPlan.primaryRawURL, reason: "localAudioInconclusive", into: &batch)
+                finishAudioRecovery(newHandle, status: .exhausted, audioURL: fallbackPlan.primaryRawURL, reason: "localAudioInconclusive", into: &batch)
                 return
             }
-            let count = Self.int64Property(handle, "playlist-count")
-            let firstEntryID = count == 1 ? Self.int64Property(handle, "playlist/0/id") : nil
+            let count = Self.int64Property(newHandle, "playlist-count")
+            let firstEntryID = count == 1 ? Self.int64Property(newHandle, "playlist/0/id") : nil
             _ = playlistLoadEpoch.confirmExpectedEntryID(playlistCount: count, firstEntryID: firstEntryID)
             positionCacheLock.withLock { state in
                 guard state.generation == currentGeneration else { return }
@@ -3120,7 +3238,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             var batch: [MPVRuntimeEvent] = []
             batch.reserveCapacity(16)
 
-            while let eventPtr = mpv_wait_event(handle, 0) {
+            while !isShutDown, self.mpv == handle, let eventPtr = mpv_wait_event(handle, 0) {
                 let event = eventPtr.pointee
                 if audioPendingEventTiming != nil,fileLoadedGeneration==currentGeneration,
                    let id=audioStartup.pendingCommand,audioStartup.awaitingInitial(id),
@@ -3153,31 +3271,37 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         }
                     }
                 case MPV_EVENT_FILE_LOADED:
-                    directVideoOnlyOpenCandidate = nil
-                    // Native identity gate applies strictly to cache mapping; never suppress
-                    // normal playback `.fileLoaded`, property seeding, or audio recovery.
                     let observedPath = Self.stringProperty(handle, "path")
                     let liveState = Self.singleEntryPlayingState(handle)
-                    if playlistLoadEpoch.handleFileLoaded(
+                    guard playlistLoadEpoch.matchesCurrentEntry(
+                        generation: currentGeneration,
                         observedPath: observedPath,
                         playlistCount: liveState.count,
-                        playingEntryID: liveState.playingID)
-                    {
-                        fileLoadedGeneration = currentGeneration
-                        positionCacheLock.withLock { $0.markFileLoaded(generation: currentGeneration) }
-                    } else {
-                        fileLoadedGeneration = nil
-                        cacheObservationWorkItem?.cancel()
-                        cacheObservationWorkItem = nil
-                        positionCacheLock.withLock { $0.markFileEnded(generation: currentGeneration) }
+                        playingEntryID: liveState.playingID),
+                        playlistLoadEpoch.handleFileLoaded(
+                            observedPath: observedPath,
+                            playlistCount: liveState.count,
+                            playingEntryID: liveState.playingID)
+                    else {
+                        // Reject stale/mismatched FILE_LOADED (wrong playlist_entry_id,
+                        // superseded entry before START_FILE, or mismatched path/generation)
+                        // before emitting `.fileLoaded` or consuming `audioStartup.reduce(.fileLoaded)`.
+                        if playlistLoadEpoch.loadedGeneration == nil {
+                            fileLoadedGeneration = nil
+                            cacheObservationWorkItem?.cancel()
+                            cacheObservationWorkItem = nil
+                            positionCacheLock.withLock { $0.markFileEnded(generation: currentGeneration) }
+                        }
+                        continue
                     }
+                    directVideoOnlyOpenCandidate = nil
+                    fileLoadedGeneration = currentGeneration
+                    positionCacheLock.withLock { $0.markFileLoaded(generation: currentGeneration) }
                     seedCoreProperties(from: handle, into: &batch)
-                    if fileLoadedGeneration == currentGeneration {
-                        let host = observedPath.flatMap { URL(string: $0)?.host?.lowercased() }
-                        batch.append(.openedVideoURLHost(host))
-                    }
+                    let host = observedPath.flatMap { URL(string: $0)?.host?.lowercased() }
+                    batch.append(.openedVideoURLHost(host))
                     batch.append(.fileLoaded)
-                    if audioStartup.active,fileLoadedGeneration==currentGeneration,activeAudioStartupTrace() != nil,
+                    if audioStartup.active,activeAudioStartupTrace() != nil,
                        audioStartupTrace?.fileLoaded(at:CACurrentMediaTime()) == true{
                         logAudioStartup("fileLoaded",fields:Self.audioStartupReadinessFields(handle,expected:audioStartup.expectedURL),into:&batch)
                     }
@@ -3204,6 +3328,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                                 let localEffect=audioStartup.reduceExperimentalRelay(.submit(status:rc),id:id,now:.now(),
                                     current:local.owner,mediaMatches:Self.stringProperty(handle,"path")==audioStartup.mediaURL)
                                 applyMobileLocalAudioEffect(localEffect,handle:handle,local:local,into:&batch)
+                                guard self.mpv == handle else { break }
                                 if rc>=0 {
                                     let epoch=audioRecoveryEpoch,gen=currentGeneration
                                     queue.asyncAfter(deadline:.now() + .milliseconds(450)){[weak self] in
@@ -3242,8 +3367,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             let effect=audioStartup.reduceExperimentalRelay(.commandReply(status:event.error),id:id,
                                 now:.now(),current:local.owner,mediaMatches:Self.stringProperty(handle,"path")==audioStartup.mediaURL)
                             applyMobileLocalAudioEffect(effect,handle:handle,local:local,into:&batch)
+                            guard self.mpv == handle else { break }
                             if audioStartup.shouldInspectExperimentalRelayAfterReply(id:id,effect:effect) {
                                 checkExternalAudioRecoveryIfNeeded(handle,into:&batch)
+                                guard self.mpv == handle else { break }
                             }
                             continue
                         }
@@ -3289,7 +3416,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         let retirementEffect = audioStartup.clearAbortIntent()
                         if retirementEffect == .rebuildInconclusive {
                             retireMobileLocalAudioToRawFallback(handle: handle, local: retiringLocal, into: &batch)
-                            continue
+                            break
                         }
                     }
                     backupProbeLease?.dispose()
@@ -3400,6 +3527,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
             if !batch.isEmpty {
                 eventHandler(currentGeneration, batch)
+            }
+            if !isShutDown, let activeHandle = self.mpv, activeHandle != handle {
+                scheduleEventDrain()
             }
         }
 

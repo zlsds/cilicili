@@ -213,13 +213,21 @@ nonisolated struct SharedAudioStartupState {
             deadline: deadline,
             remainingBudgetSeconds: remainingSeconds)
     }
-    /// Transitions a clean replacement reload into deferred raw-only audio
+    /// Transitions a clean replacement handle into deferred raw-only audio
     /// constrained to the original hard deadline without allowing another local trial.
+    ///
+    /// Per the whole-handle retirement invariant, callers MUST physically destroy
+    /// the prior native handle (`retiredPriorHandle: true`) before invoking this
+    /// transition; passing `retiredPriorHandle: false` fails closed without
+    /// mutating state or arming a same-handle raw attach.
+    @discardableResult
     mutating func beginConstrainedExperimentalRawFallback(
         mediaURL: String,
         plan: ExperimentalRawFallbackPlan,
+        retiredPriorHandle: Bool,
         now: DispatchTime
-    ) {
+    ) -> Bool {
+        guard retiredPriorHandle else { return false }
         begin(
             mediaURL: mediaURL,
             primary: nil,
@@ -230,6 +238,7 @@ nonisolated struct SharedAudioStartupState {
             receipt: nil)
         constrainExperimentalRawRebuild(to: plan.deadline)
         loadStart = now
+        return true
     }
     /// True after a positive owned local-relay ACK clears `pendingCommand` so
     /// the native queue inspects decoded readiness on the same drain turn
