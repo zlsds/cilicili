@@ -720,6 +720,11 @@ extension VideoDetailViewModel {
             guard !self.canActivatePlaybackAfterNavigation else { return true }
             return await PictureInPictureRestoreCoordinator.shared.restorePlaybackUI(for: self.detail)
         }
+        playerViewModel.onExplicitRetryRequested = { [weak self, weak playerViewModel] in
+            guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
+            self.playbackRecoveryAttemptCount = 0
+            self.noDeclaredCandidatesAttemptOwner.resetForExplicitUserRetry()
+        }
         playerViewModel.onPlaybackFailureWithReason = { [weak self, weak playerViewModel] message, reason in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
                 let variant = self.selectedPlayVariant

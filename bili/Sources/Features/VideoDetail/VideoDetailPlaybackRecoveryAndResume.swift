@@ -340,6 +340,12 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
         return true
     }
 
+    func resetAbandonedImmediateCompatibilityForNonAudioReload() {
+        guard !isInFlight, !hasConsumedRefresh else { return }
+        confirmedFreshAudio = nil
+        audioCompatibilityHistory = .init()
+    }
+
     func resetForExplicitUserRetry() {
         cancelAndRotateOwner()
         activeKey = nil
@@ -841,6 +847,22 @@ extension VideoDetailViewModel {
                         noDeclaredCandidatesToken: token)
                     if !didSchedule {
                         noDeclaredCandidatesAttemptOwner.finishRefresh(for: token)
+                        if let receipt = reason?.audioAttemptReceipt,
+                           let audio = failedVariant.audioStream,
+                           receipt.authorizesCompatibleAudio(for: audio) {
+                            noDeclaredCandidatesAttemptOwner.markFreshExactAudio(
+                                for: refreshKey,
+                                scope: currentPlaybackSourceContextScope(),
+                                variant: failedVariant,
+                                initialPrevious: audio,
+                                initialReceipt: receipt)
+                            if tryConfirmedAudioCompatibility(
+                                failedVariant: failedVariant,
+                                receipt: receipt,
+                                preservedPlaybackIntent: preservedPlaybackIntent) {
+                                return
+                            }
+                        }
                         playbackFallbackMessage = DASHAudioRecovery.exhausted
                     }
                     return
@@ -1137,6 +1159,9 @@ extension VideoDetailViewModel {
         else { return false }
         playbackRecoveryAttemptCount += 1
         let attempt = playbackRecoveryAttemptCount
+        if noDeclaredCandidatesToken == nil, reason?.category != .externalAudioExhausted {
+            noDeclaredCandidatesAttemptOwner.resetAbandonedImmediateCompatibilityForNonAudioReload()
+        }
         let resumeTime = resumeOverride ?? currentPlaybackResumeTime()
         preserveRecoveryResumeTime(resumeTime)
         let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()

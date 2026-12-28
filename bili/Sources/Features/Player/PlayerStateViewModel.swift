@@ -604,6 +604,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private(set) var explicitSeekGeneration: UInt64 = 0
     @ObservationIgnored private(set) var lastExplicitSeekTarget: TimeInterval?
     @ObservationIgnored var onExplicitRecoverySeek: (@MainActor () -> Void)?
+    @ObservationIgnored var onExplicitRetryRequested: (@MainActor () -> Void)?
     @ObservationIgnored var onBufferingPressure: ((Int) -> Void)?
     @ObservationIgnored var onFirstFramePresented: (@MainActor () -> Void)?
     @ObservationIgnored var onExplicitPlaybackStartRequested: (@MainActor () -> Void)?
@@ -1106,6 +1107,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         sponsorBlockNoticeDismissTask = nil
         onPlaybackFailure = nil
         onPlaybackFailureWithReason = nil
+        onExplicitRetryRequested = nil
         onFirstFramePresented = nil
         onPlaybackEnded = nil
         onNextTrackRequested = nil
@@ -4058,6 +4060,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         wantsAutoplay = false
         onPlaybackFailure = nil
         onPlaybackFailureWithReason = nil
+        onExplicitRetryRequested = nil
         onBufferingPressure = nil
         onFirstFramePresented = nil
         onPictureInPictureDidStart = nil
@@ -4196,6 +4199,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         wantsAutoplay = true
         errorMessage = nil
         lastFailureReason = nil
+        onExplicitRetryRequested?()
         if engine.hasMedia {
             isBuffering = hasPresentedPlayback
             isPreparing = !hasPresentedPlayback
