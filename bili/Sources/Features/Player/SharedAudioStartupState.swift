@@ -260,8 +260,8 @@ nonisolated struct SharedAudioStartupState {
         let base = loadStart ?? now
         let target = base + MPVAudioRecoveryTiming.totalFromLoad
         let grace = now + MPVAudioRecoveryTiming.minimumPostFileLoadedGrace(hasBackup: !remaining.isEmpty)
-        let rawValue = deferredFloor.map { max(max(target, grace), $0) } ?? max(target, grace)
-        let value = min(rawValue, base + outerBudget)
+        let capped = min(max(target, grace), base + outerBudget)
+        let value = deferredFloor.map { max(capped, $0) } ?? capped
         let bounded=experimentalHardDeadline.map{min(value,$0)} ?? value
         deadline = bounded
         return bounded

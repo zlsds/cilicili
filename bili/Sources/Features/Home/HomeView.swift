@@ -602,14 +602,14 @@ struct HomeFeedScreenContent: View {
         let feedVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onFeedVideoSelect.map { select in
             { [viewModel, actionStore] video in
                 StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
-                actionStore.preload.pauseVisiblePreload()
+                actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
                 select(video, viewModel.mode)
             }
         }
         let defaultVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onVideoSelect.map { select in
             { [actionStore] video in
                 StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
-                actionStore.preload.pauseVisiblePreload()
+                actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
                 select(video)
             }
         }
@@ -617,7 +617,7 @@ struct HomeFeedScreenContent: View {
             onVideoSelect: feedVideoSelect ?? defaultVideoSelect,
             onVideoTap: { video in
                 StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"homeCard")
-                actionStore.preload.pauseVisiblePreload()
+                actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
                 let liveContext = HomeFeedPreloadContext.current(from: dependencies)
                 // The root callback already owns confirmed demand; standalone navigation admits locally.
                 if launchConfiguration.onVideoSelect == nil {

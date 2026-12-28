@@ -671,9 +671,6 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private(set) var hasPresentedPlayback = false {
         didSet {
             guard hasPresentedPlayback != oldValue else { return }
-            if hasPresentedPlayback, let token = playbackGenerations.currentOperation {
-                _ = playbackGenerations.mediaLoaded(token)
-            }
             updateDisplayWakeIfActive()
             hasPresentedPlaybackSubject.send(hasPresentedPlayback)
         }
@@ -825,24 +822,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var prefersNativePlaybackControls = true
     @ObservationIgnored private var timeObserver: Timer?
     @ObservationIgnored private var didApplyResumeTime = false
-    @ObservationIgnored private var playbackGenerations = SharedPlaybackGenerations(ownerID: UUID())
-    var currentPlaybackOperationToken: SharedPlaybackGenerations.OperationToken? { playbackGenerations.currentOperation }
-    @discardableResult func beginPlaybackGeneration(_ operation: SharedPlaybackGenerations.Operation) -> SharedPlaybackGenerations.OperationToken? {
-        guard !isTerminated else {
-            playbackGenerations.invalidate()
-            return nil
-        }
-        return playbackGenerations.begin(operation)
-    }
-    func invalidatePlaybackGeneration() {
-        playbackGenerations.invalidate()
-    }
     @ObservationIgnored private var mediaPreparationTask: Task<Void, Never>?
     @ObservationIgnored private var mediaPreparationGeneration = 0 {
-        didSet {
-            playbackClock.seekUndo.reset()
-            if isTerminated { playbackGenerations.invalidate() }
-        }
+        didSet { playbackClock.seekUndo.reset() }
     }
     var seekUndoScope: PlayerSeekUndoScope? {
         guard !isTerminated, engine.hasMedia, hasPresentedPlayback, canSeek else { return nil }
@@ -4114,7 +4096,6 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isCurrentPlaybackSurfaceReadyForDisplay = false
         currentTime = 0
         playbackClock.reset()
-        playbackGenerations.invalidate()
         playbackPhase = .idle
         PlayerRemoteControlSession.shared.clearIfCurrent(self)
         recoveryAttemptCount = 0
@@ -4275,7 +4256,6 @@ enum PlayerScrubInteractionSource: String, Sendable {
         defer { PlayerMetricsLog.endSignpostedInterval("PlayerSeek", signpostState, message: signpostMessage) }
         if let time = engine.seek(toProgress: progress, duration: duration) {
             lastExplicitSeekTarget = time
-            _ = playbackGenerations.begin(.seek(.absolute(max(0, time))))
             updatePlaybackTime(time, force: true, countsAsNaturalPlayback: false, isExplicitSeek: true)
             beginSeekRecoveryTracking(
                 reason: "tap", targetTime: time, targetProgress: progress, startedAt: userSeekStart,
@@ -7208,7 +7188,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 )
                 self.isPreparing = false
                 self.isBuffering = false
-                self.playbackPhase = .failed
+                self.playbackPhase = .failed(error.localizedDescription)
                 self.recordPlaybackFailure(message: error.localizedDescription, reason: mpvEngine.lastFailureReason)
             }
         }

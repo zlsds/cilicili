@@ -359,22 +359,18 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
             }
         }
 
-        private actor ChunkPuller {
-            private let source: AsyncThrowingStream<Data, Error>
-            private var iterator: AsyncThrowingStream<Data, Error>.Iterator?
-            init(_ source: AsyncThrowingStream<Data, Error>) { self.source = source }
-            func next() async throws -> Data? {
-                if iterator == nil { iterator = source.makeAsyncIterator() }
-                return try await iterator?.next()
-            }
+        private final class IteratorBox: @unchecked Sendable {
+            var iterator: AsyncThrowingStream<Data, Error>.Iterator
+            init(_ source: AsyncThrowingStream<Data, Error>) { self.iterator = source.makeAsyncIterator() }
         }
 
         var chunks: AsyncThrowingStream<Data, Error> {
             // Pull one chunk at a time, retaining the handler's backpressure and cancellation.
-            let puller = ChunkPuller(upstream.chunks)
+            // AsyncThrowingStream(unfolding:) serializes calls, so IteratorBox is never accessed concurrently.
+            let box = IteratorBox(upstream.chunks)
             return AsyncThrowingStream(unfolding: {
                 do {
-                    let data = try await puller.next()
+                    let data = try await box.iterator.next()
                     if let data { probeBytes?.withLock { $0 += data.count } }
                     return data
                 } catch {
@@ -2926,7 +2922,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     }
                 })
                 if let hedgeBackupURL,
-                   trialResult?.0 != hedgeBackupURL,
+                   (trialResult ?? nil)?.0 != hedgeBackupURL,
                    let (backupErr, backupDeterministic) = hedgeBackupFailure.withLock({ $0 }),
                    !backupDeterministic,
                    !(backupErr is CancellationError),

@@ -774,21 +774,21 @@ actor VideoRangeCache {
         let rootURL = rootURL
         let lock = diskIndexLock
         let prefixes = mediaHashesToPurge.map { "\($0)-" }
-        let (matchingKeys, wasIndexed): ([DiskFileMeta], Bool) = lock.withLock { state in
-            let names = state.files.keys.filter { name in prefixes.contains { name.hasPrefix($0) } }
-            var metas: [DiskFileMeta] = []
-            for name in names {
-                if let meta = state.files.removeValue(forKey: name) {
-                    state.totalBytes = max(0, state.totalBytes - meta.bytes)
-                    metas.append(meta)
-                }
-            }
-            return (metas, state.isIndexed)
-        }
+        // Run index lookup and removal on serial diskIOQueue so any earlier queued
+        // store() or buildInitialDiskIndex completes first and cannot resurrect stale data.
         diskIOQueue.async {
+            let (matchingKeys, wasIndexed): ([DiskFileMeta], Bool) = lock.withLock { state in
+                let names = state.files.keys.filter { name in prefixes.contains { name.hasPrefix($0) } }
+                var metas: [DiskFileMeta] = []
+                for name in names {
+                    if let meta = state.files.removeValue(forKey: name) {
+                        state.totalBytes = max(0, state.totalBytes - meta.bytes)
+                        metas.append(meta)
+                    }
+                }
+                return (metas, state.isIndexed)
+            }
             for meta in matchingKeys {
-                let name = meta.url.lastPathComponent
-                guard lock.withLock({ $0.files[name] == nil }) else { continue }
                 try? FileManager.default.removeItem(at: meta.url)
             }
             if matchingKeys.isEmpty, !wasIndexed,
@@ -796,8 +796,6 @@ actor VideoRangeCache {
                     at: rootURL, includingPropertiesForKeys: nil)
             {
                 for fileURL in allFiles where prefixes.contains(where: { fileURL.lastPathComponent.hasPrefix($0) }) {
-                    let name = fileURL.lastPathComponent
-                    guard lock.withLock({ $0.files[name] == nil }) else { continue }
                     try? FileManager.default.removeItem(at: fileURL)
                 }
             }

@@ -173,7 +173,6 @@ final class NetworkPathSnapshot: @unchecked Sendable {
                 let resolved = self.resolvedUnavailable()
                 let changed = self.cachedNetworkUnavailable != resolved
                 self.cachedNetworkUnavailable = resolved
-                if changed { self.cachedNetworkGeneration &+= 1 }
                 return changed
             }
             if changed {
@@ -218,10 +217,9 @@ final class NetworkPathSnapshot: @unchecked Sendable {
             #if DEBUG
                 cachedDiagnosticsFlags = (isConstrained, isExpensive)
             #endif
-            let recoveredFromUnsatisfied = (previousPrimaryUnavailable == true) && (path.status == .satisfied)
-            let requiresConnectionTransitioned =
-                previousPathStatus != "unknown" && previousPathStatus != pathStatus
-                && (pathStatus == "requiresConnection" || previousPathStatus == "requiresConnection")
+            let recoveredFromUnsatisfied =
+                ((previousPrimaryUnavailable == true) || (previousPathStatus == "requiresConnection"))
+                && (path.status == .satisfied)
             let interfacesChanged =
                 path.status == .satisfied && cachedInterfaceNames != nil && cachedInterfaceNames != interfaceNames
             let flagsChanged =
@@ -229,7 +227,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
                 || (cachedIsConstrained != nil && cachedIsConstrained != isConstrained)
             let didChange =
                 cachedClass != value || cachedUsesCellular != usesCellular || interfacesChanged || flagsChanged
-                || recoveredFromUnsatisfied || connectivityChanged || requiresConnectionTransitioned
+                || recoveredFromUnsatisfied
             cachedClass = value
             cachedUsesCellular = usesCellular
             cachedInterfaceNames = interfaceNames

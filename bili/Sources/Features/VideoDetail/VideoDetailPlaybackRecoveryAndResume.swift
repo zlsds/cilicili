@@ -1255,7 +1255,9 @@ extension VideoDetailViewModel {
                     && self.isCurrentVideoContext(aid: aid, bvid: bvid)
             }
             guard isStillCurrent() else {
-                if !self.isPlaybackInvalidatedForNavigation, self.selectedPlayVariant == nil, self.playURLState == .idle {
+                if !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid,
+                    self.playbackAccountScope == account, self.isCurrentVideoContext(aid: aid, bvid: bvid),
+                    self.selectedPlayVariant == nil, self.playURLState == .idle {
                     self.playURLState = .failed(message)
                 }
                 return
@@ -1266,7 +1268,9 @@ extension VideoDetailViewModel {
             self.recordPlaybackRecoveryStage(
                 "cacheInvalidated", status: "done", attempt: attempt, failedVariant: failedVariant, reason: reason)
             guard isStillCurrent() else {
-                if !self.isPlaybackInvalidatedForNavigation, self.selectedPlayVariant == nil, self.playURLState == .idle {
+                if !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid,
+                    self.playbackAccountScope == account, self.isCurrentVideoContext(aid: aid, bvid: bvid),
+                    self.selectedPlayVariant == nil, self.playURLState == .idle {
                     self.playURLState = .failed(message)
                 }
                 return

@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import UIKit
 
 nonisolated enum HLSVideoRenditionPlanner {
     static func progressiveFallbackVariant(

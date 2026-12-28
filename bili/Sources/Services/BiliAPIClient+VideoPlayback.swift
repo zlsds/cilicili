@@ -840,7 +840,7 @@ extension BiliAPIClient {
             bvid: bvid, cid: cid, requestedQuality: requestedQuality, audioLanguage: "default", fnval: "4048",
             fnver: "0", platform: Self.playURLCachePlatform(
                 context.playbackStreamSourcePreference.cachePlatform, requestedQuality: requestedQuality),
-            startupPage: page)
+            startupPage: (page ?? 0) > 1 ? page : nil)
         let scope = PlayURLCacheLoginScope(isLoggedIn: context.isLoggedIn, userMID: context.currentUserMID,
             guestModeEnabled: context.guestModeEnabled, credentialVersion: context.playbackCredentialVersion)
         if let cached = await cachedPlayURL(for: key, scope: scope, requiredQuality: requestedQuality) {
