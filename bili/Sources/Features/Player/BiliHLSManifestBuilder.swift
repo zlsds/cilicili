@@ -252,67 +252,123 @@ struct SIDXParser {
     }
     private nonisolated static let sidxMagic: UInt32 = 0x7369_6478  // "sidx"
     nonisolated static func parseReferences(from data: Data, sidxStartOffset: Int64) throws -> [Reference] {
-        try data.withUnsafeBytes { rawBuffer in
+        guard sidxStartOffset >= 0 else { throw PlayerEngineError.unsupportedMedia }
+        return try data.withUnsafeBytes { rawBuffer in
             let bytes = rawBuffer.bindMemory(to: UInt8.self)
             let count = bytes.count
             guard count >= 12 else { throw PlayerEngineError.unsupportedMedia }
             var offset = 0
-            if readUInt32(bytes, offset: 4) != sidxMagic {
-                while offset + 8 <= count {
-                    let size = Int(readUInt32(bytes, offset: offset))
-                    guard size >= 8, offset + size <= count else { break }
-                    if readUInt32(bytes, offset: offset + 4) == sidxMagic { break }
-                    offset += size
+            var foundHeaderSize = 0
+            var foundBoxSize: Int64 = 0
+            var foundSidxEnd = 0
+            var foundSidx = false
+            while offset + 8 <= count {
+                let rawSize = readUInt32(bytes, offset: offset)
+                let boxType = readUInt32(bytes, offset: offset + 4)
+                let headerSize: Int
+                let boxSize64: Int64
+                if rawSize == 1 {
+                    guard offset + 16 <= count else { throw PlayerEngineError.unsupportedMedia }
+                    let rawLargeSize = readUInt64(bytes, offset: offset + 8)
+                    guard let parsedLargeSize = Int64(exactly: rawLargeSize), parsedLargeSize >= 16 else {
+                        throw PlayerEngineError.unsupportedMedia
+                    }
+                    headerSize = 16
+                    boxSize64 = parsedLargeSize
+                } else if rawSize >= 8 {
+                    headerSize = 8
+                    boxSize64 = Int64(rawSize)
+                } else {
+                    throw PlayerEngineError.unsupportedMedia
                 }
+                guard let boxSizeInt = Int(exactly: boxSize64) else {
+                    throw PlayerEngineError.unsupportedMedia
+                }
+                let (nextOffset, offsetOverflow) = offset.addingReportingOverflow(boxSizeInt)
+                guard !offsetOverflow, nextOffset <= count else {
+                    throw PlayerEngineError.unsupportedMedia
+                }
+                if boxType == sidxMagic {
+                    foundHeaderSize = headerSize
+                    foundBoxSize = boxSize64
+                    foundSidxEnd = nextOffset
+                    foundSidx = true
+                    break
+                }
+                offset = nextOffset
             }
-            guard offset + 12 <= count, readUInt32(bytes, offset: offset + 4) == sidxMagic
-            else { throw PlayerEngineError.unsupportedMedia }
-            let boxSize = Int64(readUInt32(bytes, offset: offset))
-            let version = bytes[offset + 8]
-            var cursor = offset + 12
-            guard cursor + 8 <= count else { throw PlayerEngineError.unsupportedMedia }
+            let fullHeaderSize = foundHeaderSize + 4
+            guard foundSidx, foundBoxSize >= Int64(fullHeaderSize), foundSidxEnd <= count else {
+                throw PlayerEngineError.unsupportedMedia
+            }
+            let version = bytes[offset + foundHeaderSize]
+            guard version == 0 || version == 1 else { throw PlayerEngineError.unsupportedMedia }
+            var cursor = offset + fullHeaderSize
+            let sidxEnd = foundSidxEnd
+            guard sidxEnd - cursor >= 8 else { throw PlayerEngineError.unsupportedMedia }
             cursor += 4
             let timescaleValue = readUInt32(bytes, offset: cursor)
             let timescale = Double(timescaleValue)
             cursor += 4
-            guard timescale > 0 else { throw PlayerEngineError.unsupportedMedia }
+            guard timescaleValue > 0, timescale > 0 else { throw PlayerEngineError.unsupportedMedia }
             let firstOffset: Int64
             let earliestPresentationTime: UInt64
             if version == 0 {
-                guard cursor + 8 <= count else { throw PlayerEngineError.unsupportedMedia }
+                guard sidxEnd - cursor >= 8 else { throw PlayerEngineError.unsupportedMedia }
                 earliestPresentationTime = UInt64(readUInt32(bytes, offset: cursor))
                 firstOffset = Int64(readUInt32(bytes, offset: cursor + 4))
                 cursor += 8
             } else {
-                guard cursor + 16 <= count else { throw PlayerEngineError.unsupportedMedia }
+                guard sidxEnd - cursor >= 16 else { throw PlayerEngineError.unsupportedMedia }
                 earliestPresentationTime = readUInt64(bytes, offset: cursor)
-                firstOffset = Int64(readUInt64(bytes, offset: cursor + 8))
+                guard let parsedFirstOffset = Int64(exactly: readUInt64(bytes, offset: cursor + 8)) else {
+                    throw PlayerEngineError.unsupportedMedia
+                }
+                firstOffset = parsedFirstOffset
                 cursor += 16
             }
-            guard cursor + 4 <= count else { throw PlayerEngineError.unsupportedMedia }
+            guard sidxEnd - cursor >= 4 else { throw PlayerEngineError.unsupportedMedia }
             let referenceCount = Int(readUInt16(bytes, offset: cursor + 2))
             cursor += 4
-            var mediaOffset = sidxStartOffset + boxSize + firstOffset
-            var presentationTime = TimeInterval(earliestPresentationTime) / timescale
+            let (tableBytes, tableMulOverflow) = referenceCount.multipliedReportingOverflow(by: 12)
+            let (tableEnd, tableAddOverflow) = cursor.addingReportingOverflow(tableBytes)
+            guard !tableMulOverflow, !tableAddOverflow, tableEnd <= sidxEnd else {
+                throw PlayerEngineError.unsupportedMedia
+            }
+            let (sidxAbsStart, startOverflow) = sidxStartOffset.addingReportingOverflow(Int64(offset))
+            let (sidxAbsEnd, boxOverflow) = sidxAbsStart.addingReportingOverflow(foundBoxSize)
+            let (initialMediaOffset, firstOffsetOverflow) = sidxAbsEnd.addingReportingOverflow(firstOffset)
+            guard !startOverflow, !boxOverflow, !firstOffsetOverflow, initialMediaOffset >= 0 else {
+                throw PlayerEngineError.unsupportedMedia
+            }
+            var mediaOffset = initialMediaOffset
             var elapsedTicks: UInt64 = 0
             var references = [Reference]()
             references.reserveCapacity(referenceCount)
             for _ in 0..<referenceCount {
-                guard cursor + 12 <= count else { break }
                 let typeAndSize = readUInt32(bytes, offset: cursor)
                 let durationTicks = readUInt32(bytes, offset: cursor + 4)
                 cursor += 12
                 let isSubsegment = (typeAndSize & 0x8000_0000) != 0
                 let size = Int64(typeAndSize & 0x7fff_ffff)
-                guard !isSubsegment, size > 0 else { continue }
+                guard !isSubsegment, size > 0 else { throw PlayerEngineError.unsupportedMedia }
+                let (nextMediaOffset, mediaOverflow) = mediaOffset.addingReportingOverflow(size)
+                guard !mediaOverflow, nextMediaOffset > mediaOffset else {
+                    throw PlayerEngineError.unsupportedMedia
+                }
+                let (startTimeTicks, startTicksOverflow) = earliestPresentationTime.addingReportingOverflow(elapsedTicks)
+                let (nextElapsedTicks, elapsedOverflow) = elapsedTicks.addingReportingOverflow(UInt64(durationTicks))
+                guard !startTicksOverflow, !elapsedOverflow else {
+                    throw PlayerEngineError.unsupportedMedia
+                }
+                let startTime = TimeInterval(startTimeTicks) / timescale
                 let duration = TimeInterval(durationTicks) / timescale
                 references.append(Reference(
-                        range: HTTPByteRange(start: mediaOffset, endInclusive: mediaOffset + size - 1),
-                        duration: duration, startTime: presentationTime,
-                        startTimeTicks: earliestPresentationTime + elapsedTicks, timescale: timescaleValue))
-                mediaOffset += size
-                elapsedTicks += UInt64(durationTicks)
-                presentationTime += duration
+                        range: HTTPByteRange(start: mediaOffset, endInclusive: nextMediaOffset - 1),
+                        duration: duration, startTime: startTime,
+                        startTimeTicks: startTimeTicks, timescale: timescaleValue))
+                mediaOffset = nextMediaOffset
+                elapsedTicks = nextElapsedTicks
             }
             return references
         }

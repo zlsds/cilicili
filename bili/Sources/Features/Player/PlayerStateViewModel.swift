@@ -960,7 +960,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     #endif
     @ObservationIgnored private var baselinePlaybackRate: BiliPlaybackRate = .x10
     @ObservationIgnored private var navigationAudioSuspension: NavigationAudioSuspension?
-    @ObservationIgnored private var isSuppressingAudioForStartupFirstFrame = false
+    @ObservationIgnored private(set) var isSuppressingAudioForStartupFirstFrame = false
     @ObservationIgnored private weak var seamlessPlaybackHandoffSource: PlayerStateViewModel?
     @ObservationIgnored private(set) var isStandbyPrewarm = false
     @ObservationIgnored private(set) var isStandbyReady = false
@@ -3525,7 +3525,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 if surfaceView != nil {
                     if pendingEngineFirstFrameTime != nil {
                         consumePendingEngineFirstFrameIfPossible()
-                    } else if isStandbyReady {
+                    } else if isStandbyReady || !expectsForegroundLocalVideoDisplay {
                         engine.setTemporaryAudioSuppressed(false)
                     }
                     startPreparedPlayback()

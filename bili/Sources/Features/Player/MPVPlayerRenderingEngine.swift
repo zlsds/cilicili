@@ -1193,6 +1193,13 @@ nonisolated struct MPVPositionCacheState: Sendable {
         invalidateCacheObservation()
     }
 
+    mutating func adoptPendingSeekForReload() {
+        guard requestedSeekTarget != nil else { return }
+        submittedSeek = seekGeneration
+        observedSeek = seekGeneration
+        invalidateCacheObservation()
+    }
+
     mutating func restart() -> Bool {
         if requestedSeekTarget != nil {
             guard observedSeek == seekGeneration else { return false }
@@ -1473,6 +1480,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
         /// so post-startup seeks advance the relay epoch instead of discarding it.
         private var acceptedMobileLocalAudioOwner: MPVAudioRelayBindingExperiment.Owner?
         private var acceptedMobileLocalAudioSeekEpoch: UInt64 = 0
+        private var activeLoadRequest: MPVLoadRequest?
+        private var pendingLocalAudioSeek: SharedPendingLocalAudioSeek?
         private var speedGeneration = MPVSpeedGenerationState()
         private var lastRequestedSpeed: Double = 1.0
         private var lastSpeedStatus: Int32 = 0
@@ -1830,6 +1839,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
                 self.startPacingIfEnabled(handle, rate: request.playbackRate)
                 self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
+                self.activeLoadRequest = request
+                self.pendingLocalAudioSeek = nil
                 let hasDeferredPrimary = request.deferredInitialPrimary != nil
                 self.backupProbeLease = request.backupProbeLease
                 self.mobileLocalAudio = request.mobileLocalAudio
@@ -2128,6 +2139,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "video-crop", cropOption)
                 if refreshPausedFrame {
                     if self.pacing != nil { self.pacingBoundary(.seek, handle) }
+                    if self.audioStartup.experimentalRelayCommandID != nil, self.acceptedMobileLocalAudioOwner == nil {
+                        return
+                    }
                     if let local = self.mobileLocalAudio, self.acceptedMobileLocalAudioOwner == local.owner {
                         self.acceptedMobileLocalAudioSeekEpoch &+= 1
                         if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch) {
@@ -2197,6 +2211,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     state.generation == generation && generation == self.currentGeneration && state.seekGeneration == epoch
                         && state.requestedSeekTarget == target
                 }) else { return }
+                if self.audioStartup.experimentalRelayCommandID != nil, self.acceptedMobileLocalAudioOwner == nil {
+                    // Initial local audio attach is still in-flight/unverified: coalesce and retain
+                    // the latest seek target instead of discarding mobileLocalAudio underneath it.
+                    self.pendingLocalAudioSeek = SharedPendingLocalAudioSeek(
+                        generation: generation,
+                        seekEpoch: epoch,
+                        target: target,
+                        keyframesOnly: keyframesOnly)
+                    return
+                }
                 if self.pacing != nil { self.pacingBoundary(.seek, handle) }
                 self.gateSpeedLocked(handle)
                 if let local = self.mobileLocalAudio {
@@ -2247,6 +2271,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     return
                 }
                 self.isShutDown = true
+                self.activeLoadRequest = nil
+                self.pendingLocalAudioSeek = nil
                 self.fileLoadedGeneration = nil
                 self.playlistLoadEpoch = MPVPlaylistLoadEpochState()
                 self.directVideoOnlyOpenCandidate = nil
@@ -2300,6 +2326,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 acceptedMobileLocalAudioSeekEpoch = 0
             }
             audioStartup.reset()
+            pendingLocalAudioSeek = nil
             audioReceiptFence=nil
             audioRecoveryTimer?.cancel()
             audioRecoveryTimer = nil
@@ -2315,6 +2342,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 self.exhaustedAudioRecovery = false
+                self.activeLoadRequest = nil
+                self.pendingLocalAudioSeek = nil
                 Self.setFlagProperty(handle, "pause", true)
                 self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
             }
@@ -2696,6 +2725,172 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        private func executeDeferredLocalAudioSeek(
+            _ deferredSeek: SharedPendingLocalAudioSeek?,
+            handle: OpaquePointer,
+            into batch: inout [MPVRuntimeEvent]
+        ) {
+            guard let deferredSeek, deferredSeek.generation == currentGeneration else { return }
+            guard positionCacheLock.withLock({ state in
+                state.generation == deferredSeek.generation
+                    && state.seekGeneration == deferredSeek.seekEpoch
+                    && state.requestedSeekTarget == deferredSeek.target
+            }) else { return }
+            if pacing != nil { pacingBoundary(.seek, handle) }
+            gateSpeedLocked(handle)
+            if let local = mobileLocalAudio, acceptedMobileLocalAudioOwner == local.owner {
+                acceptedMobileLocalAudioSeekEpoch &+= 1
+                if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: acceptedMobileLocalAudioSeekEpoch) {
+                    let rawURL = local.raw.absoluteString
+                    local.discard()
+                    mobileLocalAudio = nil
+                    mobileLocalTokenURL = nil
+                    acceptedMobileLocalAudioOwner = nil
+                    acceptedMobileLocalAudioSeekEpoch = 0
+                    positionCacheLock.withLock { state in
+                        guard state.generation == currentGeneration else { return }
+                        state.submitted(deferredSeek.seekEpoch, succeeded: false)
+                    }
+                    finishAudioRecovery(handle, status: .exhausted, audioURL: rawURL, reason: "localAudioInconclusive", into: &batch)
+                    return
+                }
+            }
+            let mode = deferredSeek.keyframesOnly ? "absolute+keyframes" : "absolute"
+            let targetString = String(format: "%.3f", max(deferredSeek.target, 0))
+            let status = Self.runCommand(handle, ["seek", targetString, mode])
+            positionCacheLock.withLock { state in
+                guard state.generation == currentGeneration else { return }
+                state.submitted(deferredSeek.seekEpoch, succeeded: status >= 0)
+            }
+            if status < 0 { scheduleDemuxerCacheObservation(force: true) }
+        }
+
+        private func retireMobileLocalAudioToRawFallback(
+            handle: OpaquePointer,
+            local: MobileExperimentalAudioAttachment?,
+            into batch: inout [MPVRuntimeEvent]
+        ) {
+            let now = DispatchTime.now()
+            let fallbackPlan = audioStartup.experimentalRawFallbackPlan(now: now)
+            let baseRequest = activeLoadRequest
+            let localAuthorized = local.map {
+                $0.authorization() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
+            } ?? true
+            let deferredSeek = pendingLocalAudioSeek
+            let lockedSeekTarget = positionCacheLock.withLock {
+                $0.generation == currentGeneration ? $0.requestedSeekTarget : nil
+            }
+            let targetTime: TimeInterval = (deferredSeek?.generation == currentGeneration ? deferredSeek?.target : nil)
+                ?? lockedSeekTarget
+                ?? Self.doubleProperty(handle, MPVObservedProperty.timePos.name)
+                ?? baseRequest?.resumeTime
+                ?? 0
+            let fallbackAudioURL = local?.raw.absoluteString ?? audioStartup.expectedURL
+            if let pendingCmd = audioStartup.pendingCommand {
+                mpv_abort_async_command(handle, pendingCmd)
+            }
+            local?.discard()
+            if let activeLocal = mobileLocalAudio, activeLocal.owner != local?.owner {
+                activeLocal.discard()
+            }
+            mobileLocalAudio = nil
+            mobileLocalTokenURL = nil
+            acceptedMobileLocalAudioOwner = nil
+            acceptedMobileLocalAudioSeekEpoch = 0
+            pendingLocalAudioSeek = nil
+
+            guard let fallbackPlan,
+                  let baseRequest,
+                  baseRequest.generation == currentGeneration,
+                  localAuthorized,
+                  URL(string: baseRequest.primaryURL).map(SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL) == true
+            else {
+                finishAudioRecovery(handle, status: .exhausted, audioURL: fallbackAudioURL, reason: "localAudioInconclusive", into: &batch)
+                return
+            }
+
+            logAudioStartup("experimentalLocalRetireToRaw", fields: "candidateHost=\(Self.diagnosticAudioHost(fallbackPlan.primaryRawURL))", into: &batch)
+            let preservedLease = backupProbeLease
+            let preservedHeaders = recoveryHeaders ?? baseRequest.recoveryHeaders
+            audioRecoveryTimer?.cancel()
+            audioRecoveryTimer = nil
+            audioRecoveryEpoch &+= 1
+            let retirementEpoch = audioRecoveryEpoch
+            let retirementGen = currentGeneration
+            audioPendingEventTiming = nil
+            recordedFailureAudioURL = nil
+            audioReceiptFence = nil
+            exhaustedAudioRecovery = false
+            directVideoOnlyOpenCandidate = nil
+
+            let currentPlayingEntryID: Int64 = Self.int64Property(handle, "playlist-playing-pos").flatMap { pos in
+                guard pos >= 0 else { return nil }
+                return Self.int64Property(handle, "playlist/\(pos)/id")
+            } ?? 0
+            let pendingFirstEntryID: Int64 = (Self.int64Property(handle, "playlist-count") == 1)
+                ? (Self.int64Property(handle, "playlist/0/id") ?? 0) : 0
+            let priorEntryIDHint = max(currentPlayingEntryID, pendingFirstEntryID)
+
+            audioStartup.beginConstrainedExperimentalRawFallback(
+                mediaURL: baseRequest.primaryURL,
+                plan: fallbackPlan,
+                now: now)
+            backupProbeLease = preservedLease
+            recoveryHeaders = preservedHeaders
+            audioRecoveryScope = baseRequest.audioRecoveryScope
+            playlistLoadEpoch.beginLoad(
+                generation: currentGeneration,
+                expectedPath: baseRequest.primaryURL,
+                priorEntryIDHint: priorEntryIDHint > 0 ? priorEntryIDHint : nil)
+            fileLoadedGeneration = nil
+            cacheObservationWorkItem?.cancel()
+            cacheObservationWorkItem = nil
+
+            Self.setFlagProperty(handle, "pause", true)
+            Self.setPropertyString(handle, "referrer", baseRequest.headers.referrer ?? "")
+            Self.setPropertyString(handle, "user-agent", baseRequest.headers.userAgent ?? "")
+            let headerFieldsStatus = Self.setStringArray(handle, name: "http-header-fields", values: baseRequest.headers.headerFields)
+            let audioFilesStatus = Self.setStringArray(handle, name: "audio-files", values: [])
+            let startValue = targetTime > 0.1 ? String(format: "%.3f", targetTime) : "none"
+            Self.setPropertyString(handle, "start", startValue)
+
+            let loadStatus = (headerFieldsStatus >= 0 && audioFilesStatus >= 0)
+                ? Self.runCommand(handle, ["loadfile", baseRequest.primaryURL, "replace"]) : -1
+            guard loadStatus >= 0 else {
+                finishAudioRecovery(handle, status: .exhausted, audioURL: fallbackPlan.primaryRawURL, reason: "localAudioInconclusive", into: &batch)
+                return
+            }
+            let count = Self.int64Property(handle, "playlist-count")
+            let firstEntryID = count == 1 ? Self.int64Property(handle, "playlist/0/id") : nil
+            _ = playlistLoadEpoch.confirmExpectedEntryID(playlistCount: count, firstEntryID: firstEntryID)
+            positionCacheLock.withLock { state in
+                guard state.generation == currentGeneration else { return }
+                state.markFileEnded(generation: currentGeneration)
+                state.adoptPendingSeekForReload()
+            }
+            publishAudioDeadline(fallbackPlan.deadline, now: now, into: &batch)
+            let deadlineWork = DispatchWorkItem { [weak self] in
+                guard let self, !self.isShutDown,
+                      self.audioRecoveryEpoch == retirementEpoch,
+                      self.currentGeneration == retirementGen,
+                      self.audioStartup.active,
+                      let handle = self.mpv
+                else { return }
+                var timeoutBatch: [MPVRuntimeEvent] = []
+                if self.audioStartup.deadline == nil {
+                    self.finishAudioRecovery(
+                        handle, status: .exhausted,
+                        audioURL: self.audioStartup.expectedURL ?? fallbackPlan.primaryRawURL,
+                        reason: "timeout", into: &timeoutBatch)
+                } else {
+                    self.checkExternalAudioRecoveryIfNeeded(handle, into: &timeoutBatch)
+                }
+                if !timeoutBatch.isEmpty { self.eventHandler(self.currentGeneration, timeoutBatch) }
+            }
+            audioRecoveryTimer = deadlineWork
+            queue.asyncAfter(deadline: fallbackPlan.deadline, execute: deadlineWork)
+        }
+
         private func applyMobileLocalAudioEffect(_ effect:SharedAudioStartupState.RelayEffect,
             handle:OpaquePointer,local:MobileExperimentalAudioAttachment,into batch:inout [MPVRuntimeEvent]) {
             switch effect {
@@ -2711,30 +2906,33 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     id:id,now:.now(),current:local.owner,mediaMatches:Self.stringProperty(handle,"path")==audioStartup.mediaURL)
                 applyMobileLocalAudioEffect(next,handle:handle,local:local,into:&batch)
             case .submitOriginalDirect(let raw,let id):
+                let deferredSeek = pendingLocalAudioSeek
+                pendingLocalAudioSeek = nil
                 logAudioStartup("experimentalLocalRetirement",fields:"candidateHost=\(Self.diagnosticAudioHost(raw))",into:&batch)
                 local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
                 submitMobileDeferredRaw(handle,raw:raw,id:id,into:&batch)
+                executeDeferredLocalAudioSeek(deferredSeek, handle: handle, into: &batch)
             case .ready(let raw):
                 guard local.authorization(),local.relay.markExperimentalAudioAccepted(for:local.owner) else {
-                    local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil;acceptedMobileLocalAudioOwner=nil;acceptedMobileLocalAudioSeekEpoch=0
-                    finishAudioRecovery(handle,status:.exhausted,audioURL:raw,reason:"localAudioInconclusive",into:&batch)
+                    retireMobileLocalAudioToRawFallback(handle: handle, local: local, into: &batch)
                     return
                 }
+                let deferredSeek = pendingLocalAudioSeek
+                pendingLocalAudioSeek = nil
                 acceptedMobileLocalAudioOwner=local.owner
                 acceptedMobileLocalAudioSeekEpoch=local.owner.seekEpoch
                 logAudioStartup("experimentalLocalVerified",fields:"candidateHost=\(Self.diagnosticAudioHost(raw))",into:&batch)
                 finishAudioRecovery(handle,status:.primaryReady,audioURL:raw,into:&batch)
+                executeDeferredLocalAudioSeek(deferredSeek, handle: handle, into: &batch)
             case .rebuildInconclusive:
-                local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
-                finishAudioRecovery(handle,status:.exhausted,audioURL:local.raw.absoluteString,reason:"localAudioInconclusive",into:&batch)
+                retireMobileLocalAudioToRawFallback(handle: handle, local: local, into: &batch)
             }
         }
 
         private func checkExternalAudioRecoveryIfNeeded(_ handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
             if let id=audioStartup.experimentalRelayCommandID {
                 guard let local=mobileLocalAudio,let tokenURL=mobileLocalTokenURL else {
-                    mobileLocalAudio?.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
-                    finishAudioRecovery(handle,status:.exhausted,audioURL:audioStartup.expectedURL,reason:"localAudioInconclusive",into:&batch)
+                    retireMobileLocalAudioToRawFallback(handle: handle, local: mobileLocalAudio, into: &batch)
                     return
                 }
                 let now=DispatchTime.now()
@@ -3024,24 +3222,34 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     batch.append(.videoReconfig)
                 case MPV_EVENT_SEEK:
                     audioPendingEventTiming=nil
-                    backupProbeLease?.dispose()
-                    backupProbeLease = nil
                     _ = positionCacheLock.withLock { state -> UInt64 in
                         guard state.generation == currentGeneration else { return state.seekGeneration }
                         state.seekStarted()
                         return state.seekGeneration
                     }
+                    let retiringLocal: MobileExperimentalAudioAttachment?
                     if let local=mobileLocalAudio {
                         if acceptedMobileLocalAudioOwner == local.owner {
+                            retiringLocal = nil
                             // Seek epoch was already advanced before submitting the mpv seek command;
                             // do not tear down or discard the active accepted local audio route here.
                         } else {
-                            local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil;acceptedMobileLocalAudioOwner=nil;acceptedMobileLocalAudioSeekEpoch=0
+                            retiringLocal = local
+                            mobileLocalAudio=nil;mobileLocalTokenURL=nil;acceptedMobileLocalAudioOwner=nil;acceptedMobileLocalAudioSeekEpoch=0
                         }
+                    } else {
+                        retiringLocal = nil
                     }
                     if audioStartup.active {
-                        audioStartup.clearAbortIntent()
+                        let retirementEffect = audioStartup.clearAbortIntent()
+                        if retirementEffect == .rebuildInconclusive {
+                            retireMobileLocalAudioToRawFallback(handle: handle, local: retiringLocal, into: &batch)
+                            continue
+                        }
                     }
+                    backupProbeLease?.dispose()
+                    backupProbeLease = nil
+                    retiringLocal?.discard()
                 case MPV_EVENT_PLAYBACK_RESTART:
                     // An older restart can already be queued while a newer seek is still running.
                     guard Self.flagProperty(handle, "seeking") != true else { continue }
@@ -3585,6 +3793,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var targetVolume: Float = 1.0
     private var targetMuted = false
     private var isTemporaryAudioSuppressed = false
+    private var isStandbyPrewarmMode = false
     private var videoGravity: AVLayerVideoGravity = .resizeAspect
     private var isBackgroundPlaybackEnabled = false
     private(set) var isVideoSurfaceSuspendedForBackgroundPlayback = false
@@ -4310,10 +4519,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         cachedHwdecCurrent = nil
 
         audioSession.prewarmIfNeeded { [weak self] in
-            guard let self, self.isCurrentGeneration(generation), let owner = self.viewModel,
-                  !owner.isStandbyPrewarm, !owner.isTerminated, ActivePlaybackCoordinator.shared.isActive(owner)
-            else { return false }
-            return self.surfaceView != nil || owner.wantsAutoplay
+            guard let self, self.isCurrentGeneration(generation), let owner = self.viewModel else { return false }
+            let hasContext = self.surfaceView != nil || owner.wantsAutoplay || source.playbackContentMode == .audioOnly
+            return self.audioSessionEligibility(
+                allowsStartupFirstFrameSuppression: false,
+                hasPlaybackContext: hasContext
+            ).canPrewarm
         }
         onLoadingProgressChange?(0.18)
         publishPlaybackState(.preparing)
@@ -5180,11 +5391,33 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     // MARK: - Transport & Audio Controls
 
+    private func audioSessionEligibility(
+        allowsStartupFirstFrameSuppression: Bool,
+        hasPlaybackContext: Bool
+    ) -> PlaybackAudioSessionEligibility {
+        let coordinatorActive = viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) } ?? false
+        let viewModelStandby = viewModel?.isStandbyPrewarm ?? false
+        let viewModelTerminated = viewModel?.isTerminated ?? false
+        let effectiveAudioSuppressed = isTemporaryAudioSuppressed
+            && !(allowsStartupFirstFrameSuppression && viewModel?.isSuppressingAudioForStartupFirstFrame == true)
+        return PlaybackAudioSessionEligibility(
+            isStopped: isStopped,
+            isStandbyPrewarm: isStandbyPrewarmMode || viewModelStandby,
+            isTemporaryAudioSuppressed: effectiveAudioSuppressed,
+            isViewModelTerminated: viewModelTerminated,
+            isCoordinatorActive: coordinatorActive,
+            hasPlaybackContext: hasPlaybackContext,
+            wantsPlayback: wantsPlayback)
+    }
+
     var canActivatePlaybackAudio: Bool {
-        guard let viewModel, !viewModel.isTerminated, !viewModel.isStandbyPrewarm,
-              ActivePlaybackCoordinator.shared.isActive(viewModel) else { return false }
-        return surfaceView != nil || source?.playbackContentMode == .audioOnly
-            || isVideoSurfaceSuspendedForBackgroundPlayback && didReportFirstFrame
+        let hasPlaybackContext = surfaceView != nil
+            || source?.playbackContentMode == .audioOnly
+            || (isVideoSurfaceSuspendedForBackgroundPlayback && didReportFirstFrame)
+        return audioSessionEligibility(
+            allowsStartupFirstFrameSuppression: true,
+            hasPlaybackContext: hasPlaybackContext
+        ).canPrewarm
     }
 
     func play() {
@@ -5192,7 +5425,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         wantsPlayback = true
         onPlaybackIntentChange?(true)
         configureAudioSession()
-        if isAwaitingAudioSessionActivation { publishPlaybackState(.buffering) }
+        if wantsPlayback, isAwaitingAudioSessionActivation { publishPlaybackState(.buffering) }
     }
 
     func pause() {
@@ -5402,6 +5635,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         guard isTemporaryAudioSuppressed != isSuppressed else { return }
         isTemporaryAudioSuppressed = isSuppressed
         applyAudioStateToMPV()
+    }
+
+    func setStandbyPrewarmMode(_ enabled: Bool) {
+        isStandbyPrewarmMode = enabled
     }
 
     func setPictureInPictureEnabled(_: Bool) {}
@@ -6731,7 +6968,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #endif
     }
 
+    #if DEBUG
+        func debugConfigureAudioSessionForTest(mayRetry: Bool = false) {
+            configureAudioSession(mayRetry: mayRetry)
+        }
+        var debugWantsPlaybackForTest: Bool { wantsPlayback }
+        var debugIsBlockedByAudioSessionActivationForTest: Bool { isBlockedByAudioSessionActivation }
+    #endif
+
     private func configureAudioSession(mayRetry: Bool = true) {
+        guard canActivatePlaybackAudio, wantsPlayback, hasMedia, !hasFailedCurrentMedia else {
+            invalidateAudioSessionActivation()
+            return
+        }
         if audioSession.isActiveForPlayback, !isAwaitingAudioSessionActivation {
             startMPVPlaybackNow()
             return
@@ -6740,44 +6989,70 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             return
         }
         audioSessionActivationGeneration &+= 1
-        let generation = audioSessionActivationGeneration
+        let activationGeneration = audioSessionActivationGeneration
+        let expectedPlaybackGeneration = playbackGeneration
         let sessionEpoch = audioSession.activationEpoch
         isAwaitingAudioSessionActivation = true
         syncImmediateUnpauseAllowed()
 
         audioSession.activate(
             when: { [weak self] in
-                guard let self, !self.isStopped, self.audioSessionActivationGeneration == generation else {
-                    return false
-                }
-                guard self.canActivatePlaybackAudio, self.wantsPlayback else {
-                    self.isAwaitingAudioSessionActivation = false
+                guard let self else { return false }
+                let isEligible = self.isCurrentGeneration(expectedPlaybackGeneration)
+                    && self.audioSessionActivationGeneration == activationGeneration
+                    && self.canActivatePlaybackAudio
+                    && self.wantsPlayback
+                    && self.hasMedia
+                    && !self.hasFailedCurrentMedia
+                if !isEligible {
+                    if self.audioSessionActivationGeneration == activationGeneration {
+                        self.isAwaitingAudioSessionActivation = false
+                        self.syncImmediateUnpauseAllowed()
+                    }
                     return false
                 }
                 return true
             },
             completion: { [weak self] succeeded in
                 guard let self else { return }
+                guard self.isCurrentGeneration(expectedPlaybackGeneration),
+                      self.audioSessionActivationGeneration == activationGeneration
+                else { return }
                 if let source = self.source {
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
-                        message: "mpvAudioSessionActivateV1 gen=\(self.playbackGeneration) activationGen=\(generation) succeeded=\(succeeded ? 1 : 0)")
+                        message: "mpvAudioSessionActivateV1 gen=\(self.playbackGeneration) activationGen=\(activationGeneration) succeeded=\(succeeded ? 1 : 0)")
                 }
                 self.isAwaitingAudioSessionActivation = false
                 self.syncImmediateUnpauseAllowed()
-                guard self.wantsPlayback else { return }
+                guard self.wantsPlayback, self.canActivatePlaybackAudio, self.hasMedia, !self.hasFailedCurrentMedia else {
+                    self.isBlockedByAudioSessionActivation = false
+                    return
+                }
                 guard succeeded && self.audioSession.isActiveForPlayback else {
-                    self.isBlockedByAudioSessionActivation = true
-                    self.publishPlaybackState(.buffering)
                     // One retry for a transient system failure, never across a pause, handoff,
-                    // output loss, interruption or media-services reset. A new play can try again.
+                    // output loss, interruption or media-services reset. On final failure,
+                    // transition cleanly out of `.buffering` to a recoverable paused state.
                     if mayRetry && self.audioSession.activationEpoch == sessionEpoch {
+                        self.isBlockedByAudioSessionActivation = true
+                        self.publishPlaybackState(.buffering)
                         Task { @MainActor [weak self] in
                             try? await Task.sleep(for: .milliseconds(250))
-                            guard let self, self.audioSessionActivationGeneration == generation,
+                            guard let self, self.isCurrentGeneration(expectedPlaybackGeneration),
+                                  self.audioSessionActivationGeneration == activationGeneration,
                                   self.audioSession.activationEpoch == sessionEpoch, self.wantsPlayback,
                                   self.canActivatePlaybackAudio, self.hasMedia, !self.hasFailedCurrentMedia else { return }
                             self.configureAudioSession(mayRetry: false)
                         }
+                    } else {
+                        self.isBlockedByAudioSessionActivation = false
+                        self.wantsPlayback = false
+                        self.syncImmediateUnpauseAllowed()
+                        if let source = self.source {
+                            PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
+                                message: "mpvAudioSessionActivateTerminalPauseV1 gen=\(self.playbackGeneration) activationGen=\(activationGeneration)")
+                        }
+                        self.publishPlaybackState(.paused)
+                        self.onPlaybackIntentChange?(false)
                     }
                     return
                 }

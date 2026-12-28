@@ -504,7 +504,7 @@ import UIKit
         publishPlaybackState(.buffering)
         if item.status == .readyToPlay {
             handleCurrentItemReadyToPlay(item)
-        } else if shouldPlay {
+        } else if wantsPlayback {
             beginPlayback()
         }
         return true
@@ -635,7 +635,15 @@ import UIKit
             resetSeekProtectionAndWatchdogs()
             applyTargetAudioState()
         }
-        audioSession.prewarmIfNeeded()
+        audioSession.prewarmIfNeeded { [weak self] in
+            guard let self else { return false }
+            let isCurrentPrepare = preservesCurrentItemUntilReplacement
+                ? (self.prepareRequestGeneration == requestGeneration
+                    && self.playbackGeneration == baselinePlaybackGeneration)
+                : (self.isCurrentPlaybackGeneration(targetGeneration)
+                    && self.prepareRequestGeneration == requestGeneration)
+            return isCurrentPrepare && self.canPrewarmAudioSession
+        }
         PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
             message: "streamInfo" + " video=\(source.videoStream?.codecs ?? "-")"
                 + " res=\(source.videoStream?.resolutionLabel ?? "-")" + " fps=\(source.videoStream?.frameRate ?? "-")"
@@ -815,12 +823,18 @@ import UIKit
                         + " total=\(String(format: "%.0f", totalMilliseconds))ms")
             }
         }
+        guard canActivateAudioSession else {
+            wantsPlayback = false
+            invalidateAudioSessionActivation()
+            return
+        }
         shouldPrerollPausedRecoveryAfterSeek = false
         wantsPlayback = true
         hasObservedActivePlaybackForCurrentIntent = player.rate > 0 || player.timeControlStatus == .playing
         configureAudioSession()
         audioSessionFinishedAt = CACurrentMediaTime()
         applyTargetAudioState()
+        guard wantsPlayback else { return }
         guard !isAwaitingAudioSessionActivation else {
             publishPlaybackState(.buffering)
             return }
@@ -1809,13 +1823,58 @@ import UIKit
             PlayerMetricsLog.record(.manifestStage, metricsID: metricsID, message: "displayPolicy \(summary)")
         }
     }
+    private var canPrewarmAudioSession: Bool {
+        audioSessionEligibility(allowsStartupFirstFrameSuppression: false).canPrewarm
+    }
+    private var canActivateAudioSession: Bool {
+        audioSessionEligibility(allowsStartupFirstFrameSuppression: true).canPrewarm
+    }
+    private func audioSessionEligibility(allowsStartupFirstFrameSuppression: Bool) -> PlaybackAudioSessionEligibility {
+        let coordinatorActive = viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) } ?? true
+        let viewModelStandby = viewModel?.isStandbyPrewarm ?? false
+        let viewModelTerminated = viewModel?.isTerminated ?? false
+        let effectiveAudioSuppressed = isTemporaryAudioSuppressed
+            && !(allowsStartupFirstFrameSuppression && viewModel?.isSuppressingAudioForStartupFirstFrame == true)
+        return PlaybackAudioSessionEligibility(
+            isStopped: isStopped,
+            isStandbyPrewarm: isStandbyPrewarmMode || viewModelStandby,
+            isTemporaryAudioSuppressed: effectiveAudioSuppressed,
+            isViewModelTerminated: viewModelTerminated,
+            isCoordinatorActive: coordinatorActive,
+            hasPlaybackContext: true,
+            wantsPlayback: wantsPlayback)
+    }
+    #if DEBUG
+        func debugTriggerAudioSessionPrewarmForTest() {
+            audioSession.prewarmIfNeeded { [weak self] in
+                guard let self else { return false }
+                return self.canPrewarmAudioSession
+            }
+        }
+        func debugConfigureAudioSessionForTest(wantsPlayback: Bool, isStopped: Bool = false) {
+            self.isStopped = isStopped
+            self.wantsPlayback = wantsPlayback
+            configureAudioSession()
+        }
+        var debugWantsPlaybackForTest: Bool { wantsPlayback }
+        var debugIsAwaitingAudioSessionActivationForTest: Bool { isAwaitingAudioSessionActivation }
+    #endif
     private func invalidateAudioSessionActivation() {
         audioSessionActivationGeneration &+= 1
         isAwaitingAudioSessionActivation = false
     }
     private func configureAudioSession() {
+        guard canActivateAudioSession else {
+            invalidateAudioSessionActivation()
+            if wantsPlayback {
+                wantsPlayback = false
+                player.pause()
+            }
+            return
+        }
         audioSessionActivationGeneration &+= 1
-        let generation = audioSessionActivationGeneration
+        let activationGeneration = audioSessionActivationGeneration
+        let expectedPlaybackGeneration = playbackGeneration
         var isReturningSynchronously = true
         isAwaitingAudioSessionActivation = true
         #if DEBUG
@@ -1824,23 +1883,37 @@ import UIKit
             RecoveryTraceStore.shared.event(traceID, "audioSessionActivationStart", fields: ["phase": phase])
         #endif
         audioSession.activate(when: { [weak self] in
-                guard let self, !self.isStopped, self.audioSessionActivationGeneration == generation else {
+                guard let self else { return false }
+                let isCurrent = !self.isStopped
+                    && self.audioSessionActivationGeneration == activationGeneration
+                    && self.playbackGeneration == expectedPlaybackGeneration
+                    && self.canActivateAudioSession
+                if !isCurrent {
+                    if self.audioSessionActivationGeneration == activationGeneration {
+                        self.isAwaitingAudioSessionActivation = false
+                    }
                     return false
-                }
-                if !isReturningSynchronously, let viewModel = self.viewModel {
-                    let isActive = ActivePlaybackCoordinator.shared.isActive(viewModel)
-                    if !isActive { self.isAwaitingAudioSessionActivation = false }
-                    return isActive
                 }
                 return true
             }, completion: { [weak self] succeeded in
                 guard let self else { return }
+                guard self.audioSessionActivationGeneration == activationGeneration,
+                      self.playbackGeneration == expectedPlaybackGeneration
+                else { return }
                 self.isAwaitingAudioSessionActivation = false
                 #if DEBUG
                     RecoveryTraceStore.shared.event(traceID, "audioSessionActivationComplete",
                         fields: ["phase": phase, "succeeded": String(succeeded)])
                 #endif
-                // As before, playback can proceed if the system declines activation.
+                guard !self.isStopped, self.canActivateAudioSession else { return }
+                guard succeeded else {
+                    if self.wantsPlayback {
+                        self.wantsPlayback = false
+                        self.player.pause()
+                        self.publishPlaybackState(.paused)
+                    }
+                    return
+                }
                 if !isReturningSynchronously, self.wantsPlayback { self.beginPlayback() }
             })
         isReturningSynchronously = false
@@ -3118,7 +3191,12 @@ extension URL {
     }
 }
 
-struct LocalHLSBridge: Sendable {
+nonisolated protocol HLSBridgeCacheValue: Sendable {
+    var isServerAlive: Bool { get }
+    func stop()
+}
+
+struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
     let masterPlaylistURL: URL
     let mediaTimeOffset, videoClockDelay: TimeInterval
     let videoVariantCount: Int
@@ -5139,18 +5217,20 @@ nonisolated enum HLSCachePendingWaiter {
     }
 }
 
-private actor HLSBridgeRoutePlanCache {
-    static let shared = HLSBridgeRoutePlanCache()
+actor HLSRoutePlanCacheStore<Plan: Sendable> {
     enum State: String, Sendable { case hit, pending, miss, skippedPending }
     private struct PendingBuild {
         let id = UUID()
-        let task: Task<HLSBridgeRoutePlan, Error>
+        let task: Task<Plan, Error>
     }
-    private let pendingJoinTimeoutNanoseconds: UInt64 = 420_000_000
-    private var memory = HLSTimedCache<HLSBridgeRoutePlan>(ttl: 6 * 60, maxCount: 24)
+    private let pendingJoinTimeoutNanoseconds: UInt64
+    private var memory = HLSTimedCache<Plan>(ttl: 6 * 60, maxCount: 24)
     private var pendingBuilds: [String: PendingBuild] = [:]
-    func cachedOrBuild(for key: String, builder: @escaping @Sendable () async throws -> HLSBridgeRoutePlan) async throws
-        -> (plan: HLSBridgeRoutePlan, state: State) {
+    init(pendingJoinTimeoutNanoseconds: UInt64 = 420_000_000) {
+        self.pendingJoinTimeoutNanoseconds = pendingJoinTimeoutNanoseconds
+    }
+    func cachedOrBuild(for key: String, builder: @escaping @Sendable () async throws -> Plan) async throws
+        -> (plan: Plan, state: State) {
         if let hit = memory.value(for: key) { return (hit, .hit) }
         if let pendingBuild = pendingBuilds[key] {
             do {
@@ -5161,8 +5241,10 @@ private actor HLSBridgeRoutePlanCache {
                 let (plan, rescued) = try await HLSCachePendingWaiter.race(
                     existing: pendingBuild.task, rescue: rescueTask)
                 if rescued {
-                    if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
-                    memory.insert(plan, for: key)
+                    if pendingBuilds[key]?.id == pendingBuild.id {
+                        pendingBuilds[key] = nil
+                        memory.insert(plan, for: key)
+                    }
                     return (plan, .skippedPending)
                 }
                 return (plan, .pending)
@@ -5175,15 +5257,17 @@ private actor HLSBridgeRoutePlanCache {
         pendingBuilds[key] = pendingBuild
         do {
             let plan = try await pendingBuild.task.value
-            pendingBuilds[key] = nil
-            memory.insert(plan, for: key)
+            if pendingBuilds[key]?.id == pendingBuild.id {
+                pendingBuilds[key] = nil
+                memory.insert(plan, for: key)
+            }
             return (plan, .miss)
         } catch {
-            pendingBuilds[key] = nil
+            if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
             throw error
         }
     }
-    func prebuild(for key: String, builder: @escaping @Sendable () async throws -> HLSBridgeRoutePlan) async throws
+    func prebuild(for key: String, builder: @escaping @Sendable () async throws -> Plan) async throws
         -> State {
         if memory.value(for: key) != nil { return .hit }
         guard pendingBuilds[key] == nil else { return .skippedPending }
@@ -5191,8 +5275,10 @@ private actor HLSBridgeRoutePlanCache {
         pendingBuilds[key] = pendingBuild
         do {
             let plan = try await pendingBuild.task.value
-            if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
-            memory.insert(plan, for: key)
+            if pendingBuilds[key]?.id == pendingBuild.id {
+                pendingBuilds[key] = nil
+                memory.insert(plan, for: key)
+            }
             return .miss
         } catch {
             if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
@@ -5207,26 +5293,40 @@ private actor HLSBridgeRoutePlanCache {
     func removeAll(containingAny mediaURLs: Set<String>) {
         guard !mediaURLs.isEmpty else { return }
         for key in Set(memory.entries.keys).union(pendingBuilds.keys)
-        where HLSTimedCache<HLSBridgeRoutePlan>.keyMatches(key, mediaURLs: mediaURLs) {
+        where HLSTimedCache<Plan>.keyMatches(key, mediaURLs: mediaURLs) {
             pendingBuilds.removeValue(forKey: key)?.task.cancel()
             _ = memory.removeValue(forKey: key)
         }
     }
+    #if DEBUG
+        func debugHasPendingBuild(for key: String) -> Bool { pendingBuilds[key] != nil }
+    #endif
 }
 
-private actor LocalHLSBridgeInstanceCache {
-    static let shared = LocalHLSBridgeInstanceCache()
+nonisolated private enum HLSBridgeRoutePlanCacheStorage {
+    static let shared = HLSRoutePlanCacheStore<HLSBridgeRoutePlan>()
+}
+
+typealias HLSBridgeRoutePlanCache = HLSRoutePlanCacheStore<HLSBridgeRoutePlan>
+
+extension HLSRoutePlanCacheStore where Plan == HLSBridgeRoutePlan {
+    nonisolated static var shared: HLSRoutePlanCacheStore<HLSBridgeRoutePlan> {
+        HLSBridgeRoutePlanCacheStorage.shared
+    }
+}
+
+actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
     enum State: String, Sendable { case hit, pending, miss }
     private struct PendingBuild {
         let id = UUID()
-        let storesForReuse: Bool
-        let task: Task<LocalHLSBridge, Error>
+        let task: Task<Bridge, Error>
     }
-    private var memory = HLSTimedCache<LocalHLSBridge>(ttl: 90, maxCount: 6)
+    private var memory = HLSTimedCache<Bridge>(ttl: 90, maxCount: 6)
     private var pendingBuilds: [String: PendingBuild] = [:]
+    private var claimedPendingIDs: Set<UUID> = []
     func cachedOrBuild(
-        for key: String, storesForReuse: Bool, builder: @escaping @Sendable () async throws -> LocalHLSBridge
-    ) async throws -> (bridge: LocalHLSBridge, state: State) {
+        for key: String, storesForReuse: Bool, builder: @escaping @Sendable () async throws -> Bridge
+    ) async throws -> (bridge: Bridge, state: State) {
         memory.trimExpired { $0.stop() }
         if storesForReuse {
             if let hit = memory.value(for: key) {
@@ -5238,33 +5338,65 @@ private actor LocalHLSBridgeInstanceCache {
             hit.stop()
         }
         if let pendingBuild = pendingBuilds[key] {
-            if !storesForReuse, pendingBuild.storesForReuse { pendingBuilds[key] = nil }
-            do {
+            if !storesForReuse {
+                // Atomically claim the in-flight prebuild for this sole foreground consumer.
+                // A second concurrent foreground caller will not see this entry and will build
+                // its own independent LocalHLSBridge from the shared immutable route plan.
+                pendingBuilds[key] = nil
+                claimedPendingIDs.insert(pendingBuild.id)
                 let bridge = try await pendingBuild.task.value
-                if pendingBuilds[key]?.id == pendingBuild.id {
-                    pendingBuilds[key] = nil
-                    if storesForReuse, pendingBuild.storesForReuse {
-                        memory.insert(bridge, for: key) { $0.stop() }
-                    }
+                if bridge.isServerAlive {
+                    return (bridge, .pending)
                 }
-                return (bridge, .pending)
-            } catch {
-                if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
-                throw error
+                bridge.stop()
+                let rebuilt = try await builder()
+                return (rebuilt, .miss)
+            } else {
+                do {
+                    let bridge = try await pendingBuild.task.value
+                    if bridge.isServerAlive {
+                        return (bridge, .pending)
+                    }
+                    bridge.stop()
+                    if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
+                } catch {
+                    if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
+                    throw error
+                }
             }
         }
-        let pendingBuild = PendingBuild(
-            storesForReuse: storesForReuse, task: Task.detached(priority: .userInitiated) { try await builder() })
+        if !storesForReuse {
+            // Foreground consumers never share a live LocalHLSBridge via pendingBuilds.
+            let bridge = try await builder()
+            return (bridge, .miss)
+        }
+        let pendingBuild = PendingBuild(task: Task.detached(priority: .userInitiated) { try await builder() })
         pendingBuilds[key] = pendingBuild
         do {
             let bridge = try await pendingBuild.task.value
             if pendingBuilds[key]?.id == pendingBuild.id {
                 pendingBuilds[key] = nil
-                if storesForReuse { memory.insert(bridge, for: key) { $0.stop() } }
+                if bridge.isServerAlive {
+                    memory.insert(bridge, for: key) { $0.stop() }
+                    return (bridge, .miss)
+                }
+                bridge.stop()
+                let rebuilt = try await builder()
+                if rebuilt.isServerAlive, pendingBuilds[key] == nil, memory.value(for: key) == nil {
+                    memory.insert(rebuilt, for: key) { $0.stop() }
+                }
+                return (rebuilt, .miss)
             }
+            if claimedPendingIDs.remove(pendingBuild.id) != nil {
+                // Claimed by a foreground consumer; do not re-insert into memory or stop it.
+                return (bridge, .miss)
+            }
+            // Prebuild was invalidated/replaced while in flight and unclaimed; stop orphan server.
+            bridge.stop()
             return (bridge, .miss)
         } catch {
             if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
+            claimedPendingIDs.remove(pendingBuild.id)
             throw error
         }
     }
@@ -5276,10 +5408,26 @@ private actor LocalHLSBridgeInstanceCache {
     func removeAll(containingAny mediaURLs: Set<String>) {
         guard !mediaURLs.isEmpty else { return }
         for key in Set(memory.entries.keys).union(pendingBuilds.keys)
-        where HLSTimedCache<LocalHLSBridge>.keyMatches(key, mediaURLs: mediaURLs) {
+        where HLSTimedCache<Bridge>.keyMatches(key, mediaURLs: mediaURLs) {
             pendingBuilds.removeValue(forKey: key)?.task.cancel()
             memory.removeValue(forKey: key)?.stop()
         }
+    }
+    #if DEBUG
+        func debugHasCachedBridge(for key: String) -> Bool { memory.value(for: key) != nil }
+        func debugHasPendingBuild(for key: String) -> Bool { pendingBuilds[key] != nil }
+    #endif
+}
+
+nonisolated private enum LocalHLSBridgeInstanceCacheStorage {
+    static let shared = HLSBridgeInstanceCache<LocalHLSBridge>()
+}
+
+typealias LocalHLSBridgeInstanceCache = HLSBridgeInstanceCache<LocalHLSBridge>
+
+extension HLSBridgeInstanceCache where Bridge == LocalHLSBridge {
+    nonisolated static var shared: HLSBridgeInstanceCache<LocalHLSBridge> {
+        LocalHLSBridgeInstanceCacheStorage.shared
     }
 }
 

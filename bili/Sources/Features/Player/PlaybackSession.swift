@@ -300,6 +300,32 @@ nonisolated final class PlaybackAudioSessionPermit: Sendable {
     }
 }
 
+/// Unified audio-session eligibility policy shared by AVPlayer and MPV engines.
+/// Ensures silent standby prewarm, suppressed audio, stopped/terminated players,
+/// and non-active coordinator owners never prewarm or steal process-wide audio focus.
+nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
+    let isStopped: Bool
+    let isStandbyPrewarm: Bool
+    let isTemporaryAudioSuppressed: Bool
+    let isViewModelTerminated: Bool
+    let isCoordinatorActive: Bool
+    let hasPlaybackContext: Bool
+    let wantsPlayback: Bool
+
+    var canPrewarm: Bool {
+        !isStopped
+            && !isStandbyPrewarm
+            && !isTemporaryAudioSuppressed
+            && !isViewModelTerminated
+            && isCoordinatorActive
+            && hasPlaybackContext
+    }
+
+    var canActivateForPlayback: Bool {
+        canPrewarm && wantsPlayback
+    }
+}
+
 /// AVAudioSession is process-wide: a new player must wait for the old player's
 /// deactivation before activating. Only the blocking system call leaves MainActor.
 @MainActor final class PlaybackAudioSession {
@@ -438,6 +464,7 @@ nonisolated final class PlaybackAudioSessionPermit: Sendable {
     }
     func prewarmIfNeeded(when isCurrent: @escaping @MainActor () -> Bool = { true }) {
         guard asyncActivateOperation != nil, !isSessionActive, !isDeactivating, pendingActivation == nil else { return }
+        guard isCurrent() else { return }
         activate(when: isCurrent, completion: { _ in })
     }
     private func flushPendingGraceDeactivationImmediately() {

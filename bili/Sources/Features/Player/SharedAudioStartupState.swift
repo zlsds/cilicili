@@ -10,6 +10,16 @@ nonisolated struct SharedAudioReceiptEpochFence: Equatable, Sendable {
     }
 }
 
+/// Queue-owned coalesced seek captured while an unaccepted local audio attach
+/// is still in flight. Carries generation/seekEpoch/mode so stale requests can
+/// never cross generations or clobber a newer seek.
+nonisolated struct SharedPendingLocalAudioSeek: Equatable, Sendable {
+    let generation: Int
+    let seekEpoch: UInt64
+    let target: TimeInterval
+    let keyframesOnly: Bool
+}
+
 /// Per-attempt, in-memory audio evidence. URL values are exact signed addresses;
 /// never serialize/log this receipt. The caller owns account, network, media,
 /// generation and seek fences; an invalidated receipt cannot authorize recovery.
@@ -170,6 +180,57 @@ nonisolated struct SharedAudioStartupState {
     func owns(_ id: UInt64) -> Bool { pendingCommand == id }
     var experimentalRelayCommandID:UInt64? {experimentalRelay?.commandID}
     var experimentalOriginalDeadline:DispatchTime? {experimentalHardDeadline}
+    var hasInFlightExperimentalRelay:Bool {experimentalRelay != nil && acceptedExperimentalRelay == nil}
+    var hasUnacceptedExperimentalRelayActivity:Bool {
+        (experimentalRelay != nil || experimentalDirectRetryCommand != nil) && acceptedExperimentalRelay == nil
+    }
+    struct ExperimentalRawFallbackPlan:Equatable,Sendable {
+        let primaryRawURL:String
+        let fallbackRawURLs:[String]
+        let deadline:DispatchTime
+        let remainingBudgetSeconds:TimeInterval
+    }
+    /// Computes a raw-audio fallback plan constrained to the original absolute
+    /// startup ceiling when an unaccepted local-relay attempt must retire cleanly.
+    func experimentalRawFallbackPlan(now:DispatchTime = .now())->ExperimentalRawFallbackPlan? {
+        guard acceptedExperimentalRelay == nil,
+              let deadline = experimentalHardDeadline,
+              now < deadline,
+              let raw = expectedURL,
+              let rawURL = URL(string: raw),
+              SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(rawURL)
+        else { return nil }
+        let remainingNanos = deadline.uptimeNanoseconds - now.uptimeNanoseconds
+        let remainingSeconds = Double(remainingNanos) / 1_000_000_000
+        guard remainingSeconds > 0 else { return nil }
+        let backups = remaining.filter { candidate in
+            candidate != raw
+                && URL(string: candidate).map(SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL) == true
+        }
+        return ExperimentalRawFallbackPlan(
+            primaryRawURL: raw,
+            fallbackRawURLs: backups,
+            deadline: deadline,
+            remainingBudgetSeconds: remainingSeconds)
+    }
+    /// Transitions a clean replacement reload into deferred raw-only audio
+    /// constrained to the original hard deadline without allowing another local trial.
+    mutating func beginConstrainedExperimentalRawFallback(
+        mediaURL: String,
+        plan: ExperimentalRawFallbackPlan,
+        now: DispatchTime
+    ) {
+        begin(
+            mediaURL: mediaURL,
+            primary: nil,
+            deferred: plan.primaryRawURL,
+            fallback: plan.fallbackRawURLs,
+            outerBudget: plan.remainingBudgetSeconds,
+            isPrimary: true,
+            receipt: nil)
+        constrainExperimentalRawRebuild(to: plan.deadline)
+        loadStart = now
+    }
     /// True after a positive owned local-relay ACK clears `pendingCommand` so
     /// the native queue inspects decoded readiness on the same drain turn
     /// instead of waiting for a later event or verification timer.
