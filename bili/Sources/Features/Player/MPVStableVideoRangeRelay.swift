@@ -545,7 +545,7 @@ nonisolated final class MPVOpenRangeHedgeGate: Sendable {
         wake.continuation.finish()
     }
 
-    func primaryEndedWithoutLease() { wake.continuation.finish() }
+    func primaryAttemptEnded() { wake.continuation.finish() }
 
     func waitForBackup(
         after delay: @escaping @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 150_000_000) }
@@ -840,7 +840,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                         onDecision:@escaping @Sendable (Int64)->Void={_ in},
                         minimumInitialBytes:Int=1,maximumParkedBytes:Int=maximumInitialBytes,
                         initialOnly:Bool=false,onStarted:@Sendable ()->Void={},
-                        onVerifiedBody:(@Sendable ()->Void)?=nil,
+                        hedgeGate:MPVOpenRangeHedgeGate?=nil,
                         onRejection:(@Sendable (String)->Void)?=nil) async -> Self? {
         guard minimumInitialBytes>0,minimumInitialBytes<=maximumParkedBytes,
               maximumParkedBytes<=maximumInitialBytes,
@@ -851,6 +851,9 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         request.setValue("bytes=0-",forHTTPHeaderField:"Range")
         guard let stream=(probeTransport ?? base).startParked(request:request,maximumBytes:maximumParkedBytes) else{return nil}
         onStarted()
+        // Only an actual started leg can trigger an early alternate. Admission
+        // denial, task cancellation and an unstarted transport are not failures.
+        defer { if !Task.isCancelled { hedgeGate?.primaryAttemptEnded() } }
         let transferred=OSAllocatedUnfairLock(initialState:false)
         let abandon:@Sendable ()->Void={
             if transferred.withLock({state in guard !state else{return false};state=true;return true}){stream.cancel()}
@@ -954,7 +957,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                 guard transferred.withLock({state in guard !state else{return false};state=true;return true}) else{
                     onRejection?("transferRace");return nil
                 }
-                onVerifiedBody?()
+                hedgeGate?.primaryProven()
                 let descriptor=MPVStableVideoRangeRelay.PinnedObjectDescriptor(anchorURL:url,totalLength:parsed.totalLength,
                     strongETag:etag,contentType:valid.contentType)
                 let audioClaimIsCurrent:(@Sendable ()->Bool)?
@@ -2922,11 +2925,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                                 base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:primaryProbeTransport,approvedURLs:Set(scope.approvedURLs),
                                 onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
                                 onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])},
-                                onVerifiedBody:{hedgeGate.primaryProven()})
-                            else {
-                                if !Task.isCancelled { hedgeGate.primaryEndedWithoutLease() }
-                                return nil
-                            }
+                                hedgeGate:hedgeGate)
+                            else { return nil }
                             return (primaryURL, lease)
                         }
                         group.addTask {
