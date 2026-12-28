@@ -291,6 +291,13 @@ nonisolated final class PlaybackAudioSessionPermit: Sendable {
     private let valid = OSAllocatedUnfairLock(initialState: true)
     var isValid: Bool { valid.withLock { $0 } }
     fileprivate func revoke() { valid.withLock { $0 = false } }
+    /// Only a non-blocking native submission may run under this lock.
+    func submitIfValid(_ submit: () -> Int32) -> Int32? {
+        valid.withLock { isValid in
+            guard isValid else { return nil }
+            return submit()
+        }
+    }
 }
 
 /// AVAudioSession is process-wide: a new player must wait for the old player's

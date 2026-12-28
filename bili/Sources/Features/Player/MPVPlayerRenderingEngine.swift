@@ -878,6 +878,53 @@ nonisolated struct MPVPresentationWindowOwnerContext: Equatable, Sendable {
     let title: String
 }
 
+/// Owns the native authorization fence independently of the blocking speed/property API.
+nonisolated final class MPVNativeUnpauseAuthorization: Sendable {
+    nonisolated struct Ticket: Sendable {
+        fileprivate let revision: UInt64
+        fileprivate let generation: Int
+    }
+    private struct State {
+        var revision: UInt64 = 0
+        var generation = 0
+        var permit: PlaybackAudioSessionPermit?
+        var immediate = false
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func update(_ permit: PlaybackAudioSessionPermit?, immediate: Bool, generation: Int) {
+        state.withLock {
+            if $0.generation != generation || $0.permit !== permit {
+                $0.revision &+= 1
+            }
+            $0.generation = generation
+            $0.permit = permit
+            $0.immediate = immediate
+        }
+    }
+
+    func ticket(generation: Int, immediate: Bool) -> Ticket? {
+        state.withLock {
+            guard $0.generation == generation, $0.permit?.isValid == true,
+                  !immediate || $0.immediate else { return nil }
+            return Ticket(revision: $0.revision, generation: generation)
+        }
+    }
+
+    // Lock order is owner -> system permit. Neither lock covers synchronous mpv
+    // calls (including speed repair). Revocation and async enqueue are linearized.
+    func submit(_ ticket: Ticket, immediate: Bool, _ enqueue: () -> Int32) -> Int32? {
+        state.withLock { state in
+            guard state.generation == ticket.generation, state.revision == ticket.revision,
+                  !immediate || state.immediate, let permit = state.permit else { return nil }
+            return permit.submitIfValid {
+                if immediate { state.immediate = false }
+                return enqueue()
+            }
+        }
+    }
+}
+
 /// Correlates libmpv `MPV_EVENT_START_FILE` / `MPV_EVENT_END_FILE` `playlist_entry_id`
 /// with the exact single-entry `playlist/0/id` queued by `loadfile ... replace`,
 /// failing closed on cache observations whenever exact entry identity cannot be proven.
@@ -1382,8 +1429,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         let queue = DispatchQueue(label: "cc.bili.mpv-engine", qos: .userInitiated)
         private let drainStateLock = OSAllocatedUnfairLock(initialState: false)
         private let positionCacheLock = OSAllocatedUnfairLock(initialState: MPVPositionCacheState())
-        private let immediateUnpauseLock = OSAllocatedUnfairLock(
-            initialState: (generation: 0, permit: Optional<PlaybackAudioSessionPermit>.none, immediate: false))
+        private let unpauseAuthorization = MPVNativeUnpauseAuthorization()
         private let eventHandler: EventBatchHandler
 
         // Accessed exclusively on `queue`.
@@ -1459,7 +1505,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         func setUnpausePermit(_ permit: PlaybackAudioSessionPermit?, immediate: Bool, forGeneration generation: Int) {
-            immediateUnpauseLock.withLock { $0 = (generation, permit, immediate) }
+            unpauseAuthorization.update(permit, immediate: immediate, generation: generation)
         }
 
         func consumeStartupTapPositionSignal(forGeneration generation: Int, attempt: UUID) -> MPVPositionCacheState? {
@@ -1957,22 +2003,26 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         func setPaused(_ paused: Bool, generation: Int? = nil) {
+            let ticket = generation.flatMap { unpauseAuthorization.ticket(generation: $0, immediate: false) }
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
-                guard paused || (!self.audioStartup.active && !self.exhaustedAudioRecovery
-                    && generation == self.currentGeneration && self.immediateUnpauseLock.withLock({
-                        $0.generation == self.currentGeneration && $0.permit?.isValid == true
-                    })) else { return }
-                if !paused, self.lastSpeedStatus < 0 {
-                    _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
-                }
-                let status=Self.setFlagProperty(handle, "pause", paused)
-                if !paused { self.captureAudioOutputAfterUnpause(handle, unpauseStatus: status) }
                 if paused {
+                    Self.setFlagProperty(handle, "pause", true)
                     self.audioOutputPauseFence &+= 1
                     self.audioStartupTrace = nil
-                } else if let trace=self.activeAudioStartupTrace(),trace.readyAt != nil {
-                    self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic("phase=unpauseCommand rc=\(status) \(trace.fields(at:CACurrentMediaTime()))",trace.seekEpoch)])
+                    return
+                }
+                guard !self.audioStartup.active, !self.exhaustedAudioRecovery,
+                      generation == self.currentGeneration, let ticket else { return }
+                if self.lastSpeedStatus < 0 {
+                    _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
+                }
+                guard let status = self.unpauseAuthorization.submit(ticket, immediate: false, {
+                    Self.setFlagPropertyAsync(handle, "pause", false)
+                }) else { return }
+                self.captureAudioOutputAfterUnpause(handle, unpauseStatus: status)
+                if let trace=self.activeAudioStartupTrace(),trace.readyAt != nil {
+                    self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic("phase=unpauseCommand rc=\(status) async=1 \(trace.fields(at:CACurrentMediaTime()))",trace.seekEpoch)])
                     self.audioStartupTrace=nil
                 }
             }
@@ -2553,23 +2603,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if trace != nil, isReady {
                 audioStartupTrace?.markReady(at:now)
             }
-            let didUnpauseImmediately:Bool
-            if isReady,immediateUnpauseLock.withLock({state in
-                guard state.generation==currentGeneration,state.immediate,state.permit?.isValid==true else{return false}
-                state.immediate=false
-                return true
-            }) {
+            var didUnpauseImmediately = false
+            if isReady, let ticket = unpauseAuthorization.ticket(generation: currentGeneration, immediate: true) {
                 if lastSpeedStatus < 0 { _ = applySpeedLocked(handle, rate: lastRequestedSpeed) }
                 // Non-blocking async unpause BEFORE diagnostic property reads so libmpv's core
                 // starts playback immediately without stalling runtime.queue on AudioUnit/property locks.
-                let unpauseStatus=Self.setFlagPropertyAsync(handle,"pause",false)
-                if let activeTrace=activeAudioStartupTrace(now:now),activeTrace.readyAt != nil {
-                    batch.append(.audioStartupDiagnostic("phase=unpauseCommand rc=\(unpauseStatus) immediate=1 async=1 \(activeTrace.fields(at:CACurrentMediaTime()))",activeTrace.seekEpoch))
+                if let unpauseStatus = unpauseAuthorization.submit(ticket, immediate: true, {
+                    Self.setFlagPropertyAsync(handle,"pause",false)
+                }) {
+                    if let activeTrace=activeAudioStartupTrace(now:now),activeTrace.readyAt != nil {
+                        batch.append(.audioStartupDiagnostic("phase=unpauseCommand rc=\(unpauseStatus) immediate=1 async=1 \(activeTrace.fields(at:CACurrentMediaTime()))",activeTrace.seekEpoch))
+                    }
+                    captureAudioOutputAfterUnpause(handle,unpauseStatus:unpauseStatus)
+                    didUnpauseImmediately=(unpauseStatus >= 0)
                 }
-                captureAudioOutputAfterUnpause(handle,unpauseStatus:unpauseStatus)
-                didUnpauseImmediately=(unpauseStatus >= 0)
-            } else {
-                didUnpauseImmediately=false
             }
             if trace != nil {
                 logAudioStartup(status.rawValue,fields:Self.audioStartupReadinessFields(handle,expected:targetURL),into:&batch)
