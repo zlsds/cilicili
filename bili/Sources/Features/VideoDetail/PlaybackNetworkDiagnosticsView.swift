@@ -31,7 +31,7 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
         metricsID = viewModel.detail.bvid
         selectedCID = viewModel.selectedCID
         startupDiagnosticsOwnerID = viewModel.startupDiagnosticsOwnerID
-        startupTapID = viewModel.startupTapIntent?.id
+        startupTapID = viewModel.activeDiagnosticsTapID
         selectedPlayVariant = viewModel.selectedPlayVariant
         playerViewModel = viewModel.stablePlayerViewModel
         detailLoadElapsedMilliseconds = viewModel.detailLoadElapsedMilliseconds
@@ -493,23 +493,29 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         }()
         let isResume = (diagnosticsStore.resumeDiagnostics.targetTime ?? 0) > 0.25
         let didFail = player?.errorMessage != nil
-        let isPending = (player?.hasPresentedPlayback == false) && !didFail
-        let fallbackFirstFrameMs = (player?.hasPresentedPlayback == true) ? player?.firstFrameElapsedMilliseconds : nil
-        guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID else {
+        guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID,
+              let tapID = diagnosticsStore.startupTapID
+        else {
             return StartupDiagnosticsPresentation.make(
                 snapshot: nil,
-                fallbackEngineFirstFrameMs: fallbackFirstFrameMs,
+                legacyFirstFrameTotalMs: nil,
                 fallbackEngine: fallbackEngine,
-                isPending: isPending,
+                isPending: false,
                 didFail: didFail,
                 isResume: isResume)
         }
-        return StartupTapMeasurementLedger.shared.presentation(
+        let matchedSnapshot = StartupTapMeasurementLedger.shared.snapshot(
             ownerID: ownerID,
-            tapID: diagnosticsStore.startupTapID,
+            tapID: tapID,
             bvid: diagnosticsStore.metricsID,
-            cid: diagnosticsStore.selectedCID,
-            fallbackEngineFirstFrameMs: fallbackFirstFrameMs,
+            cid: diagnosticsStore.selectedCID)
+        let legacyFirstFrameTotalMs: Int? = (matchedSnapshot != nil && matchedSnapshot?.isResumeExcluded == false)
+            ? currentSession?.firstFrameTotalMilliseconds
+            : nil
+        let isPending = matchedSnapshot != nil && (player?.hasPresentedPlayback == false) && !didFail
+        return StartupDiagnosticsPresentation.make(
+            snapshot: matchedSnapshot,
+            legacyFirstFrameTotalMs: legacyFirstFrameTotalMs,
             fallbackEngine: fallbackEngine,
             isPending: isPending,
             didFail: didFail,

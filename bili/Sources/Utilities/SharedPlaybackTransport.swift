@@ -857,6 +857,7 @@ nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
     let videoAdvanceMs: Double?
     let qualifiedDrawableMs: Double?
     let engineFirstFrameMarkerMs: Double?
+    let restartMarkerMs: Double?
     let detailReadyMs: Double?
     let apiAdmittedMs: Double?
     let viewModelInitMs: Double?
@@ -872,15 +873,21 @@ nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
 
     func matches(
         ownerID: UUID,
-        tapID: UUID? = nil,
+        tapID: UUID,
         bvid: String,
         cid: Int?,
         attemptID: UUID? = nil
     ) -> Bool {
-        guard self.ownerID == ownerID, !bvid.isEmpty, self.bvid == bvid else { return false }
-        if let tapID, self.tapID != tapID { return false }
+        guard self.ownerID == ownerID,
+              self.tapID == tapID,
+              !bvid.isEmpty,
+              self.bvid == bvid
+        else { return false }
         if let expectedCID = cid {
-            guard self.cid == expectedCID || (self.cid == nil && tapID == self.tapID) else { return false }
+            guard expectedCID > 0 else { return false }
+            if let snapshotCID = self.cid {
+                guard snapshotCID == expectedCID else { return false }
+            }
         } else if self.cid != nil {
             return false
         }
@@ -908,6 +915,8 @@ nonisolated struct StartupDiagnosticsRow: Equatable, Sendable {
 
 nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     static let unrecordedText = "未记录"
+    static let legacyFirstFrameTotalTitle = "原路由首帧计时"
+    static let rawRestartMarkerTitle = "MPV Restart 原始标记"
     static let phaseNote = "同次点击单调时钟 6 段拆分；并行阶段会标注早于前项毫秒数，未观测阶段显示未记录（不以 0 ms 代替）。"
     static let stageTitles: [String] = [
         "点击 → 取流完成",
@@ -921,6 +930,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     let totalText: String
     let totalEvidenceKind: StartupLaunchTotalEvidenceKind
     let totalMs: Double?
+    let legacyFirstFrameTotalMs: Int?
     let stageRows: [StartupDiagnosticsStageRow]
     let contextRows: [StartupDiagnosticsRow]
     let snapshot: StartupLaunchDiagnosticsSnapshot?
@@ -974,7 +984,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
 
     static func make(
         snapshot: StartupLaunchDiagnosticsSnapshot?,
-        fallbackEngineFirstFrameMs: Int? = nil,
+        legacyFirstFrameTotalMs: Int? = nil,
         fallbackEngine: StartupLaunchEngineMarker = .unknown,
         isPending: Bool = false,
         didFail: Bool = false,
@@ -983,7 +993,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         let excluded: Bool = {
             if let snapshot {
                 if snapshot.isResumeExcluded { return true }
-                if snapshot.qualifiedDrawableMs != nil || snapshot.engineFirstFrameMarkerMs != nil { return false }
+                if snapshot.qualifiedDrawableMs != nil
+                    || (snapshot.engineFirstFrameMarkerMs != nil && snapshot.engineMarker != .mpv)
+                {
+                    return false
+                }
                 return isResume
             }
             return isResume
@@ -1001,7 +1015,10 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 totalKind = .qualifiedDrawable
                 totalMs = qualified
                 totalText = "\(formatMilliseconds(qualified))（\(totalKind.displayTitle)）"
-            } else if let engineMarkerMs = snapshot.engineFirstFrameMarkerMs, engineMarkerMs.isFinite, engineMarkerMs >= 0 {
+            } else if let engineMarkerMs = snapshot.engineFirstFrameMarkerMs,
+                      engineMarkerMs.isFinite, engineMarkerMs >= 0,
+                      snapshot.engineMarker != .mpv
+            {
                 totalKind = .engineFirstFrameMarker
                 totalMs = engineMarkerMs
                 totalText = "\(formatMilliseconds(engineMarkerMs))（\(totalKind.displayTitle)）"
@@ -1023,10 +1040,6 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 totalKind = .excludedResume
                 totalMs = nil
                 totalText = totalKind.displayTitle
-            } else if let fallbackMs = fallbackEngineFirstFrameMs, fallbackMs >= 0 {
-                totalKind = .engineFirstFrameMarker
-                totalMs = Double(fallbackMs)
-                totalText = "\(fallbackMs) ms（\(totalKind.displayTitle)）"
             } else if didFail {
                 totalKind = .failed
                 totalMs = nil
@@ -1062,6 +1075,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 disposition: snapshot?.cacheDisposition ?? .unknown,
                 rawValue: snapshot?.rawCacheDisposition)
 
+        let resolvedLegacyTotalMs: Int? = {
+            guard !excluded, let legacyFirstFrameTotalMs, legacyFirstFrameTotalMs >= 0 else { return nil }
+            return legacyFirstFrameTotalMs
+        }()
+
         var contextRows: [StartupDiagnosticsRow] = [
             StartupDiagnosticsRow(title: "详情就绪", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.detailReadyMs)),
             StartupDiagnosticsRow(title: "取流准入", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.apiAdmittedMs)),
@@ -1070,6 +1088,12 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             StartupDiagnosticsRow(title: "取流缓存", value: cacheText),
             StartupDiagnosticsRow(title: "引擎与口径", value: "\(effectiveEngine.displayTitle) · \(totalKind.displayTitle)"),
         ]
+        if let resolvedLegacyTotalMs {
+            contextRows.append(StartupDiagnosticsRow(title: legacyFirstFrameTotalTitle, value: "\(resolvedLegacyTotalMs) ms"))
+        }
+        if !excluded, let restartMs = snapshot?.restartMarkerMs, restartMs.isFinite, restartMs >= 0 {
+            contextRows.append(StartupDiagnosticsRow(title: rawRestartMarkerTitle, value: formatOffsetMilliseconds(restartMs)))
+        }
         if !excluded, let reason = snapshot?.failureReason ?? snapshot?.invalidationReason, !reason.isEmpty {
             contextRows.append(StartupDiagnosticsRow(title: "启动状态备注", value: reason))
         }
@@ -1078,6 +1102,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             totalText: totalText,
             totalEvidenceKind: totalKind,
             totalMs: totalMs,
+            legacyFirstFrameTotalMs: resolvedLegacyTotalMs,
             stageRows: stageRows,
             contextRows: contextRows,
             snapshot: snapshot)
@@ -1107,6 +1132,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         var videoAdvanceMs: Double?
         var qualifiedDrawableMs: Double?
         var engineFirstFrameMarkerMs: Double?
+        var restartMarkerMs: Double?
         var rawCacheDisposition: String?
         var playURLSource: String?
         var engineMarker: StartupLaunchEngineMarker = .unknown
@@ -1129,26 +1155,52 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     func resetCacheOutcomeSnapshot() { qualifiedCacheOutcomes = .init() }
     var retainedSnapshotOwnerCount: Int { latestSnapshotsByOwner.count }
 
+    func clearSnapshot(ownerID: UUID, matchingTapID: UUID? = nil) {
+        guard let existing = latestSnapshotsByOwner[ownerID] else { return }
+        if let matchingTapID, existing.tapID != matchingTapID { return }
+        latestSnapshotsByOwner.removeValue(forKey: ownerID)
+        snapshotOwnerOrder.removeAll { $0 == ownerID }
+        if self === Self.shared {
+            NotificationCenter.default.post(
+                name: Self.snapshotDidChangeNotification,
+                object: self,
+                userInfo: [Self.snapshotOwnerIDUserInfoKey: ownerID])
+        }
+    }
+
     func snapshot(
         ownerID: UUID,
-        tapID: UUID? = nil,
+        tapID: UUID?,
         bvid: String,
         cid: Int?,
         attemptID: UUID? = nil
     ) -> StartupLaunchDiagnosticsSnapshot? {
+        guard let tapID else { return nil }
+        if let activeRecord = records[tapID], isExpired(activeRecord, at: clock()) {
+            retire(activeRecord, reason: "measurementExpired")
+            return nil
+        }
         guard let snapshot = latestSnapshotsByOwner[ownerID],
               snapshot.matches(ownerID: ownerID, tapID: tapID, bvid: bvid, cid: cid, attemptID: attemptID)
         else { return nil }
+        if snapshot.invalidationReason != nil,
+           !snapshot.isResumeExcluded,
+           snapshot.failureReason == nil,
+           snapshot.qualifiedDrawableMs == nil,
+           !(snapshot.engineFirstFrameMarkerMs != nil && snapshot.engineMarker != .mpv)
+        {
+            return nil
+        }
         return snapshot
     }
 
     func presentation(
         ownerID: UUID,
-        tapID: UUID? = nil,
+        tapID: UUID?,
         bvid: String,
         cid: Int?,
         attemptID: UUID? = nil,
-        fallbackEngineFirstFrameMs: Int? = nil,
+        legacyFirstFrameTotalMs: Int? = nil,
         fallbackEngine: StartupLaunchEngineMarker = .unknown,
         isPending: Bool = false,
         didFail: Bool = false,
@@ -1157,7 +1209,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         let matched = snapshot(ownerID: ownerID, tapID: tapID, bvid: bvid, cid: cid, attemptID: attemptID)
         return StartupDiagnosticsPresentation.make(
             snapshot: matched,
-            fallbackEngineFirstFrameMs: fallbackEngineFirstFrameMs,
+            legacyFirstFrameTotalMs: legacyFirstFrameTotalMs,
             fallbackEngine: fallbackEngine,
             isPending: isPending,
             didFail: didFail,
@@ -1239,7 +1291,8 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         let id=UUID();record.attempt=id;record.attemptIndex+=1
         for key in ["prepareMs","prepareWorkMs","relayPreflightMs","loadSubmittedMs","fileLoadedMs","restartMarkerMs",
                     "audioReadyMs","videoAdvanceMs","rawFirstDrawableMs","rawAfterReadyDrawableMs","nativeRawDrawableArmedMs",
-                    "nativeReadyGateMs","nativeVideoAdvanceGateMs","mediaGeneration","nativeAttemptID","networkGeneration",
+                    "nativeReadyGateMs","nativeVideoAdvanceGateMs","engineFirstFrameMarkerMs","qualifiedDrawableMs",
+                    "mediaGeneration","nativeAttemptID","networkGeneration",
                     "macPreflightPreparedMs","macSurfaceStateAtPrepared",
                     "macSurfaceReadyMs","macNativeEnqueueMs","nativeQueueEnterMs",
                     "nativePriorDestroyDoneMs","nativeCreateBeginMs","nativeCreateDoneMs","nativeInitBeginMs",
@@ -1257,6 +1310,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         record.videoAdvanceMs = nil
         record.qualifiedDrawableMs = nil
         record.engineFirstFrameMarkerMs = nil
+        record.restartMarkerMs = nil
         record.failureReason = nil
         record.invalidationReason = nil
         records[intent.id]=record;emit(record,phase:"attempt")
@@ -1281,8 +1335,30 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         record.data["regionalEvidenceScope"]="initialPlannedManifest"
         records[intent.id]=record
     }
-    func recordDetailReady(_ intent: StartupTapIntent, at: Double = CACurrentMediaTime()) {
-        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+    private func isExpired(_ record: Record, at now: Double) -> Bool {
+        !now.isFinite || now < record.intent.at || (now - record.intent.at) > 30
+    }
+    private func recordMatchesIdentity(_ record: Record, bvid: String?, cid: Int?) -> Bool {
+        if let bvid {
+            guard !bvid.isEmpty, record.intent.bvid == bvid else { return false }
+        }
+        if let cid {
+            guard cid > 0, record.boundCID == cid else { return false }
+        }
+        return true
+    }
+    func recordDetailReady(
+        _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
+        at: Double = CACurrentMediaTime()
+    ) {
+        guard var record = records[intent.id], record.claimed else { return }
+        if isExpired(record, at: at) {
+            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
+            return
+        }
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         if record.detailReadyMs == nil {
             let ms = (at - record.intent.at) * 1000
             record.detailReadyMs = ms
@@ -1291,8 +1367,18 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             storeSnapshot(for: record)
         }
     }
-    func recordAPIAdmitted(_ intent: StartupTapIntent, at: Double = CACurrentMediaTime()) {
-        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+    func recordAPIAdmitted(
+        _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
+        at: Double = CACurrentMediaTime()
+    ) {
+        guard var record = records[intent.id], record.claimed else { return }
+        if isExpired(record, at: at) {
+            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
+            return
+        }
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         if record.apiAdmittedMs == nil {
             let ms = (at - record.intent.at) * 1000
             record.apiAdmittedMs = ms
@@ -1303,39 +1389,48 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     }
     func recordAPIReady(
         _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
         cacheDisposition: String? = nil,
         playURLSource: String? = nil,
         at: Double = CACurrentMediaTime()
     ) {
-        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
-        var changed = false
-        if record.apiReadyMs == nil {
-            let ms = (at - record.intent.at) * 1000
-            record.apiReadyMs = ms
-            record.data["apiReadyMs"] = String(format: "%.1f", ms)
-            changed = true
+        if playURLSource == "offline" { return }
+        guard var record = records[intent.id], record.claimed else { return }
+        if isExpired(record, at: at) {
+            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
+            return
         }
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
+        // One-shot per tap: never mix an earlier API timestamp with a retry's later source or cache state.
+        guard record.apiReadyMs == nil else { return }
+        let ms = (at - record.intent.at) * 1000
+        record.apiReadyMs = ms
+        record.data["apiReadyMs"] = String(format: "%.1f", ms)
         if let cacheDisposition, !cacheDisposition.isEmpty {
             record.rawCacheDisposition = cacheDisposition
             record.data["cache"] = cacheDisposition
-            changed = true
         }
         if let playURLSource, !playURLSource.isEmpty {
             record.playURLSource = playURLSource
             record.data["playURLSource"] = playURLSource
-            changed = true
         }
-        if changed {
-            records[intent.id] = record
-            storeSnapshot(for: record)
-        }
+        records[intent.id] = record
+        storeSnapshot(for: record)
     }
     func recordViewModelInit(
         _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
         engine: StartupLaunchEngineMarker? = nil,
         at: Double = CACurrentMediaTime()
     ) {
-        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+        guard var record = records[intent.id], record.claimed else { return }
+        if isExpired(record, at: at) {
+            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
+            return
+        }
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         var changed = false
         if record.viewModelInitMs == nil {
             let ms = (at - record.intent.at) * 1000
@@ -1354,7 +1449,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         }
     }
     func recordEngine(_ intent: StartupTapIntent, engine: StartupLaunchEngineMarker) {
-        guard engine != .unknown, var record = records[intent.id] else { return }
+        guard engine != .unknown, var record = records[intent.id], record.claimed else { return }
+        if isExpired(record, at: clock()) {
+            retire(record, reason: "measurementExpired")
+            return
+        }
         record.engineMarker = engine
         record.data["engine"] = engine.rawValue
         records[intent.id] = record
@@ -1362,34 +1461,62 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     }
     func recordEngineFirstFrameMarker(
         _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
         attempt id: UUID? = nil,
         engine: StartupLaunchEngineMarker? = nil,
         at: Double = CACurrentMediaTime()
     ) {
         if let id, !active(intent, attempt: id) { return }
-        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
-        if let engine, engine != .unknown {
-            record.engineMarker = engine
-            record.data["engine"] = engine.rawValue
+        guard var record = records[intent.id], record.claimed,
+              record.qualifiedDrawableMs == nil, !record.isResumeExcluded
+        else { return }
+        if isExpired(record, at: at) {
+            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
+            return
         }
-        if record.engineFirstFrameMarkerMs == nil {
-            let ms = (at - record.intent.at) * 1000
-            record.engineFirstFrameMarkerMs = ms
-            record.data["engineFirstFrameMarkerMs"] = String(format: "%.1f", ms)
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
+        let effectiveEngine = (engine != nil && engine != .unknown) ? engine! : record.engineMarker
+        // MPV must never promote an un-qualified engine callback or restart marker as headline first frame.
+        guard effectiveEngine != .mpv else { return }
+        guard record.engineFirstFrameMarkerMs == nil else { return }
+        if effectiveEngine != .unknown {
+            record.engineMarker = effectiveEngine
+            record.data["engine"] = effectiveEngine.rawValue
         }
+        let ms = (at - record.intent.at) * 1000
+        record.engineFirstFrameMarkerMs = ms
+        record.data["engineFirstFrameMarkerMs"] = String(format: "%.1f", ms)
         records[intent.id] = record
         storeSnapshot(for: record)
     }
-    func recordLaunchFailure(_ intent: StartupTapIntent, attempt id: UUID? = nil, reason: String) {
+    func recordLaunchFailure(
+        _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
+        attempt id: UUID? = nil,
+        reason: String
+    ) {
         if let id, !active(intent, attempt: id) { return }
-        guard var record = records[intent.id], record.qualifiedDrawableMs == nil, !record.isResumeExcluded else { return }
+        guard var record = records[intent.id], record.claimed,
+              record.qualifiedDrawableMs == nil, !record.isResumeExcluded
+        else { return }
+        if isExpired(record, at: clock()) {
+            retire(record, reason: "measurementExpired")
+            return
+        }
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         record.failureReason = trimmed.isEmpty ? "playbackFailed" : trimmed
         records[intent.id] = record
         storeSnapshot(for: record)
     }
     func evidence(_ intent:StartupTapIntent,values:[String:String]){
-        guard var record=records[intent.id] else{return}
+        guard var record=records[intent.id],record.claimed else{return}
+        if isExpired(record, at: clock()) {
+            retire(record, reason: "measurementExpired")
+            return
+        }
         record.data.merge(values){_,new in new}
         applyEvidenceMetadata(values, to: &record)
         records[intent.id]=record
@@ -1433,11 +1560,19 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     private func retire(_ record:Record,reason:String){
         var retired = record
         retired.invalidationReason = reason
-        if reason == "startupResumeExcluded" || retired.data["cohort"] == "resume" {
+        let isExplicitResumeExclusion = reason == "startupResumeExcluded" || retired.data["cohort"] == "resume"
+        let isExplicitLaunchFailure = reason == "launchFailed"
+        if isExplicitResumeExclusion {
             retired.isResumeExcluded = true
+        } else if isExplicitLaunchFailure, retired.failureReason == nil {
+            retired.failureReason = reason
         }
         emit(retired,phase:"unknown",extra:["reason":reason])
-        storeSnapshot(for:retired)
+        if isExplicitResumeExclusion || isExplicitLaunchFailure {
+            storeSnapshot(for:retired)
+        } else {
+            clearSnapshot(ownerID: retired.owner, matchingTapID: retired.intent.id)
+        }
         remove(retired)
     }
     private func remove(_ record:Record){
@@ -1449,8 +1584,17 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         return parsed
     }
     private func applyEvidenceMetadata(_ values: [String: String], to record: inout Record) {
-        if let cache = values["cache"], !cache.isEmpty { record.rawCacheDisposition = cache }
-        if let playURLSource = values["playURLSource"], !playURLSource.isEmpty { record.playURLSource = playURLSource }
+        if record.rawCacheDisposition == nil,
+           let cache = values["cache"], !cache.isEmpty, cache != "unknown"
+        {
+            record.rawCacheDisposition = cache
+        }
+        if record.playURLSource == nil,
+           let playURLSource = values["playURLSource"], !playURLSource.isEmpty,
+           playURLSource != "unknown", playURLSource != "offline"
+        {
+            record.playURLSource = playURLSource
+        }
         if let engine = values["engine"] {
             let parsed = StartupLaunchEngineMarker.from(rawValue: engine)
             if parsed != .unknown { record.engineMarker = parsed }
@@ -1492,8 +1636,10 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             record.videoAdvanceMs = ms
             return true
         case "restartMarkerMs":
-            guard record.engineFirstFrameMarkerMs == nil else { return false }
-            record.engineFirstFrameMarkerMs = ms
+            // Raw MPV PLAYBACK_RESTART is NOT a qualified first-frame presentation;
+            // keep it strictly separate from engineFirstFrameMarkerMs and totalMs.
+            guard record.restartMarkerMs == nil else { return false }
+            record.restartMarkerMs = ms
             return true
         default:
             return false
@@ -1508,7 +1654,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         } else if let qualified = record.qualifiedDrawableMs {
             totalKind = .qualifiedDrawable
             totalMs = qualified
-        } else if let engineMarkerMs = record.engineFirstFrameMarkerMs {
+        } else if let engineMarkerMs = record.engineFirstFrameMarkerMs, record.engineMarker != .mpv {
             totalKind = .engineFirstFrameMarker
             totalMs = engineMarkerMs
         } else if record.failureReason != nil {
@@ -1536,6 +1682,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             videoAdvanceMs: record.videoAdvanceMs,
             qualifiedDrawableMs: record.qualifiedDrawableMs,
             engineFirstFrameMarkerMs: record.engineFirstFrameMarkerMs,
+            restartMarkerMs: record.restartMarkerMs,
             detailReadyMs: record.detailReadyMs,
             apiAdmittedMs: record.apiAdmittedMs,
             viewModelInitMs: record.viewModelInitMs,

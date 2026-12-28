@@ -253,8 +253,8 @@ extension UIApplication {
             if oldValue.bvid != detail.bvid {
                 if let intent = startupTapIntent {
                     StartupTapMeasurementLedger.shared.invalidate(intent, reason: "bvidChanged")
-                    startupTapIntent = nil
                 }
+                clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: true)
                 detailStartupDemandFence.invalidate()
                 subtitleRenderStore.invalidateTrackLoad()
                 chapterStore.reset()
@@ -277,7 +277,12 @@ extension UIApplication {
     }
     @Published var playVariants: [PlayVariant] = [] { didSet { scheduleRenderStoreSync(.playback) } }
     @Published var selectedPlayVariant: PlayVariant? {
-        didSet { scheduleRenderStoreSync([.playback, .networkDiagnostics]) }
+        didSet {
+            if let variant = selectedPlayVariant {
+                recordStartupAPIReadyForAdoptedPlayURL(variant: variant)
+            }
+            scheduleRenderStoreSync([.playback, .networkDiagnostics])
+        }
     }
     let commentsRenderStore = VideoDetailCommentsRenderStore()
     let relatedRenderStore = VideoDetailRelatedRenderStore()
@@ -341,11 +346,21 @@ extension UIApplication {
     @Published var selectedCID: Int? {
         didSet {
             if oldValue != selectedCID {
-                if let oldCID = oldValue, let newCID = selectedCID, oldCID > 0, newCID > 0, oldCID != newCID,
-                   let intent = startupTapIntent
-                {
-                    StartupTapMeasurementLedger.shared.invalidate(intent, reason: "cidChanged")
-                    startupTapIntent = nil
+                let switchedAwayFromKnownCID: Bool = {
+                    guard let oldCID = oldValue, oldCID > 0 else { return false }
+                    return selectedCID != oldCID
+                }()
+                let mismatchesIntentCID: Bool = {
+                    guard let newCID = selectedCID, newCID > 0,
+                          let intentCID = startupTapIntent?.cid, intentCID > 0
+                    else { return false }
+                    return intentCID != newCID
+                }()
+                if switchedAwayFromKnownCID || mismatchesIntentCID {
+                    if let intent = startupTapIntent {
+                        StartupTapMeasurementLedger.shared.invalidate(intent, reason: "cidChanged")
+                    }
+                    clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: true)
                 }
                 detailStartupDemandFence.invalidate()
                 subtitleRenderStore.invalidateTrackLoad()
@@ -362,8 +377,16 @@ extension UIApplication {
             if playURLState.isLoading {
                 beginPlaybackStartupAttempt()
             } else if case .failed(let message) = playURLState {
-                if let intent = startupTapIntent {
-                    StartupTapMeasurementLedger.shared.recordLaunchFailure(intent, reason: message)
+                if let intent = startupTapIntent,
+                   let cid = selectedCID, cid > 0,
+                   !isPlaybackInvalidatedForNavigation,
+                   StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
+                {
+                    StartupTapMeasurementLedger.shared.recordLaunchFailure(
+                        intent,
+                        bvid: detail.bvid,
+                        cid: cid,
+                        reason: message)
                 }
                 finishPlaybackStartupWaiters(with: .failed)
             }
@@ -463,6 +486,17 @@ extension UIApplication {
                         self.endedOverlayController.reset()
                         if let intent = self.startupTapIntent {
                             StartupTapMeasurementLedger.shared.invalidate(intent, reason: "explicitSeek")
+                            self.startupTapIntent = nil
+                            self.activePlayURLLoadProvenance = nil
+                            if self.activeDiagnosticsTapID == intent.id,
+                               StartupTapMeasurementLedger.shared.snapshot(
+                                   ownerID: self.startupDiagnosticsOwnerID,
+                                   tapID: intent.id,
+                                   bvid: self.detail.bvid,
+                                   cid: self.selectedCID) == nil
+                            {
+                                self.activeDiagnosticsTapID = nil
+                            }
                         }
                     }
                     .store(in: &stablePlayerEndedResetCancellables)
@@ -511,33 +545,74 @@ extension UIApplication {
     @Published var detailLoadElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     @Published var playURLElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     @Published var relatedElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
+    struct StartupPlayURLLoadProvenance: Equatable {
+        let tapID: UUID
+        let bvid: String
+        let cid: Int
+        let loadStartedAt: CFTimeInterval
+    }
     let startupDiagnosticsOwnerID = UUID()
     var startupTapIntent: StartupTapIntent? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
-    var startupTapCacheDisposition = "unknown" {
-        didSet {
-            guard let intent = startupTapIntent, let source = lastPlayURLSource, source != "offline" else { return }
-            StartupTapMeasurementLedger.shared.evidence(
-                intent,
-                values: ["cache": startupTapCacheDisposition, "playURLSource": source])
-        }
-    }
+    var activeDiagnosticsTapID: UUID? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
+    var startupPlayerGeneration: UInt64 = 0
+    var activePlayURLLoadProvenance: StartupPlayURLLoadProvenance?
+    var recordedStartupAPIReadyTapID: UUID?
+    var startupTapCacheDisposition = "unknown"
     @Published var lastPlayURLSource: String? {
         didSet {
-            if let source = lastPlayURLSource, let intent = startupTapIntent {
-                if let cid = selectedCID, cid > 0 {
-                    _ = StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
-                }
-                let resolvedCache = source == "offline"
-                    ? "unknown"
-                    : (source == "network" ? "miss" : startupTapCacheDisposition)
-                StartupTapMeasurementLedger.shared.recordAPIReady(
-                    intent,
-                    cacheDisposition: resolvedCache,
-                    playURLSource: source,
-                    at: CACurrentMediaTime())
+            if lastPlayURLSource == "offline", let intent = startupTapIntent {
+                StartupTapMeasurementLedger.shared.invalidate(intent, reason: "offlinePlayback")
+                clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: true)
             }
             scheduleRenderStoreSync(.networkDiagnostics)
         }
+    }
+    func clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: Bool = false) {
+        startupTapIntent = nil
+        activeDiagnosticsTapID = nil
+        activePlayURLLoadProvenance = nil
+        recordedStartupAPIReadyTapID = nil
+        if clearLedgerSnapshot {
+            StartupTapMeasurementLedger.shared.clearSnapshot(ownerID: startupDiagnosticsOwnerID)
+        }
+    }
+    func recordStartupAPIReadyForAdoptedPlayURL(variant: PlayVariant) {
+        guard !isPlaybackInvalidatedForNavigation,
+              let intent = startupTapIntent,
+              recordedStartupAPIReadyTapID != intent.id,
+              let cid = selectedCID, cid > 0,
+              let provenance = activePlayURLLoadProvenance,
+              provenance.tapID == intent.id,
+              provenance.bvid == detail.bvid,
+              provenance.cid == cid,
+              provenance.loadStartedAt == playURLLoadStartTime,
+              currentPlayURLData != nil,
+              variant.isPlayable,
+              variant.videoURL?.isFileURL != true,
+              variant.audioURL?.isFileURL != true,
+              let source = lastPlayURLSource,
+              !source.isEmpty,
+              source != "offline",
+              source != "portraitStandby",
+              StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
+        else { return }
+        let now = CACurrentMediaTime()
+        let resolvedAt: Double
+        if let elapsedMs = playURLElapsedMilliseconds, elapsedMs >= 0 {
+            let reconstructed = provenance.loadStartedAt + (Double(elapsedMs) / 1000.0)
+            resolvedAt = max(intent.at, min(now, reconstructed))
+        } else {
+            resolvedAt = max(intent.at, now)
+        }
+        let resolvedCache = source == "network" ? "miss" : startupTapCacheDisposition
+        StartupTapMeasurementLedger.shared.recordAPIReady(
+            intent,
+            bvid: detail.bvid,
+            cid: cid,
+            cacheDisposition: resolvedCache,
+            playURLSource: source,
+            at: resolvedAt)
+        recordedStartupAPIReadyTapID = intent.id
     }
     var currentPlayURLData: PlayURLData? {
         didSet {
@@ -646,11 +721,25 @@ extension UIApplication {
     var detailLoadStartTime: CFTimeInterval?
     var playURLLoadStartTime: CFTimeInterval? {
         didSet {
-            guard let admittedAt = playURLLoadStartTime, let intent = startupTapIntent else { return }
-            if let cid = selectedCID, cid > 0 {
-                _ = StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
+            guard let admittedAt = playURLLoadStartTime,
+                  !isPlaybackInvalidatedForNavigation,
+                  let intent = startupTapIntent,
+                  let cid = selectedCID, cid > 0,
+                  StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
+            else {
+                activePlayURLLoadProvenance = nil
+                return
             }
-            StartupTapMeasurementLedger.shared.recordAPIAdmitted(intent, at: admittedAt)
+            activePlayURLLoadProvenance = StartupPlayURLLoadProvenance(
+                tapID: intent.id,
+                bvid: detail.bvid,
+                cid: cid,
+                loadStartedAt: admittedAt)
+            StartupTapMeasurementLedger.shared.recordAPIAdmitted(
+                intent,
+                bvid: detail.bvid,
+                cid: cid,
+                at: admittedAt)
         }
     }
     var relatedLoadStartTime: CFTimeInterval?
@@ -686,10 +775,12 @@ extension UIApplication {
         self.commentListState.selectedSort = libraryStore.defaultCommentSort
         self.isAwaitingInitialManualPlayback = !libraryStore.videoDetailAutoplayEnabled
         if libraryStore.videoDetailAutoplayEnabled {
-            self.startupTapIntent = StartupTapMeasurementLedger.shared.claim(
+            let claimed = StartupTapMeasurementLedger.shared.claim(
                 bvid: seedVideo.bvid,
                 cid: selectedCID,
                 targetOwnerID: startupDiagnosticsOwnerID)
+            self.startupTapIntent = claimed
+            self.activeDiagnosticsTapID = claimed?.id
         }
         refreshDetailDisplayMetrics()
         refreshUploaderFanCountText()
@@ -930,11 +1021,22 @@ extension UIApplication {
     func recordDetailLoadedIfNeeded(source: String) {
         guard !didRecordDetailLoadedEvent else { return }
         didRecordDetailLoadedEvent = true
-        if let intent = startupTapIntent {
+        if source != "offline", !isPlaybackInvalidatedForNavigation, let intent = startupTapIntent {
             if let cid = selectedCID, cid > 0 {
-                _ = StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
+                if StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid) {
+                    StartupTapMeasurementLedger.shared.recordDetailReady(
+                        intent,
+                        bvid: detail.bvid,
+                        cid: cid,
+                        at: CACurrentMediaTime())
+                }
+            } else if StartupTapMeasurementLedger.shared.matches(intent, bvid: detail.bvid, cid: nil) {
+                StartupTapMeasurementLedger.shared.recordDetailReady(
+                    intent,
+                    bvid: detail.bvid,
+                    cid: nil,
+                    at: CACurrentMediaTime())
             }
-            StartupTapMeasurementLedger.shared.recordDetailReady(intent, at: CACurrentMediaTime())
         }
         PlayerMetricsLog.record(.detailLoaded, metricsID: detail.bvid, title: detail.title, message: source)
     }

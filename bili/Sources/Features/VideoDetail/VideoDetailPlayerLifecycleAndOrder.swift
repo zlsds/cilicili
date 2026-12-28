@@ -259,7 +259,70 @@ struct EvictedNavigationPlaybackIntent {
     }
 }
 
+nonisolated struct StartupPlayerLaunchProvenance: Equatable, Sendable {
+    let playerTap: StartupTapIntent
+    let playerBVID: String
+    let playerCID: Int
+    let playerGeneration: UInt64
+    let playURLGeneration: Int
+    let playURLLoadStartTime: CFTimeInterval?
+    let navigationLifecycleGeneration: UInt64
+    let isOffline: Bool
+    let isAudioOnly: Bool
+    let engine: StartupLaunchEngineMarker
+
+    static func accepts(
+        provenance: Self?,
+        currentBVID: String,
+        currentCID: Int?,
+        currentTapID: UUID?,
+        currentPlayerGeneration: UInt64,
+        currentPlayURLGeneration: Int,
+        currentPlayURLLoadStartTime: CFTimeInterval?,
+        currentNavigationGeneration: UInt64,
+        isPlaybackInvalidatedForNavigation: Bool,
+        isCurrentAudioOnly: Bool,
+        isCurrentOffline: Bool
+    ) -> Bool {
+        guard let provenance,
+              !isPlaybackInvalidatedForNavigation,
+              !provenance.isOffline,
+              !provenance.isAudioOnly,
+              !isCurrentOffline,
+              !isCurrentAudioOnly,
+              currentBVID == provenance.playerBVID,
+              currentCID == provenance.playerCID,
+              currentTapID == provenance.playerTap.id,
+              currentPlayerGeneration == provenance.playerGeneration,
+              currentPlayURLGeneration == provenance.playURLGeneration,
+              currentPlayURLLoadStartTime == provenance.playURLLoadStartTime,
+              currentNavigationGeneration == provenance.navigationLifecycleGeneration
+        else { return false }
+        return true
+    }
+}
+
 extension VideoDetailViewModel {
+    func acceptsStartupCallback(provenance: StartupPlayerLaunchProvenance?) -> Bool {
+        guard let provenance,
+              StartupPlayerLaunchProvenance.accepts(
+                  provenance: provenance,
+                  currentBVID: detail.bvid,
+                  currentCID: selectedCID,
+                  currentTapID: startupTapIntent?.id,
+                  currentPlayerGeneration: startupPlayerGeneration,
+                  currentPlayURLGeneration: startupPlayURLGeneration,
+                  currentPlayURLLoadStartTime: playURLLoadStartTime,
+                  currentNavigationGeneration: navigationLifecycleGeneration,
+                  isPlaybackInvalidatedForNavigation: isPlaybackInvalidatedForNavigation,
+                  isCurrentAudioOnly: playbackContentMode == .audioOnly,
+                  isCurrentOffline: lastPlayURLSource == "offline")
+        else { return false }
+        return StartupTapMeasurementLedger.shared.matches(
+            provenance.playerTap,
+            bvid: provenance.playerBVID,
+            cid: provenance.playerCID)
+    }
     func updateStablePlayerViewModelIfNeeded(
         resumeTimeOverride: TimeInterval? = nil, shouldResumePlayback: Bool? = nil,
         playbackRateOverride: BiliPlaybackRate? = nil, preservesPreviousPlayerUntilFirstFrame: Bool = false,
@@ -305,8 +368,9 @@ extension VideoDetailViewModel {
         var signpostMessage = "bvid=\(detail.bvid) creating"
         defer { PlayerMetricsLog.endSignpostedInterval("PlayerCreate", signpostState, message: signpostMessage) }
         recordHLSVideoVariantPlan(startupVariant: variant, alternateVideoRenditions: [])
-        let playerViewModel = makeStablePlayerViewModel(
+        let createdPlayer = makeStablePlayerViewModel(
             variant: variant, alternateVideoRenditions: [], resumeTime: resumeTime)
+        let playerViewModel = createdPlayer.playerViewModel
         guard !isPlaybackInvalidatedForNavigation else {
             playerViewModel.stop(reason: .navigation)
             return
@@ -314,19 +378,21 @@ extension VideoDetailViewModel {
         audioControlsOverride?.apply(to: playerViewModel)
         installStablePlayerViewModel(
             playerViewModel, variant: variant, resumeCandidate: resumeCandidate, resumeTime: resumeTime,
-            playbackRate: playbackRate, shouldAutoplay: shouldAutoplay, playbackHandoffSource: playbackHandoffSource)
+            playbackRate: playbackRate, shouldAutoplay: shouldAutoplay, playbackHandoffSource: playbackHandoffSource,
+            startupProvenance: createdPlayer.startupProvenance)
         signpostMessage = "bvid=\(detail.bvid) ready autoplay=\(shouldAutoplay)"
     }
     func installStablePlayerViewModel(
         _ playerViewModel: PlayerStateViewModel, variant: PlayVariant, resumeCandidate: PlaybackResumeCandidate,
         resumeTime: TimeInterval, playbackRate: BiliPlaybackRate, shouldAutoplay: Bool,
-        playbackHandoffSource: PlayerStateViewModel?
+        playbackHandoffSource: PlayerStateViewModel?,
+        startupProvenance: StartupPlayerLaunchProvenance? = nil
     ) {
         guard !isPlaybackInvalidatedForNavigation else {
             playerViewModel.stop(reason: .navigation)
             return
         }
-        configureStablePlayerStartupCallbacks(playerViewModel)
+        configureStablePlayerStartupCallbacks(playerViewModel, startupProvenance: startupProvenance)
         playerViewModel.setPlaybackRate(playbackRate)
         playerViewModel.setPlaybackIntent(shouldAutoplay)
         playerViewModel.setInitialManualPlaybackPrompt(isAwaitingInitialManualPlayback && !shouldAutoplay)
@@ -368,25 +434,40 @@ extension VideoDetailViewModel {
     }
     private func makeStablePlayerViewModel(
         variant: PlayVariant, alternateVideoRenditions: [PlayerVideoRenditionSource], resumeTime: TimeInterval,
-        forcedEngine: PlayerRenderingEngine? = nil
-    ) -> PlayerStateViewModel {
+        forcedEngine: PlayerRenderingEngine? = nil,
+        allowsStartupMeasurement: Bool = true
+    ) -> (playerViewModel: PlayerStateViewModel, startupProvenance: StartupPlayerLaunchProvenance?) {
+        startupPlayerGeneration &+= 1
+        let capturedPlayerGeneration = startupPlayerGeneration
         let isAudioOnly = playbackContentMode == .audioOnly
         let listenAudioVariant = isAudioOnly ? resolvedVideoListenAudioVariant : nil
-        let isOffline = variant.videoURL?.isFileURL == true || variant.audioURL?.isFileURL == true
-        let measuredTap:StartupTapIntent? = {
-            guard let intent=startupTapIntent,let cid=selectedCID,
-                !isAudioOnly,!isOffline,
-                StartupTapMeasurementLedger.shared.bind(intent,bvid:detail.bvid,cid:cid) else{return nil}
-            if resumeTime>0.25{
-                StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"resume"])
-                StartupTapMeasurementLedger.shared.invalidate(intent,reason:"startupResumeExcluded")
+        let isOffline = variant.videoURL?.isFileURL == true
+            || variant.audioURL?.isFileURL == true
+            || lastPlayURLSource == "offline"
+        if allowsStartupMeasurement, isOffline || isAudioOnly, let intent = startupTapIntent {
+            StartupTapMeasurementLedger.shared.invalidate(
+                intent,
+                reason: isOffline ? "offlinePlayback" : "audioOnlyPlayback")
+            clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: true)
+        }
+        let measuredTap: StartupTapIntent? = {
+            guard allowsStartupMeasurement,
+                  !isPlaybackInvalidatedForNavigation,
+                  let intent = startupTapIntent,
+                  let cid = selectedCID, cid > 0,
+                  !isAudioOnly, !isOffline,
+                  StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
+            else { return nil }
+            if resumeTime > 0.25 {
+                StartupTapMeasurementLedger.shared.evidence(intent, values: ["cohort": "resume"])
+                StartupTapMeasurementLedger.shared.invalidate(intent, reason: "startupResumeExcluded")
+                startupTapIntent = nil
+                activePlayURLLoadProvenance = nil
                 return nil
             }
-            StartupTapMeasurementLedger.shared.evidence(intent,values:[
-                "cache":lastPlayURLSource == "offline" ? "unknown":startupTapCacheDisposition,
-                "playURLSource":lastPlayURLSource ?? "unknown",
-                "detailElapsedMs":detailLoadElapsedMilliseconds.map(String.init) ?? "unknown",
-                "playURLElapsedMs":playURLElapsedMilliseconds.map(String.init) ?? "unknown"
+            StartupTapMeasurementLedger.shared.evidence(intent, values: [
+                "detailElapsedMs": detailLoadElapsedMilliseconds.map(String.init) ?? "unknown",
+                "playURLElapsedMs": playURLElapsedMilliseconds.map(String.init) ?? "unknown"
             ])
             return intent
         }()
@@ -600,13 +681,28 @@ extension VideoDetailViewModel {
                     referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
                 artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
                 playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
-            if let measuredTap {
+            let provenance: StartupPlayerLaunchProvenance? = {
+                guard let measuredTap, let cid = selectedCID, cid > 0 else { return nil }
+                let engineMarker = resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine)
                 StartupTapMeasurementLedger.shared.recordViewModelInit(
                     measuredTap,
-                    engine: resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine),
+                    bvid: detail.bvid,
+                    cid: cid,
+                    engine: engineMarker,
                     at: CACurrentMediaTime())
-            }
-            return playerViewModel
+                return StartupPlayerLaunchProvenance(
+                    playerTap: measuredTap,
+                    playerBVID: detail.bvid,
+                    playerCID: cid,
+                    playerGeneration: capturedPlayerGeneration,
+                    playURLGeneration: startupPlayURLGeneration,
+                    playURLLoadStartTime: playURLLoadStartTime,
+                    navigationLifecycleGeneration: navigationLifecycleGeneration,
+                    isOffline: isOffline,
+                    isAudioOnly: isAudioOnly,
+                    engine: engineMarker)
+            }()
+            return (playerViewModel, provenance)
         } else {
             resolvedCDNPreference = libraryStore.effectivePlaybackCDNPreference
         }
@@ -627,13 +723,28 @@ extension VideoDetailViewModel {
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
             playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
-        if let measuredTap {
+        let provenance: StartupPlayerLaunchProvenance? = {
+            guard let measuredTap, let cid = selectedCID, cid > 0 else { return nil }
+            let engineMarker = resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine)
             StartupTapMeasurementLedger.shared.recordViewModelInit(
                 measuredTap,
-                engine: resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine),
+                bvid: detail.bvid,
+                cid: cid,
+                engine: engineMarker,
                 at: CACurrentMediaTime())
-        }
-        return playerViewModel
+            return StartupPlayerLaunchProvenance(
+                playerTap: measuredTap,
+                playerBVID: detail.bvid,
+                playerCID: cid,
+                playerGeneration: capturedPlayerGeneration,
+                playURLGeneration: startupPlayURLGeneration,
+                playURLLoadStartTime: playURLLoadStartTime,
+                navigationLifecycleGeneration: navigationLifecycleGeneration,
+                isOffline: isOffline,
+                isAudioOnly: isAudioOnly,
+                engine: engineMarker)
+        }()
+        return (playerViewModel, provenance)
     }
     private func resolvedStartupEngineMarker(
         for playerViewModel: PlayerStateViewModel? = nil,
@@ -723,7 +834,10 @@ extension VideoDetailViewModel {
             dynamicRange:variant.dynamicRange,accountScope:context.accountScope,scope:scope,selection:network,
             authorization:authorization,isSecurityOwnerCurrent:currentSecurityOwner)
     }
-    func configureStablePlayerStartupCallbacks(_ playerViewModel: PlayerStateViewModel) {
+    func configureStablePlayerStartupCallbacks(
+        _ playerViewModel: PlayerStateViewModel,
+        startupProvenance: StartupPlayerLaunchProvenance? = nil
+    ) {
         playerViewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
         playerViewModel.setAutomaticPictureInPictureFromInlineAllowed(libraryStore.pictureInPictureEnabled)
         playerViewModel.setPictureInPictureEnabled(
@@ -759,13 +873,15 @@ extension VideoDetailViewModel {
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
             self.resetPlaybackRecoveryBudgetsForExplicitUserRetry()
         }
-        playerViewModel.onPlaybackFailureWithReason = { [weak self, weak playerViewModel] message, reason in
+        playerViewModel.onPlaybackFailureWithReason = { [weak self, weak playerViewModel, startupProvenance] message, reason in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
                 let variant = self.selectedPlayVariant
             else { return }
-            if let intent = self.startupTapIntent {
+            if let provenance = startupProvenance, self.acceptsStartupCallback(provenance: provenance) {
                 StartupTapMeasurementLedger.shared.recordLaunchFailure(
-                    intent,
+                    provenance.playerTap,
+                    bvid: provenance.playerBVID,
+                    cid: provenance.playerCID,
                     reason: message ?? PlayerEngineError.unsupportedMedia.localizedDescription)
             }
             let preservedIntent = playerViewModel.consumeFailurePlaybackIntent()
@@ -780,13 +896,19 @@ extension VideoDetailViewModel {
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
             self.handleBufferingPressure(count)
         }
-        playerViewModel.onFirstFramePresented = { [weak self, weak playerViewModel] in
+        playerViewModel.onFirstFramePresented = { [weak self, weak playerViewModel, startupProvenance] in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
-            if let intent = self.startupTapIntent {
-                StartupTapMeasurementLedger.shared.recordEngineFirstFrameMarker(
-                    intent,
-                    engine: self.resolvedStartupEngineMarker(for: playerViewModel),
-                    at: CACurrentMediaTime())
+            if let provenance = startupProvenance, self.acceptsStartupCallback(provenance: provenance) {
+                let resolvedEngine = self.resolvedStartupEngineMarker(for: playerViewModel)
+                let effectiveEngine = resolvedEngine != .unknown ? resolvedEngine : provenance.engine
+                if effectiveEngine == .avplayer {
+                    StartupTapMeasurementLedger.shared.recordEngineFirstFrameMarker(
+                        provenance.playerTap,
+                        bvid: provenance.playerBVID,
+                        cid: provenance.playerCID,
+                        engine: .avplayer,
+                        at: CACurrentMediaTime())
+                }
             }
             self.isSwitchingVideoListenMode = false
             self.finishPlaybackStartupWaiters(with: .firstFrame)
@@ -823,6 +945,10 @@ extension VideoDetailViewModel {
         fromInAppMiniPlayer: Bool = false
     ) {
         let playerViewModel = session.playerViewModel
+        if let intent = startupTapIntent {
+            StartupTapMeasurementLedger.shared.invalidate(intent, reason: "miniPlayerAdopted")
+        }
+        clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: true)
         detail = session.video
         selectedCID = session.selectedCID
         playVariants = session.playVariants
@@ -937,7 +1063,8 @@ extension VideoDetailViewModel {
                 variant: variant,
                 alternateVideoRenditions: [],
                 resumeTime: resumeTime,
-                forcedEngine: MPVPlayerRenderingEngine())
+                forcedEngine: MPVPlayerRenderingEngine(),
+                allowsStartupMeasurement: false).playerViewModel
             mpvPlayerViewModel.setVolume(volume)
             mpvPlayerViewModel.setMuted(isMuted)
 
@@ -1280,7 +1407,8 @@ extension VideoDetailViewModel {
                 variant: variant,
                 alternateVideoRenditions: [],
                 resumeTime: resumeTime,
-                forcedEngine: AVPlayerHLSBridgeEngine())
+                forcedEngine: AVPlayerHLSBridgeEngine(),
+                allowsStartupMeasurement: false).playerViewModel
             avPlayerVM.markAsHybridMiniPlayerHandoffTarget()
             avPlayerVM.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
             avPlayerVM.setAutomaticPictureInPictureFromInlineAllowed(libraryStore.pictureInPictureEnabled)
