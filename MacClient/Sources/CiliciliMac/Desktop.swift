@@ -793,6 +793,7 @@ nonisolated struct MacRelatedReturnStack {
     private var pendingReadyAudioAdmission:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?
     private var experimentalAudioPrepareTask:Task<Void,Never>?
     private var experimentalAudioSpentMediaID:UUID?
+    private var preNativeTrapSingleOpenMediaID:UUID?
     private var experimentalAudioLease:HLSVerifiedStartupPrefix.MacWinnerLease?
     private var experimentalAudioOwner:MPVAudioRelayBindingExperiment.Owner?
     private var experimentalAudioProofObservation:MacAudioProofObservation?
@@ -1038,7 +1039,8 @@ nonisolated struct MacRelatedReturnStack {
             guard plan.confirmedColdAudioCapability?.matches(tap:tap,entry:playURLLoadCoordinator.activeEntryIntent,
                     bvid:movie.bvid,cid:cid,requestedCID:requestedPlaybackCID,now:CACurrentMediaTime())==true,
                   let measurement=startupTapAttempt,
-                  StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement),
+                  (StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) ||
+                    preNativeTrapSingleOpenMediaID==mediaID),
                   StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid) else{
                 record("coldCapabilityIneligible");return nil
             }
@@ -1552,6 +1554,7 @@ nonisolated struct MacRelatedReturnStack {
                 if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
                    NetworkPathSnapshot.shared.networkUnavailable != true {
                     for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                        MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: plan.scope, ttl: 180)
                         PlaybackCDNRouteHealthStore.shared.record(
                             url: entry.url, scope: plan.scope, succeeded: false, isStartup: true,
                             slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,
@@ -1584,6 +1587,7 @@ nonisolated struct MacRelatedReturnStack {
                             self.experimentalAudioSpentMediaID = nil
                         }
                     }
+                    self.preNativeTrapSingleOpenMediaID = mediaID
                     self.relayStartTask = nil
                     self.nativeSession.reset(to:.idle)
                     self.activePlan = replacement

@@ -881,6 +881,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
 
         let normalizedFailedHosts = Set(
             liveFailedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let redirectDemotedHosts = MPVVideoRedirectHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
         let lookupHealth: (URL) -> PlaybackCDNRouteHealthSummary = { url in
             let host = url.host ?? ""
             if let healthSummary {
@@ -895,7 +896,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 let host = (url.host ?? "").lowercased()
                 let summary = lookupHealth(url)
                 let tier: Int
-                if normalizedFailedHosts.contains(host) || summary.isDegraded {
+                if normalizedFailedHosts.contains(host) || redirectDemotedHosts.contains(host) || summary.isDegraded {
                     tier = 2
                 } else if summary.isTrustedCandidate {
                     tier = 0

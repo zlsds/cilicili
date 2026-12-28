@@ -524,7 +524,7 @@ nonisolated struct MPVOpenAudioRequestTransport:HLSRemoteRangeTransport {
 /// One confirmed-demand original upstream stream, never a second media cache.
 /// Admission proves the response and first bytes, NOT a complete object/EOF.
 nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unchecked Sendable {
-    static let maximumInitialBytes = 256 * 1024
+    static let maximumInitialBytes = 1024 * 1024
     /// The same proven single-request path; Debug retains explicit A/B control.
     static func policyEnabled(debug:Bool,explicitDebug:Bool)->Bool {
         debug ? explicitDebug:true
@@ -780,7 +780,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                  initialOnly:Bool,onDecision:@escaping @Sendable (Int64)->Void) {
         self.descriptor=descriptor;self.authorization=authorization;originalRequest=request;self.base=base;self.onDecision=onDecision
         self.initialBodyBytes=initialBodyBytes;self.initialOnly=initialOnly
-        pending=OSAllocatedUnfairLock(initialState:Optional(replay));deadline=authorization.leaseClock()+1
+        pending=OSAllocatedUnfairLock(initialState:Optional(replay));deadline=authorization.leaseClock()+(initialOnly ? 2.5:1.0)
     }
     deinit {cancelUnused()}
     func cancelUnused(reason:Int64=4){if let stream=pending.withLock({state in let stream=state;state=nil;return stream}){onDecision(reason);stream.cancel()}}
@@ -1463,16 +1463,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     /// connection cannot transfer proof to another audio round.
     func preNativeRetainedPlaybackURL(networkGeneration:UInt64)->URL? {
         guard networkGeneration==NetworkPathSnapshot.shared.networkGeneration else{return nil}
-        return stateLock.withLock {state in
+        let retained:URL? = stateLock.withLock {state in
             guard !state.isClosed,state.isStarted,state.stickyEpoch==networkGeneration,
                   state.telemetry.getCount==0,state.telemetry.headCount==0,
                   state.activeConnections.isEmpty,state.activeTasks.isEmpty,
                   let port=state.listenerPort,let descriptor=state.pinnedDescriptor,
                   state.stickyURL==descriptor.anchorURL,state.invalidCandidateEpochs[descriptor.anchorURL] != networkGeneration,
                   let evidence=state.candidateEvidence[descriptor.anchorURL],evidence.disposition == .confirmedPlayable,
-                  evidence.reason=="ok",evidence.statusCode==206 else{return nil}
+                  (evidence.reason=="ok" || evidence.reason=="openRangeFirstBytes"),evidence.statusCode==206 else{return nil}
             return URL(string:"http://127.0.0.1:\(port.rawValue)\(routePath)")
         }
+        if retained != nil { discardVideoStartupHandoff() }
+        return retained
     }
     func admitNativeBodyHealthSample(sessionID:String,planScope:PlaybackCDNRouteHealthScope,playbackURL:URL,usedRescue:Bool=false) {
         guard sessionID==scope.sessionID, MPVNativeVideoBodyHealthAdmission.permitsSource(automatic:scope.isAutomaticSelection,usedRescue:usedRescue),
@@ -2712,7 +2714,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let primaryStart = CACurrentMediaTime()
         // Only the exact confirmed primary can claim the experiment. The
         // existing strict 0-0 probe owns failures and all backup admission.
-        let trialBudget=min(0.9,max(0,primaryTimeout-0.25))
+        let trialBudget=min(0.50,max(0,primaryTimeout-0.25))
         let trialFailure=OSAllocatedUnfairLock<(Error,Bool)?>(initialState:nil)
         var trialWasAdmitted=false
         if var auth=experimentalVideoAuthorization,scope.isAutomaticSelection,trialBudget>0.1,

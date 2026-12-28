@@ -2789,7 +2789,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                                 applyMobileLocalAudioEffect(localEffect,handle:handle,local:local,into:&batch)
                                 if rc>=0 {
                                     let epoch=audioRecoveryEpoch,gen=currentGeneration
-                                    queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
+                                    queue.asyncAfter(deadline:.now()+.milliseconds(450)){[weak self] in
                                         guard let self,!self.isShutDown,self.audioRecoveryEpoch==epoch,self.currentGeneration==gen,
                                               self.audioStartup.experimentalRelayCommandID==id,self.audioStartup.pendingCommand==id,
                                               let handle=self.mpv,let currentLocal=self.mobileLocalAudio else{return}
@@ -4588,6 +4588,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             confirmedFailedDirectVideoURLs.formUnion(failedURLs)
                             if !audioRecoveryScope.isUnknown, NetworkPathSnapshot.shared.networkUnavailable != true {
                                 for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                                    MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: audioRecoveryScope, ttl: 180)
                                     PlaybackCDNRouteHealthStore.shared.record(
                                         url: entry.url, scope: audioRecoveryScope, succeeded: false, isStartup: true,
                                         slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,

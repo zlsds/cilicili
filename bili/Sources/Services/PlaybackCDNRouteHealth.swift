@@ -712,6 +712,75 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
 
 /// Session-scoped, in-memory avoidance tracker for external audio hosts that failed
 /// open/verification in the current `(networkClass, protocolFamily, networkGeneration)` scope.
+/// Ephemeral per-network-generation soft-demotion of video UPOS hosts that returned a
+/// policy-disallowed 302 redirect. Immediate 1-strike TTL demotion avoids repeating the same
+/// redirecting host 3x before PlaybackCDNRouteHealthModel's 3-sample degradation threshold trips.
+nonisolated final class MPVVideoRedirectHostAvoidance: @unchecked Sendable {
+    static let shared = MPVVideoRedirectHostAvoidance()
+    static let defaultTTL: TimeInterval = 180
+
+    private struct Key: Hashable, Sendable {
+        let scopeKey: String
+        let host: String
+    }
+
+    private struct Entry: Sendable {
+        let generation: UInt64
+        let expiresAt: Date
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+    private var highestGeneration: UInt64 = 0
+
+    private static func normalizedHost(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty
+        else { return nil }
+        return URL(string: trimmed)?.host?.lowercased() ?? trimmed
+    }
+
+    func markAvoided(
+        host rawHost: String?,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        ttl: TimeInterval = defaultTTL,
+        now: Date = Date()
+    ) {
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost), ttl > 0 else { return }
+        lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return }
+            if scope.networkGeneration > highestGeneration {
+                highestGeneration = scope.networkGeneration
+            }
+            entries = entries.filter { _, entry in
+                entry.generation == highestGeneration && entry.expiresAt > now
+            }
+            let key = Key(scopeKey: scope.key, host: host)
+            let expiry = now.addingTimeInterval(ttl)
+            let next = max(entries[key]?.expiresAt ?? .distantPast, expiry)
+            entries[key] = Entry(generation: scope.networkGeneration, expiresAt: next)
+        }
+    }
+
+    func avoidedHosts(scope: PlaybackCDNRouteHealthScope = .current(), now: Date = Date()) -> Set<String> {
+        guard !scope.isUnknown else { return [] }
+        return lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return [] }
+            return Set(entries.compactMap { key, entry in
+                key.scopeKey == scope.key && entry.generation == scope.networkGeneration && entry.expiresAt > now
+                    ? key.host : nil
+            })
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            entries.removeAll()
+            highestGeneration = 0
+        }
+    }
+}
+
 /// Never persists to disk; automatically invalidates entries on TTL expiry or generation change.
 nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     static let shared = MPVExternalAudioHostAvoidance()

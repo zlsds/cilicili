@@ -1190,7 +1190,7 @@ nonisolated struct HLSVerifiedStartupPrefix: Sendable {
 /// Offline confirmed-demand audio tail handoff. No listener, real producer, or
 /// production caller. The existing shared streamer owns any claimed stream.
 nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@unchecked Sendable {
-    static let maximumParkedBytes=128*1024
+    static let maximumParkedBytes=512*1024
     private struct CachedHeaderStream:HLSRemoteRangeTransportStream {
         let upstream:any HLSRemoteRangeTransportStream
         let header:HTTPURLResponse
