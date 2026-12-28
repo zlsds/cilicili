@@ -216,6 +216,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
 @MainActor final class MacMPVMetalHostView: NSView, NSGestureRecognizerDelegate {
     var onDrawableChange: ((CGSize) -> Void)?
     var onWindowAttachment: ((Bool) -> Void)?
+    var retireStartupVideoHandoff: (() -> Void)?
     var onPlaybackInput: ((MacPlaybackInputCommand) -> Bool)?
     var onPointerActivity: (() -> Void)?
     var onGesturePreview: ((Double?) -> Void)?
@@ -314,12 +315,18 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         appResignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetGestures(reason: .background) }
+            MainActor.assumeIsolated {
+                self?.retireStartupVideoHandoff?()
+                self?.resetGestures(reason: .background)
+            }
         }
         screenLockObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetGestures(reason: .systemInterrupted) }
+            MainActor.assumeIsolated {
+                self?.retireStartupVideoHandoff?()
+                self?.resetGestures(reason: .systemInterrupted)
+            }
         }
     }
 
@@ -518,13 +525,16 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             resignKeyObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification, object: window, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.resetGestures(reason: .systemInterrupted) }
+                MainActor.assumeIsolated {
+                    self?.retireStartupVideoHandoff?()
+                    self?.resetGestures(reason: .systemInterrupted)
+                }
             }
         }
         let attached = window != nil
         if lastAttached != attached {
             lastAttached = attached
-            if !attached { lastSize = nil; resetGestures(reason: .disappear) }
+            if !attached { retireStartupVideoHandoff?();lastSize = nil; resetGestures(reason: .disappear) }
             onWindowAttachment?(attached)
         }
         synchronizeSurface()

@@ -516,6 +516,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         // A retired startup lease is distinct from stopping the ordinary relay.
         var canOffer:@Sendable ()->Bool = {true}
         var claim:@Sendable ()->Bool = {true}
+        var claimIsCurrent:@Sendable ()->Bool = {true}
         var relayAlive:@Sendable ()->Bool = {true}
         func permits(_ url: URL) -> Bool {
             guard isCurrent(),NetworkPathSnapshot.shared.networkGeneration==networkGeneration,
@@ -587,7 +588,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                       response.url?.absoluteString==url.absoluteString else{return nil}
                 if MPVStableVideoRangeRelay.isDisallowedRedirectResponse(response,requestURL:url) {
                     let target=response.value(forHTTPHeaderField:"Location").flatMap{URL(string:$0.trimmingCharacters(in:.whitespacesAndNewlines),relativeTo:response.url ?? url)?.absoluteURL}
-                    if !Task.isCancelled,authorization.permits(url),authorization.canOffer(),CACurrentMediaTime()<deadlineAt {
+                    if stream.observedNoRedirects==true,!Task.isCancelled,authorization.permits(url),authorization.canOffer(),CACurrentMediaTime()<deadlineAt {
                         let error=MPVStableVideoRangeRelay.HLSRemoteDisallowedRedirectError(statusCode:response.statusCode,targetHostLabel:MPVStableVideoRangeRelay.strictCDNHostLabel(for:target?.host),
                             excludedByMCDNPolicy:target.map{!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}==true)
                         onDisallowedRedirect(error);onFailure(error,false)
@@ -595,7 +596,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     return nil
                 }
                 if response.statusCode>=400 {
-                    if !Task.isCancelled,authorization.permits(url),authorization.canOffer(),CACurrentMediaTime()<deadlineAt {
+                    if stream.observedNoRedirects==true,!Task.isCancelled,authorization.permits(url),authorization.canOffer(),CACurrentMediaTime()<deadlineAt {
                         onFailure(HLSBridgeRemoteFailure.httpStatus(response.statusCode,url:response.url,range:.init(start:0,endInclusive:0)),false)
                     }
                     return nil
@@ -619,7 +620,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                 Task.detached{[weak lease] in try? await Task.sleep(for:.seconds(1));lease?.cancelUnused(reason:3)}
                 return lease
             }catch let error as URLError{
-                if error.code != .cancelled,!Task.isCancelled,authorization.permits(url),authorization.canOffer(),CACurrentMediaTime()<deadlineAt{onFailure(error,false)}
+                if stream.observedNoRedirects==true,error.code != .cancelled,!Task.isCancelled,authorization.permits(url),authorization.canOffer(),CACurrentMediaTime()<deadlineAt{onFailure(error,false)}
                 return nil
             }catch{return nil}
         }onCancel:{abandon()}
@@ -661,8 +662,20 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
               request.httpBody==nil,request.httpBodyStream==nil else{onDecision(2);replay.cancel();return cold(request)}
         // Atomically accept this first GET against the current listener owner.
         // If seek/retirement won, the normal cold route may still be used.
-        guard authorization.claim(),!Task.isCancelled,authorization.relayAlive() else{onDecision(4);replay.cancel();return cold(request)}
-        guard replay.upstream.releaseParkedLimit() else{onDecision(5);replay.cancel();return cold(request)}
+        guard authorization.claim() else{onDecision(4);replay.cancel();return cold(request)}
+        // Claim may race owner retirement, credential/network changes or TTL.
+        // Once a claim was accepted, a stale owner cannot expose parked bytes
+        // or open a replacement request on that retired startup's behalf.
+        guard !Task.isCancelled,authorization.relayAlive(),authorization.claimIsCurrent(),
+              authorization.permits(descriptor.anchorURL),CACurrentMediaTime()<deadline else{
+            onDecision(4);replay.cancel();return Cancelled()
+        }
+        let released=replay.upstream.releaseParkedLimit()
+        guard !Task.isCancelled,authorization.relayAlive(),authorization.claimIsCurrent(),
+              authorization.permits(descriptor.anchorURL),CACurrentMediaTime()<deadline else{
+            onDecision(4);replay.cancel();return Cancelled()
+        }
+        guard released else{onDecision(5);replay.cancel();return cold(request)}
         claimed.withLock{$0=true};onDecision(1)
         return replay
     }
@@ -770,6 +783,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 isCurrentOwner:isCurrentOwner())
         }
     }
+    private enum VideoStartupHandoffState:Sendable,Equatable {case available,claimed,retired}
     private struct State: Sendable {
         var isClosed = false
         var isStarted = false
@@ -800,7 +814,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var startupRangeSampleCount = 0
         var nativeBodyHealthAdmission: MPVNativeVideoBodyHealthAdmission?
         var nativeBodyHealthSpent = false
-        var videoStartupHandoffRetired = false
+        var videoStartupHandoffState:VideoStartupHandoffState = .available
         var audioPreparationSpent=false
         var audioReservation:(id:UUID,owner:MPVAudioRelayBindingExperiment.Owner)?
         var audioRoute:ExperimentalAudioRoute?
@@ -1627,7 +1641,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         // Same stateLock order as publish and the first GET. A concurrent
         // seek/owner retirement also invalidates offers not yet published.
         let lease=stateLock.withLock {state in
-            state.videoStartupHandoffRetired=true
+            state.videoStartupHandoffState = .retired
             return videoHandoff.withLock{pending in let lease=pending;pending=nil;return lease}
         }
         lease?.cancelUnused()
@@ -2174,16 +2188,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var trialWasAdmitted=false
         if var auth=experimentalVideoAuthorization,scope.isAutomaticSelection,trialBudget>0.1,
            auth.permits(primaryURL),!Task.isCancelled,
-           !stateLock.withLock({$0.isClosed || $0.videoStartupHandoffRetired}) {
+           !stateLock.withLock({$0.isClosed || $0.videoStartupHandoffState != .available}) {
             auth.canOffer={ [weak self] in
-                self?.stateLock.withLock{ !$0.isClosed && !$0.videoStartupHandoffRetired } ?? false
+                self?.stateLock.withLock{ !$0.isClosed && $0.videoStartupHandoffState == .available } ?? false
             }
             auth.claim={ [weak self] in
                 self?.stateLock.withLock{state in
-                    guard !state.isClosed,!state.videoStartupHandoffRetired,state.telemetry.getCount>=1 else{return false}
-                    state.videoStartupHandoffRetired=true
+                    guard !state.isClosed,state.videoStartupHandoffState == .available,state.telemetry.getCount>=1 else{return false}
+                    state.videoStartupHandoffState = .claimed
                     return true
                 } ?? false
+            }
+            auth.claimIsCurrent={ [weak self] in
+                self?.stateLock.withLock{ !$0.isClosed && $0.videoStartupHandoffState == .claimed } ?? false
             }
             auth.relayAlive={ [weak self] in self?.stateLock.withLock{!$0.isClosed} ?? false }
             let ownerAuth=auth
@@ -2198,7 +2215,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 })
                 if let trialResult,let lease=trialResult {
                     let published=stateLock.withLock {state ->Bool in
-                        guard !state.isClosed,!state.videoStartupHandoffRetired,state.telemetry.getCount==0 else{return false}
+                        guard !state.isClosed,state.videoStartupHandoffState == .available,state.telemetry.getCount==0 else{return false}
                         return videoHandoff.withLock {pending ->Bool in
                             guard pending==nil else{return false};pending=lease;return true
                         }
@@ -2233,7 +2250,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             discardVideoStartupHandoff()
             return ProbeResult(failureCategory:"cancelled")
         }
-        let exactTrialFailure=stateLock.withLock{$0.videoStartupHandoffRetired} ? nil:trialFailure.withLock{$0}
+        func currentTrialOwner()->Bool {
+            !Task.isCancelled && experimentalVideoAuthorization?.permits(primaryURL)==true &&
+                stateLock.withLock{!$0.isClosed && $0.videoStartupHandoffState == .available}
+        }
+        let exactTrialFailure=currentTrialOwner() ? trialFailure.withLock{$0}:nil
         let primaryOutcome:SingleProbeOutcome
         if let failure=exactTrialFailure {primaryOutcome = .failure(error:failure.0,isDeterministicIdentity:failure.1)}
         else {
@@ -2254,6 +2275,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 failureCategory: "none",
                 backupState: Self.primarySuccessBackupState(hasBackupCandidates: backupURL != nil))
         case .failure(let error, let isDeterministicIdentity):
+            // The earlier normal 0-0 baseline retains its own evidence policy.
+            // A trial failure is consumed only by its still-current startup.
+            guard exactTrialFailure==nil || currentTrialOwner() else{return ProbeResult(failureCategory:"cancelled")}
             let primaryClass = Self.classifyProbeError(error, isDeterministicIdentity: isDeterministicIdentity)
             recordCandidateEvidence(
                 url: primaryURL, disposition: primaryClass.disposition,
@@ -2265,12 +2289,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let primaryStatusCode = primaryClass.statusCode
             let primaryURLErrorCode = Self.redactedURLErrorCode(for: error)
             let primaryLeg = transport.probeLeg(url: primaryURL, requiresDelivery: false)
+            guard exactTrialFailure==nil || currentTrialOwner() else{return ProbeResult(failureCategory:"cancelled")}
             if !isDeterministicIdentity, let primaryLeg {
                 recordRouteHealth(primaryLeg, .upstreamError(error), isStartup: true)
             }
             // Only retain an exact attempt-local rejection. A denied redirect cannot
             // become a valid range leg by retrying it after the backup stalls.
             // Never remember a soft probe miss, or borrow the backup's network epoch.
+            guard exactTrialFailure==nil || currentTrialOwner() else{return ProbeResult(failureCategory:"cancelled")}
             let rejectedPrimaryEpoch = isDeterministicIdentity || error is MPVRelayAnchorEmptyBodyEOF
                 || error is HLSRemoteDisallowedRedirectError ? primaryLeg?.scope.networkGeneration : nil
             let isClosed = stateLock.withLock { $0.isClosed }
@@ -2292,6 +2318,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let backupHostLabel = Self.strictCDNHostLabel(for: backupURL.host)
             let backupStart = CACurrentMediaTime()
             let backupOutcome = await probeSingle(url: backupURL, timeoutSeconds: remaining)
+            guard exactTrialFailure==nil || currentTrialOwner() else{return ProbeResult(failureCategory:"cancelled")}
             let backupElapsedMs = Int(((CACurrentMediaTime() - backupStart) * 1_000).rounded())
             guard case .success(let backupDescriptor) = backupOutcome else {
                 var backupReason: String?

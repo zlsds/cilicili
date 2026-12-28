@@ -763,7 +763,12 @@ nonisolated struct MacRelatedReturnStack {
         noteStartupSubphase("macSurfaceAttachedMs",extra:["macSurfaceReused":nativeSurface === view ? "1":"0"])
         if nativeSurface === view { startNativeIfReady();return }
         nativeSurface?.onDrawableChange = nil
+        nativeSurface?.retireStartupVideoHandoff = nil
         nativeSurface=view
+        view.retireStartupVideoHandoff = { [weak self,weak view] in
+            guard let self,let view,self.nativeSurface===view else{return}
+            self.nativeRelay?.discardVideoStartupHandoff()
+        }
         view.onDrawableChange = { [weak self, weak view] pixels in
             guard let self, let view, self.nativeSurface === view else { return }
             if let attempt = self.nativeSession.submittedAttempt {
@@ -1089,14 +1094,16 @@ nonisolated struct MacRelatedReturnStack {
         let videoAuthorization:MPVVideoOpenRangeHandoff.Authorization? = {
             guard MPVVideoOpenRangeHandoff.enabled,NSApp.isActive,
                   MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
-                  scope.approvedURLs.first?.absoluteString==preferred.absoluteString,!preferred.isPCDNOrMCDNURL,
+                  scope.approvedURLs.first?.absoluteString==preferred.absoluteString,!preferred.isPCDNOrMCDNURL,excluded.isEmpty,
                   MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(preferred),
                   let accountMID=plan.accountMID,accountMID>0,
                   recoveryAttemptCount==0,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
                   !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime==0,
                   let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
                   manifest.bvid==movie.bvid,manifest.cid==cid,
-                  let tap=startupTapIntent,tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
+                  let tap=startupTapIntent,let measurement=startupTapAttempt,
+                  StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement),
+                  StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid),
                   PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
             let account=catalog.account
             return .init(networkGeneration:plan.scope.networkGeneration,reusableUntil:manifest.expiresAt,isCurrent:{
@@ -2126,7 +2133,9 @@ nonisolated struct MacRelatedReturnStack {
         }
         // A history/seek intent arriving during preparation cannot claim a
         // speculative from-zero body. Keep the existing pinned video route.
-        if nativeResumeTime != 0 || nativeResumePaused || editingSeek || !NSApp.isActive {relay?.discardVideoStartupHandoff()}
+        if nativeResumeTime != 0 || nativeResumePaused || editingSeek || !NSApp.isActive || view.window?.isKeyWindow != true {
+            relay?.discardVideoStartupHandoff()
+        }
         let timingObserver:MacMPVBackend.StartupTimingObserver?
         if let intent=startupTapIntent,let measurementID=startupTapAttempt{
             timingObserver={nativeID,timing in
