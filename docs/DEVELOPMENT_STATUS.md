@@ -2,6 +2,17 @@
 
 更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-29 · `2.2.3 (1152)` 三阶段稳定性/流畅度/架构补丁合入与实播验证（`refactor/player-shared-core-1112`）
+
+- **已合入**（`f9a7d186` → `6b4e92a5` → `607fe816` → `602a9e0d` → `5580824c`，已推 `fork`）：
+  - 顺序合入三阶段补丁（阶段 1 稳定性与生命周期修复、阶段 2 启动延迟/预加载与 UI 去重优化、阶段 3 路由降级解死锁/SHA-256 Range 缓存/流迭代器修复），并经 3 路 Gemini Helium High 审查及实编修复了 3 处编译错误、5 项实质 P1（`HomeView` 点卡片保留预加载、`SharedVideoRangeCache.invalidate` 串行队列防旧字节复活、`SharedPlaybackEnvironment` 冷启/断连防误重建连接池、`SharedAudioStartupState` 保留 `deferredFloor`、`fetchPlayURL` P1 `startupPage` 归一化）并撤回未接线半成品 `playbackGenerations`。
+- **已验证（单测门禁 `r4`）**：`mac-default-test` **124/124**、`mac-native-test` **124/124**、`ios-shared-test` **82/82**（`exitCode=0`）。
+- **已验证（Mac 正式版 `1152` 50 视频冷搜基准，Gemini Helium High 执行）**：
+  - 有效出帧 **`49/50` (98.0%)**（`fixed_22: 22/22` P50 `576.6 ms` 历史最佳、`hard_9: 9/9` max `846.1 ms`、`reserve_19: 18/19`，仅 `R-home-10` 上游坏 CID）。
+  - `qualifiedDrawableMs` **P50 `629.7 ms`**（48 对配对较 `1151` `-3.0 ms`、较 `1150` `-16.6 ms`）、**P90 `1184.9 ms`**、P95 `1312.3 ms`，总耗时 `240.748 s`；`audioCompatibilityFallback = 0/48`；`localVerifiedComplete = 40/48`（`winnerProof=42` / `published=41`）；`apiToLoadSubmitMs` P90 再降至 `325.5 ms`；`audioTimer` 25ms 与 `onResponseHeaders` 无系统回退（`R-home-01` 出现 1 次 `nativeRC=-12` 并安全恢复，待 05:09 Astra 排查）。
+- **已部署**：正式版 `2.2.3 (1152)`（`12ca2ec1`）已装至 Mac（Mach-O `caf6ea2ae449…`）、`Zeng’s iPhone` 与 `Duhan’s iPad`（IPA `147795dfff5d…`）。
+- **待验（`not measured`）**：iPhone / iPad 真机长播；约 05:09 自动触发 Codex Astra High 对 `1152` 完整取流与播放模块做全量审计。
+
 ## 2026-12-29 · `2.2.3 (1151)` 长尾再压 118–199 ms 与稳定性 3 P1 / 4 P2 补齐（`refactor/player-shared-core-1112`）
 
 - **已合入**（`6d023920` / `0956ecdb`）：
