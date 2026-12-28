@@ -2049,12 +2049,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let keys:WBIKeys
             if let preloadedInitial{keys=preloadedInitial.keys}
             else{keys=try await wbi(auth,purpose:.playback,extraFence:fence)}
-            var consumedPreload=false
+            let consumedPreload=OSAllocatedUnfairLock(initialState:false)
             let outcome=try await SharedPiliPlusWBIStartupPolicy.run(requestedQuality:quality,keys:keys,
                 request:{[self] q,activeKeys in
                     let preloaded:(result:Result<PlayURLData,Error>,requestStartedAt:UInt64)?
-                    if !consumedPreload,let initial=preloadedInitial,initial.queryQuality==q {
-                        consumedPreload=true
+                    if let initial=preloadedInitial,initial.queryQuality==q,
+                       consumedPreload.withLock({used in guard !used else{return false};used=true;return true}) {
                         preloaded=(initial.result,initial.requestStartedAt)
                     } else { preloaded=nil }
                     return await fetchPiliPlusWBIQualityAttempt(movie,cid:cid,auth:auth,key:key,
