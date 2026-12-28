@@ -1407,6 +1407,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                             now:.now(),current:experiment.owner,mediaMatches:stringProperty(h,"path")==audioStartup.mediaURL)
                         applyExperimentalAudioEffect(effect,h:h,experiment:experiment)
                         if handle==nil{return}
+                        if audioStartup.shouldInspectExperimentalRelayAfterReply(id:id,effect:effect) {
+                            checkAudio(h);if handle==nil{return}
+                        }
                         continue
                     }
                     emitAudioEvidence(.commandReply,raw:audioStartup.expectedURL,id:id,rc:event.error,abort:audioStartup.abortWasRequested(for:id))
@@ -1558,11 +1561,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 if let raw=event.data?.assumingMemoryBound(to:mpv_event_property.self).pointee,
                    raw.format==MPV_FORMAT_DOUBLE,let value=raw.data{
                     let pos=value.assumingMemoryBound(to:Double.self).pointee
-                    let videoReady=startupFileLoaded && sawRestart && reportedAdvancing && !audioStartup.active && !pausedIntent
-                        && stringProperty(h,"current-tracks/video/selected")=="yes"
-                        && (Int(stringProperty(h,"video-params/w") ?? "") ?? 0)>1
-                        && (Int(stringProperty(h,"video-params/h") ?? "") ?? 0)>1
-                        && stringProperty(h,"pause")=="no" && stringProperty(h,"seeking")=="no"
+                    let videoReady=isStartupVideoReady(h)
                     let observedAt=CACurrentMediaTime()
                     if startupVideoQualification.observe(position:pos,videoReady:videoReady,at:observedAt){
                         observesStartupVideo=false;mpv_unobserve_property(h,3)
@@ -1602,6 +1601,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
         loadDeadline=work;queue.asyncAfter(deadline:deadline,execute:work)
     }
+    private func isStartupVideoReady(_ h:OpaquePointer)->Bool {
+        startupFileLoaded && sawRestart && reportedAdvancing && !audioStartup.active && !pausedIntent
+            && hasHealthySelectedVideo(h)
+            && stringProperty(h,"pause")=="no" && stringProperty(h,"seeking")=="no"
+    }
     private func reportReadyIfPossible(_ h:OpaquePointer){
         guard sawRestart,!reportedAdvancing,!audioStartup.active else{return}
         // Keep normal local trial logic unchanged; revoked late raw cannot
@@ -1612,6 +1616,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         experimentalStartupAuthorization=nil
         reportedAdvancing=true;loadDeadline?.cancel();loadDeadline=nil
         let readyAt=CACurrentMediaTime()
+        if observesStartupVideo,startupVideoQualification.baseline==nil,isStartupVideoReady(h) {
+            var pos:Double=0
+            if mpv_get_property(h,"time-pos",MPV_FORMAT_DOUBLE,&pos)>=0 {
+                _=startupVideoQualification.seedBaseline(position:pos,videoReady:true)
+            }
+        }
         if let generation,startupFileLoaded,!pausedIntent {
             (surface?.layer as? MacMeasuredMetalLayer)?.markRawReady(id:generation,at:readyAt)
         }

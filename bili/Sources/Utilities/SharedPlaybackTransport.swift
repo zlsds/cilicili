@@ -717,6 +717,15 @@ nonisolated struct StartupTapPositionFence:Sendable {
 nonisolated struct StartupDrawableQualification:Sendable {
     private(set) var baseline:Double?
     private(set) var advancingAt:Double?
+    /// Seed only the initial baseline once video playback is ready and unpaused.
+    /// Never advances on its own; progression still requires a subsequent strictly
+    /// greater finite `position > baseline + 0.001` observation.
+    @discardableResult
+    mutating func seedBaseline(position:Double,videoReady:Bool)->Bool {
+        guard baseline==nil,advancingAt==nil,videoReady,position.isFinite,position>=0 else{return false}
+        self.baseline=position
+        return true
+    }
     mutating func observe(position:Double,videoReady:Bool,at:Double)->Bool {
         guard videoReady,position.isFinite,position>=0,at.isFinite,advancingAt==nil else{return false}
         guard let baseline else{self.baseline=position;return false}

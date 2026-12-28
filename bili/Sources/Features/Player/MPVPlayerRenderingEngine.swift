@@ -5507,6 +5507,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             if let attempt=startupTapSignal, isCurrentGeneration(generation), tapAttempt==attempt, !tapDrawableArmed,
                let latest=runtime?.consumeStartupTapPositionSignal(forGeneration:generation,attempt:attempt) {
                 observeTapPositionSnapshot(latest, observationSource: "nativeWake")
+            } else if shouldSyncState, isCurrentGeneration(generation), tapAttempt != nil, !tapDrawableArmed,
+                      tapQualification.baseline == nil,
+                      let latest=runtime?.latestPositionSnapshot(forGeneration:generation) {
+                observeTapPositionSnapshot(latest, observationSource: "existingSnapshot")
             }
         #endif
     }

@@ -1518,10 +1518,10 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         // parallel probe/native retry queue. Ordering alone cannot enforce this.
         var seen = Set<URL>()
         var tier0Common: [URL] = []
-        var tier1TrustedClean: [URL] = []
+        var tier1TrustedClean: [(index: Int, url: URL, score: Double)] = []
         var tier2UnprovenClean: [URL] = []
-        var tier3UnprovenMCDN: [URL] = []
-        var tier4DemotedClean: [URL] = []
+        var tier3DemotedClean: [URL] = []
+        var tier4UnprovenMCDN: [URL] = []
         var tier5DemotedMCDN: [URL] = []
         var knownFailed: [URL] = []
 
@@ -1533,7 +1533,9 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         let cellularOrdered = isCellularNetwork
             ? CellularBiliTrafficCompatibility.prioritizedURLs(rawList, isCellularNetwork: true)
             : rawList
-        for url in cellularOrdered where allows(url) && DASHAudioRecovery.accepts(url) && seen.insert(url).inserted {
+        for (index, url) in cellularOrdered.enumerated()
+            where allows(url) && DASHAudioRecovery.accepts(url) && seen.insert(url).inserted
+        {
             let host = (url.host ?? "").lowercased()
             let summary = lookupHealth(host)
             if normalizedConfirmedFailed.contains(host) {
@@ -1542,17 +1544,44 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
                 if url.isPCDNOrMCDNURL {
                     tier5DemotedMCDN.append(url)
                 } else {
-                    tier4DemotedClean.append(url)
+                    tier3DemotedClean.append(url)
                 }
             } else if url.isPCDNOrMCDNURL {
-                tier3UnprovenMCDN.append(url)
+                tier4UnprovenMCDN.append(url)
             } else if let normalizedVideoHost, host == normalizedVideoHost {
                 tier0Common.append(url)
             } else if summary.isTrustedCandidate {
-                tier1TrustedClean.append(url)
+                tier1TrustedClean.append((index, url, summary.score.isFinite ? summary.score : .infinity))
             } else {
                 tier2UnprovenClean.append(url)
             }
+        }
+        let orderedTrustedClean: [URL]
+        // An explicit backup-audio preference owns ordering inside the
+        // trusted tier. Only automatic ordering may re-rank that tier.
+        if !prefersBackupAudioURL, tier1TrustedClean.count > 1 {
+            // Pairwise epsilon equality is not transitive. Anchor each tie
+            // group to its lowest exact score, then preserve baseline order.
+            let byScore = tier1TrustedClean.sorted { lhs, rhs in
+                lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
+            }
+            var ordered: [URL] = []
+            ordered.reserveCapacity(byScore.count)
+            var first = 0
+            while first < byScore.count {
+                let anchor = byScore[first].score
+                var end = first + 1
+                while end < byScore.count {
+                    let score = byScore[end].score
+                    guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= 0.01) else { break }
+                    end += 1
+                }
+                ordered += byScore[first..<end].sorted { $0.index < $1.index }.map(\.url)
+                first = end
+            }
+            orderedTrustedClean = ordered
+        } else {
+            orderedTrustedClean = tier1TrustedClean.map(\.url)
         }
         let regionalNeutral:[URL]
         if prefersBackupAudioURL {regionalNeutral=tier2UnprovenClean}
@@ -1561,9 +1590,12 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
                 PlaybackCDNRegionalPreference.canPreferSparseHealth(lookupHealth(($0.host ?? "").lowercased()))
             }
         }
+        // Keep all clean declared routes ahead of PCDN/MCDN routes so
+        // MPVAudioStartupPrecheck's clean-wave guard never serializes a
+        // clean route behind an intervening PCDN/302/os=mcdn candidate.
         return Plan(
-            runnableURLs: tier0Common + tier1TrustedClean + regionalNeutral
-                + tier3UnprovenMCDN + tier4DemotedClean + tier5DemotedMCDN,
+            runnableURLs: tier0Common + orderedTrustedClean + regionalNeutral
+                + tier3DemotedClean + tier4UnprovenMCDN + tier5DemotedMCDN,
             knownFailedURLs: knownFailed)
     }
 }

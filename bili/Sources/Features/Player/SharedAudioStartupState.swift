@@ -169,6 +169,12 @@ nonisolated struct SharedAudioStartupState {
     func owns(_ id: UInt64) -> Bool { pendingCommand == id }
     var experimentalRelayCommandID:UInt64? {experimentalRelay?.commandID}
     var experimentalOriginalDeadline:DispatchTime? {experimentalHardDeadline}
+    /// True after a positive owned local-relay ACK clears `pendingCommand` so
+    /// the native queue inspects decoded readiness on the same drain turn
+    /// instead of waiting for a later event or verification timer.
+    func shouldInspectExperimentalRelayAfterReply(id:UInt64,effect:RelayEffect)->Bool {
+        effect == .wait && experimentalRelay?.commandID == id && experimentalRelay?.phase == .positiveACK && canInspect
+    }
     /// Only after the exact old local handle has been destroyed. A fresh raw
     /// handle inherits the original absolute startup ceiling and cannot trial
     /// another token on this logical tap.
