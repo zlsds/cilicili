@@ -2,6 +2,19 @@
 
 更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-29 · `2.2.3 (1151)` 长尾再压 118–199 ms 与稳定性 3 P1 / 4 P2 补齐（`refactor/player-shared-core-1112`）
+
+- **已合入**（`6d023920` / `0956ecdb`）：
+  1. **稳定性（3 P1 + 4 P2）**：双端单源音频二次续传跨 leg 保持已验证交付标志（`HLSRemoteRangeStreaming.swift`）；iOS 手动画质切换合并前核对旧 `currentPlayURLContextScope` 及预热前后作用域一致（`VideoDetailPlaybackVariantAndHLS.swift`）；iOS 普通 HLS Range 响应先验头再限长读取且禁非整对象 `200`，缓存写前核对长度（`HLSRemoteRangeStreaming.swift`、`AVPlayerHLSBridgeEngine.swift`、`SharedVideoRangeCache.swift`）；Mac 恢复总预算统一扣减、`seek` 失败结算 `submitted(succeeded: false)`、PiP 后台任务按 ID 清理、重定向头补删 `Proxy-Authorization`。
+  2. **严格冷启动提速（4 刀）**：视频 `probeAnchor` 150 ms 延迟单备线竞速（`MPVStableVideoRangeRelay.swift`）；Mac 首轮单开音频预检上限收至 250 ms（`Desktop.swift`）；诊断日志拼装与写入后移至 `launchNative` / `stagePreparedNative` 之后（`Desktop.swift`）；原生就绪后短间隔事件复核 `time-pos`（`MacMPVBackend.swift`）。
+- **已验证（单测门禁 `r2`）**：`mac-default-test` **124/124**、`mac-native-test` **124/124**、`ios-shared-test` **82/82**，全部 `exitCode=0`。
+- **已验证（Mac 正式版 `1151` 50 视频冷搜基准，Gemini Helium High 执行）**：
+  - 有效出帧 **`49/50` (98.0%)**（`fixed_22: 22/22`、`hard_9: 9/9`、`reserve_19: 18/19`，仅 `R-home-10` 上游坏 CID）。
+  - `qualifiedDrawableMs` **P50 `625.1 ms`**（较 `1150` 配对 48 对 `-12.3 ms`、较 `1141` `-407.8 ms`）、**P90 `1161.4 ms`**（较 `1150` **`-118.3 ms`**）、**P95 `1273.0 ms`**（较 `1150` **`-198.8 ms`**），总耗时 **`240.141 s`**（历史最快）。
+  - **`audioCompatibilityFallback = 0/48`**；`localVerifiedComplete = 40/48`（与 `1150` 持平）；`apiToLoadSubmitMs` P90 `452.3 → 349.3 ms`（`-103.0 ms`）；`fileToAudioMs` P90 `119.0 → 95.3 ms`（`-23.7 ms`）；`R-dynamic-05` 实测命中 `hedgedBackup: 1`（`-109.7 ms`）；`SF-19`/`R-home-03`/`SF-02`/`SF-13` 分别快 `1197.6`/`529.4`/`214.5`/`216.0 ms`；`R-home-11` 下探至 `382.7 ms`。
+- **已部署**：正式版 `2.2.3 (1151)`（`a0e6c67a`）已装至 Mac（Mach-O `3808e8df4a53…`）、`Zeng’s iPhone` 与 `Duhan’s iPad`（IPA `aad84f319030…`）。
+- **待验（`not measured`）**：iPhone / iPad 真机长播稳定性；约 05:09 定时触发 Codex Astra High 全模块复审。
+
 ## 2026-12-29 · `2.2.3 (1150)` 稳定性收口与首帧红线全过（`refactor/player-shared-core-1112`）
 
 - **已合入**（基于 `1148` `7213805e`，经 `1149` `e120e84a` 到 `1150` `fd1e50f6`）：
