@@ -911,14 +911,24 @@ nonisolated final class MPVNativeUnpauseAuthorization: Sendable {
         }
     }
 
-    // Lock order is owner -> system permit. Neither lock covers synchronous mpv
-    // calls (including speed repair). Revocation and async enqueue are linearized.
-    func submit(_ ticket: Ticket, immediate: Bool, _ enqueue: () -> Int32) -> Int32? {
-        state.withLock { state in
+    /// Recheck immediately before the existing synchronous native unpause. Do
+    /// not hold a main-visible lock across a potentially blocking libmpv call.
+    func isCurrent(_ ticket: Ticket) -> Bool {
+        state.withLock {
+            $0.generation == ticket.generation && $0.revision == ticket.revision
+                && $0.permit?.isValid == true
+        }
+    }
+
+    // Only the existing immediate audio-ready optimization queues asynchronous
+    // unpause. Do not extend it to ordinary playback: libmpv does not guarantee
+    // async commands execute before a later synchronous pause/load.
+    func submitImmediate(_ ticket: Ticket, _ enqueue: () -> Int32) -> Int32? {
+        state.withLockUnchecked { state in
             guard state.generation == ticket.generation, state.revision == ticket.revision,
-                  !immediate || state.immediate, let permit = state.permit else { return nil }
+                  state.immediate, let permit = state.permit else { return nil }
             return permit.submitIfValid {
-                if immediate { state.immediate = false }
+                state.immediate = false
                 return enqueue()
             }
         }
@@ -2017,12 +2027,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if self.lastSpeedStatus < 0 {
                     _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
                 }
-                guard let status = self.unpauseAuthorization.submit(ticket, immediate: false, {
-                    Self.setFlagPropertyAsync(handle, "pause", false)
-                }) else { return }
+                guard self.unpauseAuthorization.isCurrent(ticket) else { return }
+                let status = Self.setFlagProperty(handle, "pause", false)
                 self.captureAudioOutputAfterUnpause(handle, unpauseStatus: status)
                 if let trace=self.activeAudioStartupTrace(),trace.readyAt != nil {
-                    self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic("phase=unpauseCommand rc=\(status) async=1 \(trace.fields(at:CACurrentMediaTime()))",trace.seekEpoch)])
+                    self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic("phase=unpauseCommand rc=\(status) \(trace.fields(at:CACurrentMediaTime()))",trace.seekEpoch)])
                     self.audioStartupTrace=nil
                 }
             }
@@ -2608,7 +2617,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if lastSpeedStatus < 0 { _ = applySpeedLocked(handle, rate: lastRequestedSpeed) }
                 // Non-blocking async unpause BEFORE diagnostic property reads so libmpv's core
                 // starts playback immediately without stalling runtime.queue on AudioUnit/property locks.
-                if let unpauseStatus = unpauseAuthorization.submit(ticket, immediate: true, {
+                if let unpauseStatus = unpauseAuthorization.submitImmediate(ticket, {
                     Self.setFlagPropertyAsync(handle,"pause",false)
                 }) {
                     if let activeTrace=activeAudioStartupTrace(now:now),activeTrace.readyAt != nil {

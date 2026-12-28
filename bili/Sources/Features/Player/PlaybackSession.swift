@@ -293,7 +293,7 @@ nonisolated final class PlaybackAudioSessionPermit: Sendable {
     fileprivate func revoke() { valid.withLock { $0 = false } }
     /// Only a non-blocking native submission may run under this lock.
     func submitIfValid(_ submit: () -> Int32) -> Int32? {
-        valid.withLock { isValid in
+        valid.withLockUnchecked { isValid in
             guard isValid else { return nil }
             return submit()
         }
