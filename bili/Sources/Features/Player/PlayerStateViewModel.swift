@@ -6973,11 +6973,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
         avEngine.setAutomaticPictureInPictureFromInlineAllowed(allowsAutomaticPictureInPictureFromInline)
         wantsAutoplay = true
 
-        beginStandbyPiPBackgroundTask()
+        let bgTaskID = beginStandbyPiPBackgroundTask()
 
         standbyPiPHandoffTask = Task { @MainActor [weak self, weak avEngine] in
             defer {
-                self?.endStandbyPiPBackgroundTask()
+                self?.endStandbyPiPBackgroundTask(bgTaskID)
                 if let self, !Task.isCancelled {
                     self.standbyPiPHandoffTask = nil
                 }
@@ -7026,18 +7026,23 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
         }
     }
-    private func beginStandbyPiPBackgroundTask() {
+    @discardableResult
+    private func beginStandbyPiPBackgroundTask() -> UIBackgroundTaskIdentifier {
         endStandbyPiPBackgroundTask()
-        standbyPiPBackgroundTaskID = UIApplication.shared.beginBackgroundTask(
+        var startedID: UIBackgroundTaskIdentifier = .invalid
+        startedID = UIApplication.shared.beginBackgroundTask(
             withName: "cc.bili.mpv-pip-handoff"
         ) { [weak self] in
             Task { @MainActor [weak self] in
-                self?.endStandbyPiPBackgroundTask()
+                self?.endStandbyPiPBackgroundTask(startedID)
             }
         }
+        standbyPiPBackgroundTaskID = startedID
+        return startedID
     }
-    private func endStandbyPiPBackgroundTask() {
+    private func endStandbyPiPBackgroundTask(_ expectedID: UIBackgroundTaskIdentifier? = nil) {
         guard standbyPiPBackgroundTaskID != .invalid else { return }
+        if let expectedID, expectedID != standbyPiPBackgroundTaskID { return }
         let taskID = standbyPiPBackgroundTaskID
         standbyPiPBackgroundTaskID = .invalid
         UIApplication.shared.endBackgroundTask(taskID)

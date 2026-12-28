@@ -494,6 +494,7 @@ extension VideoDetailViewModel {
         isSwitchingPlayQuality = true
         pendingPlayVariantID = variant.id
         let (bvid, page, variantID) = (detail.bvid, selectedPageNumber, variant.id)
+        let capturedContextScope = currentPlaybackSourceContextScope()
         let prefersLocalHLSWarmup = currentPrefersLocalHLSWarmup
         playVariantSwitchTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
@@ -517,7 +518,9 @@ extension VideoDetailViewModel {
                     message: "manualQuality warmTimeoutContinue q\(variant.quality)")
             }
             guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
-                self.isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page), self.playVariantSwitchToken == token,
+                self.isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
+                self.currentPlaybackSourceContextScope() == capturedContextScope,
+                self.playVariantSwitchToken == token,
                 self.pendingPlayVariantID == variantID
             else { return }
             let resumeTime = max(initialResumeTime, self.currentPlaybackResumeTime())
@@ -570,7 +573,12 @@ extension VideoDetailViewModel {
                     self.currentPlaybackSourceContextScope() == capturedContextScope,
                     self.playVariantSwitchToken == token, self.pendingPlayVariantID == variant.id
                 else { return }
-                let mergedData = self.currentPlayURLData?.mergingPlayableStreams(from: requestedData) ?? requestedData
+                let mergedData: PlayURLData
+                if self.currentPlayURLContextScope == capturedContextScope, let existing = self.currentPlayURLData {
+                    mergedData = existing.mergingPlayableStreams(from: requestedData)
+                } else {
+                    mergedData = requestedData
+                }
                 let mergedVariants = self.sortedPlayVariants(self.playVariants(from: mergedData))
                 guard
                     let resolvedVariant = mergedVariants.first(where: {

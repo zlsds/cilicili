@@ -337,10 +337,13 @@ private enum MacAudioPrecheckAdapter{
             })
         }()
         let capturedScope = plan.scope
-        // Includes time spent by this same scheduler; the substituted
-        // request can never obtain its own independent 420ms budget.
-        let openDeadline=CACurrentMediaTime()+MPVAudioStartupPrecheck.budgetSeconds
-        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+        // Cold multi-candidate single-open startup races up to 3 mirrors in parallel;
+        // healthy local hits complete well under 180ms, so capping round 1 at 250ms
+        // eliminates 170ms of dead precheck wait on stalled mirrors while preserving
+        // full 420ms budget for fallback rounds and non-single-open paths.
+        let precheckBudget: TimeInterval = (openAudio != nil && audioRound == 1) ? 0.25 : MPVAudioStartupPrecheck.budgetSeconds
+        let openDeadline=CACurrentMediaTime()+precheckBudget
+        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,budgetSeconds:precheckBudget,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
             verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,
             preferDeferredPrimaryForOpenAudio:openAudio != nil,probe:{url in
             evidence.begin(url)
@@ -1546,23 +1549,28 @@ nonisolated struct MacRelatedReturnStack {
                 guard self.catalog.isCurrentSelection(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return}
                 let elapsed=Int((CACurrentMediaTime()-started)*1000)
                 let observedEvidence=relay.startCandidateEvidenceSnapshot()
-                let probeRows=scope.approvedURLs.enumerated().compactMap { index,url -> [String:Any]? in
-                    guard let observed=observedEvidence[url] else{return nil}
-                    var row:[String:Any]=["index":index,"host":MPVStableVideoRangeRelay.strictCDNHostLabel(for:url.host),
-                        "disposition":observed.disposition.rawValue,"reason":observed.reason]
-                    if let ms=observed.elapsedMilliseconds { row["ms"]=ms }
-                    if let code=observed.statusCode { row["status"]=code }
-                    if let fields=observed.redirectDiagnostics {
-                        // Rejected routes expose only the fixed public family,
-                        // never a first label that could encode a peer address.
-                        row["host"]=fields["sourcePublicFamily"] ?? "unknown"
-                        for (key,value) in fields where row[key]==nil {row[key]=value}
+                let diagBVID=self.current?.bvid ?? "local"
+                let diagTapID=self.startupTapIntent?.id.uuidString ?? "-"
+                let diagTapAttemptID=self.startupTapAttempt?.uuidString ?? "-"
+                let emitPreflightDiag: () -> Void = {
+                    let probeRows=scope.approvedURLs.enumerated().compactMap { index,url -> [String:Any]? in
+                        guard let observed=observedEvidence[url] else{return nil}
+                        var row:[String:Any]=["index":index,"host":MPVStableVideoRangeRelay.strictCDNHostLabel(for:url.host),
+                            "disposition":observed.disposition.rawValue,"reason":observed.reason]
+                        if let ms=observed.elapsedMilliseconds { row["ms"]=ms }
+                        if let code=observed.statusCode { row["status"]=code }
+                        if let fields=observed.redirectDiagnostics {
+                            // Rejected routes expose only the fixed public family,
+                            // never a first label that could encode a peer address.
+                            row["host"]=fields["sourcePublicFamily"] ?? "unknown"
+                            for (key,value) in fields where row[key]==nil {row[key]=value}
+                        }
+                        return row
                     }
-                    return row
+                    MacPlaybackDiagLogger.write(["event":"relayPreflightV1","bvid":diagBVID,
+                        "nativeAttemptID":attempt.uuidString,"tapID":diagTapID,"tapAttemptID":diagTapAttemptID,"totalMs":elapsed,"approvedCount":scope.approvedURLs.count,"cdnMode":plan.networkSelection.mode,
+                        "probes":probeRows,"relayStarted":localURL != nil])
                 }
-                MacPlaybackDiagLogger.write(["event":"relayPreflightV1","bvid":self.current?.bvid ?? "local",
-                    "nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","totalMs":elapsed,"approvedCount":scope.approvedURLs.count,"cdnMode":plan.networkSelection.mode,
-                    "probes":probeRows,"relayStarted":localURL != nil])
                 if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
                    NetworkPathSnapshot.shared.networkUnavailable != true {
                     for entry in observedEvidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
@@ -1572,8 +1580,10 @@ nonisolated struct MacRelatedReturnStack {
                 if let localURL {
                     self.relayStage="中继已接管 · \(elapsed) ms"
                     self.launchNative(url:localURL,relay:relay,mediaID:mediaID,attempt:attempt)
+                    emitPreflightDiag()
                     return
                 }
+                emitPreflightDiag()
                 let evidence=observedEvidence
                 self.confirmedUnplayableVideoURLs.formUnion(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
                 if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
@@ -1852,6 +1862,7 @@ nonisolated struct MacRelatedReturnStack {
                 let audioReceipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
                     confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
                     unconfirmed:result.outcome.unconfirmedProbeURLs)
+                var singleOpenDiagPayload: [String: Any]?
                 if let reservation=result.openAudioReservation {
                     var published=false
                     if let proof=result.openAudioProof,let relay,self.nativeRelay===relay,
@@ -1878,31 +1889,37 @@ nonisolated struct MacRelatedReturnStack {
                         self.experimentalAudioProofObservation?.phase = .openInitializerPublished
                     }
                     let winningIndex=result.openAudioProof.flatMap{reservation.candidateIndex(for:$0.source)} ?? -1
-                    MacPlaybackDiagLogger.write(["event":"audioSingleOpenInitializerV1","mediaGeneration":mediaID.uuidString,
+                    singleOpenDiagPayload=["event":"audioSingleOpenInitializerV1","mediaGeneration":mediaID.uuidString,
                         "nativeAttemptID":attempt.uuidString,"winnerProof":result.openAudioProof != nil,
                         "published":published,"candidateIndex":winningIndex,"reservedCount":reservation.slots.count,
-                        "initializerBytes":result.openAudioProof?.receivedInitializationBytes ?? 0])
+                        "initializerBytes":result.openAudioProof?.receivedInitializationBytes ?? 0]
                 }
                 self.audioRecoveryFailedURLs.formUnion(audioReceipt.exactFailedURLs)
-                if result.outcome.compatibleHedgeStarted {
-                    MacPlaybackDiagLogger.write(["event":"audioCompatibleHedgeResult","mediaGeneration":mediaID.uuidString,
-                        "nativeAttemptID":attempt.uuidString,"proofReady":result.compatiblePrepared != nil,
-                        "primaryExhausted":result.outcome.allConfirmedUnavailable])
-                }
                 audioPrecheckMilliseconds=result.outcome.elapsedMs
-                let selectionLabel=result.outcome.allConfirmedUnavailable ? "exhausted" : (result.outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (result.outcome.audioFiles.isEmpty ? "deferred" : (result.outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))
-                var fields=result.candidates.payload
-                fields.merge(["event":"audioPrecheck","audioRound":round,"bvid":self.current?.bvid ?? "local","nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-",
-                    "prefixBytes":plan.audioProbePrefixBytes,"requestProfile":"declaredGETRangeFromZeroIdentityMobileUABiliOriginRefererNoCredentials","selection":selectionLabel,"elapsedMs":result.outcome.elapsedMs,
-                    "probed":result.outcome.probedCount,"skippedDead":result.outcome.skippedDeadCount,
-                    "fallbackCount":result.outcome.fallbackAudio?.count ?? 0,"outcomeReason":result.outcome.allConfirmedUnavailable ? "allConfirmedUnavailable" : (selectionLabel == "deferred" ? "unresolved" : "selected")]){_,new in new}
-                if let stream=plan.variant.audioStream {
-                    fields["plannedAudioStreamID"]=stream.id ?? -1
-                    fields["plannedAudioCodec"]=stream.codecs ?? "unknown"
-                    fields["plannedAudioBitrate"]=stream.bandwidth ?? 0
-                    fields["audioCompatibilityPlan"]=plan.usesAudioCompatibilityFallback
+                let diagBVID=self.current?.bvid ?? "local"
+                let diagTapID=self.startupTapIntent?.id.uuidString ?? "-"
+                let diagTapAttemptID=self.startupTapAttempt?.uuidString ?? "-"
+                let emitAudioPrecheckDiags: () -> Void = {
+                    if let singleOpenDiagPayload { MacPlaybackDiagLogger.write(singleOpenDiagPayload) }
+                    if result.outcome.compatibleHedgeStarted {
+                        MacPlaybackDiagLogger.write(["event":"audioCompatibleHedgeResult","mediaGeneration":mediaID.uuidString,
+                            "nativeAttemptID":attempt.uuidString,"proofReady":result.compatiblePrepared != nil,
+                            "primaryExhausted":result.outcome.allConfirmedUnavailable])
+                    }
+                    let selectionLabel=result.outcome.allConfirmedUnavailable ? "exhausted" : (result.outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (result.outcome.audioFiles.isEmpty ? "deferred" : (result.outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))
+                    var fields=result.candidates.payload
+                    fields.merge(["event":"audioPrecheck","audioRound":round,"bvid":diagBVID,"nativeAttemptID":attempt.uuidString,"tapID":diagTapID,"tapAttemptID":diagTapAttemptID,
+                        "prefixBytes":plan.audioProbePrefixBytes,"requestProfile":"declaredGETRangeFromZeroIdentityMobileUABiliOriginRefererNoCredentials","selection":selectionLabel,"elapsedMs":result.outcome.elapsedMs,
+                        "probed":result.outcome.probedCount,"skippedDead":result.outcome.skippedDeadCount,
+                        "fallbackCount":result.outcome.fallbackAudio?.count ?? 0,"outcomeReason":result.outcome.allConfirmedUnavailable ? "allConfirmedUnavailable" : (selectionLabel == "deferred" ? "unresolved" : "selected")]){_,new in new}
+                    if let stream=plan.variant.audioStream {
+                        fields["plannedAudioStreamID"]=stream.id ?? -1
+                        fields["plannedAudioCodec"]=stream.codecs ?? "unknown"
+                        fields["plannedAudioBitrate"]=stream.bandwidth ?? 0
+                        fields["audioCompatibilityPlan"]=plan.usesAudioCompatibilityFallback
+                    }
+                    MacPlaybackDiagLogger.write(fields)
                 }
-                MacPlaybackDiagLogger.write(fields)
                 if !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
                     for (host,reason) in result.transportFailures{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason,isConfirmedTransportFailure:true)}
                     for redirected in audioReceipt.confirmedRedirectFailures {
@@ -1913,6 +1930,7 @@ nonisolated struct MacRelatedReturnStack {
                 let audio=result.outcome.audioFiles.first.flatMap(URL.init(string:))
                 let fallback=(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))
                 guard !result.outcome.allConfirmedUnavailable,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
+                    emitAudioPrecheckDiags()
                     result.outcome.backupProbeLease?.dispose()
                     self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"precheck",receipt:audioReceipt,
                         hedgePreparation:result.compatiblePrepared)
@@ -1929,6 +1947,7 @@ nonisolated struct MacRelatedReturnStack {
                           owner.sourceScope.networkGeneration==plan.scope.networkGeneration,
                           owner.sourceScope.accountScope==(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
                           self.catalog.isCurrentSelection(plan) else{
+                        emitAudioPrecheckDiags()
                         result.outcome.backupProbeLease?.dispose();self.stopRelay(next:.terminal)
                         self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return
                     }
@@ -1942,6 +1961,7 @@ nonisolated struct MacRelatedReturnStack {
                                 stream:plan.variant.audioStream,selection:plan.networkSelection,manifestExpiry:manifest.expiresAt)
                     }
                     guard authorization() else{
+                        emitAudioPrecheckDiags()
                         result.outcome.backupProbeLease?.dispose();self.stopRelay(next:.terminal)
                         self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return
                     }
@@ -1953,6 +1973,7 @@ nonisolated struct MacRelatedReturnStack {
                     deferredInitialPrimary:deferredPrimary,backupProbeLease:result.outcome.backupProbeLease,audioReceipt:audioReceipt,
                     compatiblePreparedProof:result.consumedCompatibleProof,committedCompatiblePlan:committedCompatiblePlan,
                     openRawAuthorization:openRawAuthorization)
+                emitAudioPrecheckDiags()
             }
         }else{stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:nil,fallback:nil,deferredInitialPrimary:nil,backupProbeLease:nil)}
     }
@@ -3108,7 +3129,8 @@ nonisolated struct MacRelatedReturnStack {
                                 excludedURLs:excluded,
                                 excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
                                 healthSummary:{host in PlaybackCDNRouteHealthStore.shared.summary(host:host,scope:plan.scope)})
-                            if let alternateURL=alternate?.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(alternateURL){
+                            if self.recoveryAttemptCount < self.maxRecoveryReloadAttempts,
+                               let alternateURL=alternate?.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(alternateURL){
                                 self.routeRetryBudget.markSpent(for:retryKey)
                                 self.recoveryAttemptCount += 1
                                 self.stopRelay()

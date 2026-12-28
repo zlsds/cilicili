@@ -4069,14 +4069,21 @@ struct LocalHLSBridge: Sendable {
                 let (bytes, receivedResponse) = try await session.bytes(for: request)
                 response = receivedResponse
                 responderURL = receivedResponse.url
+                try HLSRemoteRangeResponseValidator.validate(receivedResponse, requestedRange: range, url: url)
+                let expectedCount = Int(range.length)
                 var collected = Data()
-                collected.reserveCapacity(Int(range.length))
+                collected.reserveCapacity(expectedCount)
                 var didReportFirstByte = false
                 for try await byte in bytes {
                     if !didReportFirstByte {
                         didReportFirstByte = true
                         let firstByteAt = CACurrentMediaTime()
                         await onFirstByte(url, 1, max((firstByteAt - requestStart) * 1_000, 0), firstByteAt)
+                    }
+                    guard collected.count < expectedCount else {
+                        throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                            statusCode: (receivedResponse as? HTTPURLResponse)?.statusCode ?? 200,
+                            url: receivedResponse.url ?? url, range: range)
                     }
                     collected.append(byte)
                 }
@@ -4103,6 +4110,11 @@ struct LocalHLSBridge: Sendable {
                 "hlsBridgeByteRangeEmptyResponse range=\(range.start, privacy: .public)-\(range.endInclusive, privacy: .public) url=\(url.absoluteString, privacy: .private)"
             )
             throw HLSBridgeRemoteFailure.emptyResponse(url: url, range: range)
+        }
+        guard Int64(data.count) == range.length else {
+            throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                statusCode: (response as? HTTPURLResponse)?.statusCode ?? 200,
+                url: responderURL ?? url, range: range)
         }
         return data
     }

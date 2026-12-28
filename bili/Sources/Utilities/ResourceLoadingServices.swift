@@ -251,6 +251,7 @@ nonisolated enum BiliURLSessionFactory {
             sanitized.httpShouldHandleCookies = false
             sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
             sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
             completionHandler(sanitized)
         }
     }

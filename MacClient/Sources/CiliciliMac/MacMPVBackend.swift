@@ -1650,21 +1650,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 if let raw=event.data?.assumingMemoryBound(to:mpv_event_property.self).pointee,
                    raw.format==MPV_FORMAT_DOUBLE,let value=raw.data{
                     let pos=value.assumingMemoryBound(to:Double.self).pointee
-                    let videoReady=isStartupVideoReady(h)
-                    let observedAt=CACurrentMediaTime()
-                    if startupVideoQualification.observe(position:pos,videoReady:videoReady,at:observedAt){
-                        observesStartupVideo=false;mpv_unobserve_property(h,3)
-                        if let generation {
-                            if let onQualified = qualifiedDrawableObserver,
-                               let measured = surface?.layer as? MacMeasuredMetalLayer {
-                                qualifiedDrawableObserver = nil
-                                measured.armQualified(id: generation, at: observedAt) { obsID, presentedAt, obsAt in
-                                    onQualified(obsID, observedAt, presentedAt, obsAt)
-                                }
-                            }
-                            if let handler { handler(generation, .qualifiedVideoAdvancing(observedAt)) }
-                        }
-                    }
+                    observeStartupVideoProgression(h, position: pos)
                 }
             }else if event.event_id==MPV_EVENT_END_FILE{
                 let e=event.data?.assumingMemoryBound(to:mpv_event_end_file.self).pointee
@@ -1699,6 +1685,39 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
         loadDeadline=work;queue.asyncAfter(deadline:deadline,execute:work)
     }
+    private func observeStartupVideoProgression(_ h: OpaquePointer, position pos: Double) {
+        guard observesStartupVideo else { return }
+        let videoReady = isStartupVideoReady(h)
+        let observedAt = CACurrentMediaTime()
+        if startupVideoQualification.observe(position: pos, videoReady: videoReady, at: observedAt) {
+            observesStartupVideo = false
+            mpv_unobserve_property(h, 3)
+            if let generation {
+                if let onQualified = qualifiedDrawableObserver,
+                   let measured = surface?.layer as? MacMeasuredMetalLayer {
+                    qualifiedDrawableObserver = nil
+                    measured.armQualified(id: generation, at: observedAt) { obsID, presentedAt, obsAt in
+                        onQualified(obsID, observedAt, presentedAt, obsAt)
+                    }
+                }
+                if let handler { handler(generation, .qualifiedVideoAdvancing(observedAt)) }
+            }
+        }
+    }
+    private func scheduleStartupVideoAdvanceRecheck(for id: UUID, step: Int) {
+        let delaysMs: [Int] = [8, 8, 8, 12, 14]
+        guard step < delaysMs.count else { return }
+        queue.asyncAfter(deadline: .now() + .milliseconds(delaysMs[step])) { [weak self] in
+            guard let self, self.generation == id, self.observesStartupVideo, let h = self.handle else { return }
+            var pos: Double = 0
+            if mpv_get_property(h, "time-pos", MPV_FORMAT_DOUBLE, &pos) >= 0 {
+                self.observeStartupVideoProgression(h, position: pos)
+            }
+            if self.observesStartupVideo {
+                self.scheduleStartupVideoAdvanceRecheck(for: id, step: step + 1)
+            }
+        }
+    }
     private func isStartupVideoReady(_ h:OpaquePointer)->Bool {
         startupFileLoaded && sawRestart && reportedAdvancing && !audioStartup.active && !pausedIntent
             && hasHealthySelectedVideo(h)
@@ -1719,6 +1738,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if mpv_get_property(h,"time-pos",MPV_FORMAT_DOUBLE,&pos)>=0 {
                 _=startupVideoQualification.seedBaseline(position:pos,videoReady:true)
             }
+            if let generation { scheduleStartupVideoAdvanceRecheck(for: generation, step: 0) }
         }
         if let generation,startupFileLoaded,!pausedIntent {
             (surface?.layer as? MacMeasuredMetalLayer)?.markRawReady(id:generation,at:readyAt)

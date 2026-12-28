@@ -800,8 +800,15 @@ enum HLSRemoteRangeResponseValidator {
             // Attribute HTTP status to the responder, not the pre-redirect request URL.
             throw HLSBridgeRemoteFailure.httpStatus(httpResponse.statusCode, url: httpResponse.url, range: requestedRange)
         }
-        if (httpResponse.statusCode == 200 && requestedRange.start > 0)
-            || (httpResponse.statusCode == 206 && contentRange(from: httpResponse) != requestedRange) {
+        if httpResponse.statusCode == 200 {
+            let matchesFullObject = requestedRange.start == 0
+                && httpResponse.expectedContentLength > 0
+                && httpResponse.expectedContentLength == requestedRange.length
+            if !matchesFullObject {
+                throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                    statusCode: httpResponse.statusCode, url: httpResponse.url, range: requestedRange)
+            }
+        } else if httpResponse.statusCode == 206 && contentRange(from: httpResponse) != requestedRange {
             throw HLSBridgeRemoteFailure.invalidRangeResponse(
                 statusCode: httpResponse.statusCode, url: httpResponse.url, range: requestedRange)
         }
@@ -1660,6 +1667,7 @@ enum HLSRemoteRangeStreamer {
         var totalBodyBytesSent: Int64 = 0
         var activeURLIndex = 0
         var resumeCount = 0
+        var didDeliverAnyVerifiedBytes = false
         var stalledURLs: [URL] = []
         var lastLegBytes: Int64 = 0
         var lastResponderURL: URL?
@@ -2049,6 +2057,7 @@ enum HLSRemoteRangeStreamer {
                             }
                             if !didNotifyVerifiedLeg {
                                 didNotifyVerifiedLeg = true
+                                didDeliverAnyVerifiedBytes = true
                                 identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                             }
                             if !didNotifyFirstChunk {
@@ -2108,6 +2117,7 @@ enum HLSRemoteRangeStreamer {
                         }
                         if !didNotifyVerifiedLeg {
                             didNotifyVerifiedLeg = true
+                            didDeliverAnyVerifiedBytes = true
                             identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                         }
                         if !didNotifyFirstChunk {
@@ -2190,6 +2200,7 @@ enum HLSRemoteRangeStreamer {
                     lastDownstreamByteAt = wroteAt
                     if !didNotifyVerifiedLeg {
                         didNotifyVerifiedLeg = true
+                        didDeliverAnyVerifiedBytes = true
                         identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                     }
                 } catch let localError as HLSRangeLocalConnectionError {
@@ -2346,7 +2357,7 @@ enum HLSRemoteRangeStreamer {
             let canRetrySingleSourceTransient: Bool = {
                 guard identityPolicy?.allowSingleSourceTransientResume == true,
                       !hasAlternateSource,
-                      didNotifyVerifiedLeg,
+                      (didNotifyVerifiedLeg || didDeliverAnyVerifiedBytes),
                       !(legError is HLSRemoteDeterministicIdentityError),
                       !(legError is CancellationError),
                       !(legError is HLSExperimentalPrefixResponderRefusal),
@@ -3401,6 +3412,7 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         sanitized.httpShouldHandleCookies = false
         sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
         sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
         completionHandler(sanitized)
     }
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,

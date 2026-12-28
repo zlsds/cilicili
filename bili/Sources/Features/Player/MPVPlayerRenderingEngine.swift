@@ -2087,6 +2087,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             self.mobileLocalTokenURL = nil
                             self.acceptedMobileLocalAudioOwner = nil
                             self.acceptedMobileLocalAudioSeekEpoch = 0
+                            self.positionCacheLock.withLock { state in
+                                guard state.generation == self.currentGeneration else { return }
+                                state.submitted(epoch, succeeded: false)
+                            }
                             var batch: [MPVRuntimeEvent] = []
                             self.finishAudioRecovery(handle, status: .exhausted, audioURL: rawURL, reason: "localAudioInconclusive", into: &batch)
                             if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }

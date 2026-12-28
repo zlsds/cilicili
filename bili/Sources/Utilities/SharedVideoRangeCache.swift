@@ -647,7 +647,7 @@ actor VideoRangeCache {
         if case .success(let data) = result { store(data, url: token.url, range: token.range) }
     }
     func store(_ data: Data, url: URL, range: HTTPByteRange) {
-        guard !data.isEmpty else { return }
+        guard !data.isEmpty, Int64(data.count) == range.length else { return }
         let now = CFAbsoluteTimeGetCurrent()
         let mHash = mediaHash(for: url)
         let storageKey = "\(mHash)-\(range.start)-\(range.endInclusive)"

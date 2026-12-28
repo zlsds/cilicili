@@ -2843,24 +2843,75 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let ownerAuth=auth
             trialWasAdmitted=true
             let trialSample=metricsID.map{MPVRelayStartupRangeSample(metricsID:$0,index:0,requestAt:primaryStart,requestSinceRelayMilliseconds:0)}
+            let hedgeBackupURL: URL? = {
+                guard let candidate = backupURL,
+                      trialBudget > 0.25,
+                      ownerAuth.permits(candidate),
+                      !PlaybackEnvironment.current.shouldPreferConservativePlayback
+                else { return nil }
+                return candidate
+            }()
             do {
-                let trialResult=try await PendingTaskDeadline.value(within:UInt64(trialBudget*1_000_000_000),operation:{[upstreamHeaders,transport,scope] in
-                    await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
-                        base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
-                        onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
-                        onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])})
+                let trialResult=try await PendingTaskDeadline.value(within:UInt64(trialBudget*1_000_000_000),operation:{[upstreamHeaders,transport,scope] () async -> (URL, MPVVideoOpenRangeHandoff)? in
+                    guard let hedgeBackupURL else {
+                        guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
+                            base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
+                            onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
+                            onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])})
+                        else { return nil }
+                        return (primaryURL, lease)
+                    }
+                    return await withTaskGroup(of: (URL, MPVVideoOpenRangeHandoff)?.self) { group in
+                        group.addTask {
+                            guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
+                                base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
+                                onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
+                                onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])})
+                            else { return nil }
+                            return (primaryURL, lease)
+                        }
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            guard !Task.isCancelled, ownerAuth.permits(hedgeBackupURL), ownerAuth.canOffer() else { return nil }
+                            guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:hedgeBackupURL,headers:upstreamHeaders,
+                                base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:transport,approvedURLs:Set(scope.approvedURLs),
+                                onFailure:{_,_ in },
+                                onDecision:{decision in
+                                    if decision == 1 {
+                                        trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":1,"claimed":1,"hedgedBackup":1])
+                                    }
+                                })
+                            else { return nil }
+                            return (hedgeBackupURL, lease)
+                        }
+                        var winner: (URL, MPVVideoOpenRangeHandoff)?
+                        for await result in group {
+                            guard let candidate = result else { continue }
+                            if winner == nil {
+                                winner = candidate
+                                group.cancelAll()
+                            } else {
+                                candidate.1.cancelUnused()
+                            }
+                        }
+                        return winner
+                    }
                 })
-                if let trialResult,let lease=trialResult {
+                if let trialResult, let (winURL, lease) = trialResult {
                     let published=stateLock.withLock {state ->Bool in
                         guard !state.isClosed,state.videoStartupHandoffState == .available,state.telemetry.getCount==0 else{return false}
                         return videoHandoff.withLock {pending ->Bool in
                             guard pending==nil else{return false};pending=lease;return true
                         }
                     }
-                    if published,!Task.isCancelled,ownerAuth.permits(primaryURL),ownerAuth.canOffer() {
+                    if published,!Task.isCancelled,ownerAuth.permits(winURL),ownerAuth.canOffer() {
                         let elapsed=Int(((CACurrentMediaTime()-primaryStart)*1000).rounded())
-                        recordCandidateEvidence(url:primaryURL,disposition:.confirmedPlayable,reason:"openRangeFirstBytes",statusCode:206,elapsedMilliseconds:elapsed)
-                        return ProbeResult(descriptor:lease.descriptor,failureCategory:"none",backupState:Self.primarySuccessBackupState(hasBackupCandidates:backupURL != nil))
+                        if winURL != primaryURL {
+                            trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":0,"claimed":0,"hedgedBackup":1])
+                        }
+                        recordCandidateEvidence(url:winURL,disposition:.confirmedPlayable,reason:"openRangeFirstBytes",statusCode:206,elapsedMilliseconds:elapsed)
+                        return ProbeResult(descriptor:lease.descriptor,failureCategory:"none",
+                            backupState:winURL == primaryURL ? Self.primarySuccessBackupState(hasBackupCandidates:backupURL != nil) : "hedgedWinner")
                     }
                     discardVideoStartupHandoff();lease.cancelUnused()
                 } else if case nil=trialResult,!Task.isCancelled {
