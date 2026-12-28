@@ -484,7 +484,7 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
             fields[prefix+"SpecMatchedRegionalCount"]=String(exactLabels.filter{rank($0) != Int.max}.count)
             fields[prefix+"EligibleRegionalCount"]=String(eligible.count)
             fields[prefix+"EligibleMatchedRegionalCount"]=String(eligible.filter{rank($0) != Int.max}.count)
-            let status=policyApplies ? status(for:exact,selected:planned,eligible:eligible):"policyInactive"
+            let status=policyApplies ? self.status(for:exact,selected:planned,eligible:eligible):"policyInactive"
             fields[prefix+"RegionPreferenceStatus"]=status=="selectedDeclared" ? "plannedSelectedDeclared":
                 (status=="availableNotSelected" ? "availableNotPlanned":status)
         }
