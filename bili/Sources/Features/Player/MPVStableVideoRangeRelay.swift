@@ -533,6 +533,39 @@ nonisolated struct MPVOpenAudioRequestTransport:HLSRemoteRangeTransport {
     }
 }
 
+/// A single waiter can admit one already-approved alternate. Headers alone do
+/// not signal progress: only the prepare path's verified, owned body proof does.
+nonisolated final class MPVOpenRangeHedgeGate: Sendable {
+    private enum State { case waiting, primaryProven, backupStarted }
+    private let state = OSAllocatedUnfairLock(initialState: State.waiting)
+    private let wake = AsyncStream<Void>.makeStream()
+
+    func primaryProven() {
+        state.withLock { if $0 == .waiting { $0 = .primaryProven } }
+        wake.continuation.finish()
+    }
+
+    func primaryEndedWithoutLease() { wake.continuation.finish() }
+
+    func waitForBackup(
+        after delay: @escaping @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 150_000_000) }
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let timer = Task { [wake] in
+            do { try await delay(); try Task.checkCancellation(); wake.continuation.finish() } catch {}
+        }
+        defer { timer.cancel() }
+        var iterator = wake.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        guard !Task.isCancelled else { return false }
+        return state.withLock {
+            guard $0 == .waiting else { return false }
+            $0 = .backupStarted
+            return true
+        }
+    }
+}
+
 /// One confirmed-demand original upstream stream, never a second media cache.
 /// Admission proves the response and first bytes, NOT a complete object/EOF.
 nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unchecked Sendable {
@@ -807,7 +840,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                         onDecision:@escaping @Sendable (Int64)->Void={_ in},
                         minimumInitialBytes:Int=1,maximumParkedBytes:Int=maximumInitialBytes,
                         initialOnly:Bool=false,onStarted:@Sendable ()->Void={},
-                        onResponseHeaders:(@Sendable ()->Void)?=nil,
+                        onVerifiedBody:(@Sendable ()->Void)?=nil,
                         onRejection:(@Sendable (String)->Void)?=nil) async -> Self? {
         guard minimumInitialBytes>0,minimumInitialBytes<=maximumParkedBytes,
               maximumParkedBytes<=maximumInitialBytes,
@@ -877,7 +910,6 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     }
                 }
                 guard response.statusCode==206 else{reportDeterministicIfExact();onRejection?("statusNot206");return nil}
-                onResponseHeaders?()
                 guard let parsed=HLSRemoteObjectIdentityValidator.strictContentRange(response.value(forHTTPHeaderField:"Content-Range")),
                       parsed.range.start==0,parsed.range.endInclusive==parsed.totalLength-1 else{
                     reportDeterministicIfExact();onRejection?("invalidContentRange");return nil
@@ -922,6 +954,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                 guard transferred.withLock({state in guard !state else{return false};state=true;return true}) else{
                     onRejection?("transferRace");return nil
                 }
+                onVerifiedBody?()
                 let descriptor=MPVStableVideoRangeRelay.PinnedObjectDescriptor(anchorURL:url,totalLength:parsed.totalLength,
                     strongETag:etag,contentType:valid.contentType)
                 let audioClaimIsCurrent:(@Sendable ()->Bool)?
@@ -2862,7 +2895,6 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let primaryProbeTransport = MPVRelayHealthTransport(upstream: transport.upstream)
             let backupProbeTransport = MPVRelayHealthTransport(upstream: transport.upstream)
             trialPrimaryTransport = primaryProbeTransport
-            let primaryHeadersReceived = OSAllocatedUnfairLock(initialState: false)
             let hedgeBackupFailure = OSAllocatedUnfairLock<(Error, Bool)?>(initialState: nil)
             let trialSample=metricsID.map{MPVRelayStartupRangeSample(metricsID:$0,index:0,requestAt:primaryStart,requestSinceRelayMilliseconds:0)}
             let hedgeBackupURL: URL? = {
@@ -2879,24 +2911,28 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
                             base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:primaryProbeTransport,approvedURLs:Set(scope.approvedURLs),
                             onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
-                            onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])},
-                            onResponseHeaders:{primaryHeadersReceived.withLock{$0=true}})
+                            onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])})
                         else { return nil }
                         return (primaryURL, lease)
                     }
+                    let hedgeGate = MPVOpenRangeHedgeGate()
                     return await withTaskGroup(of: (URL, MPVVideoOpenRangeHandoff)?.self) { group in
                         group.addTask {
                             guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
                                 base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:primaryProbeTransport,approvedURLs:Set(scope.approvedURLs),
                                 onFailure:{error,deterministic in trialFailure.withLock{$0=(error,deterministic)}},
                                 onDecision:{decision in trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":decision,"claimed":decision==1 ? 1:0])},
-                                onResponseHeaders:{primaryHeadersReceived.withLock{$0=true}})
-                            else { return nil }
+                                onVerifiedBody:{hedgeGate.primaryProven()})
+                            else {
+                                if !Task.isCancelled { hedgeGate.primaryEndedWithoutLease() }
+                                return nil
+                            }
                             return (primaryURL, lease)
                         }
                         group.addTask {
-                            try? await Task.sleep(nanoseconds: 150_000_000)
-                            guard !Task.isCancelled, !primaryHeadersReceived.withLock({ $0 }), ownerAuth.permits(hedgeBackupURL), ownerAuth.canOffer() else { return nil }
+                            guard await hedgeGate.waitForBackup(), !Task.isCancelled,
+                                  ownerAuth.permits(primaryURL), ownerAuth.permits(hedgeBackupURL), ownerAuth.canOffer(),
+                                  CACurrentMediaTime() < primaryStart + trialBudget else { return nil }
                             guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:hedgeBackupURL,headers:upstreamHeaders,
                                 base:transport.upstream,authorization:ownerAuth,deadlineAt:primaryStart+trialBudget,probeTransport:backupProbeTransport,approvedURLs:Set(scope.approvedURLs),
                                 onFailure:{error,deterministic in hedgeBackupFailure.withLock{$0=(error,deterministic)}},
