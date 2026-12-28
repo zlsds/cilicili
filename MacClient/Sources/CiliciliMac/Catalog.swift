@@ -2537,16 +2537,18 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     let response=try await get("/x/player/wbi/playurl",WBISigner.sign(query,keys:current.keys),PlayURLData.self,
                         auth:auth,purpose:.playback,referer:referer,userAgent:BiliSharedPlayURLQuery.userAgent(for:source),extraFence:fence).0
                     if let code=response.code,code != 0 {throw BiliAPIError.api(code:code,message:response.message)}
-                    rawProjection=response.canonicalVariantProjection()
-                    raw=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:rawProjection)
+                    let projection=response.canonicalVariantProjection()
+                    let playable=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:projection)
+                    raw=playable;rawProjection=projection
                 }catch where !current.didRefreshRiskControl && SharedWBIRefreshPolicy.isRiskControlError(error){
                     next.keys=try await refreshPlaybackWBIKeysAfterRiskControl(auth,fence:fence)
                     next.didRefreshRiskControl=true
                     let response=try await get("/x/player/wbi/playurl",WBISigner.sign(query,keys:next.keys),PlayURLData.self,
                         auth:auth,purpose:.playback,referer:referer,userAgent:BiliSharedPlayURLQuery.userAgent(for:source),extraFence:fence).0
                     if let code=response.code,code != 0 {throw BiliAPIError.api(code:code,message:response.message)}
-                    rawProjection=response.canonicalVariantProjection()
-                    raw=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:rawProjection)
+                    let projection=response.canonicalVariantProjection()
+                    let playable=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:projection)
+                    raw=playable;rawProjection=projection
                 }
                 let requested=try SharedPlayURLCodecPolicy.requireRequestedQualityIfNeeded(raw,projection:rawProjection,requestedQuality:quality)
                 guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
