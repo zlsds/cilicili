@@ -1,6 +1,19 @@
 # 开发接续状态
 
-更新于 2026-12-27（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-29 · `2.2.3 (1150)` 稳定性收口与首帧红线全过（`refactor/player-shared-core-1112`）
+
+- **已合入**（基于 `1148` `7213805e`，经 `1149` `e120e84a` 到 `1150` `fd1e50f6`）：
+  1. `1149`（`37aa4843`、`2503ced6`、`3c8a28cc`）：放行官方签发 UPOS 合作边缘 302（`yirujs.com` / `nexitech.cn` / `smtcdns.com` / `smtcdns.net`，保持 MCDN/PCDN、HTTP、userinfo 与非 443 严格拦截）；修复 iOS/Mac 播中本地音频丢失、75s TTL 过期、单源跨代际续传、失败前播放意图清空、400ms `AVAudioSession` 宽限停用竞态、iPad 重建误判 `duplicateFailure` 及 Carbon High 全链路审计 8 项 P0/P1。
+  2. `1150`（`70bfc283`）：修复 Codex Astra Max 全量审计检出的 2 个 P0（iOS AVPlayer/HLSBridge 媒体请求剥离 Cookie 防自定义 CDN 泄露；`CiliSharedPlaybackModels` 3 处 `accept_quality` 重复键防崩溃）与 8 个实质 P1（`SharedStartupWebpageIdentity` 分 P 守卫与正常单 P 恢复、普通 HLS 重定向拦截、iOS `advanceExperimentalAudioSeek` 返回 `false` 受限恢复、单源音频首字节前瞬断重试、Mac 自动模式同清替代编码兜底、PlayURL 失败页手动重试完整重置、手动补取清晰度保留 `currentPlayURLContextScope`、待机 PiP 交接失败同步顺序修复）。
+- **已验证（单测门禁 `r1`）**：`mac-default-test` **124/124**、`mac-native-test` **124/124**、`ios-shared-test` **82/82**，全部 `exitCode=0`。
+- **已验证（Mac 正式版 `1150` 50 视频冷搜基准，Codex Sol 执行）**：
+  - 有效出帧 **`49/50` (98.0%)**（`fixed_22: 22/22` 含 `SF-02` `1386.5 ms`、`hard_9: 9/9` P50 `566.3 ms`、`reserve_19: 18/19`，仅上游坏 CID `R-home-10` 失败）。
+  - `qualifiedDrawableMs` **P50 `632.1 ms`**（≤780 ms PASS，较 `1141` `-400.8 ms`）、**P90 `1279.7 ms`**（≤1300 ms PASS，较 `1148` `-808.4 ms`）、P95 `1471.8 ms`，总耗时 `241.277 s`。
+  - **`audioCompatibilityFallback = 0/48`**（PASS）；`localVerifiedComplete = 40/48`；`MPVVideoOpenRangeHandoff` `positiveClaim = 47/48`（`decision 4/5/6/8` 均为 0）；`nativeRC=-12 = 0/0`。
+- **已部署**：正式版 `2.2.3 (1150)`（`fd1e50f6`）已安装至 Mac（`/Applications/Cilicili Dev.app`，Mach-O `947533603929…`）、`Zeng’s iPhone` 与 `Duhan’s iPad`（统一续签基线 `1150`，IPA `877e01c6ca16…`）。
+- **待真机实测（`not measured`）**：iPhone / iPad 真机长期播放断音率、PiP 异常恢复及 `relayAudioDiagV1`（Unified Log 隐私遮罩）。
 
 ## 2026-12-27 · `2.2.3 (1113)` 最终候选（`feat/1113-final-candidate`）
 
