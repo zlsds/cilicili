@@ -793,6 +793,7 @@ nonisolated struct MacRelatedReturnStack {
     private var pendingReadyAudioAdmission:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?
     private var experimentalAudioPrepareTask:Task<Void,Never>?
     private var experimentalAudioSpentMediaID:UUID?
+    private var pendingPreNativeTrapSingleOpen:(mediaID:UUID,variantID:String)?
     private var preNativeTrapSingleOpenAllowed:(mediaID:UUID,variantID:String,tapAttemptID:UUID)?
     private var experimentalAudioLease:HLSVerifiedStartupPrefix.MacWinnerLease?
     private var experimentalAudioOwner:MPVAudioRelayBindingExperiment.Owner?
@@ -1400,6 +1401,14 @@ nonisolated struct MacRelatedReturnStack {
             startupTapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:current?.bvid ?? "")
             startupStage("prepareMs")
         }
+        let pendingTrap=pendingPreNativeTrapSingleOpen
+        pendingPreNativeTrapSingleOpen=nil
+        if let pendingTrap,pendingTrap.mediaID==mediaID,pendingTrap.variantID==activePlan?.variant.id,
+           let newTapAttempt=startupTapAttempt {
+            preNativeTrapSingleOpenAllowed=(mediaID:mediaID,variantID:pendingTrap.variantID,tapAttemptID:newTapAttempt)
+        } else {
+            preNativeTrapSingleOpenAllowed=nil
+        }
         var experimentalOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?
         let createsInitialAudioPrecheck=audioPrecheckTask==nil
         if let plan=activePlan,plan.expectsExternalAudio,createsInitialAudioPrecheck {
@@ -1594,9 +1603,7 @@ nonisolated struct MacRelatedReturnStack {
                             self.experimentalAudioSpentMediaID = nil
                         }
                     }
-                    if let tapAttempt = self.startupTapAttempt {
-                        self.preNativeTrapSingleOpenAllowed = (mediaID: mediaID, variantID: replacement.variant.id, tapAttemptID: tapAttempt)
-                    }
+                    self.pendingPreNativeTrapSingleOpen = (mediaID: mediaID, variantID: replacement.variant.id)
                     self.relayStartTask = nil
                     self.nativeSession.reset(to:.idle)
                     self.activePlan = replacement

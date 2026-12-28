@@ -2145,7 +2145,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     nonisolated private static func executeOffMainStartupPreflight(
         routeOwner:StartupRouteOwner,hintKey:StartupWBIRouteHintKey,canSuppressWBI:Bool,
         networkClass:PlaybackEnvironment.NetworkClass,
-        initialRequest:(bvid:String,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,req:URLRequest,epoch:DesktopCredentialEpoch,session:URLSession,risk:BiliAPIRiskControl,pendingRiskSync:Task<UInt64,Never>?)?
+        initialRequest:(bvid:String,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,req:URLRequest,account:SessionStore,epoch:DesktopCredentialEpoch,session:URLSession,risk:BiliAPIRiskControl,pendingRiskSync:Task<UInt64,Never>?)?
     ) async -> (suppression:StartupWBISuppressionStatus?,hint:StartupWBIRouteHint?,decision:StartupPlayURLSchedulingDecision,
         inFlight:(startedAt:CFTimeInterval,task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>)?) {
         let suppression=await routeOwner.health.suppressionStatus()
@@ -2159,8 +2159,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let startedAt=CACurrentMediaTime()
         let task=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) { () -> (result:Result<PlayURLData,Error>,requestStartedAt:UInt64) in
             let isScopeCurrent:()->Bool = {
-                !initial.epoch.isRetired && initial.key.scope.network.isCurrent()
-                    && Self.buildStartupKey(bvid:initial.bvid,auth:initial.auth)==initial.key
+                guard !initial.epoch.isRetired else{return false}
+                let liveAuth=initial.account.threadSafeCredentialSnapshot(for:.playback,multiAccountEnabled:true)
+                guard liveAuth==initial.auth,
+                      initial.account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false)==initial.epoch.scope,
+                      initial.key.scope.network.isCurrent() else{return false}
+                return Self.buildStartupKey(bvid:initial.bvid,auth:liveAuth)==initial.key
             }
             if let pendingRiskSync=initial.pendingRiskSync { _ = await pendingRiskSync.value }
             let requestStartedAt=DispatchTime.now().uptimeNanoseconds
@@ -2228,7 +2232,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         // Synchronously prepare cached WBI request BEFORE the first await so the off-MainActor
         // task opens the PlayURL socket immediately in parallel with SwiftUI detail mount.
         var cachedWBIKeys:WBIKeys?
-        var offMainRequest:(bvid:String,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,req:URLRequest,epoch:DesktopCredentialEpoch,session:URLSession,risk:BiliAPIRiskControl,pendingRiskSync:Task<UInt64,Never>?)?
+        var offMainRequest:(bvid:String,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,req:URLRequest,account:SessionStore,epoch:DesktopCredentialEpoch,session:URLSession,risk:BiliAPIRiskControl,pendingRiskSync:Task<UInt64,Never>?)?
         let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
         if let epoch=try? context(for:auth,purpose:.playback) {
             if let keys=epoch.signingKeys,let date=epoch.keysDate,WBISigner.isKeyFresh(storedAt:date) {
@@ -2251,7 +2255,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     req.setValue("application/json, text/plain, */*",forHTTPHeaderField:"Accept")
                     req.setValue("zh-CN,zh;q=0.9",forHTTPHeaderField:"Accept-Language")
                     scheduleRiskEpochSync()
-                    offMainRequest=(movie.bvid,auth,key,req,epoch,session,risk,riskEpochSyncTask)
+                    offMainRequest=(movie.bvid,auth,key,req,account,epoch,session,risk,riskEpochSyncTask)
                 }
             }
         }
