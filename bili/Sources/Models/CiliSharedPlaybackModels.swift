@@ -1013,7 +1013,153 @@ nonisolated extension PlayURLData {
             || $0.videoStream == nil) }
     }
     nonisolated func hasPlayableMediaQuality(_ quality: Int) -> Bool {
-        hasPlayableQuality(quality) && hasMediaPayloadQuality(quality)
+        canonicalVariantProjection().hasPlayableMediaQuality(quality)
+    }
+    /// Immutable, synchronous single-pass projection of `playVariants` for one exact
+    /// policy scope. Must remain strictly local to a synchronous scope: never cache
+    /// across `await` boundaries and never reuse across differing policies.
+    nonisolated struct CanonicalVariantProjection: Sendable {
+        nonisolated struct Policy: Equatable, Sendable {
+            let cdnPreference: PlaybackCDNPreference
+            let codecPreference: VideoCodecPreference
+            let requiresHardwareDecode: Bool
+            let prefersBackupAudioURL: Bool
+            let declaredNetwork: SharedDeclaredPlaybackNetworkSelection?
+            let isCellularNetwork: Bool
+        }
+        nonisolated struct VerifiedFallbackCandidate: Sendable {
+            let selectedQuality: Int
+            let variant: PlayVariant
+            let videoStream: DASHStream
+            let audioStream: DASHStream
+        }
+
+        let policy: Policy
+        let variants: [PlayVariant]
+        let explicitlyAdvertisedQualities: Set<Int>
+        let advertisedQualities: Set<Int>
+
+        init(
+            data: PlayURLData,
+            policy: Policy,
+            buildVariants: ((PlayURLData, Policy) -> [PlayVariant])? = nil
+        ) {
+            self.policy = policy
+            if let buildVariants {
+                self.variants = buildVariants(data, policy)
+            } else {
+                self.variants = data.playVariants(
+                    cdnPreference: policy.cdnPreference,
+                    codecPreference: policy.codecPreference,
+                    requiresHardwareDecode: policy.requiresHardwareDecode,
+                    prefersBackupAudioURL: policy.prefersBackupAudioURL,
+                    declaredNetwork: policy.declaredNetwork,
+                    isCellularNetwork: policy.isCellularNetwork)
+            }
+            let explicit = Set((data.acceptQuality ?? []) + (data.supportFormats ?? []).compactMap(\.quality))
+            self.explicitlyAdvertisedQualities = explicit
+            self.advertisedQualities = explicit.isEmpty
+                ? Set((data.dash?.video ?? []).compactMap(\.id) + [data.quality].compactMap { $0 })
+                : explicit
+        }
+
+        var isEmpty: Bool { variants.isEmpty }
+        var hasPlayableStreamPayload: Bool { variants.contains(where: \.isPlayable) }
+        var highestPlayableQuality: Int { variants.filter(\.isPlayable).map(\.quality).max() ?? 0 }
+
+        func hasPlayableQuality(_ quality: Int) -> Bool {
+            variants.contains { $0.satisfiesPreferredQuality(quality) }
+        }
+        func hasMediaPayloadQuality(_ quality: Int) -> Bool {
+            variants.contains { $0.quality == quality && $0.videoURL != nil && ($0.audioURL != nil || $0.videoStream == nil) }
+        }
+        func hasPlayableMediaQuality(_ quality: Int) -> Bool {
+            hasPlayableQuality(quality) && hasMediaPayloadQuality(quality)
+        }
+        func hasExplicitlyUnavailableQuality(_ quality: Int) -> Bool {
+            !explicitlyAdvertisedQualities.isEmpty && !explicitlyAdvertisedQualities.contains(quality)
+        }
+        func shouldRefetchForPreferredQuality(_ quality: Int) -> Bool {
+            guard hasPlayableStreamPayload, !hasPlayableMediaQuality(quality) else { return false }
+            return advertisedQualities.isEmpty || advertisedQualities.contains(quality)
+        }
+        func startupCandidateQuality(requestedQuality: Int) -> Int? {
+            variants.filter { variant in
+                variant.isPlayable && variant.quality <= requestedQuality
+                    && (variant.quality < requestedQuality || variant.satisfiesPreferredQuality(requestedQuality))
+            }.map(\.quality).max()
+        }
+        func firstPlayableVariant(quality: Int) -> PlayVariant? {
+            variants.first(where: { $0.isPlayable && $0.quality == quality })
+        }
+        func hasPlayableAdvertisedHFRFallback(quality: Int, codecFamily: VideoCodecFamily? = nil) -> Bool {
+            guard quality == 116 || quality == 74 else { return false }
+            func isRemoteURL(_ url: URL?) -> Bool {
+                guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+                    return false
+                }
+                return url.host?.isEmpty == false
+            }
+            return variants.contains { variant in
+                guard variant.quality == quality, variant.isHardwareDecodingCompatible, isRemoteURL(variant.videoURL),
+                    let video = variant.videoStream, video.id == quality,
+                    variant.audioStream != nil, isRemoteURL(variant.audioURL)
+                else { return false }
+                return codecFamily == nil || video.videoCodecFamily == codecFamily
+            }
+        }
+        func canUseUnavailablePreferredStartupFallback(requestedQuality: Int, isAuthoritativeSource: Bool) -> Bool {
+            guard isAuthoritativeSource, hasPlayableStreamPayload,
+                !shouldRefetchForPreferredQuality(requestedQuality)
+            else { return false }
+            if hasExplicitlyUnavailableQuality(requestedQuality) {
+                guard
+                    let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: {
+                        $0 < requestedQuality && advertisedQualities.contains($0)
+                    })
+                else { return false }
+                return hasPlayableMediaQuality(fallbackQuality)
+                    || hasPlayableAdvertisedHFRFallback(quality: fallbackQuality)
+            }
+            guard let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: { $0 < requestedQuality }) else { return true }
+            return hasPlayableMediaQuality(fallbackQuality)
+        }
+        func canUsePiliPlusCompatibilityResponse(requestedQuality: Int) -> Bool {
+            hasPlayableMediaQuality(requestedQuality) || canUseUnavailablePreferredStartupFallback(
+                requestedQuality: requestedQuality, isAuthoritativeSource: true)
+        }
+        func verifiedUnavailableFallbackCandidate(requestedQuality: Int) -> VerifiedFallbackCandidate? {
+            guard !hasPlayableMediaQuality(requestedQuality),
+                  hasExplicitlyUnavailableQuality(requestedQuality),
+                  let selectedQuality = startupCandidateQuality(requestedQuality: requestedQuality),
+                  selectedQuality < requestedQuality,
+                  let variant = firstPlayableVariant(quality: selectedQuality),
+                  let video = variant.videoStream,
+                  let audio = variant.audioStream
+            else { return nil }
+            return VerifiedFallbackCandidate(
+                selectedQuality: selectedQuality, variant: variant, videoStream: video, audioStream: audio)
+        }
+    }
+    nonisolated func canonicalVariantProjection(
+        cdnPreference: PlaybackCDNPreference = .automatic,
+        codecPreference: VideoCodecPreference = VideoCodecPreference.stored(),
+        requiresHardwareDecode: Bool = PlaybackHardwareDecodePolicy.stored(),
+        prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.stored(),
+        declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        buildVariants: ((PlayURLData, CanonicalVariantProjection.Policy) -> [PlayVariant])? = nil
+    ) -> CanonicalVariantProjection {
+        CanonicalVariantProjection(
+            data: self,
+            policy: .init(
+                cdnPreference: cdnPreference,
+                codecPreference: codecPreference,
+                requiresHardwareDecode: requiresHardwareDecode,
+                prefersBackupAudioURL: prefersBackupAudioURL,
+                declaredNetwork: declaredNetwork,
+                isCellularNetwork: isCellularNetwork),
+            buildVariants: buildVariants)
     }
     nonisolated var advertisedQualities: Set<Int> {
         let explicit = explicitlyAdvertisedQualities
@@ -1060,8 +1206,7 @@ nonisolated extension PlayURLData {
         return "targetAvailability target=\(requestedQuality) accept=\(accept) support=\(support) dash=\(dashSummary) playable=\(isPlayable ? "yes" : "no") reason=\(reason)"
     }
     nonisolated func shouldRefetchForPreferredQuality(_ quality: Int) -> Bool {
-        guard playVariants.contains(where: \.isPlayable), !hasPlayableMediaQuality(quality) else { return false }
-        return advertisedQualities.isEmpty || advertisedQualities.contains(quality)
+        canonicalVariantProjection().shouldRefetchForPreferredQuality(quality)
     }
     nonisolated var playVariants: [PlayVariant] { playVariants(cdnPreference: .automatic) }
     nonisolated func playVariants(cdnPreference: PlaybackCDNPreference) -> [PlayVariant] {
@@ -1952,13 +2097,15 @@ nonisolated enum SharedPlayURLCodecPolicy {
     static func preferredPlayURLCandidate(_ lhs: PlayURLData?, _ rhs: PlayURLData, requestedQuality: Int)
         -> PlayURLData {
         guard let lhs else { return rhs }
-        let lhsMatches = lhs.hasPlayableMediaQuality(requestedQuality)
-        let rhsMatches = rhs.hasPlayableMediaQuality(requestedQuality)
+        let lhsProjection = lhs.canonicalVariantProjection()
+        let rhsProjection = rhs.canonicalVariantProjection()
+        let lhsMatches = lhsProjection.hasPlayableMediaQuality(requestedQuality)
+        let rhsMatches = rhsProjection.hasPlayableMediaQuality(requestedQuality)
         if lhsMatches != rhsMatches { return rhsMatches ? rhs : lhs }
-        guard let rhsQuality = Self.startupCandidateQuality(in: rhs, requestedQuality: requestedQuality) else {
+        guard let rhsQuality = rhsProjection.startupCandidateQuality(requestedQuality: requestedQuality) else {
             return lhs
         }
-        guard let lhsQuality = Self.startupCandidateQuality(in: lhs, requestedQuality: requestedQuality) else {
+        guard let lhsQuality = lhsProjection.startupCandidateQuality(requestedQuality: requestedQuality) else {
             return rhs
         }
         return rhsQuality > lhsQuality ? rhs : lhs
@@ -1966,24 +2113,11 @@ nonisolated enum SharedPlayURLCodecPolicy {
 
     static func canUseUnavailablePreferredStartupFallback(
         _ data: PlayURLData, requestedQuality: Int, isAuthoritativeSource: Bool) -> Bool {
-        guard isAuthoritativeSource, data.hasPlayableStreamPayload,
-            !data.shouldRefetchForPreferredQuality(requestedQuality)
-        else { return false }
-        if data.hasExplicitlyUnavailableQuality(requestedQuality) {
-            guard
-                let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: {
-                    $0 < requestedQuality && data.advertisedQualities.contains($0)
-                })
-            else { return false }
-            return data.hasPlayableMediaQuality(fallbackQuality)
-                || hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality)
-        }
-        guard let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: { $0 < requestedQuality }) else { return true }
-        return data.hasPlayableMediaQuality(fallbackQuality)
+        data.canonicalVariantProjection().canUseUnavailablePreferredStartupFallback(
+            requestedQuality: requestedQuality, isAuthoritativeSource: isAuthoritativeSource)
     }
     static func canUsePiliPlusCompatibilityResponse(_ data: PlayURLData, requestedQuality: Int) -> Bool {
-        data.hasPlayableMediaQuality(requestedQuality) || canUseUnavailablePreferredStartupFallback(
-                data, requestedQuality: requestedQuality, isAuthoritativeSource: true)
+        data.canonicalVariantProjection().canUsePiliPlusCompatibilityResponse(requestedQuality: requestedQuality)
     }
     /// Preserve the existing response validation; this neither requests nor rewrites media.
     static func requirePlayablePayload(_ data:PlayURLData,required:Bool=true)throws->PlayURLData {
@@ -2066,18 +2200,19 @@ nonisolated enum SharedPlayURLCodecPolicy {
     static func shouldContinueCodecFallback(
         for data: PlayURLData, requestedQuality: Int, requestedCodecFamily: VideoCodecFamily? = nil,
         allowsUnavailableQualityFallback: Bool = false) -> Bool {
-        if data.hasPlayableMediaQuality(requestedQuality) {
+        let projection = data.canonicalVariantProjection()
+        if projection.hasPlayableMediaQuality(requestedQuality) {
             guard let requestedCodecFamily else { return false }
             return !hasPlayableDASHMedia(in: data, quality: requestedQuality, codecFamily: requestedCodecFamily)
         }
         guard allowsUnavailableQualityFallback, let requestedCodecFamily,
-            data.hasExplicitlyUnavailableQuality(requestedQuality),
+            projection.hasExplicitlyUnavailableQuality(requestedQuality),
             let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: {
-                $0 < requestedQuality && data.advertisedQualities.contains($0)
+                $0 < requestedQuality && projection.advertisedQualities.contains($0)
             })
         else { return true }
         return !hasPlayableDASHMedia(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
-            && !hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
+            && !projection.hasPlayableAdvertisedHFRFallback(quality: fallbackQuality, codecFamily: requestedCodecFamily)
     }
     static func startupCandidateQuality(in data: PlayURLData, requestedQuality: Int) -> Int? {
         data.playVariants.filter { variant in
@@ -2122,14 +2257,18 @@ nonisolated enum BiliSharedPGCRequest {
     }
     static func validatedData(_ result:PgcPlayURLResult?,codec:PlayURLCodecPreference,requestedQuality:Int)throws->PlayURLData {
         let data=try responseData(result)
-        if data.playVariants.isEmpty {
+        let projection=data.canonicalVariantProjection()
+        if projection.isEmpty {
             if data.hasAnyPlayURLPayload{throw BiliAPIError.unsupportedHardwarePlayback(
                 "番剧播放接口已返回地址，但没有可用的 HEVC/AAC 硬解组合（\(data.rawPlayURLSummary)）")}
             throw BiliAPIError.emptyPlayURL
         }
-        let requested=try SharedPlayURLCodecPolicy.requireRequestedQualityIfNeeded(data,requestedQuality:requestedQuality)
-        guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
-        return requested
+        if SharedPlayURLCodecPolicy.requiresAutomaticCodecNegotiation(requestedQuality:requestedQuality),
+           !projection.hasMediaPayloadQuality(requestedQuality) {
+            throw BiliAPIError.emptyPlayURL
+        }
+        guard codec.accepts(data) else{throw BiliAPIError.emptyPlayURL}
+        return data
     }
 }
 

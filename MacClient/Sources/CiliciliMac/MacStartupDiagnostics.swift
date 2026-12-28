@@ -167,3 +167,335 @@ struct MacPlaybackDiagnosticsSnapshot: Equatable {
     var hwdecCurrent: String?
     var presentStats: MacMeasuredMetalLayer.PresentationStats?
 }
+
+/// Immutable JSON-compatible snapshot captured synchronously on the caller's thread
+/// so ISO8601 formatting and JSONSerialization run asynchronously off MainActor.
+nonisolated enum MacDiagJSONValue: Equatable, Sendable {
+    case string(String)
+    case bool(Bool)
+    case int64(Int64)
+    case uint64(UInt64)
+    case double(Double)
+    case null
+    case array([MacDiagJSONValue])
+    case object([String: MacDiagJSONValue])
+
+    static func capture(_ raw: Any) -> MacDiagJSONValue? {
+        switch raw {
+        case let value as String:
+            return .string(value)
+        case let value as Bool:
+            return .bool(value)
+        case let value as Int:
+            return .int64(Int64(value))
+        case let value as Int64:
+            return .int64(value)
+        case let value as Int32:
+            return .int64(Int64(value))
+        case let value as Int16:
+            return .int64(Int64(value))
+        case let value as Int8:
+            return .int64(Int64(value))
+        case let value as UInt:
+            return .uint64(UInt64(value))
+        case let value as UInt64:
+            return .uint64(value)
+        case let value as UInt32:
+            return .uint64(UInt64(value))
+        case let value as UInt16:
+            return .uint64(UInt64(value))
+        case let value as UInt8:
+            return .uint64(UInt64(value))
+        case let value as Double:
+            return value.isFinite ? .double(value) : nil
+        case let value as Float:
+            return value.isFinite ? .double(Double(value)) : nil
+        case is NSNull:
+            return .null
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return .bool(number.boolValue)
+            }
+            let d = number.doubleValue
+            return d.isFinite ? .double(d) : nil
+        case let array as [Any]:
+            var result: [MacDiagJSONValue] = []
+            result.reserveCapacity(array.count)
+            for item in array {
+                guard let captured = capture(item) else { return nil }
+                result.append(captured)
+            }
+            return .array(result)
+        case let dict as [String: Any]:
+            var result: [String: MacDiagJSONValue] = [:]
+            result.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                guard let captured = capture(v) else { return nil }
+                result[k] = captured
+            }
+            return .object(result)
+        default:
+            return nil
+        }
+    }
+
+    func toJSONObject() -> Any {
+        switch self {
+        case .string(let v): return v
+        case .bool(let v): return v
+        case .int64(let v): return v
+        case .uint64(let v): return v
+        case .double(let v): return v
+        case .null: return NSNull()
+        case .array(let items): return items.map { $0.toJSONObject() }
+        case .object(let dict): return dict.mapValues { $0.toJSONObject() }
+        }
+    }
+}
+
+nonisolated struct MacImmutableDiagSnapshot: Equatable, Sendable {
+    let capturedAt: Date
+    let fields: [String: MacDiagJSONValue]
+
+    static func capture(_ payload: [String: Any], at date: Date = Date()) -> Self? {
+        var snapped: [String: MacDiagJSONValue] = [:]
+        snapped.reserveCapacity(payload.count)
+        for (key, value) in payload {
+            guard let captured = MacDiagJSONValue.capture(value) else { return nil }
+            snapped[key] = captured
+        }
+        return Self(capturedAt: date, fields: snapped)
+    }
+
+    func encodeJSONData(timestampFormatter: ISO8601DateFormatter) -> Data? {
+        var row: [String: Any] = fields.mapValues { $0.toJSONObject() }
+        row["ts"] = timestampFormatter.string(from: capturedAt)
+        guard JSONSerialization.isValidJSONObject(row) else { return nil }
+        return try? JSONSerialization.data(withJSONObject: row)
+    }
+}
+
+/// Monotonic timestamps across detached preflight workers -> MainActor resume -> native enqueue.
+nonisolated struct MacPreflightJoinTelemetry: Equatable, Sendable {
+    let attempt: UUID
+    var videoWorkerDoneAt: Double? = nil
+    var videoActorReturnAt: Double? = nil
+    var audioWorkerDoneAt: Double? = nil
+    var audioActorReturnAt: Double? = nil
+    var nativeEnqueueAt: Double? = nil
+
+    var workerDoneAt: Double? {
+        switch (videoWorkerDoneAt, audioWorkerDoneAt) {
+        case let (v?, a?): return max(v, a)
+        case let (v?, nil): return v
+        case let (nil, a?): return a
+        case (nil, nil): return nil
+        }
+    }
+    var actorReturnAt: Double? {
+        switch (videoActorReturnAt, audioActorReturnAt) {
+        case let (v?, a?): return max(v, a)
+        case let (v?, nil): return v
+        case let (nil, a?): return a
+        case (nil, nil): return nil
+        }
+    }
+
+    private static func offsetMs(_ at: Double?, since base: Double) -> Double? {
+        guard let at, at.isFinite, base.isFinite, at >= base else { return nil }
+        return (at - base) * 1000
+    }
+
+    func evidenceFields(tapAt: Double) -> [String: String] {
+        var result: [String: String] = [:]
+        let samples: [(String, Double?)] = [
+            ("workerDoneMs", workerDoneAt),
+            ("actorReturnMs", actorReturnAt),
+            ("nativeEnqueueMs", nativeEnqueueAt),
+            ("videoWorkerDoneMs", videoWorkerDoneAt),
+            ("videoActorReturnMs", videoActorReturnAt),
+            ("audioWorkerDoneMs", audioWorkerDoneAt),
+            ("audioActorReturnMs", audioActorReturnAt)
+        ]
+        for (key, value) in samples {
+            if let ms = Self.offsetMs(value, since: tapAt) {
+                result[key] = String(format: "%.1f", ms)
+            }
+        }
+        if let w = workerDoneAt, let a = actorReturnAt, a >= w {
+            result["workerToActorReturnMs"] = String(format: "%.1f", (a - w) * 1000)
+        }
+        if let a = actorReturnAt, let e = nativeEnqueueAt, e >= a {
+            result["actorReturnToNativeEnqueueMs"] = String(format: "%.1f", (e - a) * 1000)
+        }
+        return result
+    }
+
+    func diagPayload(tapAt: Double?) -> [String: Any] {
+        var result: [String: Any] = [:]
+        if let tapAt {
+            let samples: [(String, Double?)] = [
+                ("workerDoneMs", workerDoneAt),
+                ("actorReturnMs", actorReturnAt),
+                ("nativeEnqueueMs", nativeEnqueueAt),
+                ("videoWorkerDoneMs", videoWorkerDoneAt),
+                ("videoActorReturnMs", videoActorReturnAt),
+                ("audioWorkerDoneMs", audioWorkerDoneAt),
+                ("audioActorReturnMs", audioActorReturnAt)
+            ]
+            for (key, value) in samples {
+                if let ms = Self.offsetMs(value, since: tapAt) {
+                    result[key] = ms
+                }
+            }
+        }
+        if let w = workerDoneAt, let a = actorReturnAt, a >= w {
+            result["workerToActorReturnMs"] = (a - w) * 1000
+        }
+        if let a = actorReturnAt, let e = nativeEnqueueAt, e >= a {
+            result["actorReturnToNativeEnqueueMs"] = (e - a) * 1000
+        }
+        return result
+    }
+}
+
+/// Passive post-audio-verification sub-timestamps for measuring the verify -> unpause -> ready gap.
+nonisolated struct MacAudioPostVerifyTiming: Equatable, Sendable {
+    let audioVerifiedAt: Double
+    let unpauseBeginAt: Double
+    let unpauseDoneAt: Double
+    var readyEmittedAt: Double? = nil
+
+    private static func offsetMs(_ at: Double?, since base: Double) -> Double? {
+        guard let at, at.isFinite, base.isFinite, at >= base else { return nil }
+        return (at - base) * 1000
+    }
+
+    func evidenceFields(tapAt: Double) -> [String: String] {
+        var result: [String: String] = [:]
+        let samples: [(String, Double?)] = [
+            ("audioVerifiedMs", audioVerifiedAt),
+            ("unpauseBeginMs", unpauseBeginAt),
+            ("unpauseDoneMs", unpauseDoneAt),
+            ("readyEmittedMs", readyEmittedAt)
+        ]
+        for (key, value) in samples {
+            if let ms = Self.offsetMs(value, since: tapAt) {
+                result[key] = String(format: "%.1f", ms)
+            }
+        }
+        if unpauseBeginAt >= audioVerifiedAt {
+            result["verifiedToUnpauseMs"] = String(format: "%.1f", (unpauseBeginAt - audioVerifiedAt) * 1000)
+        }
+        if unpauseDoneAt >= unpauseBeginAt {
+            result["unpauseDurationMs"] = String(format: "%.1f", (unpauseDoneAt - unpauseBeginAt) * 1000)
+        }
+        if let readyEmittedAt, readyEmittedAt >= unpauseDoneAt {
+            result["unpauseToReadyMs"] = String(format: "%.1f", (readyEmittedAt - unpauseDoneAt) * 1000)
+        }
+        if let readyEmittedAt, readyEmittedAt >= audioVerifiedAt {
+            result["verifiedToReadyMs"] = String(format: "%.1f", (readyEmittedAt - audioVerifiedAt) * 1000)
+        }
+        return result
+    }
+
+    func diagPayload(tapAt: Double?) -> [String: Any] {
+        var result: [String: Any] = [:]
+        if let tapAt {
+            if let ms = Self.offsetMs(audioVerifiedAt, since: tapAt) { result["audioVerifiedMs"] = ms }
+            if let ms = Self.offsetMs(unpauseBeginAt, since: tapAt) { result["unpauseBeginMs"] = ms }
+            if let ms = Self.offsetMs(unpauseDoneAt, since: tapAt) { result["unpauseDoneMs"] = ms }
+            if let ms = Self.offsetMs(readyEmittedAt, since: tapAt) { result["readyEmittedMs"] = ms }
+        }
+        if unpauseBeginAt >= audioVerifiedAt {
+            result["verifiedToUnpauseMs"] = (unpauseBeginAt - audioVerifiedAt) * 1000
+        }
+        if unpauseDoneAt >= unpauseBeginAt {
+            result["unpauseDurationMs"] = (unpauseDoneAt - unpauseBeginAt) * 1000
+        }
+        if let readyEmittedAt, readyEmittedAt >= unpauseDoneAt {
+            result["unpauseToReadyMs"] = (readyEmittedAt - unpauseDoneAt) * 1000
+        }
+        if let readyEmittedAt, readyEmittedAt >= audioVerifiedAt {
+            result["verifiedToReadyMs"] = (readyEmittedAt - audioVerifiedAt) * 1000
+        }
+        return result
+    }
+}
+
+/// Passive SF-06 milestone observation for `directSingleDURL` opens.
+/// Any sub-milestone not passively observable from libmpv emits explicit `"unknown"`.
+nonisolated struct MacDirectSingleDURLMilestones: Equatable, Sendable {
+    static let unobservableValue = "unknown"
+    let routeKind: String
+    var startFileAt: Double? = nil
+    var fileLoadedAt: Double? = nil
+    var firstDemuxCacheAt: Double? = nil
+    var connectAt: Double? = nil
+    var firstByteAt: Double? = nil
+    var tailIndexAt: Double? = nil
+    var retryCount: Int? = nil
+
+    init(
+        routeKind: String = "directSingleDURL",
+        startFileAt: Double? = nil,
+        fileLoadedAt: Double? = nil,
+        firstDemuxCacheAt: Double? = nil,
+        connectAt: Double? = nil,
+        firstByteAt: Double? = nil,
+        tailIndexAt: Double? = nil,
+        retryCount: Int? = nil
+    ) {
+        self.routeKind = routeKind
+        self.startFileAt = startFileAt
+        self.fileLoadedAt = fileLoadedAt
+        self.firstDemuxCacheAt = firstDemuxCacheAt
+        self.connectAt = connectAt
+        self.firstByteAt = firstByteAt
+        self.tailIndexAt = tailIndexAt
+        self.retryCount = retryCount
+    }
+
+    private static func formattedOffset(_ at: Double?, since tapAt: Double) -> String {
+        guard let at, at.isFinite, tapAt.isFinite, at >= tapAt else { return unobservableValue }
+        return String(format: "%.1f", (at - tapAt) * 1000)
+    }
+
+    func evidenceFields(tapAt: Double) -> [String: String] {
+        var result: [String: String] = [
+            "durlRouteKind": routeKind,
+            "durlStartFileMs": Self.formattedOffset(startFileAt, since: tapAt),
+            "durlFileLoadedMs": Self.formattedOffset(fileLoadedAt, since: tapAt),
+            "durlFirstDemuxCacheMs": Self.formattedOffset(firstDemuxCacheAt, since: tapAt),
+            "durlConnectMs": Self.formattedOffset(connectAt, since: tapAt),
+            "durlFirstByteMs": Self.formattedOffset(firstByteAt, since: tapAt),
+            "durlTailIndexMs": Self.formattedOffset(tailIndexAt, since: tapAt),
+            "durlRetryCount": retryCount.map(String.init) ?? Self.unobservableValue
+        ]
+        if let startFileAt, let fileLoadedAt, fileLoadedAt >= startFileAt {
+            result["durlStartFileToFileLoadedMs"] = String(format: "%.1f", (fileLoadedAt - startFileAt) * 1000)
+        }
+        return result
+    }
+
+    func diagPayload(tapAt: Double?) -> [String: Any] {
+        func valueOrUnknown(_ at: Double?) -> Any {
+            guard let tapAt, let at, at.isFinite, tapAt.isFinite, at >= tapAt else { return Self.unobservableValue }
+            return (at - tapAt) * 1000
+        }
+        var result: [String: Any] = [
+            "durlRouteKind": routeKind,
+            "durlStartFileMs": valueOrUnknown(startFileAt),
+            "durlFileLoadedMs": valueOrUnknown(fileLoadedAt),
+            "durlFirstDemuxCacheMs": valueOrUnknown(firstDemuxCacheAt),
+            "durlConnectMs": valueOrUnknown(connectAt),
+            "durlFirstByteMs": valueOrUnknown(firstByteAt),
+            "durlTailIndexMs": valueOrUnknown(tailIndexAt),
+            "durlRetryCount": retryCount ?? Self.unobservableValue
+        ]
+        if let startFileAt, let fileLoadedAt, fileLoadedAt >= startFileAt {
+            result["durlStartFileToFileLoadedMs"] = (fileLoadedAt - startFileAt) * 1000
+        }
+        return result
+    }
+}

@@ -757,10 +757,11 @@ nonisolated enum SharedStartupPlayURLRace {
                 try Task.checkCancellation()
                 let data=try await request()
                 try Task.checkCancellation()
+                let projection=requestedQuality != nil ? data.canonicalVariantProjection() : nil
                 let state=PiliPlusWebpageHedgeReadyState(
                     elapsedMilliseconds:Int(((CACurrentMediaTime()-scheduledAt)*1000).rounded()),
-                    selectedQuality:requestedQuality.flatMap{SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:$0)},
-                    hasTarget:requestedQuality.map{data.hasPlayableMediaQuality($0)} ?? false)
+                    selectedQuality:requestedQuality.flatMap{projection?.startupCandidateQuality(requestedQuality:$0)},
+                    hasTarget:requestedQuality.map{projection?.hasPlayableMediaQuality($0) ?? false} ?? false)
                 ready.withLock{$0=state}
                 await onEvent(.ready(state),scheduledAt)
                 return data
@@ -773,8 +774,11 @@ nonisolated enum SharedStartupPlayURLRace {
         return .init(scheduledAt:scheduledAt,delayNanoseconds:delayNanoseconds,delayGate:gate,task:task,readyBox:ready)
     }
     private static func prefer(_ lhs:StartupPlayURLRaceResult?,_ rhs:StartupPlayURLRaceResult,
-                               requestedQuality:Int)->StartupPlayURLRaceResult?{
-        guard let rhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:rhs.data,requestedQuality:requestedQuality) else{return lhs}
+                               requestedQuality:Int,rhsQualityOverride:Int??=nil)->StartupPlayURLRaceResult?{
+        let rhsQuality:Int?
+        if let override=rhsQualityOverride{rhsQuality=override}
+        else{rhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:rhs.data,requestedQuality:requestedQuality)}
+        guard let rhsQuality else{return lhs}
         guard let lhs,let lhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:lhs.data,requestedQuality:requestedQuality) else{return rhs}
         if rhsQuality != lhsQuality{return rhsQuality>lhsQuality ? rhs:lhs}
         return rhs.isVerifiedUnavailablePreferredFallback ? rhs:lhs
@@ -873,12 +877,15 @@ nonisolated enum SharedStartupPlayURLRace {
                 if attempt.stage=="startupWebpageHedge",startedDeferred.withLock({$0}){continue}
                 var startDeferred=false
                 if let data=attempt.data{
-                    let result=StartupPlayURLRaceResult(data:data,isVerifiedUnavailablePreferredFallback:
-                        SharedPlayURLCodecPolicy.canUseUnavailablePreferredStartupFallback(data,requestedQuality:requestedQuality,
-                            isAuthoritativeSource:attempt.isAuthoritativePlayURLSource),responseRoute:attempt.route)
-                    let hasRequested=data.hasPlayableMediaQuality(requestedQuality)
+                    let projection=data.canonicalVariantProjection()
+                    let isVerifiedUnavailable=projection.canUseUnavailablePreferredStartupFallback(
+                        requestedQuality:requestedQuality,isAuthoritativeSource:attempt.isAuthoritativePlayURLSource)
+                    let result=StartupPlayURLRaceResult(data:data,isVerifiedUnavailablePreferredFallback:isVerifiedUnavailable,
+                        responseRoute:attempt.route)
+                    let hasRequested=projection.hasPlayableMediaQuality(requestedQuality)
                     let accepted=hasRequested || result.isVerifiedUnavailablePreferredFallback
-                    best=prefer(best,result,requestedQuality:requestedQuality)
+                    best=prefer(best,result,requestedQuality:requestedQuality,
+                        rhsQualityOverride:.some(projection.startupCandidateQuality(requestedQuality:requestedQuality)))
                     if accepted{
                         if routingPlan.defersWebpageFallbackUntilWBIFailure,attempt.route == .wbi{
                             await fallbackTracker?.markNotNeeded()

@@ -38,8 +38,12 @@ nonisolated final class MacCloseDrainReceipt:@unchecked Sendable {
 /// deadline, route selection and stop remain authoritative. The join must
 /// still validate the exact media/attempt/relay before using this result.
 nonisolated enum MacDetachedRelayStart {
-    static func run(start:@Sendable () async throws->URL,stop:@Sendable ()->Void) async->URL? {
-        await withTaskCancellationHandler {
+    nonisolated struct Result: Sendable {
+        let url: URL?
+        let workerDoneAt: CFTimeInterval
+    }
+    static func runMeasured(start:@Sendable () async throws->URL,stop:@Sendable ()->Void) async -> Result {
+        let url: URL? = await withTaskCancellationHandler {
             do {
                 try Task.checkCancellation()
                 let url=try await start()
@@ -47,6 +51,10 @@ nonisolated enum MacDetachedRelayStart {
                 return url
             }catch{return nil}
         }onCancel:{stop()}
+        return Result(url: url, workerDoneAt: CACurrentMediaTime())
+    }
+    static func run(start:@Sendable () async throws->URL,stop:@Sendable ()->Void) async->URL? {
+        await runMeasured(start: start, stop: stop).url
     }
 }
 
@@ -237,6 +245,7 @@ private struct MacAudioPrecheckResult:Sendable{
     var committedCompatiblePlan:MacDeclaredPlaybackPlan?=nil
     var openAudioReservation:MPVStableVideoRangeRelay.OpenAudioReservation?=nil
     var openAudioProof:MPVVideoOpenRangeHandoff.AudioInitializationProof?=nil
+    var workerDoneAt:CFTimeInterval=CACurrentMediaTime()
     var verifiedPrimary:URL? {
         guard let raw=outcome.deferredInitialPrimary ?? outcome.audioFiles.first,
               let url=URL(string:raw),verifiedPlayableURLs.contains(url) else{return nil}
@@ -341,7 +350,7 @@ private enum MacAudioPrecheckAdapter{
         // healthy local hits complete well under 180ms, so capping round 1 at 250ms
         // eliminates 170ms of dead precheck wait on stalled mirrors while preserving
         // full 420ms budget for fallback rounds and non-single-open paths.
-        let precheckBudget: TimeInterval = (openAudio != nil && audioRound == 1) ? 0.25 : MPVAudioStartupPrecheck.budgetSeconds
+        let precheckBudget: TimeInterval = (openAudio != nil && audioRound == 1) ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds : MPVAudioStartupPrecheck.budgetSeconds
         let openDeadline=CACurrentMediaTime()+precheckBudget
         let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,budgetSeconds:precheckBudget,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
             verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,
@@ -450,7 +459,8 @@ private enum MacAudioPrecheckAdapter{
                     MacEarlyTerminalAudioFirstPolicy.provesZeroByteDenied302(delegateStatus:evidence.deniedRedirectStatus(for:url),
                         detailStatus:observed.details[url]?.status,observedDenied:observed.details[url]?.redirectResult=="observedRedirectDenied",
                         bytes:observed.details[url]?.bytes)
-            }),compatiblePrepared:preparation,openAudioReservation:openAudio?.reservation,openAudioProof:openProof)
+            }),compatiblePrepared:preparation,openAudioReservation:openAudio?.reservation,openAudioProof:openProof,
+            workerDoneAt:CACurrentMediaTime())
     }
 }
 // Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
@@ -462,10 +472,9 @@ enum MacPlaybackDiagLogger{
         return dir.appendingPathComponent("playback-diag.jsonl")
     }()
     static func write(_ payload:[String:Any]){
-        var row=payload
-        row["ts"]=isoFormatter.string(from:Date())
-        guard JSONSerialization.isValidJSONObject(row),let data=try? JSONSerialization.data(withJSONObject:row) else{return}
+        guard let snapshot=MacImmutableDiagSnapshot.capture(payload,at:Date()) else{return}
         queue.async{
+            guard let data=snapshot.encodeJSONData(timestampFormatter:isoFormatter) else{return}
             let dir=logURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
             var line=data;line.append(0x0A)
@@ -847,9 +856,10 @@ nonisolated struct MacRelatedReturnStack {
         var openRawAuthorization:(@Sendable ()->Bool)?=nil
     }
     private var nativeSession = MacNativeLaunchOwnership<PreparedNativeLaunch>()
+    private var preflightJoinTelemetry: MacPreflightJoinTelemetry?
     private var surfaceWaitTask: Task<Void,Never>?
     private var relayStartTask:Task<Void,Never>?
-    private var relayStartOp:Task<URL?,Never>?
+    private var relayStartOp:Task<MacDetachedRelayStart.Result,Never>?
     private var nativeRelay:MPVStableVideoRangeRelay?
     private var nativeResumePaused=false
     // Only restored from an actual retired playback snapshot, never guessed.
@@ -1402,6 +1412,7 @@ nonisolated struct MacRelatedReturnStack {
         if let plan=activePlan,!catalog.isCurrentSelection(plan){playbackIssue=CatalogError.changedScope.localizedDescription;loadingPlayback=false;nativeSession.reset(to:.terminal);return}
         let mediaID=generation,attempt=UUID()
         guard nativeSession.begin(attempt) else{return};nativeStage="打开媒体"
+        preflightJoinTelemetry = MacPreflightJoinTelemetry(attempt: attempt)
         if let view=nativeSurface,view.window != nil {
             native.prewarmHandle(layer:view.metalLayer,
                 forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,
@@ -1535,23 +1546,32 @@ nonisolated struct MacRelatedReturnStack {
             // Schedule just this same operation ahead of the queued UI join;
             // it owns the original relay's cancellation and unchanged deadline.
             let startOp=Task.detached(priority:.userInitiated){
-                await MacDetachedRelayStart.run(start:{try await relay.start()},stop:{relay.stop()})
+                await MacDetachedRelayStart.runMeasured(start:{try await relay.start()},stop:{relay.stop()})
             }
             relayStartOp=startOp
             relayStartTask=Task{@MainActor [weak self] in
                 guard let self else{startOp.cancel();relay.stop();return}
-                let localURL=await withTaskCancellationHandler{await startOp.value}onCancel:{startOp.cancel();relay.stop()}
+                let startResult=await withTaskCancellationHandler{await startOp.value}onCancel:{startOp.cancel();relay.stop()}
+                let actorReturnAt=CACurrentMediaTime()
+                let localURL=startResult.url
                 guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
                       self.nativeSession.ownsPreparation(attempt),self.nativeRelay===relay else{relay.stop();return}
+                if self.preflightJoinTelemetry?.attempt == attempt {
+                    self.preflightJoinTelemetry?.videoWorkerDoneAt = startResult.workerDoneAt
+                    self.preflightJoinTelemetry?.videoActorReturnAt = actorReturnAt
+                }
                 // Cleared only by the exact live join, before any synchronous
                 // fallback, retained audio round or native submission.
                 self.relayStartOp=nil
                 guard self.catalog.isCurrentSelection(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return}
                 let elapsed=Int((CACurrentMediaTime()-started)*1000)
                 let observedEvidence=relay.startCandidateEvidenceSnapshot()
+                let hedgeDiagFields=relay.telemetrySnapshot.hedgeTelemetry.diagFields
                 let diagBVID=self.current?.bvid ?? "local"
                 let diagTapID=self.startupTapIntent?.id.uuidString ?? "-"
                 let diagTapAttemptID=self.startupTapAttempt?.uuidString ?? "-"
+                let diagTapAt=self.startupTapIntent?.at
+                let workerDoneAt=startResult.workerDoneAt
                 let emitPreflightDiag: () -> Void = {
                     let probeRows=scope.approvedURLs.enumerated().compactMap { index,url -> [String:Any]? in
                         guard let observed=observedEvidence[url] else{return nil}
@@ -1567,9 +1587,18 @@ nonisolated struct MacRelatedReturnStack {
                         }
                         return row
                     }
-                    MacPlaybackDiagLogger.write(["event":"relayPreflightV1","bvid":diagBVID,
+                    var payload:[String:Any]=["event":"relayPreflightV1","bvid":diagBVID,
                         "nativeAttemptID":attempt.uuidString,"tapID":diagTapID,"tapAttemptID":diagTapAttemptID,"totalMs":elapsed,"approvedCount":scope.approvedURLs.count,"cdnMode":plan.networkSelection.mode,
-                        "probes":probeRows,"relayStarted":localURL != nil])
+                        "probes":probeRows,"relayStarted":localURL != nil]
+                    for (key,value) in hedgeDiagFields { payload[key]=value }
+                    if let diagTapAt, diagTapAt.isFinite {
+                        if workerDoneAt >= diagTapAt { payload["workerDoneMs"]=(workerDoneAt-diagTapAt)*1000 }
+                        if actorReturnAt >= diagTapAt { payload["actorReturnMs"]=(actorReturnAt-diagTapAt)*1000 }
+                    }
+                    if actorReturnAt >= workerDoneAt {
+                        payload["workerToActorReturnMs"]=(actorReturnAt-workerDoneAt)*1000
+                    }
+                    MacPlaybackDiagLogger.write(payload)
                 }
                 if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
                    NetworkPathSnapshot.shared.networkUnavailable != true {
@@ -1802,9 +1831,14 @@ nonisolated struct MacRelatedReturnStack {
             let round=preNativeAudioRound
             audioLaunchTask=Task{@MainActor [weak self] in
                 var result=await withTaskCancellationHandler{await precheck.value}onCancel:{precheck.cancel()}
+                let audioActorReturnAt=CACurrentMediaTime()
                 guard let self,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
                       self.preNativeAudioRound==round else{
                     result.outcome.backupProbeLease?.dispose();return
+                }
+                if self.preflightJoinTelemetry?.attempt == attempt {
+                    self.preflightJoinTelemetry?.audioWorkerDoneAt = result.workerDoneAt
+                    self.preflightJoinTelemetry?.audioActorReturnAt = audioActorReturnAt
                 }
                 guard self.catalog.isCurrentSelection(plan) else{
                     result.outcome.backupProbeLease?.dispose()
@@ -1838,8 +1872,13 @@ nonisolated struct MacRelatedReturnStack {
                         MacPlaybackDiagLogger.write(["event":"audioCompatibleHedgeExpired","mediaGeneration":mediaID.uuidString,
                             "nativeAttemptID":attempt.uuidString])
                         result=await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round)
+                        let recheckActorReturnAt=CACurrentMediaTime()
                         guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.preNativeAudioRound==round else{
                             result.outcome.backupProbeLease?.dispose();return
+                        }
+                        if self.preflightJoinTelemetry?.attempt == attempt {
+                            self.preflightJoinTelemetry?.audioWorkerDoneAt = result.workerDoneAt
+                            self.preflightJoinTelemetry?.audioActorReturnAt = recheckActorReturnAt
                         }
                         guard let committed=committedCompatiblePlan,
                               self.matchesCommittedCompatiblePlan(committed,relay:relay,mediaID:mediaID,attempt:attempt),
@@ -1918,6 +1957,8 @@ nonisolated struct MacRelatedReturnStack {
                         fields["plannedAudioBitrate"]=stream.bandwidth ?? 0
                         fields["audioCompatibilityPlan"]=plan.usesAudioCompatibilityFallback
                     }
+                    if let firstByteMs=result.outcome.primaryFirstByteMs { fields["primaryFirstByteMs"]=firstByteMs }
+                    if let completeBytesMs=result.outcome.primaryCompletePrefixMs { fields["primaryCompletePrefixMs"]=completeBytesMs }
                     MacPlaybackDiagLogger.write(fields)
                 }
                 if !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
@@ -2840,6 +2881,40 @@ nonisolated struct MacRelatedReturnStack {
             }
         }else{rawObserver=nil}
         startupStage("macNativeEnqueueMs")
+        let nativeEnqueueAt=CACurrentMediaTime()
+        if preflightJoinTelemetry?.attempt == attempt {
+            preflightJoinTelemetry?.nativeEnqueueAt = nativeEnqueueAt
+        }
+        let capturedPreflightJoin = (preflightJoinTelemetry?.attempt == attempt) ? preflightJoinTelemetry : nil
+        if let intent=startupTapIntent,let measurementID=startupTapAttempt,let capturedPreflightJoin {
+            StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,
+                values:capturedPreflightJoin.evidenceFields(tapAt:intent.at))
+        }
+        let isDirectSingleDURL = relay == nil && activePlan?.variant.isProgressiveFastStart == true
+        let postVerifyObserver: MacMPVBackend.AudioPostVerifyObserver? = {
+            let capturedIntent = startupTapIntent
+            let capturedMeasurement = startupTapAttempt
+            let capturedBVID = evidenceBVID
+            let capturedTapID = evidenceTapID
+            let capturedTapAttempt = evidenceTapAttempt
+            return { nativeID, timing in
+                var fields = timing.diagPayload(tapAt: capturedIntent?.at)
+                fields["event"] = "audioPostVerifyTimingV1"
+                fields["clockBasis"] = "tapMonotonic"
+                fields["bvid"] = capturedBVID
+                fields["tapID"] = capturedTapID
+                fields["tapAttemptID"] = capturedTapAttempt
+                fields["mediaGeneration"] = mediaID.uuidString
+                fields["nativeAttemptID"] = nativeID.uuidString
+                MacPlaybackDiagLogger.write(fields)
+                if let capturedIntent, let capturedMeasurement {
+                    let evidence = timing.evidenceFields(tapAt: capturedIntent.at)
+                    Task { @MainActor in
+                        StartupTapMeasurementLedger.shared.evidence(capturedIntent, attempt: capturedMeasurement, values: evidence)
+                    }
+                }
+            }
+        }()
         if let relay,nativeRelay===relay,let plan=launchPlan,let intent=startupTapIntent,let measurementID=startupTapAttempt,
            StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
            nativeResumeTime<=0.25,!nativeResumePaused,!editingSeek {
@@ -2875,7 +2950,8 @@ nonisolated struct MacRelatedReturnStack {
                     onQualifiedDrawable:qualifiedObserver,
                     experimentalAudio:experimentalAudio,absoluteAudioDeadline:absoluteAudioDeadline,
                     rawRebuildAuthorization:rawRebuildAuthorization,restoreMute:nativeResumeMuted,
-                    experimentalAudioLateTake:admittedLateTake,openRawAuthorization:openRawAuthorization){[weak self] resultID,status in
+                    experimentalAudioLateTake:admittedLateTake,openRawAuthorization:openRawAuthorization,
+                    isDirectSingleDURL:isDirectSingleDURL,onAudioPostVerify:postVerifyObserver){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{
                     if case .experimentalAudioRetired(let restart)=status{restart.lease?.dispose()}
@@ -2948,6 +3024,17 @@ nonisolated struct MacRelatedReturnStack {
                     self.startupStage("fileLoadedMs")
                     if let intent=self.startupTapIntent,let id=self.startupTapAttempt,let milestones{
                         StartupTapMeasurementLedger.shared.evidence(intent,attempt:id,values:milestones.fields(tapAt:intent.at))
+                    }
+                    if let durlMilestones = milestones?.directSingleDURLMilestones {
+                        var durlPayload = durlMilestones.diagPayload(tapAt: self.startupTapIntent?.at)
+                        durlPayload["event"] = "directSingleDURLMilestonesV1"
+                        durlPayload["clockBasis"] = "tapMonotonic"
+                        durlPayload["bvid"] = self.current?.bvid ?? "local"
+                        durlPayload["tapID"] = self.startupTapIntent?.id.uuidString ?? "-"
+                        durlPayload["tapAttemptID"] = self.startupTapAttempt?.uuidString ?? "-"
+                        durlPayload["mediaGeneration"] = mediaID.uuidString
+                        durlPayload["nativeAttemptID"] = resultID.uuidString
+                        MacPlaybackDiagLogger.write(durlPayload)
                     }
                     self.nativeStage="媒体已打开，等待播放"
                     if let submitted=self.mpvSubmitClock{self.fileLoadedMilliseconds=(CACurrentMediaTime()-submitted)*1000}
@@ -3175,6 +3262,17 @@ nonisolated struct MacRelatedReturnStack {
             }
         }
         // The single native command has been enqueued before automatic sidecars.
+        if let capturedPreflightJoin {
+            var joinPayload = capturedPreflightJoin.diagPayload(tapAt: startupTapIntent?.at)
+            joinPayload["event"] = "preflightJoinTimingV1"
+            joinPayload["clockBasis"] = "tapMonotonic"
+            joinPayload["bvid"] = evidenceBVID
+            joinPayload["tapID"] = evidenceTapID
+            joinPayload["tapAttemptID"] = evidenceTapAttempt
+            joinPayload["mediaGeneration"] = mediaID.uuidString
+            joinPayload["nativeAttemptID"] = attempt.uuidString
+            MacPlaybackDiagLogger.write(joinPayload)
+        }
         releaseStartupSidecars(mediaID:mediaID,reason:"nativeEnqueued")
     }
 

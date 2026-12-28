@@ -531,13 +531,14 @@ extension BiliAPIClient {
                 try Task.checkCancellation()
                 let data = try await operation()
                 let storageKey: PlayURLCacheKey
-                if data.hasPlayableMediaQuality(requestedQuality) {
+                let projection = data.canonicalVariantProjection()
+                if projection.hasPlayableMediaQuality(requestedQuality) {
                     storageKey = cacheKey
-                } else if let actualQuality = Self.startupCandidateQuality(
-                    in: data, requestedQuality: requestedQuality), actualQuality < requestedQuality {
+                } else if let actualQuality = projection.startupCandidateQuality(
+                    requestedQuality: requestedQuality), actualQuality < requestedQuality {
                     if isStartup, PiliPlusStylePlayURLSelectionExperiment.stored(),
-                        Self.canUseUnavailablePreferredStartupFallback(
-                            data, requestedQuality: requestedQuality, isAuthoritativeSource: true) {
+                        projection.canUseUnavailablePreferredStartupFallback(
+                            requestedQuality: requestedQuality, isAuthoritativeSource: true) {
                         storageKey = cacheKey
                     } else {
                         storageKey = PlayURLCacheKey(
@@ -1268,17 +1269,20 @@ extension BiliAPIClient {
         let raceStart = CACurrentMediaTime()
         let racedStartupResult: StartupPlayURLRaceResult?
         func recordPipeline(fullFallbackStart: CFTimeInterval?, fullFallbackStatus: String, selectedData: PlayURLData?,
-            outcome: String, racedData: PlayURLData?, effectiveDeadline: UInt64? = nil) {
+            outcome: String, racedData: PlayURLData?, effectiveDeadline: UInt64? = nil,
+            racedQualityOverride: Int?? = nil, selectedQualityOverride: Int?? = nil) {
             let now = CACurrentMediaTime()
             let ms = { (s: CFTimeInterval, e: CFTimeInterval) in Int(((e - s) * 1_000).rounded()) }
             let raceMs = ms(raceStart, fullFallbackStart ?? now)
-            let fallbackMs = fullFallbackStart.map { "\(ms($0, now))ms" } ?? "-"
-            let raceQ =
+            let resolvedRaceQ: Int? = if let override = racedQualityOverride { override } else {
                 racedData.flatMap { Self.startupCandidateQuality(in: $0, requestedQuality: requestedQuality) }
-                .map(String.init) ?? "-"
-            let selectedQ =
+            }
+            let resolvedSelectedQ: Int? = if let override = selectedQualityOverride { override } else {
                 selectedData.flatMap { Self.startupCandidateQuality(in: $0, requestedQuality: requestedQuality) }
-                .map(String.init) ?? "-"
+            }
+            let fallbackMs = fullFallbackStart.map { "\(ms($0, now))ms" } ?? "-"
+            let raceQ = resolvedRaceQ.map(String.init) ?? "-"
+            let selectedQ = resolvedSelectedQ.map(String.init) ?? "-"
             let budgetText = effectiveDeadline.map { "\($0 / 1_000_000)ms" } ?? "none"
             let fallbackReason: String
             switch outcome {
@@ -1320,31 +1324,31 @@ extension BiliAPIClient {
         }
         if let racedStartupResult {
             let racedStartupData = racedStartupResult.data
-            if racedStartupData.hasPlayableMediaQuality(requestedQuality) {
+            let racedProjection = racedStartupData.canonicalVariantProjection()
+            let racedQ = racedProjection.startupCandidateQuality(requestedQuality: requestedQuality)
+            if racedProjection.hasPlayableMediaQuality(requestedQuality) {
                 recordPipeline(fullFallbackStart: nil, fullFallbackStatus: "notStarted",
-                    selectedData: racedStartupData, outcome: "raceTarget", racedData: racedStartupData)
+                    selectedData: racedStartupData, outcome: "raceTarget", racedData: racedStartupData,
+                    racedQualityOverride: .some(racedQ), selectedQualityOverride: .some(racedQ))
                 return racedStartupData
             }
             if racedStartupResult.isVerifiedUnavailablePreferredFallback {
                 recordPipeline(fullFallbackStart: nil, fullFallbackStatus: "notStarted",
-                    selectedData: racedStartupData, outcome: "raceVerifiedFallback", racedData: racedStartupData)
+                    selectedData: racedStartupData, outcome: "raceVerifiedFallback", racedData: racedStartupData,
+                    racedQualityOverride: .some(racedQ), selectedQualityOverride: .some(racedQ))
                 var verified = racedStartupData
                 // The race already verified authoritative unavailability. Do not infer proof
                 // from a lower-quality payload, deadline result or a memory alias.
-                if racedStartupData.hasExplicitlyUnavailableQuality(requestedQuality),
-                   let selectedQuality = Self.startupCandidateQuality(in: racedStartupData, requestedQuality: requestedQuality),
-                   selectedQuality < requestedQuality,
-                   let variant = racedStartupData.playVariants.first(where: { $0.isPlayable && $0.quality == selectedQuality }),
-                   let videoStream = variant.videoStream, let audioStream = variant.audioStream,
+                if let fallback = racedProjection.verifiedUnavailableFallbackCandidate(requestedQuality: requestedQuality),
                    NetworkPathSnapshot.shared.networkGeneration == proofNetworkGeneration,
                    PlaybackHardwareDecodePolicy.stored() == proofRequiresHardwareDecode,
                    PlaybackAudioURLPolicy.stored() == proofPrefersBackupAudioURL {
                     verified.verifiedStartupFallback = .init(bvid: bvid, cid: cid, page: page,
-                        requestedQuality: requestedQuality, selectedQuality: selectedQuality,
+                        requestedQuality: requestedQuality, selectedQuality: fallback.selectedQuality,
                         networkGeneration: proofNetworkGeneration, cachePlatform: proofCachePlatform,
                         requiresHardwareDecode: proofRequiresHardwareDecode,
                         prefersBackupAudioURL: proofPrefersBackupAudioURL,
-                        verifiedVideoStream: videoStream, verifiedAudioStream: audioStream,
+                        verifiedVideoStream: fallback.videoStream, verifiedAudioStream: fallback.audioStream,
                         isCIDBound:racedStartupData.startupCIDBoundIdentity?.matches(bvid:bvid,cid:cid)==true)
                 }
                 return verified

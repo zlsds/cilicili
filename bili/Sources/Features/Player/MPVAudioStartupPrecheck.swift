@@ -6,6 +6,7 @@ import Foundation
 /// budget to supply an already-verified backup if primary later fails during demux.
 nonisolated enum MPVAudioStartupPrecheck {
     static let budgetSeconds: TimeInterval = 0.42
+    static let singleOpenRound1BudgetSeconds: TimeInterval = 0.25
     static let maxConcurrency = 3
     static let maxInitializationProbeBytes = 4 * 1024
 
@@ -199,6 +200,15 @@ nonisolated enum MPVAudioStartupPrecheck {
             }
         }
         func isUnavailable(_ url: URL) -> Bool { lock.withLock { unavailable.contains(url) } }
+        /// Passive read-only view of already recorded byte timestamps; performs no probes.
+        func observedByteTiming(for url: URL, since start: ContinuousClock.Instant) -> (firstByteMs: Double?, completeBytesMs: Double?) {
+            func elapsedMs(_ at: ContinuousClock.Instant?) -> Double? {
+                guard let at, at >= start else { return nil }
+                let d = at - start
+                return Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
+            }
+            return lock.withLock { (elapsedMs(first[url]), elapsedMs(complete[url])) }
+        }
         func preferred(in ordered: [URL], from start: ContinuousClock.Instant, through deadline: ContinuousClock.Instant, requiresComplete: Bool = false) -> URL? {
             lock.withLock {
                 let observed = requiresComplete ? complete : first
@@ -428,6 +438,8 @@ nonisolated enum MPVAudioStartupPrecheck {
         var verifiedWinnerDisposition:FirstByteEvidence.PrefixTakeDisposition = .notRequested
         var compatibleHedgeStarted=false
         var compatibleHedgeProof:CompatibleHedgeProof?=nil
+        var primaryFirstByteMs: Double? = nil
+        var primaryCompletePrefixMs: Double? = nil
 
         init(
             audioFiles: [String],
@@ -1155,6 +1167,13 @@ nonisolated enum MPVAudioStartupPrecheck {
             if outcome.allConfirmedUnavailable,scopeValidator?() ?? true {
                 outcome.compatibleHedgeProof=speculative.1
             }
+        }
+        if let firstByteEvidence,
+           let winnerRaw = outcome.deferredInitialPrimary ?? outcome.audioFiles.first,
+           let winnerURL = URL(string: winnerRaw) {
+            let observed = firstByteEvidence.observedByteTiming(for: winnerURL, since: start)
+            outcome.primaryFirstByteMs = observed.firstByteMs
+            outcome.primaryCompletePrefixMs = observed.completeBytesMs
         }
         if let firstByteEvidence,firstByteEvidence.retainsVerifiedPrefix {
             let winner=outcome.deferredInitialPrimary ?? outcome.audioFiles.first

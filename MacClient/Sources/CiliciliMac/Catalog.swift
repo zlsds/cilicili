@@ -2411,25 +2411,28 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 }
             })
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
-        if let best=result.best,best.data.hasPlayableMediaQuality(quality) || best.isVerifiedUnavailablePreferredFallback {
-            var data=best.data
-            if !data.hasPlayableMediaQuality(quality),best.isVerifiedUnavailablePreferredFallback,
-               data.hasExplicitlyUnavailableQuality(quality),
-               let selectedQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:quality),
-               selectedQuality<quality,let variant=data.playVariants.first(where:{$0.isPlayable && $0.quality==selectedQuality}),
-               let video=variant.videoStream,let audio=variant.audioStream {
-                let page:SharedStartupWebpageIdentity?
-                if let knownPage{page=knownPage}else if let pageAuthority{page=try? await pageAuthority()}else{page=nil}
-                try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
-                if let page,page.bvid==movie.bvid,page.cid==cid {
-                    data.verifiedStartupFallback = .init(bvid:movie.bvid,cid:cid,page:page.page,
-                        requestedQuality:quality,selectedQuality:selectedQuality,networkGeneration:key.scope.network.networkGeneration,
-                        cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
-                        prefersBackupAudioURL:key.scope.backupAudio,verifiedVideoStream:video,verifiedAudioStream:audio,
-                        isCIDBound:data.startupCIDBoundIdentity?.matches(bvid:movie.bvid,cid:cid)==true)
+        if let best=result.best {
+            let bestProjection=best.data.canonicalVariantProjection()
+            if bestProjection.hasPlayableMediaQuality(quality) || best.isVerifiedUnavailablePreferredFallback {
+                var data=best.data
+                if best.isVerifiedUnavailablePreferredFallback,
+                   let fallback=bestProjection.verifiedUnavailableFallbackCandidate(requestedQuality:quality) {
+                    let selectedQuality=fallback.selectedQuality
+                    let video=fallback.videoStream
+                    let audio=fallback.audioStream
+                    let page:SharedStartupWebpageIdentity?
+                    if let knownPage{page=knownPage}else if let pageAuthority{page=try? await pageAuthority()}else{page=nil}
+                    try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
+                    if let page,page.bvid==movie.bvid,page.cid==cid {
+                        data.verifiedStartupFallback = .init(bvid:movie.bvid,cid:cid,page:page.page,
+                            requestedQuality:quality,selectedQuality:selectedQuality,networkGeneration:key.scope.network.networkGeneration,
+                            cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
+                            prefersBackupAudioURL:key.scope.backupAudio,verifiedVideoStream:video,verifiedAudioStream:audio,
+                            isCIDBound:data.startupCIDBoundIdentity?.matches(bvid:movie.bvid,cid:cid)==true)
+                    }
                 }
+                return (data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
             }
-            return (data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
         }
         let terminalErrors=result.observedErrors.filter{!SharedFullPlayURLFallbackTransaction.permitsAuthenticatedContinuation(after:$0)}
         if let unsafe=terminalErrors.first(where:{!SharedFullPlayURLFallbackTransaction.permitsRetainingAuthenticatedCandidate(after:$0)}){
