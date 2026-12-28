@@ -35,11 +35,12 @@ nonisolated struct PlaybackEnvironment: Sendable {
             case .critical: .critical
             @unknown default: .nominal
             }
-        return PlaybackEnvironment(networkClass: NetworkPathSnapshot.shared.currentNetworkClass,
+        let networkFlags = NetworkPathSnapshot.shared.currentEnvironmentFlags
+        return PlaybackEnvironment(networkClass: networkFlags.networkClass,
             isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled,
             isThermallyConstrained: pressure.rawValue >= ThermalPressure.elevated.rawValue,
             thermalPressure: pressure,
-            isLowDataModeEnabled: NetworkPathSnapshot.shared.isLowDataModeEnabled)
+            isLowDataModeEnabled: networkFlags.isLowDataModeEnabled)
     }
     nonisolated var isThermallyElevated: Bool { thermalPressure.rawValue >= ThermalPressure.fair.rawValue }
     nonisolated var shouldPreferConservativePlayback: Bool {
@@ -135,6 +136,9 @@ final class NetworkPathSnapshot: @unchecked Sendable {
         startPhysicalMonitor(wiredMonitor, name: "wired")
     }
     nonisolated var currentNetworkClass: PlaybackEnvironment.NetworkClass { lock.withLock { cachedClass } }
+    nonisolated var currentEnvironmentFlags: (networkClass: PlaybackEnvironment.NetworkClass, isLowDataModeEnabled: Bool) {
+        lock.withLock { (cachedClass, cachedIsConstrained == true) }
+    }
     nonisolated var usesCellular: Bool { lock.withLock { cachedUsesCellular } }
     nonisolated var isLowDataModeEnabled: Bool { lock.withLock { cachedIsConstrained == true } }
     nonisolated var networkUnavailable: Bool? { lock.withLock { cachedNetworkUnavailable } }
@@ -169,6 +173,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
                 let resolved = self.resolvedUnavailable()
                 let changed = self.cachedNetworkUnavailable != resolved
                 self.cachedNetworkUnavailable = resolved
+                if changed { self.cachedNetworkGeneration &+= 1 }
                 return changed
             }
             if changed {
@@ -201,6 +206,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
         let isConstrained = path.isConstrained
         let (didChange, connectivityChanged) = lock.withLock {
             let previousPrimaryUnavailable = primaryUnavailable
+            let previousPathStatus = cachedPathStatus
             cachedPathStatus = pathStatus
             primaryHasPhysicalInterface = path.availableInterfaces.contains {
                 $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet
@@ -213,6 +219,9 @@ final class NetworkPathSnapshot: @unchecked Sendable {
                 cachedDiagnosticsFlags = (isConstrained, isExpensive)
             #endif
             let recoveredFromUnsatisfied = (previousPrimaryUnavailable == true) && (path.status == .satisfied)
+            let requiresConnectionTransitioned =
+                previousPathStatus != "unknown" && previousPathStatus != pathStatus
+                && (pathStatus == "requiresConnection" || previousPathStatus == "requiresConnection")
             let interfacesChanged =
                 path.status == .satisfied && cachedInterfaceNames != nil && cachedInterfaceNames != interfaceNames
             let flagsChanged =
@@ -220,7 +229,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
                 || (cachedIsConstrained != nil && cachedIsConstrained != isConstrained)
             let didChange =
                 cachedClass != value || cachedUsesCellular != usesCellular || interfacesChanged || flagsChanged
-                || recoveredFromUnsatisfied
+                || recoveredFromUnsatisfied || connectivityChanged || requiresConnectionTransitioned
             cachedClass = value
             cachedUsesCellular = usesCellular
             cachedInterfaceNames = interfaceNames

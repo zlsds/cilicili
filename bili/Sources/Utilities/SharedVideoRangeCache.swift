@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import QuartzCore
 import os
@@ -517,8 +518,22 @@ actor VideoRangeCache {
         }
         if diskCheck.found || (!diskCheck.indexed && fileManager.fileExists(atPath: fileURL.path)) {
             if let mapped = try? Data(contentsOf: fileURL, options: .mappedIfSafe), !mapped.isEmpty {
-                storeInHotMemory(mapped, storageKey: storageKey, mediaHash: mediaHash(for: url), range: range, now: now)
-                return mapped
+                if Int64(mapped.count) == range.length {
+                    storeInHotMemory(mapped, storageKey: storageKey, mediaHash: mediaHash(for: url), range: range, now: now)
+                    return mapped
+                } else {
+                    diskIndexLock.withLock { state in
+                        if let removed = state.files.removeValue(forKey: fileName) {
+                            state.totalBytes = max(0, state.totalBytes - removed.bytes)
+                        }
+                    }
+                    pruneIndexedRanges(forRemovedPaths: [fileURL.path])
+                    let lock = diskIndexLock
+                    diskIOQueue.async {
+                        guard lock.withLock({ $0.files[fileName] == nil }) else { return }
+                        try? FileManager.default.removeItem(at: fileURL)
+                    }
+                }
             }
         }
         return containingCachedData(url: url, range: range, now: now)
@@ -731,19 +746,21 @@ actor VideoRangeCache {
         var mediaHashesToPurge = Set<String>()
         for urlString in urls {
             guard let url = URL(string: urlString) else { continue }
-            let rawHash = Self.stableCacheHash(url.absoluteString)
-            for pendingEntry in pendingRangesByURLHash.removeValue(forKey: rawHash) ?? [] {
-                let key = pendingKey(url: url, range: pendingEntry.range)
-                #if DEBUG && os(iOS)
-                    recoveryTaskOwners[key] = nil
-                #endif
-                pendingFetches[key]?.cancel()
-                pendingFetches[key] = nil
-            }
             let mHash = mediaHash(for: url)
+            let rawHash = Self.stableCacheHash(url.absoluteString)
+            for hash in Set([mHash, rawHash]) {
+                for pendingEntry in pendingRangesByURLHash.removeValue(forKey: hash) ?? [] {
+                    let key = "\(hash)-\(pendingEntry.range.start)-\(pendingEntry.range.endInclusive)"
+                    #if DEBUG && os(iOS)
+                        recoveryTaskOwners[key] = nil
+                    #endif
+                    pendingFetches[key]?.cancel()
+                    pendingFetches[key] = nil
+                }
+            }
             mediaHashesToPurge.insert(mHash)
             mediaHashesToPurge.insert(rawHash)
-            for hash in [mHash, rawHash] {
+            for hash in Set([mHash, rawHash]) {
                 if let hotKeys = hotMemoryKeysByMediaHash.removeValue(forKey: hash) {
                     for hotKey in hotKeys {
                         if let removed = hotMemoryEntries.removeValue(forKey: hotKey) {
@@ -757,24 +774,30 @@ actor VideoRangeCache {
         let rootURL = rootURL
         let lock = diskIndexLock
         let prefixes = mediaHashesToPurge.map { "\($0)-" }
-        diskIOQueue.sync {
-            let matchingKeys: [DiskFileMeta] = lock.withLock { state in
-                let names = state.files.keys.filter { name in prefixes.contains { name.hasPrefix($0) } }
-                var metas: [DiskFileMeta] = []
-                for name in names {
-                    if let meta = state.files.removeValue(forKey: name) {
-                        state.totalBytes = max(0, state.totalBytes - meta.bytes)
-                        metas.append(meta)
-                    }
+        let (matchingKeys, wasIndexed): ([DiskFileMeta], Bool) = lock.withLock { state in
+            let names = state.files.keys.filter { name in prefixes.contains { name.hasPrefix($0) } }
+            var metas: [DiskFileMeta] = []
+            for name in names {
+                if let meta = state.files.removeValue(forKey: name) {
+                    state.totalBytes = max(0, state.totalBytes - meta.bytes)
+                    metas.append(meta)
                 }
-                return metas
             }
-            for meta in matchingKeys { try? FileManager.default.removeItem(at: meta.url) }
-            if matchingKeys.isEmpty,
+            return (metas, state.isIndexed)
+        }
+        diskIOQueue.async {
+            for meta in matchingKeys {
+                let name = meta.url.lastPathComponent
+                guard lock.withLock({ $0.files[name] == nil }) else { continue }
+                try? FileManager.default.removeItem(at: meta.url)
+            }
+            if matchingKeys.isEmpty, !wasIndexed,
                 let allFiles = try? FileManager.default.contentsOfDirectory(
                     at: rootURL, includingPropertiesForKeys: nil)
             {
                 for fileURL in allFiles where prefixes.contains(where: { fileURL.lastPathComponent.hasPrefix($0) }) {
+                    let name = fileURL.lastPathComponent
+                    guard lock.withLock({ $0.files[name] == nil }) else { continue }
                     try? FileManager.default.removeItem(at: fileURL)
                 }
             }
@@ -870,7 +893,7 @@ actor VideoRangeCache {
     }
     private func containingPendingFetch(url: URL, range: HTTPByteRange) -> VideoRangeFetchLease? {
         guard range.length > 0,
-            let entries = pendingRangesByURLHash[Self.stableCacheHash(url.absoluteString)], !entries.isEmpty,
+            let entries = pendingRangesByURLHash[mediaHash(for: url)], !entries.isEmpty,
             let candidate = entries.filter({
                 $0.fetch.isJoinable && $0.range.start <= range.start && $0.range.endInclusive >= range.endInclusive
             }).min(by: { $0.range.length < $1.range.length }),
@@ -889,18 +912,24 @@ actor VideoRangeCache {
         var entries = cachedRangesByURLHash[mediaHash] ?? []
         guard !entries.contains(where: { $0.range == range }) else { return }
         entries.append(CachedRangeEntry(range: range, fileURL: fileURL))
-        if entries.count > 128 { entries.removeFirst(entries.count - 128) }
+        while entries.count > 128 {
+            if let nonInitIndex = entries.firstIndex(where: { $0.range.start > 0 }) {
+                entries.remove(at: nonInitIndex)
+            } else {
+                entries.removeFirst()
+            }
+        }
         cachedRangesByURLHash[mediaHash] = entries
     }
     private func indexPendingRange(url: URL, range: HTTPByteRange, fetch: VideoRangeSharedFetch) {
-        let urlHash = Self.stableCacheHash(url.absoluteString)
+        let urlHash = mediaHash(for: url)
         var entries = pendingRangesByURLHash[urlHash] ?? []
         entries.removeAll { $0.range == range }
         entries.append(PendingRangeEntry(range: range, fetch: fetch))
         pendingRangesByURLHash[urlHash] = entries
     }
     private func removePendingRange(url: URL, range: HTTPByteRange) {
-        let urlHash = Self.stableCacheHash(url.absoluteString)
+        let urlHash = mediaHash(for: url)
         guard var entries = pendingRangesByURLHash[urlHash] else { return }
         entries.removeAll { $0.range == range }
         pendingRangesByURLHash[urlHash] = entries.isEmpty ? nil : entries
@@ -928,11 +957,11 @@ actor VideoRangeCache {
         "\(mediaHash(for: url))-\(range.start)-\(range.endInclusive)"
     }
     private func pendingKey(url: URL, range: HTTPByteRange) -> String {
-        "\(Self.stableCacheHash(url.absoluteString))-\(range.start)-\(range.endInclusive)"
+        "\(mediaHash(for: url))-\(range.start)-\(range.endInclusive)"
     }
     private nonisolated static func stableCacheHash(_ string: String) -> String {
-        let value = string.utf8.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
-        return String(value, radix: 16)
+        let digest = SHA256.hash(data: Data(string.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
     private nonisolated static func markExcludedFromBackup(_ url: URL) {
         var mutableURL = url
@@ -968,12 +997,20 @@ actor VideoRangeCache {
             state.isIndexed = true
         }
     }
+    private func pruneIndexedRanges(forRemovedPaths removedPaths: Set<String>) {
+        guard !removedPaths.isEmpty else { return }
+        for key in Array(cachedRangesByURLHash.keys) {
+            guard var entries = cachedRangesByURLHash[key] else { continue }
+            entries.removeAll { removedPaths.contains($0.fileURL.path) }
+            cachedRangesByURLHash[key] = entries.isEmpty ? nil : entries
+        }
+    }
     private func trimCacheAsync(to targetBytes: Int64) async {
         storeCountSinceTrim = 0
         let lock = diskIndexLock
         let target = max(0, targetBytes)
         let queue = diskIOQueue
-        let shouldPurgeRangeIndex: Bool = await withCheckedContinuation { continuation in
+        let removedPaths: Set<String> = await withCheckedContinuation { continuation in
             queue.async {
                 let victims: [DiskFileMeta] = lock.withLock { state in
                     guard state.totalBytes > target else { return [] }
@@ -989,16 +1026,16 @@ actor VideoRangeCache {
                     return removed
                 }
                 for victim in victims { try? FileManager.default.removeItem(at: victim.url) }
-                continuation.resume(returning: !victims.isEmpty)
+                continuation.resume(returning: Set(victims.map { $0.url.path }))
             }
         }
-        if shouldPurgeRangeIndex { cachedRangesByURLHash.removeAll(keepingCapacity: true) }
+        pruneIndexedRanges(forRemovedPaths: removedPaths)
     }
     private func trimCache(to targetBytes: Int64) {
         storeCountSinceTrim = 0
         let lock = diskIndexLock
         let target = max(0, targetBytes)
-        let shouldPurgeRangeIndex: Bool = diskIOQueue.sync {
+        let removedPaths: Set<String> = diskIOQueue.sync {
             let victims: [DiskFileMeta] = lock.withLock { state in
                 guard state.totalBytes > target else { return [] }
                 var remaining = state.totalBytes
@@ -1013,9 +1050,9 @@ actor VideoRangeCache {
                 return removed
             }
             for victim in victims { try? FileManager.default.removeItem(at: victim.url) }
-            return !victims.isEmpty
+            return Set(victims.map { $0.url.path })
         }
-        if shouldPurgeRangeIndex { cachedRangesByURLHash.removeAll(keepingCapacity: true) }
+        pruneIndexedRanges(forRemovedPaths: removedPaths)
     }
     private func cacheEntries() -> [(url: URL, date: Date, size: Int64)] {
         guard let files = try? fileManager.contentsOfDirectory(

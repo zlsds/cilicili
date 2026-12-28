@@ -359,13 +359,22 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
             }
         }
 
+        private actor ChunkPuller {
+            private let source: AsyncThrowingStream<Data, Error>
+            private var iterator: AsyncThrowingStream<Data, Error>.Iterator?
+            init(_ source: AsyncThrowingStream<Data, Error>) { self.source = source }
+            func next() async throws -> Data? {
+                if iterator == nil { iterator = source.makeAsyncIterator() }
+                return try await iterator?.next()
+            }
+        }
+
         var chunks: AsyncThrowingStream<Data, Error> {
             // Pull one chunk at a time, retaining the handler's backpressure and cancellation.
-            let source = upstream.chunks
+            let puller = ChunkPuller(upstream.chunks)
             return AsyncThrowingStream(unfolding: {
-                var iterator = source.makeAsyncIterator()
                 do {
-                    let data = try await iterator.next()
+                    let data = try await puller.next()
                     if let data { probeBytes?.withLock { $0 += data.count } }
                     return data
                 } catch {

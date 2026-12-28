@@ -202,6 +202,7 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         let startups = samples.filter { $0.succeeded && $0.isStartup }
         let goodStartups = startups.filter { !$0.slowStartup }.count
         let slowStartups = startups.filter { $0.slowStartup }.count
+        let recentSlowStartups = recent.filter { $0.succeeded && $0.isStartup && $0.slowStartup }.count
         let bufferingEvents = samples.filter { $0.succeeded && $0.buffered }.count
         let recentBuffering = recent.filter { $0.succeeded && $0.buffered }.count
         let durations = startups.compactMap(\.startupMilliseconds)
@@ -218,9 +219,12 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             failureRate * 1_400 + bufferingRate * 900 + slowStartupRate * 500 + latencyTerm + recentPenalty
             - confidenceBonus
         let recovered = Self.hasRecovered(samples: samples, now: now)
+        let hasSustainedDegradation =
+            (failures >= 2 && recentFailures > 0)
+            || (slowStartups >= 2 && recentSlowStartups > 0)
+            || (bufferingEvents >= 2 && recentBuffering > 0)
         let isDegraded =
-            samples.count >= Self.minimumCandidateSamples && !recovered
-            && (failures >= 2 || slowStartups >= 2 || bufferingEvents >= 2)
+            samples.count >= Self.minimumCandidateSamples && !recovered && hasSustainedDegradation
         return PlaybackCDNRouteHealthSummary(
             host: host, trustedSamples: samples.count, recentFailures: recentFailures, goodStartups: goodStartups,
             slowStartups: slowStartups, bufferingEvents: bufferingEvents, recentBufferingEvents: recentBuffering,
@@ -631,12 +635,14 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
     }
 
     func resetForTesting() {
-        persistTask?.cancel()
-        persistTask = nil
-        lock.withLock {
+        let pendingTask = lock.withLock { () -> Task<Void, Never>? in
+            let task = persistTask
+            persistTask = nil
             model = PlaybackCDNRouteHealthModel()
             persistDirty = false
+            return task
         }
+        pendingTask?.cancel()
     }
 
     private func loadStoreIfNeeded() {
@@ -734,10 +740,7 @@ nonisolated final class MPVVideoRedirectHostAvoidance: @unchecked Sendable {
     private var highestGeneration: UInt64 = 0
 
     private static func normalizedHost(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !trimmed.isEmpty
-        else { return nil }
-        return URL(string: trimmed)?.host?.lowercased() ?? trimmed
+        PlaybackCDNRouteEndpoint.hostOnly(raw)
     }
 
     func markAvoided(
@@ -803,10 +806,7 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     private var entries: [Key: Entry] = [:]
 
     private static func normalizedHost(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !trimmed.isEmpty
-        else { return nil }
-        return URL(string: trimmed)?.host?.lowercased() ?? trimmed
+        PlaybackCDNRouteEndpoint.hostOnly(raw)
     }
 
     private var highestGeneration: UInt64 = 0
@@ -872,8 +872,10 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     ) -> Bool {
         guard !scope.isUnknown, let host = Self.normalizedHost(rawHost) else { return false }
         return lock.withLock {
-            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
-            return entries[Key(scopeKey: scope.key, host: host)] != nil
+            guard scope.networkGeneration >= highestGeneration,
+                  let entry = entries[Key(scopeKey: scope.key, host: host)]
+            else { return false }
+            return entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration && entry.expiresAt > now
         }
     }
 
@@ -883,9 +885,10 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     ) -> Set<String> {
         guard !scope.isUnknown else { return [] }
         return lock.withLock {
-            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
+            guard scope.networkGeneration >= highestGeneration else { return [] }
             var result = Set<String>()
-            for (key, entry) in entries where entry.scope == scope {
+            for (key, entry) in entries
+            where entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration && entry.expiresAt > now {
                 result.insert(key.host)
             }
             return result
@@ -898,10 +901,11 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     ) -> Set<String> {
         guard !scope.isUnknown else { return [] }
         return lock.withLock {
-            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
+            guard scope.networkGeneration >= highestGeneration else { return [] }
             var result = Set<String>()
             for (key, entry) in entries
-            where entry.scope == scope && (entry.confirmedExpiresAt.map { $0 > now } ?? false) {
+            where entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration
+                && entry.expiresAt > now && (entry.confirmedExpiresAt.map { $0 > now } ?? false) {
                 result.insert(key.host)
             }
             return result
@@ -914,10 +918,11 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     ) -> Set<String> {
         guard !scope.isUnknown else { return [] }
         return lock.withLock {
-            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
+            guard scope.networkGeneration >= highestGeneration else { return [] }
             var result = Set<String>()
             for (key, entry) in entries
-            where entry.scope == scope && !(entry.confirmedExpiresAt.map { $0 > now } ?? false) {
+            where entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration
+                && entry.expiresAt > now && !(entry.confirmedExpiresAt.map { $0 > now } ?? false) {
                 result.insert(key.host)
             }
             return result
