@@ -837,7 +837,7 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
                     "macPreflightPreparedMs","macSurfaceStateAtPrepared",
                     "macSurfaceReadyMs","macNativeEnqueueMs","nativeQueueEnterMs",
                     "nativePriorDestroyDoneMs","nativeCreateBeginMs","nativeCreateDoneMs","nativeInitBeginMs",
-                    "nativeInitDoneMs","nativeLoadfileCallMs","nativeLoadfileReturnMs","nativeLoadfileRC",
+                    "nativeInitDoneMs","nativeLoadfileCallMs","nativeLoadfileReturnMs","nativeLoadfileRC","nativeLateAudioAdmission",
                     "nativeFirstStartFileMs","nativeAsyncLoadfileAckMs","nativeAsyncLoadfileAckRC",
                     "nativeQueueFileLoadedMs","nativeQueueRestartMs","nativeFirstVideoReconfigMs","nativeFirstAudioReconfigMs",
                     "nativeCacheStallEnterMs","nativeCacheStallExitMs","nativeRouteKind","nativeSubmittedQuality",

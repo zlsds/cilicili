@@ -51,10 +51,50 @@ nonisolated enum MacStartupSurfaceAdmissionState:String {
 /// Production admits only the exact observed cold foreground WBI response
 /// and a ready reservation. The pending-tail ablation remains Debug-only.
 nonisolated enum MacReadyAudioHandoffPolicy {
+    enum ColdDemandDisposition:String {
+        case admitted,entryIneligible,cacheNotCold,sourceNotForeground,responseNotWBI,identityMismatch
+    }
+    /// Replaces the previous bare tap UUID: the same initial media owner
+    /// must still own precisely the entry and authoritative part at launch.
+    struct ColdCapability:Equatable,Sendable {
+        let tapID:UUID
+        let entry:PlaybackLoadEntryIntent
+        let bvid:String
+        let cid:Int
+        func matches(tap:StartupTapIntent,entry currentEntry:PlaybackLoadEntryIntent?,bvid:String,cid:Int,
+            requestedCID:Int?,now:Double)->Bool {
+            tapID==tap.id && currentEntry==entry && self.bvid==bvid && self.cid==cid &&
+                tap.matches(bvid:bvid,cid:cid,now:now) &&
+                MacReadyAudioHandoffPolicy.allowsEntry(entry:entry,tap:tap,cid:cid,requestedCID:requestedCID,
+                    consumedSearchReceipt:true)
+        }
+    }
+    static func allowsEntry(entry:PlaybackLoadEntryIntent,tap:StartupTapIntent,cid:Int,
+        requestedCID:Int?,consumedSearchReceipt:Bool)->Bool {
+        if entry == .newOpen{return true}
+        // Explicit CID Search/link is classified as manualPage to preserve
+        // history semantics. Only its actual one-shot authoritative /view
+        // receipt permits this capability; in-player part controls do not.
+        return entry == .manualPage && consumedSearchReceipt && cid>0 &&
+            requestedCID==cid && tap.cid==cid &&
+            (tap.source=="macSearchSubmission" || tap.source=="macLink")
+    }
+    static func coldDemandDisposition(entry:PlaybackLoadEntryIntent,cache:String,source:StartupPlayURLRequestSource,
+        response:MacStartupResponseOrigin,completedAt:Double,tap:StartupTapIntent,bvid:String,cid:Int,
+        requestedCID:Int?=nil,consumedSearchReceipt:Bool=false)->ColdDemandDisposition {
+        guard allowsEntry(entry:entry,tap:tap,cid:cid,requestedCID:requestedCID,
+            consumedSearchReceipt:consumedSearchReceipt) else{return .entryIneligible}
+        guard cache=="miss" else{return .cacheNotCold}
+        guard source == .foreground else{return .sourceNotForeground}
+        guard response == .wbi else{return .responseNotWBI}
+        guard cid>0,tap.matches(bvid:bvid,cid:cid,now:completedAt) else{return .identityMismatch}
+        return .admitted
+    }
     static func isColdDemand(entry:PlaybackLoadEntryIntent,cache:String,source:StartupPlayURLRequestSource,
-        response:MacStartupResponseOrigin,completedAt:Double,tap:StartupTapIntent,bvid:String,cid:Int)->Bool {
-        entry == .newOpen && cache == "miss" && source == .foreground && response == .wbi &&
-            cid>0 && tap.matches(bvid:bvid,cid:cid,now:completedAt)
+        response:MacStartupResponseOrigin,completedAt:Double,tap:StartupTapIntent,bvid:String,cid:Int,
+        requestedCID:Int?=nil,consumedSearchReceipt:Bool=false)->Bool {
+        coldDemandDisposition(entry:entry,cache:cache,source:source,response:response,completedAt:completedAt,
+            tap:tap,bvid:bvid,cid:cid,requestedCID:requestedCID,consumedSearchReceipt:consumedSearchReceipt) == .admitted
     }
     static func permitsReservation(ready:Bool,pending:Bool,production:Bool)->Bool {
         ready || (!production && pending)
@@ -855,41 +895,69 @@ nonisolated struct MacRelatedReturnStack {
     /// Snapshot originating plan before precheck launches; later calls construct
     /// a candidate current snapshot ONLY for equality comparison. No auth
     /// material, signed address, or proof leaves the existing media owner.
-    private func experimentalAudioOrigin(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID)
-        -> HLSVerifiedStartupPrefix.MacWinnerOrigin? {
+    private func experimentalAudioOrigin(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,
+        recordDecision:Bool=false) -> HLSVerifiedStartupPrefix.MacWinnerOrigin? {
+        // Only the initial attempted admission writes one existing tap field;
+        // producer/consumer rechecks do not overwrite the original result.
+        @MainActor func record(_ reason:String) {
+            guard recordDecision,MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled,
+                  let tap=startupTapIntent,let measurement=startupTapAttempt,
+                  StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) else{return}
+            StartupTapMeasurementLedger.shared.evidence(tap,attempt:measurement,
+                values:["macReadyAudioOrigin":reason])
+        }
         guard MPVAudioStartupPrecheck.experimentalOwnerBoundHandoffEnabled,
-              generation==mediaID,nativeGeneration==attempt,catalog.isCurrentSelection(plan),
-              plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",
+              generation==mediaID,nativeGeneration==attempt,catalog.isCurrentSelection(plan) else{
+            record("ownerIneligible");return nil
+        }
+        guard plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",
               (!MPVAudioStartupPrecheck.readyAudioHandoffEnabled ||
                 (plan.networkSelection.excludeBiliMCDN && !MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled &&
                     !MacEarlyTerminalAudioFirstPolicy.enabled)),
               !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true,
-              !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
-              plan.audioProbePrefixBytes>1,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
-              recoveryAttemptCount==0,!manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime<=0.25,
-              let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
+              !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled else{
+            record("networkIneligible");return nil
+        }
+        guard plan.audioProbePrefixBytes>1,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
+              recoveryAttemptCount==0,!manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime<=0.25 else{
+            record("audioOrRecoveryIneligible");return nil
+        }
+        guard let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
               manifest.bvid==movie.bvid,manifest.cid==cid,
               let tap=startupTapIntent,tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
               let video=plan.variant.videoStream,let audio=plan.variant.audioStream,
-              PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
+              PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{
+            record("manifestOrTapIneligible");return nil
+        }
         if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled {
             let auth=catalog.snapshot()
             let accountScope=(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
             let chain=MPVChainFailedVideoURLMemory.Key.make(bvid:movie.bvid,cid:cid,videoStream:video,
                 accountScope:accountScope,networkGeneration:plan.scope.networkGeneration)
-            guard plan.confirmedColdAudioTapID==tap.id,let measurement=startupTapAttempt,
+            guard plan.confirmedColdAudioCapability?.matches(tap:tap,entry:playURLLoadCoordinator.activeEntryIntent,
+                    bvid:movie.bvid,cid:cid,requestedCID:requestedPlaybackCID,now:CACurrentMediaTime())==true,
+                  let measurement=startupTapAttempt,
                   StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement),
-                  StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid),
-                  playURLLoadCoordinator.activeEntryIntent == .newOpen,
-                  auth.isLoggedIn,auth.isPurposeEnabled,let mid=auth.accountMID,mid>0,
-                  plan.accountMID==mid,plan.credentialVersion==auth.version,
-                  NSApp.isActive,!PlaybackEnvironment.current.isLowPowerModeEnabled,
-                  !PlaybackEnvironment.current.isThermallyElevated,NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi,
-                  MPVStableVideoRangeRelayPolicy.stored(),nativeResumeTime==0,initialCloudResume==nil,lateCloudResume==nil,
-                  gesturePreviewSeconds==nil,!ready,!plan.usesAudioCompatibilityFallback,
-                  confirmedUnplayableVideoURLs.isEmpty,chainFailedVideoURLMemory.urls(for:chain).isEmpty,
-                  audioRecoveryFailedURLs.isEmpty,plan.knownFailedAudioCandidates.isEmpty,
-                  manifest.data.dash?.video?.contains(video)==true,manifest.data.dash?.audio?.contains(audio)==true,
+                  StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid) else{
+                record("coldCapabilityIneligible");return nil
+            }
+            guard auth.isLoggedIn,auth.isPurposeEnabled,let mid=auth.accountMID,mid>0,
+                  plan.accountMID==mid,plan.credentialVersion==auth.version else{
+                record("accountIneligible");return nil
+            }
+            guard NSApp.isActive,!PlaybackEnvironment.current.isLowPowerModeEnabled,
+                  !PlaybackEnvironment.current.isThermallyElevated,NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi else{
+                record("foregroundResourceOrMetered");return nil
+            }
+            guard MPVStableVideoRangeRelayPolicy.stored(),nativeResumeTime==0,initialCloudResume==nil,lateCloudResume==nil,
+                  gesturePreviewSeconds==nil,!ready,!plan.usesAudioCompatibilityFallback else{
+                record("relayOrPlaybackIntent");return nil
+            }
+            guard confirmedUnplayableVideoURLs.isEmpty,chainFailedVideoURLMemory.urls(for:chain).isEmpty,
+                  audioRecoveryFailedURLs.isEmpty,plan.knownFailedAudioCandidates.isEmpty else{
+                record("failedChain");return nil
+            }
+            guard manifest.data.dash?.video?.contains(video)==true,manifest.data.dash?.audio?.contains(audio)==true,
                   !plan.audioCandidates.isEmpty,
                   plan.audioCandidates.allSatisfy({url in
                       !url.isPCDNOrMCDNURL && BiliDeclaredMediaPolicy.acceptsRelay(url) &&
@@ -898,8 +966,11 @@ nonisolated struct MacRelatedReturnStack {
                       MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(url)
                   }),
                   let primary=plan.videoCandidates.first,!primary.isPCDNOrMCDNURL,
-                  MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(primary) else{return nil}
+                  MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(primary) else{
+                record("signedDeclarationIneligible");return nil
+            }
         }
+        record("admitted")
         return .init(mediaID:mediaID,attempt:attempt,tapID:tap.id,accountMID:plan.accountMID,credentialVersion:plan.credentialVersion,
             network:plan.scope,networkSelection:plan.networkSelection,streamSource:plan.streamSource,
             bvid:movie.bvid,cid:cid,seekEpoch:0,reusableUntil:manifest.expiresAt,video:video,audio:audio)
@@ -1012,6 +1083,8 @@ nonisolated struct MacRelatedReturnStack {
     private func finishExperimentalAudioProofBeforeNativeLaunch(_ launch:PreparedNativeLaunch)
         -> (MacMPVBackend.ExperimentalAudioAttachment?,MacMPVBackend.ExperimentalAudioLateTake?) {
         guard experimentalAudioPrepareTask != nil || experimentalAudioProofObservation?.attempt==launch.attempt else{return(nil,nil)}
+        var lateDecline="lateNoBoundReservation"
+        var observedReservation:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition?
         if MPVAudioStartupPrecheck.readyAudioHandoffEnabled,
            let lease=experimentalAudioLease,lease.isLive,let owner=experimentalAudioOwner,
            let relay=launch.relay,nativeRelay===relay,let plan=activePlan,
@@ -1033,8 +1106,14 @@ nonisolated struct MacRelatedReturnStack {
                 else{return false}
                 return true
             }()
-            if productionSurfaceAllowed,MacReadyAudioHandoffPolicy.permitsReservation(ready:reservation == .ready,pending:reservation == .tailPending,
-                production:production),authorization() {
+            observedReservation=reservation
+            let reservationAllowed=MacReadyAudioHandoffPolicy.permitsReservation(ready:reservation == .ready,pending:reservation == .tailPending,
+                production:production)
+            let ownerAllowed=productionSurfaceAllowed && reservationAllowed && authorization()
+            if !productionSurfaceAllowed {lateDecline="lateSurfaceOrPinnedIneligible"}
+            else if !reservationAllowed {lateDecline="lateReservationIneligible"}
+            else if !ownerAllowed {lateDecline="lateOwnerIneligible"}
+            if ownerAllowed {
                 let foreground=production ? MacReadyAudioHandoffPolicy.PendingForegroundAdmission():nil
                 pendingReadyAudioAdmission=foreground
                 let localAdmission:(@Sendable ()->Bool)?
@@ -1067,7 +1146,8 @@ nonisolated struct MacRelatedReturnStack {
             var fields:[String:Any]=["event":"experimentalAudioOwnerBoundProofC1","bvid":current?.bvid ?? "local",
                 "mediaGeneration":launch.mediaID.uuidString,"nativeAttemptID":launch.attempt.uuidString,
                 "preNativeEnqueueOpportunity":false,"nativeTokenSubmitted":false,"nativeTokenTransferred":false,
-                "c1GateReason":"lateNoBoundReservation"]
+                "c1GateReason":lateDecline]
+            if let observedReservation{fields["lateObservedReservation"]=observedReservation.rawValue}
             if let observation=experimentalAudioProofObservation,observation.attempt==launch.attempt{
                 fields.merge(observation.fields(nativeGateAt:CACurrentMediaTime())){_,new in new}
             }
@@ -1205,7 +1285,7 @@ nonisolated struct MacRelatedReturnStack {
         var experimentalOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?
         let createsInitialAudioPrecheck=audioPrecheckTask==nil
         if let plan=activePlan,plan.expectsExternalAudio,audioPrecheckTask==nil{
-            let captured=experimentalAudioSpentMediaID==mediaID ? nil:experimentalAudioOrigin(plan:plan,mediaID:mediaID,attempt:attempt)
+            let captured=experimentalAudioSpentMediaID==mediaID ? nil:experimentalAudioOrigin(plan:plan,mediaID:mediaID,attempt:attempt,recordDecision:true)
             if captured != nil{
                 experimentalAudioSpentMediaID=mediaID
                 experimentalAudioProofObservation = .init(attempt:attempt,startedAt:CACurrentMediaTime())

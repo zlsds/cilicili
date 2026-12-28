@@ -22,6 +22,19 @@ nonisolated enum MacExperimentalAudioRecoveryPolicy {
         return authorized() ? .direct:.retire
     }
 
+    enum LateNativeAdmission:String,Sendable {
+        case carry,rawLocalDisabled,rawLocalUnavailable,retiredOwner
+    }
+    /// Native queue consumes the SAME effective production/debug policy as
+    /// the producer and enqueue gate. A local-only refusal is not a media
+    /// failure; keep the original signed route under its security fence.
+    static func lateNativeAdmission(exactOwner:Bool,authorized:Bool,localAllowed:Bool,
+        enabled:Bool=MPVAudioStartupPrecheck.readyAudioHandoffEnabled)->LateNativeAdmission {
+        guard exactOwner,authorized else{return .retiredOwner}
+        guard enabled else{return .rawLocalDisabled}
+        return localAllowed ? .carry:.rawLocalUnavailable
+    }
+
     enum FailureOrigin:Equatable,Sendable { case localAudio, unclassified }
     static func permitsSubmission(now:DispatchTime,deadline:DispatchTime?,authorized:Bool)->Bool {
         authorized && (deadline.map{now<$0} ?? true)
@@ -370,6 +383,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         var queueEnteredAt:Double
         var priorDestroyDoneAt,createBeginAt,createDoneAt,initBeginAt,initDoneAt,loadfileCallAt,loadfileReturnAt:Double?
         var loadfileRC:Int32?
+        var lateAudioAdmission:MacExperimentalAudioRecoveryPolicy.LateNativeAdmission?
         func fields(tapAt:Double)->[String:String]{
             let samples:[(String,Double?)]=[
                 ("nativeQueueEnterMs",queueEnteredAt),("nativePriorDestroyDoneMs",priorDestroyDoneAt),
@@ -383,6 +397,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 }
             }
             if let loadfileRC{result["nativeLoadfileRC"]=String(loadfileRC)}
+            if let lateAudioAdmission{result["nativeLateAudioAdmission"]=lateAudioAdmission.rawValue}
             return result
         }
     }
@@ -548,7 +563,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             destroy()
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
-            if let late=experimentalAudioLateTake,!late.authorization(){finishExperimentalAudioInconclusive();return}
+            if let late=experimentalAudioLateTake,!late.authorization(){
+                timing?.lateAudioAdmission = .retiredOwner
+                lease?.dispose()
+                finishExperimentalAudioInconclusive();return
+            }
             // No local command yet. A rejected/expired ready-only proof is
             // simply discarded and ordinary raw startup remains unfenced.
             self.experimentalStartupAuthorization=MacExperimentalAudioRecoveryPolicy.ownsStartupFence(
@@ -580,13 +599,28 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 self.experimentalAudioAttachment=experiment;ownsExperimental=true
             }
             if let late=experimentalAudioLateTake {
-                guard ownsExperimental==false,absoluteAudioDeadline==nil,hasDeferredPrimary,
-                      MPVAudioStartupPrecheck.experimentalAudioLateReadyHandoffEnabled,
-                      deferredInitialPrimary==late.raw,late.owner.attempt == .desktop(generation),
-                      late.owner.seekEpoch==0,relay===late.relay,late.authorization() else{
+                let exactOwner = !ownsExperimental && absoluteAudioDeadline==nil && hasDeferredPrimary &&
+                    deferredInitialPrimary==late.raw && late.owner.attempt == .desktop(generation) &&
+                    late.owner.seekEpoch==0 && relay===late.relay
+                let decision=MacExperimentalAudioRecoveryPolicy.lateNativeAdmission(exactOwner:exactOwner,
+                    authorized:late.authorization(),localAllowed:late.localAdmission?() ?? true)
+                timing?.lateAudioAdmission=decision
+                switch decision {
+                case .carry:
+                    self.experimentalAudioLateTake=late;ownsLateTake=true
+                case .rawLocalDisabled,.rawLocalUnavailable:
+                    // No local native command was submitted. Cancel the
+                    // optional proposal and preserve the exact original
+                    // raw precheck/backup and ordinary timeout semantics.
+                    late.discard()
+                    self.lateDirectAudioAuthorization=late.authorization
+                    guard permitsExperimentalStartup() else{
+                        timing?.lateAudioAdmission = .retiredOwner
+                        finishExperimentalAudioInconclusive();return
+                    }
+                case .retiredOwner:
                     late.discard();finishExperimentalAudioInconclusive();return
                 }
-                self.experimentalAudioLateTake=late;ownsLateTake=true
             }
             if audioStartup.active {audioEvidenceObserver=onAudioEvidence;beginAudioEvidence(declaredAudio)}
             pausedIntent=paused
@@ -685,9 +719,15 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let arg=isLocal ? url.path : url.absoluteString
             if audioStartup.active{audioStartup.loadStart = .now()}
             if let late=self.experimentalAudioLateTake,!late.authorization(){
+                timing?.lateAudioAdmission = .retiredOwner
                 finishExperimentalAudioInconclusive();return
             }
-            guard permitsExperimentalStartup() else {finishExperimentalAudioInconclusive();return}
+            guard permitsExperimentalStartup() else {
+                if experimentalAudioLateTake != nil || lateDirectAudioAuthorization != nil {
+                    timing?.lateAudioAdmission = .retiredOwner
+                }
+                finishExperimentalAudioInconclusive();return
+            }
             let loadfileAt=CACurrentMediaTime()
             timing?.loadfileCallAt=loadfileAt
             if let onRawDrawable,let measured=box.layer as? MacMeasuredMetalLayer {

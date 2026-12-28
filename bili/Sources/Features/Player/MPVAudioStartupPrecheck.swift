@@ -25,8 +25,12 @@ nonisolated enum MPVAudioStartupPrecheck {
         return false
         #endif
     }
+    static func readyAudioHandoffPolicy(production:Bool,debugOptIn:Bool)->Bool {
+        production || debugOptIn
+    }
     static var readyAudioHandoffEnabled:Bool {
-        productionReadyAudioHandoffEnabled || experimentalAudioLateReadyHandoffEnabled
+        readyAudioHandoffPolicy(production:productionReadyAudioHandoffEnabled,
+            debugOptIn:experimentalAudioLateReadyHandoffEnabled)
     }
 
     /// Proof producer only. No transport or native token enabled.
