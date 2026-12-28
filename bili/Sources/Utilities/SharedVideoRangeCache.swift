@@ -28,24 +28,33 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     private var registeredLeases = Set<UUID>()
     private var waiters: [UUID: VideoRangeFetchWaiter] = [:]
     private var publishedResult: Result<Data, Error>?
-    private var isFinishing = false, startWasCalled = false, cancellationRequested = false
+    private var isFinishing = false, startWasCalled = false, cancellationRequested = false, isInvalidated = false
+    private var publicationEpoch: UInt64 = 0
     private var producerTask: Task<Void, Never>?
     private var completionHandler: Completion?
     init(hasExternalOwner: Bool = false) { self.hasExternalOwner = hasExternalOwner }
     var isJoinable: Bool {
         lock.withLock {
-            publishedResult == nil && !cancellationRequested && (hasExternalOwner || !registeredLeases.isEmpty)
+            publishedResult == nil && !cancellationRequested && !isInvalidated
+                && (hasExternalOwner || !registeredLeases.isEmpty)
         }
+    }
+    var isInvalidatedState: Bool {
+        lock.withLock { isInvalidated || cancellationRequested }
     }
     func makeLease(offset: Int = 0, length: Int? = nil) -> VideoRangeFetchLease {
         let leaseID = UUID()
-        lock.withLock { if publishedResult == nil, !cancellationRequested { registeredLeases.insert(leaseID) } }
+        lock.withLock {
+            if publishedResult == nil, !cancellationRequested, !isInvalidated { registeredLeases.insert(leaseID) }
+        }
         return VideoRangeFetchLease(fetch: self, leaseID: leaseID, offset: offset, length: length)
     }
     func joinLease(offset: Int = 0, length: Int? = nil) -> VideoRangeFetchLease? {
         let leaseID = UUID()
         let joined = lock.withLock { () -> Bool in
-            guard publishedResult == nil, !cancellationRequested, hasExternalOwner || !registeredLeases.isEmpty else {
+            guard publishedResult == nil, !cancellationRequested, !isInvalidated,
+                hasExternalOwner || !registeredLeases.isEmpty
+            else {
                 return false
             }
             registeredLeases.insert(leaseID)
@@ -57,7 +66,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
         onComplete: @escaping @Sendable (Result<Data, Error>) async -> Void) {
         enum StartAction {
             case alreadyStarted
-            case scheduleCallback(Completion, Result<Data, Error>)
+            case scheduleCallback(Completion, Result<Data, Error>, UInt64)
             case cancelImmediately
             case runLoader
         }
@@ -67,9 +76,9 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             completionHandler = onComplete
             if let publishedResult, let callback = completionHandler {
                 completionHandler = nil
-                return .scheduleCallback(callback, publishedResult)
+                return .scheduleCallback(callback, publishedResult, publicationEpoch)
             }
-            if !cancellationRequested {
+            if !cancellationRequested, !isInvalidated {
                 if hasExternalOwner || !registeredLeases.isEmpty { return .runLoader }
                 cancellationRequested = true
             }
@@ -77,8 +86,8 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
         }
         switch action {
         case .alreadyStarted: return
-        case .scheduleCallback(let cb, let res):
-            scheduleCompletionCallback(cb, result: res)
+        case .scheduleCallback(let cb, let res, let epoch):
+            scheduleCompletionCallback(cb, result: res, publicationEpoch: epoch)
             return
         case .cancelImmediately:
             beginCompletion(.failure(CancellationError()))
@@ -92,7 +101,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             self.beginCompletion(result)
         }
         let attached = lock.withLock { () -> Bool in
-            if publishedResult == nil, !isFinishing, !cancellationRequested,
+            if publishedResult == nil, !isFinishing, !cancellationRequested, !isInvalidated,
                 hasExternalOwner || !registeredLeases.isEmpty {
                 producerTask = task
                 return true
@@ -106,66 +115,115 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     }
     func complete(_ result: Result<Data, Error>) { beginCompletion(result) }
     func cancel() {
-        let task: (Bool, Task<Void, Never>?) = lock.withLock {
-            guard publishedResult == nil, !isFinishing else { return (false, nil) }
+        let action: (
+            shouldBeginCompletion: Bool,
+            taskToCancel: Task<Void, Never>?,
+            immediateWaiters: [(CheckedContinuation<Data, Error>, Result<Data, Error>)]
+        ) = lock.withLock {
+            guard publishedResult == nil else { return (false, nil, []) }
             cancellationRequested = true
-            return (true, producerTask)
+            isInvalidated = true
+            publicationEpoch &+= 1
+            let task = producerTask
+            producerTask = nil
+            if isFinishing {
+                let cancelled: Result<Data, Error> = .failure(CancellationError())
+                publishedResult = cancelled
+                registeredLeases.removeAll(keepingCapacity: false)
+                return (false, task, resolveAllWaitersLocked(with: cancelled))
+            }
+            return (true, task, [])
         }
-        guard task.0 else { return }
-        task.1?.cancel()
-        beginCompletion(.failure(CancellationError()))
+        action.taskToCancel?.cancel()
+        for (continuation, waiterResult) in action.immediateWaiters {
+            continuation.resume(with: waiterResult)
+        }
+        if action.shouldBeginCompletion {
+            beginCompletion(.failure(CancellationError()))
+        }
     }
     private func shouldRunProducer() -> Bool {
         lock.withLock {
-            publishedResult == nil && !isFinishing && !cancellationRequested
+            publishedResult == nil && !isFinishing && !cancellationRequested && !isInvalidated
                 && (hasExternalOwner || !registeredLeases.isEmpty)
         }
     }
     private func beginCompletion(_ proposedResult: Result<Data, Error>) {
-        let outcome: (Bool, Result<Data, Error>, Completion?) = lock.withLock {
-            guard publishedResult == nil, !isFinishing else { return (false, proposedResult, nil) }
-            let finalResult = cancellationRequested ? .failure(CancellationError()) : proposedResult
+        let outcome: (Bool, Result<Data, Error>, Completion?, UInt64) = lock.withLock {
+            guard publishedResult == nil, !isFinishing else { return (false, proposedResult, nil, 0) }
+            let finalResult = (cancellationRequested || isInvalidated) ? .failure(CancellationError()) : proposedResult
+            let capturedEpoch = publicationEpoch
             isFinishing = true
             producerTask = nil
             let callback = completionHandler
             completionHandler = nil
-            return (true, finalResult, callback)
+            return (true, finalResult, callback, capturedEpoch)
         }
         guard outcome.0 else { return }
         if let callback = outcome.2 {
-            scheduleCompletionCallback(callback, result: outcome.1)
-        } else { publish(outcome.1) }
+            scheduleCompletionCallback(callback, result: outcome.1, publicationEpoch: outcome.3)
+        } else { publish(outcome.1, expectedEpoch: outcome.3) }
     }
-    private func scheduleCompletionCallback(_ callback: @escaping Completion, result: Result<Data, Error>) {
-        Task.detached(priority: nil) { [weak self] in
-            await callback(result)
-            self?.publish(result)
+    private func effectiveCompletionResult(
+        _ proposed: Result<Data, Error>,
+        expectedEpoch: UInt64
+    ) -> Result<Data, Error> {
+        lock.withLock {
+            if isInvalidated || cancellationRequested || publicationEpoch != expectedEpoch {
+                return .failure(CancellationError())
+            }
+            return proposed
         }
     }
-    private func publish(_ result: Result<Data, Error>) {
+    private func scheduleCompletionCallback(
+        _ callback: @escaping Completion,
+        result: Result<Data, Error>,
+        publicationEpoch capturedEpoch: UInt64
+    ) {
+        Task.detached(priority: nil) { [weak self] in
+            let callbackResult = self?.effectiveCompletionResult(result, expectedEpoch: capturedEpoch)
+                ?? .failure(CancellationError())
+            await callback(callbackResult)
+            guard let self else { return }
+            let publishResult = self.effectiveCompletionResult(callbackResult, expectedEpoch: capturedEpoch)
+            self.publish(publishResult, expectedEpoch: capturedEpoch)
+        }
+    }
+    private func resolveAllWaitersLocked(
+        with result: Result<Data, Error>
+    ) -> [(CheckedContinuation<Data, Error>, Result<Data, Error>)] {
+        var list: [(CheckedContinuation<Data, Error>, Result<Data, Error>)] = []
+        for waiter in waiters.values {
+            let waiterResult = slicedResult(result, offset: waiter.offset, length: waiter.length)
+            switch waiter.state {
+            case .prepared:
+                waiter.state = .finished
+                waiter.resolvedResult = waiterResult
+            case .waiting:
+                waiter.state = .finished
+                if let cont = waiter.continuation { list.append((cont, waiterResult)) }
+                waiter.continuation = nil
+            case .cancelled, .finished: break
+            }
+        }
+        waiters.removeAll(keepingCapacity: false)
+        return list
+    }
+    private func publish(_ result: Result<Data, Error>, expectedEpoch: UInt64) {
         let continuations: [(CheckedContinuation<Data, Error>, Result<Data, Error>)] = lock.withLock {
-            guard publishedResult == nil else { return [] }
-            publishedResult = result
             isFinishing = false
+            guard publishedResult == nil else { return [] }
+            let finalResult: Result<Data, Error>
+            if isInvalidated || cancellationRequested || publicationEpoch != expectedEpoch {
+                finalResult = .failure(CancellationError())
+            } else {
+                finalResult = result
+            }
+            publishedResult = finalResult
             producerTask = nil
             completionHandler = nil
             registeredLeases.removeAll(keepingCapacity: false)
-            var list: [(CheckedContinuation<Data, Error>, Result<Data, Error>)] = []
-            for waiter in waiters.values {
-                let waiterResult = slicedResult(result, offset: waiter.offset, length: waiter.length)
-                switch waiter.state {
-                case .prepared:
-                    waiter.state = .finished
-                    waiter.resolvedResult = waiterResult
-                case .waiting:
-                    waiter.state = .finished
-                    if let cont = waiter.continuation { list.append((cont, waiterResult)) }
-                    waiter.continuation = nil
-                case .cancelled, .finished: break
-                }
-            }
-            waiters.removeAll(keepingCapacity: false)
-            return list
+            return resolveAllWaitersLocked(with: finalResult)
         }
         for (continuation, waiterResult) in continuations { continuation.resume(with: waiterResult) }
     }
@@ -176,7 +234,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
                 waiter.state = .cancelled
                 return removeLeaseIfUnusedLocked(waiter.leaseID)
             }
-            if publishedResult == nil, !cancellationRequested { registeredLeases.insert(waiter.leaseID) }
+            if publishedResult == nil, !cancellationRequested, !isInvalidated { registeredLeases.insert(waiter.leaseID) }
             waiters[waiter.id] = waiter
             return false
         }
@@ -487,6 +545,9 @@ actor VideoRangeCache {
     private var pendingRangesByURLHash: [String: [PendingRangeEntry]] = [:]
     private var storeCountSinceTrim = 0
     private var trimTask: Task<Void, Never>?
+    #if DEBUG
+        private var beforeFinishBufferedFetchHook: (@Sendable () async -> Void)?
+    #endif
     init(rootURL: URL? = nil) {
         self.rootURL = rootURL ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VideoRangeCache", isDirectory: true)
@@ -566,8 +627,15 @@ actor VideoRangeCache {
     }
     func cachedOrFetch(url: URL, range: HTTPByteRange, loader: @escaping @Sendable () async throws -> Data) async throws
         -> Data { try await cachedOrFetchWithSource(url: url, range: range, loader: loader).data }
-    func cachedOrFetchWithSource(url: URL, range: HTTPByteRange, loader: @escaping @Sendable () async throws -> Data)
-        async throws -> (data: Data, source: VideoRangeCacheFetchSource) {
+    func cachedOrFetchWithSource(
+        url: URL,
+        range: HTTPByteRange,
+        admission: VideoRangeCacheAdmissionReceipt? = nil,
+        loader: @escaping @Sendable () async throws -> Data
+    ) async throws -> (data: Data, source: VideoRangeCacheFetchSource) {
+        if let admission, !isAdmissionCurrent(admission, for: url) {
+            throw CancellationError()
+        }
         #if DEBUG && os(iOS)
             let recoveryContext = RecoveryRangeTaskContext.current
         #endif
@@ -603,7 +671,15 @@ actor VideoRangeCache {
         #if DEBUG && os(iOS)
             let completionContext = recoveryContext
         #endif
+        #if DEBUG
+            let beforeFinishHook = beforeFinishBufferedFetchHook
+        #endif
         pendingFetch.start(loader: loader) { result in
+            #if DEBUG
+                if let beforeFinishHook {
+                    await beforeFinishHook()
+                }
+            #endif
             #if DEBUG && os(iOS)
                 await RecoveryRangeTaskContext.$current.withValue(completionContext) {
                     await self.finishBufferedFetch(
@@ -641,12 +717,23 @@ actor VideoRangeCache {
         #endif
         pendingFetches[key] = nil
         removePendingRange(url: url, range: range)
-        guard isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url) else { return }
+        guard !fetch.isInvalidatedState,
+            isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url)
+        else { return }
         if case .success(let data) = result {
             store(
                 data, url: url, range: range,
                 expectedGlobalEpoch: globalEpoch, expectedMediaGeneration: mediaGeneration)
         }
+    }
+    func reserveExternalFetch(
+        url: URL,
+        range: HTTPByteRange,
+        maxCacheBytes: Int64,
+        admission: VideoRangeCacheAdmissionReceipt
+    ) throws -> VideoRangeExternalFetchReservation {
+        guard isAdmissionCurrent(admission, for: url) else { throw CancellationError() }
+        return reserveExternalFetch(url: url, range: range, maxCacheBytes: maxCacheBytes)
     }
     func reserveExternalFetch(url: URL, range: HTTPByteRange, maxCacheBytes: Int64)
         -> VideoRangeExternalFetchReservation {
@@ -878,6 +965,9 @@ actor VideoRangeCache {
     #if DEBUG
         func _enqueueDiskIOForTesting(_ work: @escaping @Sendable () -> Void) {
             diskIOQueue.async(execute: work)
+        }
+        func _setBeforeFinishBufferedFetchHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+            beforeFinishBufferedFetchHook = hook
         }
     #endif
     func statistics() -> VideoRangeCacheStatistics {
@@ -1227,7 +1317,7 @@ actor VideoRangeCache {
     private func isEpochCurrent(globalEpoch: UInt64, mediaGeneration: UInt64, url: URL) -> Bool {
         globalEpoch == cacheEpoch && mediaGeneration >= currentInvalidationGeneration(for: url)
     }
-    private func isAdmissionCurrent(_ admission: VideoRangeCacheAdmissionReceipt, for url: URL) -> Bool {
+    func isAdmissionCurrent(_ admission: VideoRangeCacheAdmissionReceipt, for url: URL) -> Bool {
         guard admission.globalEpoch == cacheEpoch else { return false }
         for (hash, capturedHashGeneration) in admission.mediaGenerationByHash {
             if (invalidatedGenerationByHash[hash] ?? 0) > capturedHashGeneration {
