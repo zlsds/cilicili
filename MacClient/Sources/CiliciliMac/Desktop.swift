@@ -587,6 +587,7 @@ nonisolated struct MacRelatedReturnStack {
         // C1 proof belongs to this confirmed cold tap, including a seek issued
         // before native playback is ready. Do not let its tail open after invalidation.
         cancelExperimentalAudioProof()
+        nativeRelay?.cancelNativeBodyHealthSample()
 #endif
         if let startupTapIntent{StartupTapMeasurementLedger.shared.invalidate(startupTapIntent,reason:reason)}
         startupTapIntent=nil;startupTapAttempt=nil;startupSubphaseKeys.removeAll(keepingCapacity:true)
@@ -2221,6 +2222,11 @@ nonisolated struct MacRelatedReturnStack {
             }
         }else{rawObserver=nil}
         startupStage("macNativeEnqueueMs")
+        if let relay,nativeRelay===relay,let plan=launchPlan,let intent=startupTapIntent,let measurementID=startupTapAttempt,
+           StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
+           nativeResumeTime<=0.25,!nativeResumePaused,!editingSeek {
+            relay.admitNativeBodyHealthSample(sessionID:attempt.uuidString,planScope:plan.scope,playbackURL:url)
+        }
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],audioAttemptReceipt:audioReceipt,
                     allowsRetainedCompatibility:activePlan.map(allowsRetainedAudioRecovery) ?? false,
                     directVideoEvidenceEligible:directVideoEvidenceEligible,

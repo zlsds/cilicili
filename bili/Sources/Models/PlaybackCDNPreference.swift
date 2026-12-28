@@ -842,19 +842,39 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 } else {
                     tier = 1
                 }
-                return (idx, url, tier, summary.score)
+                return (idx, url, tier, summary.score.isFinite ? summary.score : .infinity)
             }
             func sortGroup(_ items: [(index: Int, url: URL, tier: Int, score: Double)]) -> [URL] {
-                let sorted = items.sorted { lhs, rhs in
-                    if lhs.tier != 1,abs(lhs.score - rhs.score) > 0.01 {
-                        return lhs.score < rhs.score
+                let sorted: [URL]
+                if items.first?.tier == 1 {
+                    sorted = items.map(\.url)
+                } else {
+                    // Pairwise epsilon equality is not transitive. Anchor each tie
+                    // group to its lowest exact score, then apply secondary keys.
+                    let byScore = items.sorted { lhs, rhs in
+                        lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
                     }
-                    if lhs.tier==0 {
-                        let a=effectiveRegionalPreference.rank(lhs.url),b=effectiveRegionalPreference.rank(rhs.url)
-                        if a != b{return a<b}
+                    var ordered: [URL] = []
+                    var first = 0
+                    while first < byScore.count {
+                        let anchor = byScore[first].score
+                        var end = first + 1
+                        while end < byScore.count {
+                            let score = byScore[end].score
+                            guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= 0.01) else { break }
+                            end += 1
+                        }
+                        ordered += byScore[first..<end].sorted { lhs, rhs in
+                            if lhs.tier == 0 {
+                                let a = effectiveRegionalPreference.rank(lhs.url), b = effectiveRegionalPreference.rank(rhs.url)
+                                if a != b { return a < b }
+                            }
+                            return lhs.index < rhs.index
+                        }.map(\.url)
+                        first = end
                     }
-                    return lhs.index < rhs.index
-                }.map(\.url)
+                    sorted = ordered
+                }
                 // Prefer region only among genuinely unobserved slots; a
                 // partially measured route retains its baseline position.
                 let preferred:[URL]

@@ -40,6 +40,7 @@ nonisolated struct PlaybackCDNRouteHealthSample: Codable, Equatable, Sendable {
     let slowStartup: Bool
     let buffered: Bool
     let startupMilliseconds: Int?
+    var nativeVideoLegToFirstObservedBodyMilliseconds: Int? = nil
 }
 
 nonisolated struct PlaybackCDNRouteHealthScope: Hashable, Sendable {
@@ -153,7 +154,9 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             host: host, networkClass: scope.networkClass, recordedAt: sample.recordedAt, succeeded: sample.succeeded,
             isStartup: sample.isStartup, slowStartup: sample.isStartup && sample.slowStartup,
             buffered: sample.succeeded && sample.buffered,
-            startupMilliseconds: sample.isStartup ? sample.startupMilliseconds : nil)
+            startupMilliseconds: sample.isStartup ? sample.startupMilliseconds : nil,
+            nativeVideoLegToFirstObservedBodyMilliseconds: sample.succeeded && !sample.isStartup
+                ? sample.nativeVideoLegToFirstObservedBodyMilliseconds.flatMap { (0...60_000).contains($0) ? $0 : nil } : nil)
         let key = Self.key(host: host, scope: scope)
         // Reject samples outside authoritative [now - sampleTTL, now + 120s] so expired or
         // future-skewed timestamps never evict valid history or pollute the active store.
@@ -530,12 +533,14 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
 
     func record(
         url: URL?, scope: PlaybackCDNRouteHealthScope, succeeded: Bool, isStartup: Bool = false,
-        slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
+        slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil,
+        nativeVideoLegToFirstObservedBodyMilliseconds: Int? = nil, now: Date = Date()
     ) {
         guard let host = url?.host else { return }
         record(
             host: host, scope: scope, succeeded: succeeded, isStartup: isStartup, slowStartup: slowStartup,
-            buffered: buffered, startupMilliseconds: startupMilliseconds, now: now)
+            buffered: buffered, startupMilliseconds: startupMilliseconds,
+            nativeVideoLegToFirstObservedBodyMilliseconds: nativeVideoLegToFirstObservedBodyMilliseconds, now: now)
     }
 
     func record(
@@ -550,7 +555,8 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
 
     func record(
         host: String?, scope: PlaybackCDNRouteHealthScope, succeeded: Bool, isStartup: Bool = false,
-        slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
+        slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil,
+        nativeVideoLegToFirstObservedBodyMilliseconds: Int? = nil, now: Date = Date()
     ) {
         guard let host else { return }
         guard NetworkPathSnapshot.shared.networkUnavailable != true else { return }
@@ -560,7 +566,8 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
                 PlaybackCDNRouteHealthSample(
                     host: host, networkClass: scope.networkClass, recordedAt: now, succeeded: succeeded,
                     isStartup: isStartup, slowStartup: slowStartup, buffered: buffered,
-                    startupMilliseconds: startupMilliseconds),
+                    startupMilliseconds: startupMilliseconds,
+                    nativeVideoLegToFirstObservedBodyMilliseconds: nativeVideoLegToFirstObservedBodyMilliseconds),
                 scope: scope, now: now)
             persistDirty = true
         }

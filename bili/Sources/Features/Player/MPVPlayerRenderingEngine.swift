@@ -4418,6 +4418,12 @@ nonisolated struct MPVStartupMilestones {
                StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) {
                 startupTapSignal = MPVStartupTapPositionSignal(attempt:attempt,expiresAt:intent.at+30)
             } else { startupTapSignal=nil }
+            if startupTapSignal != nil,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
+               UIApplication.shared.applicationState == .active,
+               let relay=startedRelay,self.videoRangeRelay===relay,let localURL=URL(string:resolvedPrimaryURLString) {
+                relay.admitNativeBodyHealthSample(sessionID:"\(source.metricsID)-\(generation)",planScope:audioRecoveryScope,
+                    playbackURL:localURL,usedRescue:resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue==true)
+            }
             bridge.loadMedia(request,startupTapSignal:startupTapSignal)
             onLoadingProgressChange?(0.55)
 
@@ -4530,6 +4536,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func pauseForNavigation() {
+        videoRangeRelay?.cancelNativeBodyHealthSample()
         pauseInternal(deactivatesAudioSession: false, notifiesStateChange: true)
     }
 
@@ -4791,6 +4798,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func scrubLivePreview(toProgress progress: Double, duration: TimeInterval?) {
+        videoRangeRelay?.cancelNativeBodyHealthSample()
         guard hasMedia else { return }
         disposeActiveBackupProbeLease()
         let resolvedDuration = effectiveDuration(durationHint: duration)
@@ -4815,6 +4823,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func seekAfterUserScrub(toProgress progress: Double, duration: TimeInterval?) async -> TimeInterval? {
+        videoRangeRelay?.cancelNativeBodyHealthSample()
         guard hasMedia else { return nil }
         cancelLiveScrubPreview()
         disposeActiveBackupProbeLease()
@@ -5601,6 +5610,7 @@ nonisolated struct MPVStartupMilestones {
         tapVideoReconfigured=false;tapDrawableArmed=false;tapLastGate="awaitingPositionCache"
     }
     private func invalidateTapMeasurement(reason:String){
+        videoRangeRelay?.cancelNativeBodyHealthSample()
         if let intent=source?.startupTapIntent,tapAttempt != nil{
             StartupTapMeasurementLedger.shared.evidence(intent,values:["qualificationGate":tapLastGate])
             StartupTapMeasurementLedger.shared.invalidate(intent,reason:reason)

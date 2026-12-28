@@ -621,8 +621,10 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     var onDeterministicIdentityFailure: (@Sendable (URL, UInt64) -> Void)? = nil
     /// Atomically charges one recovery attempt before opening an alternate leg (returns false to stop).
     var onBeforeResumeAttempt: (@Sendable (UInt64) -> Bool)? = nil
-    /// Invoked once a leg passes strict validation and delivers verified bytes downstream (not only at EOF).
-    var onVerifiedLegDelivered: (@Sendable (URL, UInt64, UInt64) -> Void)? = nil
+    /// Collection is scoped to an admitted initial native GET, not a transport policy.
+    var collectsInitialNativeVideoBody: Bool = false
+    /// Invoked once a leg delivers strict verified bytes; optional duration is first observed positive raw body, not server TTFB.
+    var onVerifiedLegDelivered: (@Sendable (URL, UInt64, UInt64, Int?) -> Void)? = nil
     /// Reports sustained verified output for bounded rolling budget replenishment (with cooldown).
     var onSustainedVerifiedDelivery: (@Sendable (Int64) -> Void)? = nil
 }
@@ -799,10 +801,13 @@ enum HLSRemoteRangeResponseValidator {
 nonisolated protocol HLSRemoteRangeTransportStream: Sendable {
     func response() async throws -> URLResponse
     var chunks: AsyncThrowingStream<Data, Error> { get }
+    /// Nil means the actual transport does not have a live redirect receipt.
+    var observedNoRedirects: Bool? { get }
     func cancel()
     func releaseParkedLimit()->Bool
 }
 nonisolated extension HLSRemoteRangeTransportStream {
+    var observedNoRedirects: Bool? { nil }
     func releaseParkedLimit()->Bool {false}
 }
 
@@ -1757,6 +1762,7 @@ enum HLSRemoteRangeStreamer {
             var didNotifyFirstByte = false
             var didNotifyVerifiedLeg = false
             var legBytesReceived: Int64 = 0
+            var nativeVideoFirstBodyMilliseconds: Int?
 
             let legError: Error? = await {
                 defer {
@@ -1812,6 +1818,13 @@ enum HLSRemoteRangeStreamer {
                         observedHeaderMilliseconds = Int(max(0, (CACurrentMediaTime() - legStart) * 1_000))
                     }
                     lastResponderURL = response.url
+                    // Read the existing task redirect receipt once after verified headers.
+                    // A completed/retired/foreign transport may no longer have it: leave unknown.
+                    let observesNativeBody = identityPolicy?.collectsInitialNativeVideoBody == true &&
+                        identityPolicy?.requireStrict206 == true && admittedPrefix == nil &&
+                        legSequence == 1 && legRange.start == 0 && legRange.endInclusive > 0 &&
+                        (response as? HTTPURLResponse)?.statusCode == 206 &&
+                        response.url?.absoluteString == currentURL.absoluteString && legStream.observedNoRedirects == true
                     watchdogState.recordBytes(0, at: CACurrentMediaTime())
 
                     for try await rawData in legStream.chunks {
@@ -1837,6 +1850,10 @@ enum HLSRemoteRangeStreamer {
                             ? Data(rawData.prefix(Int(remainingAllowed)))
                             : rawData
                         let now = CACurrentMediaTime()
+                        if observesNativeBody,legBytesReceived == 0,!data.isEmpty {
+                            let ms = (now-legStart)*1_000
+                            if ms.isFinite, (0...60_000).contains(ms) { nativeVideoFirstBodyMilliseconds = Int(ms.rounded()) }
+                        }
                         legBytesReceived += Int64(data.count)
                         if !didNotifyFirstByte, totalBodyBytesSent == Int64(verifiedPrefixBytes) {
                             didNotifyFirstByte = true
@@ -1915,7 +1932,7 @@ enum HLSRemoteRangeStreamer {
                             }
                             if !didNotifyVerifiedLeg {
                                 didNotifyVerifiedLeg = true
-                                identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence)
+                                identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                             }
                             try cacheCollector?.append(directFastPath ? outboundChunk : pendingChunk)
                             totalBodyBytesSent += Int64(outboundChunk.count)
@@ -1974,7 +1991,7 @@ enum HLSRemoteRangeStreamer {
                         }
                         if !didNotifyVerifiedLeg {
                             didNotifyVerifiedLeg = true
-                            identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence)
+                            identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                         }
                         try cacheCollector?.append(pendingChunk)
                         totalBodyBytesSent += Int64(outboundChunk.count)
@@ -2047,7 +2064,7 @@ enum HLSRemoteRangeStreamer {
                     lastDownstreamByteAt = wroteAt
                     if !didNotifyVerifiedLeg {
                         didNotifyVerifiedLeg = true
-                        identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence)
+                        identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                     }
                     try cacheCollector?.append(pendingChunk)
                     totalBodyBytesSent += Int64(pendingChunk.count)

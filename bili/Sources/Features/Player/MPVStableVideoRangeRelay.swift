@@ -208,6 +208,7 @@ nonisolated struct MPVRelayHealthLeg: Sendable {
     let scope: PlaybackCDNRouteHealthScope
     enum ResponderEvidence: Sendable, Equatable { case notObserved, sameEndpoint, differentOrUnknown }
     var responderEvidence: ResponderEvidence = .notObserved
+    var nativeVideoLegToFirstObservedBodyMilliseconds: Int? = nil
 
     static func sameEndpoint(_ requested:URL,_ observed:URL?)->Bool {
         guard let observed,let requestedHost=requested.host?.lowercased().trimmingCharacters(in:CharacterSet(charactersIn:".")),
@@ -258,6 +259,21 @@ nonisolated struct MPVRelayHealthLeg: Sendable {
             default: return nil
             }
         }
+    }
+}
+
+/// One optional, one-shot exact native startup admission on an existing relay.
+nonisolated struct MPVNativeVideoBodyHealthAdmission: Equatable, Sendable {
+    let sessionID: String
+    let scope: PlaybackCDNRouteHealthScope
+    let deadline: CFTimeInterval
+    static func permitsSource(automatic:Bool,usedRescue:Bool)->Bool { automatic && !usedRescue }
+    func permitsFirstGET(sessionID:String,epoch:UInt64,now:CFTimeInterval,getCount:Int,start:Int64,openEnded:Bool)->Bool {
+        self.sessionID==sessionID && scope.networkGeneration==epoch && now.isFinite && now<=deadline &&
+            getCount==1 && start==0 && openEnded
+    }
+    func permitsDelivery(epoch:UInt64,sequence:UInt64,handoff:Bool,cancelled:Bool)->Bool {
+        scope.networkGeneration==epoch && sequence==1 && !handoff && !cancelled
     }
 }
 
@@ -315,10 +331,13 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
         return attempt.observedLeg()
     }
 
-    func verifiedDelivery(url: URL, epoch: UInt64) {
+    func verifiedDelivery(url: URL, epoch: UInt64,
+        nativeBodyScope: PlaybackCDNRouteHealthScope? = nil, nativeBodyMilliseconds: Int? = nil) {
         guard let attempt=active.withLock({$0}),attempt.leg.url==url,
               attempt.leg.scope.networkGeneration==epoch else{return}
-        record?(attempt.observedLeg(),.delivered)
+        var leg=attempt.observedLeg()
+        if let nativeBodyScope,nativeBodyScope == leg.scope { leg.nativeVideoLegToFirstObservedBodyMilliseconds=nativeBodyMilliseconds }
+        record?(leg,.delivered)
     }
 
     private struct Stream: HLSRemoteRangeTransportStream {
@@ -356,6 +375,7 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
             })
         }
 
+        var observedNoRedirects:Bool? {upstream.observedNoRedirects}
         func releaseParkedLimit()->Bool {upstream.releaseParkedLimit()}
         func cancel() {
             cancelled.withLock { $0 = true }
@@ -742,6 +762,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var candidateEvidence: [URL: RelayStartCandidateEvidence] = [:]
         var startupRangeSamplingAt: CFTimeInterval?
         var startupRangeSampleCount = 0
+        var nativeBodyHealthAdmission: MPVNativeVideoBodyHealthAdmission?
+        var nativeBodyHealthSpent = false
         var audioPreparationSpent=false
         var audioReservation:(id:UUID,owner:MPVAudioRelayBindingExperiment.Owner)?
         var audioRoute:ExperimentalAudioRoute?
@@ -853,7 +875,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         else { return }
         PlaybackCDNRouteHealthStore.shared.record(
             url: leg.url, scope: leg.scope, succeeded: succeeded, isStartup: isStartup,
-            slowStartup: (startupMilliseconds ?? 0) >= 900, startupMilliseconds: startupMilliseconds)
+            slowStartup: (startupMilliseconds ?? 0) >= 900, startupMilliseconds: startupMilliseconds,
+            nativeVideoLegToFirstObservedBodyMilliseconds: succeeded ? leg.nativeVideoLegToFirstObservedBodyMilliseconds : nil)
     }
 
     static func fallbackReasonCategory(for error: Error?) -> String {
@@ -1041,6 +1064,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return URL(string:"http://127.0.0.1:\(port.rawValue)\(routePath)")
         }
     }
+    func admitNativeBodyHealthSample(sessionID:String,planScope:PlaybackCDNRouteHealthScope,playbackURL:URL,usedRescue:Bool=false) {
+        guard sessionID==scope.sessionID, MPVNativeVideoBodyHealthAdmission.permitsSource(automatic:scope.isAutomaticSelection,usedRescue:usedRescue),
+              !planScope.isUnknown,
+              planScope.isCurrent(), authorizesLocalPlaybackURL(playbackURL),
+              NetworkPathSnapshot.shared.networkUnavailable != true else {return}
+        stateLock.withLock {
+            guard !$0.isClosed, !$0.nativeBodyHealthSpent, $0.telemetry.getCount==0,
+                  $0.budgetEpoch==planScope.networkGeneration else {return}
+            $0.nativeBodyHealthSpent=true
+            $0.nativeBodyHealthAdmission = .init(sessionID:sessionID,scope:planScope,deadline:CACurrentMediaTime()+3)
+        }
+    }
+    func cancelNativeBodyHealthSample() {
+        stateLock.withLock { $0.nativeBodyHealthAdmission=nil; $0.nativeBodyHealthSpent=true }
+    }
+
     func authorizesLocalPlaybackURL(_ url:URL)->Bool{
         guard url.scheme=="http",url.host=="127.0.0.1",url.user==nil,url.password==nil,
               url.query==nil,url.fragment==nil,url.path==routePath,
@@ -1772,7 +1811,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             sink.close()
             return
         }
-        stateLock.withLock { $0.telemetry.getCount += 1 }
+        let bodyAdmission: MPVNativeVideoBodyHealthAdmission? = stateLock.withLock {
+            $0.telemetry.getCount += 1
+            guard let admission=$0.nativeBodyHealthAdmission,
+                  admission.permitsFirstGET(sessionID:scope.sessionID,epoch:currentEpoch,now:requestAt,
+                      getCount:$0.telemetry.getCount,start:resolved.start,
+                      openEnded:request.range?.start==0 && request.range?.endInclusive==Int64.max) else{return nil}
+            return admission
+        }
 
         let approvedSet = Set(scope.approvedURLs)
         let eligibleURLs = scope.approvedURLs.filter { snapshot.2[$0] != currentEpoch }
@@ -1821,9 +1867,20 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let healthTransport = MPVRelayHealthTransport(upstream: handoff.map{$0 as any HLSRemoteRangeTransport} ?? transport.upstream) { [weak self] leg, outcome in
             self?.recordRouteHealth(leg, outcome)
         }
-        let markSticky: @Sendable (URL, UInt64, UInt64) -> Void = { [weak self] verifiedURL, legEpoch, legSequence in
+        let markSticky: @Sendable (URL, UInt64, UInt64, Int?) -> Void = { [weak self] verifiedURL, legEpoch, legSequence, nativeBodyMs in
             guard let self, approvedSet.contains(verifiedURL) else { return }
-            healthTransport.verifiedDelivery(url: verifiedURL, epoch: legEpoch)
+            let bodyScope = bodyAdmission.flatMap { admission -> PlaybackCDNRouteHealthScope? in
+                guard nativeBodyMs != nil,
+                      admission.permitsDelivery(epoch:legEpoch,sequence:legSequence,handoff:handoff != nil,cancelled:Task.isCancelled) else{return nil}
+                return self.stateLock.withLock { state in
+                    guard !state.isClosed, state.nativeBodyHealthAdmission==admission,
+                          state.invalidCandidateEpochs[verifiedURL] != legEpoch,
+                          legSequence>=state.stickySequence else{return nil}
+                    state.nativeBodyHealthAdmission=nil
+                    return admission.scope
+                }
+            }
+            healthTransport.verifiedDelivery(url:verifiedURL,epoch:legEpoch,nativeBodyScope:bodyScope,nativeBodyMilliseconds:nativeBodyMs)
             let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
             self.stateLock.withLock { state in
                 guard !state.isClosed,
@@ -1903,6 +1960,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             isCandidateRejectedInEpoch: isCandidateRejected,
             onDeterministicIdentityFailure: markCandidateRejected,
             onBeforeResumeAttempt: chargeResume,
+            collectsInitialNativeVideoBody: bodyAdmission != nil && handoff == nil,
             onVerifiedLegDelivered: markSticky,
             onSustainedVerifiedDelivery: recordSustained)
         do {
@@ -2589,6 +2647,10 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         return (created.task, created.handler)
     }
 
+    func observedNoRedirects(task:URLSessionTask)->Bool? {
+        stateLock.withLock { $0.entries[ObjectIdentifier(task)].map { $0.redirectCount==0 } }
+    }
+
     func finish(task: URLSessionTask) {
         let removed = stateLock.withLock { state -> TaskEntry? in
             state.entries.removeValue(forKey: ObjectIdentifier(task))
@@ -2713,6 +2775,7 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
             }
         }
 
+        var observedNoRedirects:Bool? {owner?.pool.observedNoRedirects(task:task)}
         func releaseParkedLimit()->Bool {handler.releaseParkedLimit()}
         func markCompleted() {
             terminated.withLock { $0 = true }
