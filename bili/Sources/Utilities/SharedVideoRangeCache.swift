@@ -677,6 +677,7 @@ actor VideoRangeCache {
         }
         let capturedGlobalEpoch = cacheEpoch
         let capturedMediaGeneration = currentInvalidationGeneration(for: url)
+        let capturedGeneration = nextGeneration
         let pendingFetch = VideoRangeSharedFetch(hasExternalOwner: true)
         #if DEBUG && os(iOS)
             let recoveryOwner = RecoveryRangeTaskOwner(context: recoveryContext)
@@ -688,17 +689,31 @@ actor VideoRangeCache {
         return .reserved(
             VideoRangeExternalFetchToken(
                 key: key, url: url, range: range, completion: pendingFetch,
-                globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration))
+                globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
+                capturedGeneration: capturedGeneration))
     }
-    func finishExternalFetch(_ token: VideoRangeExternalFetchToken, data: Data) {
-        completeExternalFetch(token, result: .success(data), debugEvent: "rangeTaskCompleted")
+    @discardableResult
+    func finishExternalFetch(
+        _ token: VideoRangeExternalFetchToken,
+        data: Data,
+        aliasURL: URL? = nil,
+        aliasAdmission: VideoRangeCacheAdmissionReceipt? = nil
+    ) -> Bool {
+        completeExternalFetch(
+            token, result: .success(data), debugEvent: "rangeTaskCompleted",
+            aliasURL: aliasURL, aliasAdmission: aliasAdmission)
     }
     func failExternalFetch(_ token: VideoRangeExternalFetchToken, error: Error) {
-        completeExternalFetch(token, result: .failure(error), debugEvent: "rangeTaskFailed")
+        _ = completeExternalFetch(token, result: .failure(error), debugEvent: "rangeTaskFailed")
     }
-    private func completeExternalFetch(_ token: VideoRangeExternalFetchToken, result: Result<Data, Error>,
-        debugEvent: String) {
-        guard pendingFetches[token.key] === token.completion else { return }
+    private func completeExternalFetch(
+        _ token: VideoRangeExternalFetchToken,
+        result: Result<Data, Error>,
+        debugEvent: String,
+        aliasURL: URL? = nil,
+        aliasAdmission: VideoRangeCacheAdmissionReceipt? = nil
+    ) -> Bool {
+        guard pendingFetches[token.key] === token.completion else { return false }
         #if DEBUG && os(iOS)
             RecoveryRangeTaskContext.current?.record(debugEvent,
                 owner: recoveryTaskOwners.removeValue(forKey: token.key), url: token.url, range: token.range)
@@ -709,35 +724,87 @@ actor VideoRangeCache {
             globalEpoch: token.globalEpoch, mediaGeneration: token.mediaGeneration, url: token.url)
         else {
             token.completion.complete(.failure(CancellationError()))
-            return
+            return false
         }
         token.completion.complete(result)
-        if case .success(let data) = result {
-            store(
-                data, url: token.url, range: token.range,
-                expectedGlobalEpoch: token.globalEpoch, expectedMediaGeneration: token.mediaGeneration)
+        guard case .success(let data) = result else { return true }
+        let storedPrimary = store(
+            data, url: token.url, range: token.range,
+            expectedGlobalEpoch: token.globalEpoch, expectedMediaGeneration: token.mediaGeneration)
+        guard storedPrimary else { return false }
+        if let aliasURL, aliasURL != token.url {
+            let primaryMediaHash = mediaHash(for: token.url)
+            let aliasMediaHash = mediaHash(for: aliasURL)
+            if aliasMediaHash != primaryMediaHash {
+                if let aliasAdmission {
+                    _ = store(data, url: aliasURL, range: token.range, admission: aliasAdmission)
+                } else if token.globalEpoch == cacheEpoch,
+                    currentInvalidationGeneration(for: aliasURL) <= token.capturedGeneration
+                {
+                    _ = store(
+                        data, url: aliasURL, range: token.range,
+                        expectedGlobalEpoch: token.globalEpoch,
+                        expectedMediaGeneration: currentInvalidationGeneration(for: aliasURL))
+                }
+            }
         }
+        return true
+    }
+    func captureAdmissionReceipt(for url: URL) -> VideoRangeCacheAdmissionReceipt {
+        captureAdmissionReceipt(for: [url])
+    }
+    func captureAdmissionReceipt(for urls: [URL]) -> VideoRangeCacheAdmissionReceipt {
+        var generations: [String: UInt64] = [:]
+        generations.reserveCapacity(urls.count * 2)
+        for url in urls {
+            let mHash = mediaHash(for: url)
+            let rawHash = Self.stableCacheHash(url.absoluteString)
+            generations[mHash] = invalidatedGenerationByHash[mHash] ?? 0
+            generations[rawHash] = invalidatedGenerationByHash[rawHash] ?? 0
+        }
+        return VideoRangeCacheAdmissionReceipt(
+            globalEpoch: cacheEpoch,
+            capturedGeneration: nextGeneration,
+            mediaGenerationByHash: generations)
+    }
+    @discardableResult
+    func store(
+        _ data: Data,
+        url: URL,
+        range: HTTPByteRange,
+        admission: VideoRangeCacheAdmissionReceipt
+    ) -> Bool {
+        guard isAdmissionCurrent(admission, for: url) else { return false }
+        return commitStore(data, url: url, range: range, expectedGlobalEpoch: admission.globalEpoch)
     }
     func store(_ data: Data, url: URL, range: HTTPByteRange) {
-        store(
+        _ = store(
             data, url: url, range: range,
             expectedGlobalEpoch: cacheEpoch,
             expectedMediaGeneration: currentInvalidationGeneration(for: url))
     }
+    @discardableResult
     private func store(
         _ data: Data, url: URL, range: HTTPByteRange,
         expectedGlobalEpoch: UInt64, expectedMediaGeneration: UInt64
-    ) {
-        guard !data.isEmpty, Int64(data.count) == range.length else { return }
+    ) -> Bool {
         guard isEpochCurrent(
             globalEpoch: expectedGlobalEpoch, mediaGeneration: expectedMediaGeneration, url: url)
-        else { return }
+        else { return false }
+        return commitStore(data, url: url, range: range, expectedGlobalEpoch: expectedGlobalEpoch)
+    }
+    @discardableResult
+    private func commitStore(
+        _ data: Data, url: URL, range: HTTPByteRange, expectedGlobalEpoch: UInt64
+    ) -> Bool {
+        guard !data.isEmpty, Int64(data.count) == range.length else { return false }
+        guard expectedGlobalEpoch == cacheEpoch else { return false }
         let now = CFAbsoluteTimeGetCurrent()
         let mHash = mediaHash(for: url)
         let rawHash = Self.stableCacheHash(url.absoluteString)
         nextGeneration &+= 1
         let writeGeneration = nextGeneration
-        let capturedGlobalEpoch = cacheEpoch
+        let capturedGlobalEpoch = expectedGlobalEpoch
         let storageKey = "\(mHash)-\(range.start)-\(range.endInclusive)"
         let fileURL = cacheFileURL(forStorageKey: storageKey)
         storeInHotMemory(data, storageKey: storageKey, mediaHash: mHash, range: range, now: now)
@@ -795,6 +862,7 @@ actor VideoRangeCache {
 #if os(iOS)
         ResourceCacheAutoTrim.schedule()
 #endif
+        return true
     }
     func clearHotMemoryCache() {
         hotMemoryEntries.removeAll(keepingCapacity: false)
@@ -1159,6 +1227,20 @@ actor VideoRangeCache {
     private func isEpochCurrent(globalEpoch: UInt64, mediaGeneration: UInt64, url: URL) -> Bool {
         globalEpoch == cacheEpoch && mediaGeneration >= currentInvalidationGeneration(for: url)
     }
+    private func isAdmissionCurrent(_ admission: VideoRangeCacheAdmissionReceipt, for url: URL) -> Bool {
+        guard admission.globalEpoch == cacheEpoch else { return false }
+        for (hash, capturedHashGeneration) in admission.mediaGenerationByHash {
+            if (invalidatedGenerationByHash[hash] ?? 0) > capturedHashGeneration {
+                return false
+            }
+        }
+        let mHash = mediaHash(for: url)
+        let rawHash = Self.stableCacheHash(url.absoluteString)
+        let targetMediaLimit = admission.mediaGenerationByHash[mHash] ?? admission.capturedGeneration
+        let targetRawLimit = admission.mediaGenerationByHash[rawHash] ?? admission.capturedGeneration
+        return (invalidatedGenerationByHash[mHash] ?? 0) <= targetMediaLimit
+            && (invalidatedGenerationByHash[rawHash] ?? 0) <= targetRawLimit
+    }
     private nonisolated static func isWriteGenerationValid(
         state: DiskIndexState,
         globalEpoch: UInt64,
@@ -1288,7 +1370,13 @@ actor VideoRangeCache {
     }
 }
 
-enum VideoRangeExternalFetchReservation: Sendable {
+nonisolated struct VideoRangeCacheAdmissionReceipt: Sendable, Equatable {
+    let globalEpoch: UInt64
+    let capturedGeneration: UInt64
+    let mediaGenerationByHash: [String: UInt64]
+}
+
+nonisolated enum VideoRangeExternalFetchReservation: Sendable {
     case cached(Data)
     case pending(VideoRangeFetchLease)
     case reserved(VideoRangeExternalFetchToken)
@@ -1299,11 +1387,12 @@ nonisolated enum VideoRangeCacheFetchSource: Sendable, Equatable {
     case cache, pending, remote
 }
 
-struct VideoRangeExternalFetchToken: Sendable {
+nonisolated struct VideoRangeExternalFetchToken: Sendable {
     let key: String
     let url: URL
     let range: HTTPByteRange
     let completion: VideoRangeSharedFetch
     let globalEpoch: UInt64
     let mediaGeneration: UInt64
+    let capturedGeneration: UInt64
 }
