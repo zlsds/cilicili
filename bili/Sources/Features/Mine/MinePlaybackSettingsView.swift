@@ -39,7 +39,7 @@ struct MinePlaybackSettingsView: View {
     @AppStorage("cc.bili.playback.showsAdvancedSettings.v1") private var showsAdvancedPlaybackSettings = false
     @State private var isProbingPlaybackCDN = false
     @State private var playbackCDNSettingsSnapshot: PlaybackCDNProbeSnapshot?
-    @State private var playbackCDNSettingsContextKey: String?
+    @State private var playbackCDNSettingsIdentity: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity?
     @State private var playbackCDNProbeMessage: String?
     @State private var playbackCDNProbeTask: Task<Void, Never>?
     @State private var isShowingPlaybackCDNProbeDetails = false
@@ -68,7 +68,9 @@ struct MinePlaybackSettingsView: View {
             refreshPlaybackURLPreferenceSnapshots()
             // Explicit user action owns settings speed tests; opening this page is not a request.
         }.onChange(of: libraryStore.playbackCustomCDNHost) { _, host in playbackCustomCDNHostDraft = host ?? "" }
-            .onDisappear {
+            .onChange(of: libraryStore.currentPlaybackCDNProbeDisplayIdentity) { _, _ in
+                resetPlaybackCDNProbeDisplayIfNeeded(libraryStore.currentPlaybackCDNProbeDisplayIdentity)
+            }.onDisappear {
                 playbackCDNProbeTask?.cancel()
                 playbackCDNProbeTask = nil
                 isProbingPlaybackCDN = false
@@ -439,7 +441,7 @@ struct MinePlaybackSettingsView: View {
     }
     private var activePlaybackCDNProbeSnapshot: PlaybackCDNProbeSnapshot? {
         if let playbackCDNSettingsSnapshot,
-            playbackCDNSettingsContextKey == libraryStore.currentPlaybackCDNProbeContextKey
+            playbackCDNSettingsIdentity == libraryStore.currentPlaybackCDNProbeDisplayIdentity
         {
             return playbackCDNSettingsSnapshot
         }
@@ -563,20 +565,28 @@ struct MinePlaybackSettingsView: View {
             }.padding(.vertical, 2)
         }
     }
+    private func resetPlaybackCDNProbeDisplayIfNeeded(_ identity: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity) {
+        guard let previous = playbackCDNSettingsIdentity, previous != identity else { return }
+        let wasProbing = isProbingPlaybackCDN
+        playbackCDNProbeTask?.cancel(); playbackCDNProbeTask = nil
+        isProbingPlaybackCDN = false; playbackCDNSettingsSnapshot = nil; playbackCDNSettingsIdentity = nil
+        playbackCDNProbeMessage = wasProbing ? "测速环境已改变，请重新测试 CDN。" : nil
+    }
     private func startPlaybackCDNProbe(isAutomatic: Bool) {
         guard !isProbingPlaybackCDN else { return }
         let resolved = libraryStore.resolvedPlaybackCDNProbeVideo
         guard let probeToken = PlaybackCDNProbeCoordinator.shared.beginManualProbe(libraryStore: libraryStore) else {
             playbackCDNProbeMessage = "正在启动或已有测速任务，请稍后重试。"; return
         }
+        let displayIdentity = libraryStore.currentPlaybackCDNProbeDisplayIdentity
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let depth: PlaybackCDNProbeDepth = isAutomatic ? .adaptiveThroughput : .fullThroughput
         isProbingPlaybackCDN = true
         playbackCDNProbeMessage = resolved.isFallbackSample ? "正在使用公开样本视频测试 CDN 吞吐与延迟…" : "正在使用最近观看视频的播放地址测试 CDN…"
-        if !isAutomatic {
+        if !isAutomatic || playbackCDNSettingsIdentity != displayIdentity {
             playbackCDNSettingsSnapshot = nil
-            playbackCDNSettingsContextKey = nil
         }
+        playbackCDNSettingsIdentity = displayIdentity
         playbackCDNProbeTask?.cancel()
         playbackCDNProbeTask = Task { @MainActor in
             defer {
@@ -596,6 +606,8 @@ struct MinePlaybackSettingsView: View {
                         fetchPlayURL: { [api] video in try await api.fetchPlayURLUncached(bvid: video.bvid, cid: video.cid) })
                 }
                 try Task.checkCancellation()
+                guard playbackCDNSettingsIdentity == displayIdentity,
+                      libraryStore.currentPlaybackCDNProbeDisplayIdentity == displayIdentity else { return }
                 guard authorized() else {
                     playbackCDNProbeMessage = "网络或协议设置已改变，请重新测试 CDN。"
                     return
@@ -605,7 +617,7 @@ struct MinePlaybackSettingsView: View {
                     return
                 }
                 playbackCDNSettingsSnapshot = snapshot
-                playbackCDNSettingsContextKey = probeToken.capturedContextKey
+                playbackCDNSettingsIdentity = displayIdentity
                 if let preference = snapshot.recommendedPreference, let result = snapshot.result(for: preference) {
                     let sourceText = resolved.isFallbackSample ? "公开样本视频" : "最近观看视频"
                     playbackCDNProbeMessage =
@@ -614,7 +626,10 @@ struct MinePlaybackSettingsView: View {
                     playbackCDNProbeMessage = "未找到可用 CDN，已保留当前设置"
                 }
                 refreshPlaybackURLPreferenceSnapshots()
-            } catch { if !Task.isCancelled { playbackCDNProbeMessage = "CDN 测试未完成：\(error.localizedDescription)" } }
+            } catch { if !Task.isCancelled, playbackCDNSettingsIdentity == displayIdentity,
+                         libraryStore.currentPlaybackCDNProbeDisplayIdentity == displayIdentity {
+                playbackCDNProbeMessage = "CDN 测试未完成：\(error.localizedDescription)"
+            } }
         }
     }
     private func refreshPlaybackURLPreferenceSnapshots() {
@@ -639,18 +654,39 @@ struct MinePlaybackSettingsView: View {
     @Published var isProbing = false
     @Published var completedCount = 0
     @Published var totalCount = 0
-    @Published var liveResultsByPreference: [PlaybackCDNPreference: PlaybackCDNProbeResult] = [:]
+    @Published private(set) var liveResultsByPreference: [PlaybackCDNPreference: PlaybackCDNProbeResult] = [:]
+    private var liveRunIdentity: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity?
     @Published var probeMessage: String?
     @Published var customHostDraft = ""
     private var probeTask: Task<Void, Never>?
     deinit { probeTask?.cancel() }
     func syncInitialState(from libraryStore: LibraryStore) {
         customHostDraft = libraryStore.playbackCustomCDNHost ?? ""
-        if let snapshot = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
-            for result in snapshot.results where liveResultsByPreference[result.preference] == nil {
-                liveResultsByPreference[result.preference] = result
-            }
-        }
+        resetForChangedContext(libraryStore.currentPlaybackCDNProbeDisplayIdentity)
+    }
+    func bindLiveResults(to identity: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity) {
+        liveRunIdentity = identity
+        liveResultsByPreference.removeAll(keepingCapacity: true)
+    }
+    @discardableResult func receiveLiveResult(_ result: PlaybackCDNProbeResult,
+        identity: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity,
+        current: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity, authorized: Bool) -> Bool {
+        guard authorized, liveRunIdentity == identity, identity == current else { return false }
+        liveResultsByPreference[result.preference] = result
+        return true
+    }
+    func resetForChangedContext(_ identity: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity) {
+        guard let previous=liveRunIdentity, previous != identity else { return }
+        let wasProbing = isProbing
+        stopProbe(); liveRunIdentity = nil; liveResultsByPreference.removeAll(keepingCapacity: true)
+        completedCount = 0; totalCount = 0
+        probeMessage = wasProbing ? "测速环境已改变，请重新测速。" : nil
+    }
+    func currentLiveResults(libraryStore: LibraryStore) -> [PlaybackCDNPreference: PlaybackCDNProbeResult] {
+        liveRunIdentity == libraryStore.currentPlaybackCDNProbeDisplayIdentity ? liveResultsByPreference : [:]
+    }
+    func isCurrentProbe(libraryStore: LibraryStore) -> Bool {
+        isProbing && liveRunIdentity == libraryStore.currentPlaybackCDNProbeDisplayIdentity
     }
     func startProbe(libraryStore: LibraryStore, api: BiliAPIClient) {
         guard !isProbing else { return }
@@ -658,13 +694,14 @@ struct MinePlaybackSettingsView: View {
         guard let probeToken = PlaybackCDNProbeCoordinator.shared.beginManualProbe(libraryStore: libraryStore) else {
             probeMessage = "正在启动或已有测速任务，请稍后重试。"; return
         }
+        let displayIdentity = libraryStore.currentPlaybackCDNProbeDisplayIdentity
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let scope = probeScope
         let candidates = scope.candidates
         isProbing = true
         completedCount = 0
         totalCount = candidates.count
-        for candidate in candidates { liveResultsByPreference.removeValue(forKey: candidate) }
+        bindLiveResults(to: displayIdentity)
         probeMessage =
             resolved.isFallbackSample
             ? "正在使用公开样本视频测速 \(scope.title)（\(candidates.count) 条）…"
@@ -690,14 +727,17 @@ struct MinePlaybackSettingsView: View {
                     onProgress: { [weak self, weak libraryStore] result in
                         await MainActor.run {
                             guard let self, let libraryStore, !Task.isCancelled,
-                                libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else { return }
-                            self.liveResultsByPreference[result.preference] = result
+                                self.receiveLiveResult(result, identity: displayIdentity,
+                                    current: libraryStore.currentPlaybackCDNProbeDisplayIdentity,
+                                    authorized: authorized()) else { return }
                             self.completedCount = min(self.completedCount + 1, self.totalCount)
                         }
                     }, fetchPlayURL: { video in try await api.fetchPlayURLUncached(bvid: video.bvid, cid: video.cid) })
                 }
                 try Task.checkCancellation()
                 guard let self, let libraryStore else { return }
+                guard self.liveRunIdentity == displayIdentity,
+                      libraryStore.currentPlaybackCDNProbeDisplayIdentity == displayIdentity else { return }
                 guard authorized() else {
                     self.probeMessage = "网络或协议设置已变更，请重新测速。"
                     return
@@ -710,14 +750,21 @@ struct MinePlaybackSettingsView: View {
                     self.probeMessage = "网络或协议设置已变更，请重新测速。"
                     return
                 }
-                for result in snapshot.results { self.liveResultsByPreference[result.preference] = result }
+                for result in snapshot.results {
+                    // The synchronous commit above consumed the authorized token.
+                    self.receiveLiveResult(result, identity: displayIdentity,
+                        current: libraryStore.currentPlaybackCDNProbeDisplayIdentity, authorized: true)
+                }
                 if let recommended = merged.recommendedPreference, let best = merged.result(for: recommended) {
                     let sourceText = resolved.isFallbackSample ? "公开样本" : "最近观看视频"
                     self.probeMessage = "已完成（\(sourceText)）：最快 \(recommended.title)（\(best.formattedMetricsSummary)）"
                 } else {
                     self.probeMessage = "测速完成，未发现可用线路，已保留当前设置。"
                 }
-            } catch { if let self, !Task.isCancelled { self.probeMessage = "测速未完成：\(error.localizedDescription)" } }
+            } catch { if let self, let libraryStore, !Task.isCancelled, self.liveRunIdentity == displayIdentity,
+                         libraryStore.currentPlaybackCDNProbeDisplayIdentity == displayIdentity {
+                self.probeMessage = "测速未完成：\(error.localizedDescription)"
+            } }
         }
     }
     func stopProbe() {
@@ -741,7 +788,7 @@ struct MinePlaybackSettingsView: View {
         libraryStore.setPlaybackCDNPreference(.custom)
     }
     func result(for preference: PlaybackCDNPreference, libraryStore: LibraryStore) -> PlaybackCDNProbeResult? {
-        liveResultsByPreference[preference]
+        currentLiveResults(libraryStore: libraryStore)[preference]
             ?? libraryStore.playbackCDNProbeSnapshotForCurrentContext?.result(for: preference)
     }
     func fastestActionableResult(libraryStore: LibraryStore) -> PlaybackCDNProbeResult? {
@@ -749,7 +796,7 @@ struct MinePlaybackSettingsView: View {
         if let snapshot = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
             for item in snapshot.results { combined[item.preference] = item }
         }
-        for (key, value) in liveResultsByPreference { combined[key] = value }
+        for (key, value) in currentLiveResults(libraryStore: libraryStore) { combined[key] = value }
         return PlaybackCDNProbeService.sortedResults(Array(combined.values)).first(
             where: \.isActionableForPlaybackRecommendation)
     }
@@ -831,7 +878,9 @@ struct PlaybackCDNSelectionSettingsView: View {
             .nativeTopScrollEdgeEffect().visibleInlineNavigationTitle("播放线路与 CDN").task {
                 viewModel.syncInitialState(from: libraryStore)
             }.onChange(of: libraryStore.playbackCustomCDNHost) { _, host in viewModel.customHostDraft = host ?? "" }
-            .onDisappear { viewModel.stopProbe() }
+            .onChange(of: libraryStore.currentPlaybackCDNProbeDisplayIdentity) { _, _ in
+                viewModel.resetForChangedContext(libraryStore.currentPlaybackCDNProbeDisplayIdentity)
+            }.onDisappear { viewModel.stopProbe() }
     }
     private var probeControlSection: some View {
         Section {
@@ -908,8 +957,8 @@ struct PlaybackCDNSelectionSettingsView: View {
         let isSelected = libraryStore.playbackCDNPreference == preference
         let result = viewModel.result(for: preference, libraryStore: libraryStore)
         let isPending =
-            viewModel.isProbing && viewModel.probeScope.candidates.contains(preference)
-            && viewModel.liveResultsByPreference[preference] == nil
+            viewModel.isCurrentProbe(libraryStore: libraryStore) && viewModel.probeScope.candidates.contains(preference)
+            && viewModel.currentLiveResults(libraryStore: libraryStore)[preference] == nil
         let indicator = result.map {
             PlaybackCDNStatusVisualPolicy.indicator(
                 didSucceed: $0.didSucceed, isThrottledThroughput: $0.isThrottledThroughput,

@@ -77,6 +77,15 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
         return reason.statusCode == nil
     }
     static func reason(for error: Error) -> HLSBridgeFailureReason {
+        if error is HLSRangeLocalCacheError {
+            return HLSBridgeFailureReason(layer:.local,category:.unknown,statusCode:nil,urlHost:nil,
+                rangeDescription:nil,underlyingDescription:"rangeCacheWriteFailed")
+        }
+        if let local = error as? HLSRangeLocalConnectionError {
+            let cancelled = local.underlying is CancellationError || (local.underlying as? URLError)?.code == .cancelled
+            return HLSBridgeFailureReason(layer:.local,category:cancelled ? .cancelled:.unknown,statusCode:nil,urlHost:nil,
+                rangeDescription:nil,underlyingDescription:cancelled ? "loopbackCancelled":"loopbackWriteFailed")
+        }
         if let failure = error as? HLSBridgeRemoteFailure { return failure.reason }
         if let reason = reasonForAVFoundationError(error) { return reason }
         if let streamError = error as? HLSRangeStreamError {
@@ -828,6 +837,18 @@ nonisolated private struct HLSRangeLocalConnectionError: Error {
     let underlying: Error
 }
 
+nonisolated private struct HLSRangeLocalCacheError: Error {
+    let underlying:Error
+}
+
+/// Existing cache collector contract; optional injection is only a deterministic
+/// failure seam. Native MPV continues to pass cacheLimit=0.
+nonisolated protocol HLSRangeCacheCollecting:Sendable {
+    func append(_ chunk:Data)throws
+    func finish()throws->VideoRangeStreamCachePayload?
+    func cancel()
+}
+
 nonisolated struct NWConnectionRangeSink: HLSRangeOutputSink {
     let connection: NWConnection
     func write(_ data: Data) async throws {
@@ -1450,6 +1471,41 @@ enum HLSRemoteRangeStreamer {
         func currentTrigger() -> WatchdogTrigger? { lock.withLock { $0.trigger } }
     }
 
+    private nonisolated static func isCancellationError(_ error:Error)->Bool {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled {return true}
+        if let remote=error as? HLSBridgeRemoteFailure {return remote.category == .cancelled}
+        if let local=error as? HLSRangeLocalConnectionError {return isCancellationError(local.underlying)}
+        if case .responseAlreadyStarted(let underlying)? = error as? HLSRangeStreamError {return isCancellationError(underlying)}
+        return false
+    }
+
+    /// Cancellation before response is not a remote failure. Once any part
+    /// of a response may have reached the sink, no second header/retry.
+    private nonisolated static func enforceCancellationBoundary(didStartResponse:Bool,
+        sink:any HLSRangeOutputSink,cache:(any HLSRangeCacheCollecting)?,error:Error?=nil)throws {
+        guard Task.isCancelled || error.map(isCancellationError)==true else{return}
+        cache?.cancel();sink.close()
+        if didStartResponse {throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())}
+        throw CancellationError()
+    }
+
+    /// Call only AFTER a successful downstream write. A local cache failure
+    /// can never rewind the sent offset or leave already delivered bytes queued.
+    private nonisolated static func accountDeliveredBody(_ outboundCount:Int,
+        pending:inout Data,total:inout Int64,cache:(any HLSRangeCacheCollecting)?,directRaw:Data?=nil)throws {
+        total += Int64(outboundCount)
+        guard let cache else {
+            if directRaw==nil {pending.removeAll(keepingCapacity:true)}
+            try Task.checkCancellation()
+            return
+        }
+        let raw=directRaw ?? pending
+        if directRaw==nil {pending.removeAll(keepingCapacity:true)}
+        try Task.checkCancellation()
+        do {try cache.append(raw)}
+        catch {cache.cancel();throw HLSRangeLocalCacheError(underlying:error)}
+    }
+
     private nonisolated static func writeToSink(_ data: Data, sink: any HLSRangeOutputSink) async throws {
         do {
             try await sink.write(data)
@@ -1541,9 +1597,11 @@ enum HLSRemoteRangeStreamer {
         onFirstByteReceived: (@Sendable (URL, Int, Double, CFTimeInterval) -> Void)? = nil,
         onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil,
         onStartupLegObservation: (@Sendable (StartupLegObservation) -> Void)? = nil,
-        experimentalPrefix: HLSVerifiedStartupPrefix.Admission? = nil) async throws -> StreamResult {
+        experimentalPrefix: HLSVerifiedStartupPrefix.Admission? = nil,
+        cacheCollectorOverride:(any HLSRangeCacheCollecting)?=nil) async throws -> StreamResult {
         let allURLs = ([url] + fallbackURLs).removingDuplicates()
-        let cacheCollector = cacheLimit > 0 ? VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit) : nil
+        let cacheCollector:(any HLSRangeCacheCollecting)? = cacheLimit > 0
+            ? (cacheCollectorOverride ?? VideoRangeStreamCacheCollector(range:range,cacheLimit:cacheLimit)):nil
         let chunkSize = HLSRemoteRangeStreamer.clampedStartupChunkSize(startupChunkSize)
         let overallStart = CACurrentMediaTime()
 
@@ -1612,13 +1670,10 @@ enum HLSRemoteRangeStreamer {
         }
 
         while true {
-            if let admittedPrefix {
-                guard !Task.isCancelled, admittedPrefix.isCurrentOwner() else {
-                    sink.close()
-                    throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
-                }
-            } else {
-                try Task.checkCancellation()
+            try enforceCancellationBoundary(didStartResponse:didStartResponse,sink:sink,cache:cacheCollector)
+            if let admittedPrefix,!admittedPrefix.isCurrentOwner() {
+                sink.close()
+                throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
             }
             guard let legRange = totalBodyBytesSent == 0
                 ? range
@@ -1672,6 +1727,7 @@ enum HLSRemoteRangeStreamer {
                 forceIdentityEncoding: identityPolicy != nil,
                 requestTimeoutInterval: effectiveRequestTimeout)
             // Charge scheduled MPV retry immediately before transport.start (after cancel, eligibility, and deadline checks).
+            try enforceCancellationBoundary(didStartResponse:didStartResponse,sink:sink,cache:cacheCollector)
             if pendingResumeCharge {
                 pendingResumeCharge = false
                 let chargeError = pendingResumeError
@@ -1687,7 +1743,8 @@ enum HLSRemoteRangeStreamer {
                     throw err
                 }
             }
-            if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+            try enforceCancellationBoundary(didStartResponse:didStartResponse,sink:sink,cache:cacheCollector)
+            if let admittedPrefix,!admittedPrefix.isCurrentOwner() {
                 sink.close()
                 throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
             }
@@ -1782,6 +1839,10 @@ enum HLSRemoteRangeStreamer {
                         }
                         throw HLSBridgeRemoteFailure.urlSession(error, url: currentURL, range: legRange)
                     } catch {
+                        // Outer owner cancellation beats an internal watchdog
+                        // trigger. A watchdog cancelling its own transport still
+                        // remains a real stall when the enclosing GET is live.
+                        if Task.isCancelled {throw CancellationError()}
                         if let trigger = watchdogState.currentTrigger() {
                             throw watchdogFailure(trigger, url: currentURL, range: legRange)
                         }
@@ -1790,9 +1851,8 @@ enum HLSRemoteRangeStreamer {
                         }
                         throw error
                     }
-                    if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
-                        throw CancellationError()
-                    }
+                    try Task.checkCancellation()
+                    if let admittedPrefix,!admittedPrefix.isCurrentOwner() {throw CancellationError()}
                     if let identityPolicy {
                         let isContinuation = totalBodyBytesSent > 0
                         let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
@@ -1887,17 +1947,20 @@ enum HLSRemoteRangeStreamer {
                                 watchdogState.setWritingLocalSink(true, at: now)
                             }
                             do {
+                                try Task.checkCancellation()
                                 if !didStartResponse {
+                                    // A partial header write is already a response boundary.
+                                    didStartResponse = true
                                     if outboundChunk.count <= maximumStartupChunkSize {
                                         try await writeToSink(
                                             coalescedFirstPacket(
                                                 responseHeader: responseHeader, firstChunk: outboundChunk),
                                             sink: sink)
                                     } else {
-                                        try await writeToSink(responseHeader, sink: sink)
-                                        try await writeToSink(outboundChunk, sink: sink)
+                                        try await writeToSink(responseHeader,sink:sink)
+                                        try Task.checkCancellation()
+                                        try await writeToSink(outboundChunk,sink:sink)
                                     }
-                                    didStartResponse = true
                                 } else {
                                     try await writeToSink(outboundChunk, sink: sink)
                                 }
@@ -1907,6 +1970,9 @@ enum HLSRemoteRangeStreamer {
                                 }
                                 throw error
                             }
+                            try accountDeliveredBody(outboundChunk.count,pending:&pendingChunk,total:&totalBodyBytesSent,
+                                cache:cacheCollector,directRaw:directFastPath ? outboundChunk:nil)
+                            try Task.checkCancellation()
                             // The exact connection may have been invalidated during the await.
                             // Do not attribute its delivery to a stale owner or start another leg.
                             if let admittedPrefix,
@@ -1934,14 +2000,9 @@ enum HLSRemoteRangeStreamer {
                                 didNotifyVerifiedLeg = true
                                 identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                             }
-                            try cacheCollector?.append(directFastPath ? outboundChunk : pendingChunk)
-                            totalBodyBytesSent += Int64(outboundChunk.count)
                             if !didNotifyFirstChunk {
                                 didNotifyFirstChunk = true
                                 await onFirstChunkSent?(outboundChunk.count)
-                            }
-                            if !directFastPath {
-                                pendingChunk.removeAll(keepingCapacity: true)
                             }
                         }
                     }
@@ -1953,17 +2014,20 @@ enum HLSRemoteRangeStreamer {
                     {
                         if identityPolicy != nil { watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime()) }
                         do {
+                            try Task.checkCancellation()
                             if !didStartResponse {
+                                // A partial header write is already a response boundary.
+                                didStartResponse = true
                                 if outboundChunk.count <= maximumStartupChunkSize {
                                     try await writeToSink(
                                         coalescedFirstPacket(
                                             responseHeader: responseHeader, firstChunk: outboundChunk),
                                         sink: sink)
                                 } else {
-                                    try await writeToSink(responseHeader, sink: sink)
-                                    try await writeToSink(outboundChunk, sink: sink)
+                                    try await writeToSink(responseHeader,sink:sink)
+                                    try Task.checkCancellation()
+                                    try await writeToSink(outboundChunk,sink:sink)
                                 }
-                                didStartResponse = true
                             } else {
                                 try await writeToSink(outboundChunk, sink: sink)
                             }
@@ -1973,6 +2037,8 @@ enum HLSRemoteRangeStreamer {
                             }
                             throw error
                         }
+                        try accountDeliveredBody(outboundChunk.count,pending:&pendingChunk,total:&totalBodyBytesSent,cache:cacheCollector)
+                        try Task.checkCancellation()
                         let wroteAt = CACurrentMediaTime()
                         lastDownstreamByteAt = wroteAt
                         if identityPolicy != nil {
@@ -1993,13 +2059,10 @@ enum HLSRemoteRangeStreamer {
                             didNotifyVerifiedLeg = true
                             identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                         }
-                        try cacheCollector?.append(pendingChunk)
-                        totalBodyBytesSent += Int64(outboundChunk.count)
                         if !didNotifyFirstChunk {
                             didNotifyFirstChunk = true
                             await onFirstChunkSent?(outboundChunk.count)
                         }
-                        pendingChunk.removeAll(keepingCapacity: true)
                     }
 
                     if observeLeg != nil {
@@ -2017,14 +2080,20 @@ enum HLSRemoteRangeStreamer {
                     }
                     return nil
                 } catch {
-                    if let trigger = watchdogState.currentTrigger(), !(error is HLSRangeLocalConnectionError) {
-                        return watchdogFailure(trigger, url: currentURL, range: legRange)
+                    if Task.isCancelled {return CancellationError()}
+                    if let trigger = watchdogState.currentTrigger(), !(error is HLSRangeLocalConnectionError),
+                       !(error is HLSRangeLocalCacheError) {
+                        return watchdogFailure(trigger,url:currentURL,range:legRange)
                     }
                     return error
                 }
             }()
 
-            if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+            // No buffered flush/recovery/health failure for a retired GET.
+            // A true watchdog-triggered transport cancellation was already
+            // translated above while the enclosing task was still live.
+            try enforceCancellationBoundary(didStartResponse:didStartResponse,sink:sink,cache:cacheCollector,error:legError)
+            if let admittedPrefix,!admittedPrefix.isCurrentOwner() {
                 sink.close()
                 throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
             }
@@ -2035,6 +2104,8 @@ enum HLSRemoteRangeStreamer {
                     elapsedMilliseconds: Int(legElapsedMs), receivedBytes: observedRawBytes,
                     observedEOF: observedEOF, succeeded: legError == nil))
             }
+            // Diagnostics/callbacks may themselves observe a retired owner.
+            try enforceCancellationBoundary(didStartResponse:didStartResponse,sink:sink,cache:cacheCollector)
             lastLegBytes = legBytesReceived
 
             guard let legError else {
@@ -2045,34 +2116,35 @@ enum HLSRemoteRangeStreamer {
                 break
             }
 
-            if let localError = legError as? HLSRangeLocalConnectionError {
+            if legError is HLSRangeLocalConnectionError || legError is HLSRangeLocalCacheError {
                 cacheCollector?.cancel()
                 sink.close()
-                throw HLSRangeStreamError.responseAlreadyStarted(localError.underlying)
+                throw HLSRangeStreamError.responseAlreadyStarted(legError)
             }
 
             // Before interrupting, flush any valid contiguous buffered bytes already received
             // on an already-started stream so the continuation offset is 100% exact.
             if didStartResponse && !pendingChunk.isEmpty && (transform == nil || didApplyTransform) {
+                try enforceCancellationBoundary(didStartResponse:true,sink:sink,cache:cacheCollector)
                 do {
                     if identityPolicy != nil { watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime()) }
                     defer {
                         if identityPolicy != nil { watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime()) }
                     }
-                    try await writeToSink(pendingChunk, sink: sink)
+                    try Task.checkCancellation()
+                    try await writeToSink(pendingChunk,sink:sink)
+                    try accountDeliveredBody(pendingChunk.count,pending:&pendingChunk,total:&totalBodyBytesSent,cache:cacheCollector)
+                    try Task.checkCancellation()
                     let wroteAt = CACurrentMediaTime()
                     lastDownstreamByteAt = wroteAt
                     if !didNotifyVerifiedLeg {
                         didNotifyVerifiedLeg = true
                         identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                     }
-                    try cacheCollector?.append(pendingChunk)
-                    totalBodyBytesSent += Int64(pendingChunk.count)
-                    pendingChunk.removeAll(keepingCapacity: true)
                 } catch let localError as HLSRangeLocalConnectionError {
                     cacheCollector?.cancel()
                     sink.close()
-                    throw HLSRangeStreamError.responseAlreadyStarted(localError.underlying)
+                    throw HLSRangeStreamError.responseAlreadyStarted(localError)
                 } catch {
                     cacheCollector?.cancel()
                     sink.close()
@@ -2250,23 +2322,27 @@ enum HLSRemoteRangeStreamer {
                 do {
                     try await Task.sleep(nanoseconds: retryDelay)
                 } catch {
-                    if admittedPrefix != nil {
-                        sink.close()
-                        throw HLSRangeStreamError.responseAlreadyStarted(error)
-                    }
+                    try enforceCancellationBoundary(didStartResponse:didStartResponse,sink:sink,cache:cacheCollector,error:error)
                     throw error
                 }
             }
         }
 
-        if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+        try enforceCancellationBoundary(didStartResponse:didStartResponse,sink:sink,cache:cacheCollector)
+        if let admittedPrefix,!admittedPrefix.isCurrentOwner() {
             sink.close()
             throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
         }
         let keptConnectionAlive = !closesConnection && totalBodyBytesSent == range.length
         if !keptConnectionAlive { sink.close() }
+        let cachePayload:VideoRangeStreamCachePayload?
+        do {cachePayload=try cacheCollector?.finish()}
+        catch {
+            cacheCollector?.cancel();sink.close()
+            throw HLSRangeStreamError.responseAlreadyStarted(HLSRangeLocalCacheError(underlying:error))
+        }
         return StreamResult(
-            cachePayload: try cacheCollector?.finish(),
+            cachePayload: cachePayload,
             keptConnectionAlive: keptConnectionAlive,
             bytesReceived: Int(clamping: totalBodyBytesSent),
             responderURL: lastResponderURL,
@@ -3561,7 +3637,7 @@ enum VideoRangeStreamCachePayload: Sendable {
     }
 }
 
-nonisolated final class VideoRangeStreamCacheCollector: @unchecked Sendable {
+nonisolated final class VideoRangeStreamCacheCollector: HLSRangeCacheCollecting, @unchecked Sendable {
     private let fileURL: URL?
     private var data: Data?
     private var handle: FileHandle?

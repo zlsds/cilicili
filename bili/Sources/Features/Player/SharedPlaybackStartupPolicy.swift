@@ -816,6 +816,9 @@ nonisolated enum SharedStartupPlayURLRace {
         }
         return await withTaskCancellationHandler{
             guard !Task.isCancelled else{return Outcome(best:nil,lastError:CancellationError())}
+            // Only the fixed parallel real routes are counted, not the diagnostic timer.
+            // Deferred/staggered routes retain their existing dynamic scheduling.
+            var parallelRemaining: Int?
             if routingPlan.usesStaggeredFallback,let primary=decision.primaryRoute,let fallback=decision.fallbackRoute{
                 queue.spawn(priority:.userInitiated){await request(primary,nil)}
                 if let hedge=webpageHedge,routingPlan.defersWebpageFallbackUntilWBIFailure{
@@ -840,6 +843,7 @@ nonisolated enum SharedStartupPlayURLRace {
                     }
                 }
             }else{
+                parallelRemaining=(routingPlan.allowsWebpage ? 1:0)+(routingPlan.shouldRaceWBI ? 1:0)
                 if startupGrace>0 && routingPlan.allowsWebpage{
                     queue.spawn(priority:.userInitiated){
                         try? await Task.sleep(nanoseconds:startupGrace)
@@ -855,7 +859,11 @@ nonisolated enum SharedStartupPlayURLRace {
             while let attempt=await queue.next(){
                 guard !Task.isCancelled else{onCancellation("raceLoop");return Outcome(best:nil,lastError:CancellationError())}
                 if attempt.stage=="startupRaceTimeout"{onGraceExpired();continue}
-                if attempt.stage=="startupFallbackCancelled"{continue}
+                if let remaining=parallelRemaining {parallelRemaining=max(0,remaining-1)}
+                if attempt.stage=="startupFallbackCancelled"{
+                    if parallelRemaining==0{break}
+                    continue
+                }
                 if attempt.stage=="startupWebpageHedge",startedDeferred.withLock({$0}){continue}
                 var startDeferred=false
                 if let data=attempt.data{
@@ -890,6 +898,9 @@ nonisolated enum SharedStartupPlayURLRace {
                         queue.spawn(priority:.userInitiated){await request(fallback,webpageHedge)}
                     }
                 }
+                // All scheduled real parallel routes have delivered their outcome.
+                // The diagnostic sleep cannot produce a playable result.
+                if parallelRemaining==0{break}
             }
             guard !Task.isCancelled else{return Outcome(best:nil,lastError:CancellationError())}
             return Outcome(best:best,lastError:lastError,observedErrors:observedErrors)

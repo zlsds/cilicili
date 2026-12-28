@@ -299,6 +299,15 @@ nonisolated struct SharedPlaybackCDNLiveProbeOwner: Sendable {
         // One canonical key for begin/commit, persisted display snapshots and UI.
         var contextKey: String { "\(scope.persistentKey)|excludeMCDN\(excludeBiliMCDN ? 1 : 0)" }
     }
+    /// Ephemeral UI identity only. Unlike the persisted display-history key,
+    /// it cannot survive a live context invalidation or an A→B→A transition.
+    struct DisplayIdentity: Equatable, Sendable {
+        let context: Context
+        let epoch: UInt64
+    }
+    func displayIdentity(context: Context) -> DisplayIdentity {
+        .init(context: context, epoch: epoch.networkEpoch)
+    }
     struct Evidence: Equatable, Sendable {
         let hint: MPVDeclaredAutoHostHint
         let failedHosts: Set<String>
@@ -896,8 +905,10 @@ nonisolated enum PlaybackCDNProbeService {
     }
     static func sortedResults(_ results: [PlaybackCDNProbeResult]) -> [PlaybackCDNProbeResult] {
         func score(_ r: PlaybackCDNProbeResult) -> Double? {
-            guard let elapsed = r.elapsedMilliseconds, let kbps = r.downloadKilobytesPerSecond else { return nil }
-            return Double(elapsed) - min(kbps / 64.0, 200.0)
+            guard let elapsed = r.elapsedMilliseconds, let kbps = r.downloadKilobytesPerSecond,
+                  kbps.isFinite, kbps >= 0 else { return nil }
+            // Quantize independently; pairwise epsilon comparison is not transitive.
+            return (Double(elapsed) - min(kbps / 64.0, 200.0)).rounded()
         }
         return results.sorted { lhs, rhs in
             if lhs.isActionableForPlaybackRecommendation != rhs.isActionableForPlaybackRecommendation {
@@ -905,41 +916,48 @@ nonisolated enum PlaybackCDNProbeService {
             }
             if lhs.didSucceed != rhs.didSucceed { return lhs.didSucceed }
             if lhs.isActionableForPlaybackRecommendation && rhs.isActionableForPlaybackRecommendation {
-                if (lhs.downloadKilobytesPerSecond != nil) != (rhs.downloadKilobytesPerSecond != nil) {
-                    return lhs.downloadKilobytesPerSecond != nil
+                let ls=score(lhs), rs=score(rhs)
+                if (ls != nil) != (rs != nil) { return ls != nil }
+                if let ls, let rs {
+                    if lhs.isThrottledThroughput != rhs.isThrottledThroughput { return !lhs.isThrottledThroughput }
+                    if ls != rs { return ls < rs }
                 }
-                if lhs.isThrottledThroughput != rhs.isThrottledThroughput { return !lhs.isThrottledThroughput }
-                if let ls = score(lhs), let rs = score(rhs), abs(ls - rs) > 0.5 { return ls < rs }
             }
             switch (lhs.elapsedMilliseconds, rhs.elapsedMilliseconds) {
-            case (let left?, let right?): return left < right
+            case (let left?, let right?):
+                if left != right { return left < right }
+                return lhs.preference.rawValue < rhs.preference.rawValue
             case (.some, .none): return true
             case (.none, .some): return false
-            case (.none, .none): return lhs.preference.title < rhs.preference.title
+            case (.none, .none):
+                if lhs.preference.title != rhs.preference.title { return lhs.preference.title < rhs.preference.title }
+                return lhs.preference.rawValue < rhs.preference.rawValue
             }
         }
     }
-    private static func runBoundedProbes(candidates: [PlaybackCDNPreference], maxConcurrency: Int,
+    static func runBoundedProbes(candidates: [PlaybackCDNPreference], maxConcurrency: Int,
         operation: @escaping @Sendable (PlaybackCDNPreference) async -> PlaybackCDNProbeResult,
         onProgress: (@Sendable (PlaybackCDNProbeResult) async -> Void)? = nil) async -> [PlaybackCDNProbeResult] {
-        guard !candidates.isEmpty else { return [] }
+        guard !Task.isCancelled, !candidates.isEmpty else { return [] }
         let limit = max(1, min(maxConcurrency, candidates.count))
         return await withTaskGroup(of: PlaybackCDNProbeResult.self) { group in
             var nextIndex = 0
             while nextIndex < limit {
                 let candidate = candidates[nextIndex]
                 nextIndex += 1
-                group.addTask(priority: .utility) { await operation(candidate) }
+                _ = group.addTaskUnlessCancelled(priority: .utility) { await operation(candidate) }
             }
             var results = [PlaybackCDNProbeResult]()
             results.reserveCapacity(candidates.count)
             for await result in group {
+                guard !Task.isCancelled else { group.cancelAll(); break }
                 results.append(result)
                 if let onProgress { await onProgress(result) }
-                if !Task.isCancelled, nextIndex < candidates.count {
+                guard !Task.isCancelled else { group.cancelAll(); break }
+                if nextIndex < candidates.count {
                     let candidate = candidates[nextIndex]
                     nextIndex += 1
-                    group.addTask(priority: .utility) { await operation(candidate) }
+                    _ = group.addTaskUnlessCancelled(priority: .utility) { await operation(candidate) }
                 }
             }
             return results

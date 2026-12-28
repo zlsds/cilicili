@@ -1306,13 +1306,18 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let next = normalized.isEmpty ? "unbound" : normalized
         guard playbackCDNProbeSessionScopeToken != next else { return }
+        // Scope token is private/non-published: notify the existing view observers.
+        objectWillChange.send()
         playbackCDNProbeSessionScopeToken = next
         invalidateActiveProbeHintAndEpoch()
     }
     func invalidateActiveProbeHint() {
+        objectWillChange.send()
         invalidateActiveProbeHintAndEpoch()
     }
     func handlePlaybackNetworkTransition() {
+        // A same-class network change may retain the same historical snapshot.
+        objectWillChange.send()
         invalidateActiveProbeHintAndEpoch()
         let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
         if playbackCDNProbeSnapshot != currentSnapshot { playbackCDNProbeSnapshot = currentSnapshot }
@@ -1408,6 +1413,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             return recommended
         }
         return fresh.first?.preference
+    }
+    var currentPlaybackCDNProbeDisplayIdentity: SharedPlaybackCDNLiveProbeOwner.DisplayIdentity {
+        liveProbeOwner.displayIdentity(context: currentLiveProbeContext)
     }
     var currentPlaybackCDNProbeContextKey: String {
         currentLiveProbeContext.contextKey
