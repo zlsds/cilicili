@@ -1240,8 +1240,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     /// on the critical path. Caller owns and cancels its preparation task on a
     /// missed ready-only handoff. Default disabled; no production caller.
     func prepareExperimentalAudioRoute(prefix:HLSVerifiedStartupPrefix,owner:MPVAudioRelayBindingExperiment.Owner,
-        deadlineAt:CFTimeInterval,enabled:Bool=false,isCurrentOwner:@escaping @Sendable ()->Bool) async throws -> ExperimentalAudioPreparationDisposition {
+        deadlineAt:CFTimeInterval,enabled:Bool=false,isCurrentOwner:@escaping @Sendable ()->Bool,
+        isCurrentAdmission:(@Sendable ()->Bool)?=nil) async throws -> ExperimentalAudioPreparationDisposition {
         guard enabled,MPVAudioStartupPrecheck.experimentalPrefixRetentionEnabled,!Task.isCancelled,isCurrentOwner(),
+              isCurrentAdmission?() ?? true,
               Self.permitsExperimentalAudioPrefix(prefix,owner:owner,videoScope:scope),
               NetworkPathSnapshot.shared.networkGeneration==owner.sourceScope.networkGeneration else{return .ineligible}
         let path="/mpv-audio/\(try Self.generateToken()).m4s"
@@ -1270,9 +1272,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard let tail=try await HLSAudioTailHandoffExperiment.prepare(prefix:prefix,headers:upstreamHeaders,
             base:transport.upstream,deadlineAt:deadlineAt,
             requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
-            isCurrentOwner:current,currentNetworkGeneration:{NetworkPathSnapshot.shared.networkGeneration})
+            isCurrentOwner:current,currentNetworkGeneration:{NetworkPathSnapshot.shared.networkGeneration},
+            isCurrentAdmission:isCurrentAdmission)
         else{return .tailNotPrepared}
-        guard !Task.isCancelled,Self.permitsNewExperimentalAudioRequest(prefix,
+        guard !Task.isCancelled,isCurrentAdmission?() ?? true,Self.permitsNewExperimentalAudioRequest(prefix,
             currentNetworkGeneration:NetworkPathSnapshot.shared.networkGeneration,
             isCurrentOwner:current()) else{tail.cancelUnused();return .ownerChanged}
         published=stateLock.withLock {state in
@@ -1283,6 +1286,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         if !published {tail.cancelUnused()}
         return published ? .ready:.publicationRejected
+    }
+
+    /// Non-consuming snapshot for transferring an ALREADY reserved preparation
+    /// to the FILE_LOADED gate. Never starts a new tail or proves native readiness.
+    func experimentalAudioReservationDisposition(for owner:MPVAudioRelayBindingExperiment.Owner)->ExperimentalAudioTakeDisposition {
+        let captured=stateLock.withLock {state -> (ExperimentalAudioRoute?,ExperimentalAudioTakeDisposition) in
+            guard !state.isClosed,state.audioReservation?.owner==owner else{return(nil,.missingReservation)}
+            guard let route=state.audioRoute else{return(nil,.tailPending)}
+            return route.exposed ? (nil,.alreadyExposed):(route,.ready)
+        }
+        guard let route=captured.0 else{return captured.1}
+        return route.tail.hasUnclaimedPreparedStream ? .ready:.tailExpired
     }
 
     /// Ready-only handoff. Taking while preparation is pending abandons that

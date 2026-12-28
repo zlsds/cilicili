@@ -9,12 +9,32 @@ nonisolated enum MPVAudioStartupPrecheck {
     static let maxConcurrency = 3
     static let maxInitializationProbeBytes = 4 * 1024
 
+    /// Mac Release uses the measured ready-at-enqueue path only. Debug
+    /// keeps the independent ablation; neither preference enables mobile.
+    static var productionReadyAudioHandoffEnabled:Bool {
+        #if os(macOS) && !DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+    static var experimentalAudioLateReadyHandoffEnabled:Bool {
+        #if DEBUG && os(macOS)
+        return UserDefaults.standard.bool(forKey:"experimentalAudioLateReadyHandoff")
+        #else
+        return false
+        #endif
+    }
+    static var readyAudioHandoffEnabled:Bool {
+        productionReadyAudioHandoffEnabled || experimentalAudioLateReadyHandoffEnabled
+    }
+
     /// Proof producer only. No transport or native token enabled.
     static var experimentalPrefixRetentionEnabled:Bool {
         #if DEBUG
-        return UserDefaults.standard.bool(forKey:"experimentalAudioPrefixRetention")
+        return readyAudioHandoffEnabled || UserDefaults.standard.bool(forKey:"experimentalAudioPrefixRetention")
         #else
-        return false
+        return productionReadyAudioHandoffEnabled
         #endif
     }
 
@@ -22,17 +42,17 @@ nonisolated enum MPVAudioStartupPrecheck {
     /// audio. Two independent flags prevent accidental live integration.
     static var experimentalOwnerBoundHandoffEnabled:Bool {
         #if DEBUG
-        return experimentalPrefixRetentionEnabled && UserDefaults.standard.bool(forKey:"experimentalAudioOwnerBoundHandoff")
+        return readyAudioHandoffEnabled || (experimentalPrefixRetentionEnabled && UserDefaults.standard.bool(forKey:"experimentalAudioOwnerBoundHandoff"))
         #else
-        return false
+        return productionReadyAudioHandoffEnabled
         #endif
     }
 
     static var experimentalNativeAudioAttachmentEnabled:Bool {
         #if DEBUG
-        return experimentalOwnerBoundHandoffEnabled && UserDefaults.standard.bool(forKey:"experimentalAudioNativeAttachment")
+        return readyAudioHandoffEnabled || (experimentalOwnerBoundHandoffEnabled && UserDefaults.standard.bool(forKey:"experimentalAudioNativeAttachment"))
         #else
-        return false
+        return productionReadyAudioHandoffEnabled
         #endif
     }
 

@@ -1237,10 +1237,11 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
         base:any HLSRemoteRangeTransport,deadlineAt:CFTimeInterval,
         requestTimeoutInterval:TimeInterval?=nil,isCurrentOwner:@escaping @Sendable ()->Bool,
         currentNetworkGeneration:@escaping @Sendable ()->UInt64,
-        admissionDate:@Sendable ()->Date={Date()}) async throws -> Self? {
+        admissionDate:@Sendable ()->Date={Date()},
+        isCurrentAdmission:(@Sendable ()->Bool)?=nil) async throws -> Self? {
         try Task.checkCancellation()
         let now=CACurrentMediaTime()
-        guard isCurrentOwner(),currentNetworkGeneration()==prefix.owner.networkGeneration,
+        guard isCurrentOwner(),isCurrentAdmission?() ?? true,currentNetworkGeneration()==prefix.owner.networkGeneration,
               prefix.owner.permits(prefix.source,now:admissionDate()),prefix.byteCount>1,
               prefix.byteCount<=MPVAudioStartupPrecheck.maxInitializationProbeBytes,
               Int64(prefix.byteCount)<prefix.totalLength,deadlineAt.isFinite,deadlineAt>now,
@@ -1250,7 +1251,7 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
             ifRangeStrongETag:prefix.strongETag,forceIdentityEncoding:true,requestTimeoutInterval:requestTimeoutInterval)
         let deadline=min(deadlineAt,now+1)
         try Task.checkCancellation()
-        guard isCurrentOwner(),currentNetworkGeneration()==prefix.owner.networkGeneration,
+        guard isCurrentOwner(),isCurrentAdmission?() ?? true,currentNetworkGeneration()==prefix.owner.networkGeneration,
               prefix.owner.permits(prefix.source,now:admissionDate()) else{return nil}
         // The shared transport enforces this cap from before task resume.
         // No unbounded ordinary socket is opened just to speculate.
@@ -1272,7 +1273,7 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
                 return http
             }
             try Task.checkCancellation()
-            guard let response,CACurrentMediaTime()<=deadline,isCurrentOwner(),
+            guard let response,CACurrentMediaTime()<=deadline,isCurrentOwner(),isCurrentAdmission?() ?? true,
                   currentNetworkGeneration()==prefix.owner.networkGeneration,
               prefix.owner.permits(prefix.source,now:admissionDate()) else{return nil}
             guard terminal.withLock({value in guard !value else{return false};value=true;return true}) else {return nil}

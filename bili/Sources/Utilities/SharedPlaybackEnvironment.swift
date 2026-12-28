@@ -138,6 +138,14 @@ final class NetworkPathSnapshot: @unchecked Sendable {
     nonisolated var usesCellular: Bool { lock.withLock { cachedUsesCellular } }
     nonisolated var isLowDataModeEnabled: Bool { lock.withLock { cachedIsConstrained == true } }
     nonisolated var networkUnavailable: Bool? { lock.withLock { cachedNetworkUnavailable } }
+    // Only a known, satisfied non-metered Wi-Fi/wired class; no inference
+    // from missing flags or a VPN's ambiguous startup path.
+    nonisolated var isVerifiedUnmeteredWiFi:Bool {
+        lock.withLock {
+            cachedClass == .wifi && !cachedUsesCellular && cachedNetworkUnavailable == false &&
+                cachedIsExpensive == false && cachedIsConstrained == false
+        }
+    }
     nonisolated var diagnosticPathStatus: String { lock.withLock { cachedPathStatus } }
     nonisolated var networkGeneration: UInt64 { lock.withLock { cachedNetworkGeneration } }
     nonisolated var diagnosticConnectivityEvidence: String {

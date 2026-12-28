@@ -228,6 +228,9 @@ struct MacDeclaredPlaybackPlan:Sendable {
     var streamSource:PlaybackStreamSourcePreference = .defaultValue
     var targetDASHCandidateCount:Int? = nil
     var targetProgressiveCandidateCount:Int? = nil
+    // Only the exact observed cold authenticated foreground response can
+    // populate this tap-bound optimization capability. Never stored in cache.
+    var confirmedColdAudioTapID:UUID? = nil
     func retaining(_ source:MacRenditionManifest) -> Self { var copy=self;copy.manualManifest=source;return copy }
     static func resolve(data:PlayURLData,scope:PlaybackCDNRouteHealthScope,credentialVersion:Int,accountMID:Int?,
         codec:VideoCodecPreference,preferredQuality:Int=SharedPlaybackQualityPreference.defaultPreferred,
@@ -2574,6 +2577,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource,predictionAtClaim:predictionAtClaim)
         recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache,plan:plan,requestedQuality:quality,
             prefersBackupAudioURL:key.scope.backupAudio)
+        if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled,
+           let tap=startupTapIntent,let expectedScope=MPVExhaustedAudioLaneRecovery.OriginScope(
+            bvid:movie.bvid,cid:value.cid,accountMID:auth.accountMID,credentialVersion:auth.version,
+            networkGeneration:key.scope.network.networkGeneration,configured:key.scope.streamSource,
+            authenticated:auth.isLoggedIn && auth.isPurposeEnabled),
+           value.raw.audioRecoveryLaneOrigin?.scope==expectedScope,
+           MacReadyAudioHandoffPolicy.isColdDemand(entry:entryIntent,cache:measuredCache,source:value.requestSource,
+            response:value.responseOrigin,completedAt:value.completedAt,tap:tap,bvid:movie.bvid,cid:value.cid) {
+            plan.confirmedColdAudioTapID=tap.id
+        }
         return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid,commit)
     }
     func commitOpenedStartup(_ commit:StartupCacheCommit?,movie:Movie,cid:Int){

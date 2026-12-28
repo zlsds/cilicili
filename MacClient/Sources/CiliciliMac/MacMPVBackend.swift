@@ -10,9 +10,30 @@ nonisolated enum MacMPVSnapshotPolicy {
 
 /// The original experiment owns one startup budget and one exact video.
 nonisolated enum MacExperimentalAudioRecoveryPolicy {
+    enum LateProofDecision:Equatable {case local(URL),direct,retire}
+    /// One nonblocking take. On miss, release the exact existing reservation
+    /// before a raw command can start. Revoked owners never get a raw fallback.
+    static func resolveLateProof(authorized:()->Bool,take:()->URL?,discard:()->Void)->LateProofDecision {
+        guard authorized() else{discard();return .retire}
+        let token=take()
+        guard authorized() else{discard();return .retire}
+        if let token{return .local(token)}
+        discard()
+        return authorized() ? .direct:.retire
+    }
+
     enum FailureOrigin:Equatable,Sendable { case localAudio, unclassified }
     static func permitsSubmission(now:DispatchTime,deadline:DispatchTime?,authorized:Bool)->Bool {
         authorized && (deadline.map{now<$0} ?? true)
+    }
+    /// Raw miss still fences exact security ownership; only an admitted local
+    /// experiment/rebuild owns the C3 time cap. Each native event re-evaluates
+    /// the live predicates rather than caching its first submission result.
+    static func permitsStartup(now:DispatchTime,deadline:DispatchTime?,
+        rawOwner:(()->Bool)?,localTrial:(()->Bool)?)->Bool {
+        guard rawOwner?() ?? true else{return false}
+        guard let localTrial else{return true}
+        return permitsSubmission(now:now,deadline:deadline,authorized:localTrial())
     }
     /// A prospective local proof is not an active startup trial. Only an
     /// admitted local command or the already retired raw rebuild owns the cap.
@@ -189,7 +210,7 @@ nonisolated enum MacMPVRecoveryPolicy {
 /// Queue-bound, privacy-safe native evidence. Candidate addresses are only used
 /// for an exact in-memory index and never appear in the serialized event.
 nonisolated struct MacNativeAudioEvidence: Sendable {
-    enum Phase:String,Sendable {case syncLoadSubmitted,loadfileSubmitted,fileLoaded,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted,experimentalLocalSubmitted,experimentalLocalReply,experimentalLocalRetirement,experimentalLocalVerified}
+    enum Phase:String,Sendable {case syncLoadSubmitted,loadfileSubmitted,fileLoaded,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted,experimentalLocalSubmitted,experimentalLocalReply,experimentalLocalRetirement,experimentalLocalVerified,experimentalLateTake}
     let phase:Phase
     let audioRound:Int
     let candidateIndex:Int?
@@ -203,6 +224,8 @@ nonisolated struct MacNativeAudioEvidence: Sendable {
     let selectedReceiptCandidateIndex:Int?
     let sampleRate:Double?
     var pendingObservations:[String:Double] = [:]
+    var lateProofDisposition:String?=nil
+    var lateProofTokenTransferred:Bool?=nil
     static func index(of raw:String?,in ordered:[URL])->Int? {
         guard let raw,let url=URL(string:raw) else{return nil}
         return ordered.removingDuplicates().firstIndex(of:url)
@@ -220,6 +243,8 @@ nonisolated struct MacNativeAudioEvidence: Sendable {
         if let exactFilename{r["exactFilenameMatch"]=exactFilename};if let sampleRate{r["decodedSampleRate"]=sampleRate}
         if let selectedReceiptCandidateIndex {r["selectedReceiptCandidateIndex"]=selectedReceiptCandidateIndex}
         for (key,value) in pendingObservations { r[key]=value }
+        if let lateProofDisposition{r["lateProofDisposition"]=lateProofDisposition}
+        if let lateProofTokenTransferred{r["lateProofTokenTransferred"]=lateProofTokenTransferred}
         return r
     }
 }
@@ -287,6 +312,41 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let authorization:@Sendable ()->Bool
         func discard(){lease.discard();relay.discardExperimentalAudioRoute(for:owner)}
     }
+    /// Transfer only an existing bound reservation and its producer. The
+    /// native queue consumes this optional proposal exactly once at FILE_LOADED.
+    struct ExperimentalAudioLateTake:Sendable {
+        let raw:URL
+        let owner:MPVAudioRelayBindingExperiment.Owner
+        let lease:HLSVerifiedStartupPrefix.MacWinnerLease
+        let relay:MPVStableVideoRangeRelay
+        let authorization:@Sendable ()->Bool
+        let preparation:Task<Void,Never>?
+        var localAdmission:(@Sendable ()->Bool)?=nil
+        func discard(){
+            preparation?.cancel()
+            lease.discard()
+            relay.discardExperimentalAudioRoute(for:owner)
+        }
+        func resolve()->(MacExperimentalAudioRecoveryPolicy.LateProofDecision,
+                         ExperimentalAudioAttachment?,MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition?) {
+            var disposition:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition?
+            let decision=MacExperimentalAudioRecoveryPolicy.resolveLateProof(authorized:authorization,
+                take:{
+                    guard lease.isLive,localAdmission?() ?? true else{return nil}
+                    let result=relay.takeReadyExperimentalAudioResult(for:owner)
+                    disposition=result.disposition
+                    // An owner may resign while the ready token is taken.
+                    // Drop only the local offer; raw authorization is separate.
+                    guard localAdmission?() ?? true else{return nil}
+                    return result.url
+                },discard:{discard()})
+            if case .local(let token)=decision {
+                return(decision,.init(token:token,raw:raw,owner:owner,lease:lease,relay:relay,
+                    authorization:authorization),disposition)
+            }
+            return(decision,nil,disposition)
+        }
+    }
     struct ExperimentalRawRestart:Sendable {
         let raw:URL
         let receipt:SharedAudioAttemptReceipt
@@ -336,15 +396,19 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var loadDeadline:DispatchWorkItem?
     private var audioStartup = SharedAudioStartupState()
     private var experimentalAudioAttachment:ExperimentalAudioAttachment?
+    private var experimentalAudioLateTake:ExperimentalAudioLateTake?
     // Queue-owned originating owner fence. Retain through local retirement and
     // raw fallback; clear only on exact raw readiness or native destruction.
     private var experimentalStartupAuthorization:(@Sendable ()->Bool)?
+    // A missed late proposal uses normal raw recovery and timing, but still
+    // owns the exact originating security fence until native readiness.
+    private var lateDirectAudioAuthorization:(@Sendable ()->Bool)?
     private var experimentalStartupFenced:Bool { experimentalStartupAuthorization != nil }
     private func permitsExperimentalStartup()->Bool {
-        guard let authorization=experimentalStartupAuthorization else{return true}
-        let authorized=authorization()
-        return MacExperimentalAudioRecoveryPolicy.permitsSubmission(now:.now(),
-            deadline:audioStartup.experimentalOriginalDeadline,authorized:authorized)
+        // Keep normal playback free of even a new clock read.
+        guard lateDirectAudioAuthorization != nil || experimentalStartupAuthorization != nil else{return true}
+        return MacExperimentalAudioRecoveryPolicy.permitsStartup(now:.now(),deadline:audioStartup.experimentalOriginalDeadline,
+            rawOwner:lateDirectAudioAuthorization,localTrial:experimentalStartupAuthorization)
     }
     private var audioEvidenceObserver:AudioEvidenceObserver?
     private var audioEvidenceCandidates:[URL]=[]
@@ -466,21 +530,25 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     }
     func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil,onRawDrawable:(@Sendable(MacRawDrawableObservation.Sample)->Void)?=nil,experimentalAudio:ExperimentalAudioAttachment?=nil,
         absoluteAudioDeadline:DispatchTime?=nil,rawRebuildAuthorization:(@Sendable ()->Bool)?=nil,
-        restoreMute:Bool?=nil,callback:@escaping Handler){
+        restoreMute:Bool?=nil,experimentalAudioLateTake:ExperimentalAudioLateTake?=nil,callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             if let absoluteAudioDeadline {
                 guard handle==nil,rawRebuildAuthorization?()==true,DispatchTime.now()<absoluteAudioDeadline else {
-                    lease?.dispose();experimentalAudio?.discard();callback(generation,.experimentalAudioUnavailable);return
+                    lease?.dispose();experimentalAudio?.discard();experimentalAudioLateTake?.discard();callback(generation,.experimentalAudioUnavailable);return
                 }
             }
-            var ownsExperimental=false
-            defer{if !ownsExperimental{experimentalAudio?.discard()}}
+            var ownsExperimental=false,ownsLateTake=false
+            defer{
+                if !ownsExperimental{experimentalAudio?.discard()}
+                if !ownsLateTake{experimentalAudioLateTake?.discard()}
+            }
             var timing=onStartupTiming.map{_ in StartupTiming(queueEnteredAt:CACurrentMediaTime())}
             defer {if let timing{onStartupTiming?(generation,timing)}}
             destroy()
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
+            if let late=experimentalAudioLateTake,!late.authorization(){finishExperimentalAudioInconclusive();return}
             // No local command yet. A rejected/expired ready-only proof is
             // simply discarded and ordinary raw startup remains unfenced.
             self.experimentalStartupAuthorization=MacExperimentalAudioRecoveryPolicy.ownsStartupFence(
@@ -510,6 +578,15 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                experiment.owner.seekEpoch==0,relay===experiment.relay,experiment.authorization(),
                experiment.relay.authorizesExperimentalAudioURL(experiment.token,for:experiment.owner) {
                 self.experimentalAudioAttachment=experiment;ownsExperimental=true
+            }
+            if let late=experimentalAudioLateTake {
+                guard ownsExperimental==false,absoluteAudioDeadline==nil,hasDeferredPrimary,
+                      MPVAudioStartupPrecheck.experimentalAudioLateReadyHandoffEnabled,
+                      deferredInitialPrimary==late.raw,late.owner.attempt == .desktop(generation),
+                      late.owner.seekEpoch==0,relay===late.relay,late.authorization() else{
+                    late.discard();finishExperimentalAudioInconclusive();return
+                }
+                self.experimentalAudioLateTake=late;ownsLateTake=true
             }
             if audioStartup.active {audioEvidenceObserver=onAudioEvidence;beginAudioEvidence(declaredAudio)}
             pausedIntent=paused
@@ -607,6 +684,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             let arg=isLocal ? url.path : url.absoluteString
             if audioStartup.active{audioStartup.loadStart = .now()}
+            if let late=self.experimentalAudioLateTake,!late.authorization(){
+                finishExperimentalAudioInconclusive();return
+            }
             guard permitsExperimentalStartup() else {finishExperimentalAudioInconclusive();return}
             let loadfileAt=CACurrentMediaTime()
             timing?.loadfileCallAt=loadfileAt
@@ -724,6 +804,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             guard expected==nil || generation==expected,authorization?() ?? true else{return}
             if args.first=="seek",retainedAudioToken != nil {destroy();return}
             if args.first=="seek"{
+                // Preserve the original raw route/authorization. Its late
+                // local proposal is canceled; a seek cannot claim old bytes.
+                experimentalAudioLateTake?.discard()
                 if experimentalStartupFenced && audioStartup.active {finishExperimentalAudioInconclusive();return}
                 audioEvidenceSeekEpoch &+= 1;audioPendingEventTiming=nil
                 backupProbeLease?.dispose();backupProbeLease=nil
@@ -742,6 +825,16 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             // Same as iOS: a seek gates older speed commands without touching the audio route.
             if args.first=="seek"{MPVNativeSpeedABI.gate(handle,generation:&speedGeneration)}
             _ = MPVSharedCommands.runCommand(handle,args)
+        }
+    }
+    /// A tap can be invalidated before FILE_LOADED, even when no actual seek
+    /// is submitted. Cancel only the still-pending proposal, not an accepted token.
+    func cancelLateExperimentalAudioProposal(expected generation:UUID){
+        queue.async{[self] in
+            guard self.generation==generation else{return}
+            // Leave the now-canceled proposal's current-owner fence until
+            // that exact FILE_LOADED event chooses a raw attach or retirement.
+            experimentalAudioLateTake?.discard()
         }
     }
     // Keep the native audio gate authoritative. User commands only reach a ready owned handle.
@@ -878,6 +971,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         handler(generation,.experimentalPlaybackRetired(retired));return true
     }
     private func fail(_ code:Int32,message:String="",videoReceipt:MPVDirectVideoOpenReceipt?=nil){
+        if let late=experimentalAudioLateTake,!late.authorization(){finishExperimentalAudioInconclusive();return}
+        guard lateDirectAudioAuthorization?() ?? true else{finishExperimentalAudioInconclusive();return}
         // Once ordinary readiness is attained, use the same failure callback
         // as baseline. An accepted local audio route makes the failing track
         // ambiguous; never attribute the error to its remote URL or video.
@@ -925,6 +1020,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         return stringProperty(h,"current-tracks/audio/selected") != "yes" && !hasRate
     }
     private func finishAudioExhausted(reason:String,hardDeadline:Bool=false){
+        guard lateDirectAudioAuthorization?() ?? true else{finishExperimentalAudioInconclusive();return}
         if experimentalStartupFenced || audioStartup.experimentalRelayCommandID != nil || audioStartup.acceptedExperimentalRelay != nil {
             // Genuine raw candidate exhaustion before the original cap is
             // normal recovery evidence, but a local refusal/abort/expired
@@ -953,6 +1049,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             // until the next exact selected audio has real decoded parameters.
             audioTimer?.cancel();audioTimer=nil;loadDeadline?.cancel();loadDeadline=nil
             backupProbeLease?.dispose();backupProbeLease=nil
+            guard lateDirectAudioAuthorization?() ?? true else{finishExperimentalAudioInconclusive();return}
             handler(generation,.audioExhausted(receipt,token))
             queue.asyncAfter(deadline:.now()+2){[weak self] in
                 guard let self,self.generation==generation,self.retainedAudioToken==token else{return}
@@ -971,7 +1068,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let delivery=(generation,handler)
         let retirement=retiringURL.flatMap{audioEvidence(.retirementCompleted,raw:$0,id:audioStartup.pendingCommand,abort:audioStartup.pendingCommand.flatMap{audioStartup.abortWasRequested(for:$0)})}
         let evidenceObserver=audioEvidenceObserver,roundStart=audioEvidenceStart
+        let directAuthorization=lateDirectAudioAuthorization
         destroy()
+        guard directAuthorization?() ?? true else {
+            if let id=delivery.0,let cb=delivery.1{cb(id,.experimentalAudioUnavailable)}
+            return
+        }
         if var evidence=retirement,let generation=delivery.0,let evidenceObserver,let roundStart {
             evidence.roundMs=Double(DispatchTime.now().uptimeNanoseconds-roundStart.uptimeNanoseconds)/1e6
             evidenceObserver(generation,evidence)
@@ -995,7 +1097,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     func supersedePendingAudio(expected generation:UUID,oldURL:URL,authorization:@escaping @Sendable()->Bool){
         queue.async{[weak self] in
             guard let self,authorization(),self.generation==generation,let h=self.handle,
-                  self.retainedAudioToken==nil,self.startupFileLoaded,self.sawRestart,!self.reportedAdvancing,
+                  (self.lateDirectAudioAuthorization?() ?? true),self.retainedAudioToken==nil,self.startupFileLoaded,self.sawRestart,!self.reportedAdvancing,
                   self.stringProperty(h,"path")==self.audioStartup.mediaURL,
                   self.stringProperty(h,"current-tracks/video/selected")=="yes",
                   self.stringProperty(h,"pause")=="yes",self.hasNoSelectedDecodedAudio(h),
@@ -1064,7 +1166,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             experiment.discard();experimentalAudioAttachment=nil
             submitDeferredRaw(h,raw:raw,id:id)
         case .ready(let raw):
-            guard experiment.relay.markExperimentalAudioAccepted(for:experiment.owner) else {
+            guard experiment.authorization(),permitsExperimentalStartup(),
+                  experiment.relay.markExperimentalAudioAccepted(for:experiment.owner),
+                  experiment.authorization(),permitsExperimentalStartup() else {
                 finishExperimentalAudioInconclusive();return
             }
             emitAudioEvidence(.experimentalLocalVerified,raw:raw) // logical decoded upstream, never local host
@@ -1078,9 +1182,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
 
     /// Existing deferred raw attach path, shared by normal playback and a
     /// single proven local-retirement direct retry. No timing policy change.
-    private func submitDeferredRaw(_ h:OpaquePointer,raw:String,id:UInt64){
+    private func submitDeferredRaw(_ h:OpaquePointer,raw:String,id:UInt64,
+        authorization:(@Sendable ()->Bool)?=nil){
+        if let authorization{lateDirectAudioAuthorization=authorization}
         guard permitsExperimentalStartup() else {finishExperimentalAudioInconclusive();return}
         let rc=MPVSharedCommands.runCommand(h,["audio-add",raw,"select"],asyncID:id)
+        guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
         emitAudioEvidence(.attachSubmitted,raw:raw,id:id,rc:rc)
         let receipt=audioStartup.reduce(.deferredSubmit(id:id,status:rc,now:.now(),
             verifiedBackup:rc<0 ? backupProbeLease?.verifiedBackupIfCurrent():nil))
@@ -1092,6 +1199,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let epoch=generation,lease=backupProbeLease
             queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
                 guard let self,self.generation==epoch,self.audioStartup.awaitingInitial(id),let h=self.handle else{return}
+                guard self.lateDirectAudioAuthorization?() ?? true else{self.finishExperimentalAudioInconclusive();return}
                 guard case .abort=self.audioStartup.reduce(.initialTimeout(id:id,now:.now(),
                     verifiedBackup:lease?.verifiedBackupIfCurrent())) else{return}
                 self.emitAudioEvidence(.abortRequested,raw:self.audioStartup.expectedURL,id:id,abort:true)
@@ -1134,10 +1242,15 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         case .wait: scheduleAudioCheck();return
         case .exhausted(_,let failure): finishAudioExhausted(reason:failure,hardDeadline:true);return
         case .ready(let expectedAudio,_):
+            guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
             emitAudioEvidence(.verifiedReady,raw:expectedAudio,readiness:h)
             audioStartup.markReady();audioTimer?.cancel();audioTimer=nil;backupProbeLease?.dispose();backupProbeLease=nil
+            guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
             if let host=host(expectedAudio),let generation,let handler{handler(generation,.audioReady(host, URL(string: expectedAudio)))}
-            _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no");reportReadyIfPossible(h)
+            guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
+            _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no")
+            guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
+            reportReadyIfPossible(h)
             scheduleSurfaceResize()
             return
         case .retry(let failed,let failure):
@@ -1150,7 +1263,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         var candidates=audioStartup.remaining, nextID=audioStartup.nextCommandID
         let firstCandidate=candidates.first
         let attachment=MPVSharedCommands.attachNextAudio(h,candidates:&candidates,nextID:&nextID,
-            canSubmit:experimentalStartupFenced ? {self.permitsExperimentalStartup()} : nil,onSubmit:{url,id,rc in self.emitAudioEvidence(.attachSubmitted,raw:url,id:id,rc:rc)},onSubmitFailure:{url,rc in noteAudioFailure(url,reason:"err=\(rc)")})
+            canSubmit:(experimentalStartupFenced || lateDirectAudioAuthorization != nil) ? {self.permitsExperimentalStartup()} : nil,onSubmit:{url,id,rc in self.emitAudioEvidence(.attachSubmitted,raw:url,id:id,rc:rc)},onSubmitFailure:{url,rc in noteAudioFailure(url,reason:"err=\(rc)")})
         audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
         guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
         if let next=attachment {
@@ -1160,8 +1273,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if let host=host(next.url),let generation,let handler{handler(generation,.audioTrying(host,URL(string:next.url)))}
             let id=next.id,epoch=generation
             queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
-                guard let self,self.generation==epoch,let h=self.handle,
-                      case .abort(_,_,_)=self.audioStartup.reduce(.backupTimeout(id:id)) else{return}
+                guard let self,self.generation==epoch,let h=self.handle else{return}
+                guard self.lateDirectAudioAuthorization?() ?? true else{self.finishExperimentalAudioInconclusive();return}
+                guard case .abort(_,_,_)=self.audioStartup.reduce(.backupTimeout(id:id)) else{return}
                 self.emitAudioEvidence(.abortRequested,raw:self.audioStartup.expectedURL,id:id,abort:true) // intent only
                 mpv_abort_async_command(h,id)
             };scheduleAudioCheck();return
@@ -1174,7 +1288,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         receipt:SharedAudioAttemptReceipt,lease:MPVAudioStartupPrecheck.BackupProbeLease?,outerBudget:TimeInterval,
         authorization:@escaping @Sendable()->Bool,completion:@escaping @Sendable(Bool)->Void){
         queue.async{[self] in
-            guard authorization(),self.generation==generation,retainedAudioToken==token,let h=handle,
+            guard authorization(),lateDirectAudioAuthorization?() ?? true,self.generation==generation,retainedAudioToken==token,let h=handle,
                 startupFileLoaded,sawRestart,!reportedAdvancing,audioStartup.pendingCommand==nil,
                 let media=audioStartup.mediaURL,stringProperty(h,"path")==media,
                 stringProperty(h,"current-tracks/video/selected")=="yes",stringProperty(h,"pause")=="yes",hasNoSelectedDecodedAudio(h),receipt.isValid,
@@ -1280,7 +1394,42 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 switch effect {
                 case .attachDeferred(let primary):
                     guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
-                    if let experiment=experimentalAudioAttachment,
+                    var missedLateAuthorization:(@Sendable ()->Bool)?
+                    var lateLocalAdmission:(@Sendable ()->Bool)?
+                    if let late=experimentalAudioLateTake {
+                        experimentalAudioLateTake=nil // one native FILE_LOADED consumer
+                        guard let nativeID=generation,late.owner.attempt == .desktop(nativeID),
+                              late.raw.absoluteString==primary,stringProperty(h,"path")==audioStartup.mediaURL else{
+                            late.discard();finishExperimentalAudioInconclusive();return
+                        }
+                        let decision:MacExperimentalAudioRecoveryPolicy.LateProofDecision
+                        let attachment:ExperimentalAudioAttachment?
+                        let disposition:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition?
+                        if late.owner.seekEpoch != audioEvidenceSeekEpoch {
+                            // This explicit seek retired local proof. Keep the
+                            // ordinary exact raw audio path only if scope is current.
+                            late.discard()
+                            decision=late.authorization() ? .direct:.retire
+                            attachment=nil;disposition=nil
+                        }else{
+                            (decision,attachment,disposition)=late.resolve()
+                        }
+                        if let observer=audioEvidenceObserver,var evidence=audioEvidence(.experimentalLateTake,raw:primary) {
+                            evidence.lateProofDisposition=decision == .retire ? "ownerRetired":(disposition?.rawValue ?? "notTaken")
+                            evidence.lateProofTokenTransferred=attachment != nil
+                            if let loadAt=audioStartup.loadStart {
+                                evidence.pendingObservations["lateTakeSinceLoadMs"]=Double(DispatchTime.now().uptimeNanoseconds-loadAt.uptimeNanoseconds)/1e6
+                            }
+                            observer(nativeID,evidence)
+                        }
+                        if decision == .retire{finishExperimentalAudioInconclusive();return}
+                        experimentalAudioAttachment=attachment
+                        // Even a successful take may be rejected by actual
+                        // native reducer admission; raw still needs this fence.
+                        missedLateAuthorization=late.authorization
+                        lateLocalAdmission=late.localAdmission
+                    }
+                    if let experiment=experimentalAudioAttachment,lateLocalAdmission?() ?? true,
                        experiment.raw.absoluteString==primary,
                        let nativeID=generation,experiment.owner.attempt == .desktop(nativeID),
                        experiment.owner.seekEpoch==audioEvidenceSeekEpoch,experiment.authorization(),
@@ -1312,7 +1461,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                         }
                     }else{
                         experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
-                        submitDeferredRaw(h,raw:primary,id:audioStartup.nextCommand())
+                        submitDeferredRaw(h,raw:primary,id:audioStartup.nextCommand(),authorization:missedLateAuthorization)
                         if handle==nil{return}
                     }
                 case .armDeadline:
@@ -1401,7 +1550,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         loadDeadline=work;queue.asyncAfter(deadline:deadline,execute:work)
     }
     private func reportReadyIfPossible(_ h:OpaquePointer){
-        guard sawRestart,!reportedAdvancing,!audioStartup.active,permitsExperimentalStartup() else{return}
+        guard sawRestart,!reportedAdvancing,!audioStartup.active else{return}
+        // Keep normal local trial logic unchanged; revoked late raw cannot
+        // quietly leave an unpaused old owner or publish an advancing event.
+        guard lateDirectAudioAuthorization?() ?? true else{finishExperimentalAudioInconclusive();return}
+        guard permitsExperimentalStartup() else{return}
+        lateDirectAudioAuthorization=nil
         experimentalStartupAuthorization=nil
         reportedAdvancing=true;loadDeadline?.cancel();loadDeadline=nil
         let readyAt=CACurrentMediaTime()
@@ -1424,6 +1578,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         if let handle,let pendingAudio=audioStartup.pendingCommand{mpv_abort_async_command(handle,pendingAudio)}
         backupProbeLease?.dispose();backupProbeLease=nil
         experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
+        experimentalAudioLateTake?.discard();experimentalAudioLateTake=nil
+        lateDirectAudioAuthorization=nil
         experimentalStartupAuthorization=nil
         directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
         audioPendingEventTiming=nil;audioEvidenceSeekEpoch=0

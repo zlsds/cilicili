@@ -263,6 +263,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     private var magnificationRecognizer: NSMagnificationGestureRecognizer?
     private var pressRecognizer: NSPressGestureRecognizer?
     nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
     nonisolated(unsafe) private var appResignObserver: NSObjectProtocol?
     nonisolated(unsafe) private var screenLockObserver: NSObjectProtocol?
     override var isOpaque: Bool { true }
@@ -270,6 +271,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
 
     deinit {
         if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver) }
+        if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
         if let appResignObserver { NotificationCenter.default.removeObserver(appResignObserver) }
         if let screenLockObserver { DistributedNotificationCenter.default().removeObserver(screenLockObserver) }
     }
@@ -521,7 +523,21 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             NotificationCenter.default.removeObserver(resignKeyObserver)
             self.resignKeyObserver = nil
         }
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver);self.occlusionObserver=nil
+        }
         if let window {
+            if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled {
+                occlusionObserver = NotificationCenter.default.addObserver(
+                    forName:NSWindow.didChangeOcclusionStateNotification,object:window,queue:.main
+                ){[weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self,let window=self.window,
+                              !window.isVisible || !window.occlusionState.contains(.visible) else{return}
+                        self.retireStartupVideoHandoff?()
+                    }
+                }
+            }
             resignKeyObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification, object: window, queue: .main
             ) { [weak self] _ in

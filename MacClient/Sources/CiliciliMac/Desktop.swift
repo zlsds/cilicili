@@ -48,12 +48,37 @@ nonisolated enum MacStartupSurfaceAdmissionState:String {
     }
 }
 
+/// Production admits only the exact observed cold foreground WBI response
+/// and a ready reservation. The pending-tail ablation remains Debug-only.
+nonisolated enum MacReadyAudioHandoffPolicy {
+    static func isColdDemand(entry:PlaybackLoadEntryIntent,cache:String,source:StartupPlayURLRequestSource,
+        response:MacStartupResponseOrigin,completedAt:Double,tap:StartupTapIntent,bvid:String,cid:Int)->Bool {
+        entry == .newOpen && cache == "miss" && source == .foreground && response == .wbi &&
+            cid>0 && tap.matches(bvid:bvid,cid:cid,now:completedAt)
+    }
+    static func permitsReservation(ready:Bool,pending:Bool,production:Bool)->Bool {
+        ready || (!production && pending)
+    }
+    static func permitsPinnedVideo(_ pinned:URL?,first:URL?,now:Date=Date())->Bool {
+        guard let pinned,let first,pinned.absoluteString==first.absoluteString else{return false}
+        return !pinned.isPCDNOrMCDNURL && MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(pinned,now:now)
+    }
+    // Monotonic per-offer UI retirement; queue reads no AppKit state. This
+    // is a local-admission gate only, never the ongoing raw/accepted owner.
+    nonisolated final class PendingForegroundAdmission:@unchecked Sendable {
+        private let lock=NSLock()
+        private var pending=true
+        func retire(){lock.withLock{pending=false}}
+        var isCurrent:Bool{lock.withLock{pending}}
+    }
+}
+
 /// Actual enabled settings at a claimed tap, not requested CLI switches or a
 /// claim that a particular media attempt was eligible for every experiment.
 nonisolated enum MacStartupExperimentFlagSnapshot {
     enum Flag:UInt16,CaseIterable {
         case audioPrefix=0,audioOwner=1,audioNative=2,compatibleAudio=3,videoOpenRange=4,preNativeRetention=5
-        case viewport=6,immediateAdmission=7,pendingDetailReuse=8,rawDrawable=9,earlyTerminalAudioFirst=10
+        case viewport=6,immediateAdmission=7,pendingDetailReuse=8,rawDrawable=9,earlyTerminalAudioFirst=10,audioLateReadyHandoff=15
     }
     static func mask(_ flags:[Flag])->UInt16 {flags.reduce(0){$0 | (UInt16(1)<<$1.rawValue)}}
     static func current()->UInt16 {
@@ -63,6 +88,7 @@ nonisolated enum MacStartupExperimentFlagSnapshot {
         if MPVAudioStartupPrecheck.experimentalPrefixRetentionEnabled{flags.append(.audioPrefix)}
         if MPVAudioStartupPrecheck.experimentalOwnerBoundHandoffEnabled{flags.append(.audioOwner)}
         if MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled{flags.append(.audioNative)}
+        if MPVAudioStartupPrecheck.experimentalAudioLateReadyHandoffEnabled{flags.append(.audioLateReadyHandoff)}
         if MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled{flags.append(.compatibleAudio)}
         if MPVVideoOpenRangeHandoff.enabled{flags.append(.videoOpenRange)}
         if UserDefaults.standard.bool(forKey:"experimentalPreNativeVideoRelayRetention"){flags.append(.preNativeRetention)}
@@ -587,6 +613,9 @@ nonisolated struct MacRelatedReturnStack {
         // C1 proof belongs to this confirmed cold tap, including a seek issued
         // before native playback is ready. Do not let its tail open after invalidation.
         cancelExperimentalAudioProof()
+        if let attempt=nativeGeneration,MPVAudioStartupPrecheck.readyAudioHandoffEnabled {
+            native.cancelLateExperimentalAudioProposal(expected:attempt)
+        }
         nativeRelay?.cancelNativeBodyHealthSample()
         nativeRelay?.discardVideoStartupHandoff()
 #endif
@@ -624,6 +653,7 @@ nonisolated struct MacRelatedReturnStack {
     private var earlyTerminalAudioTask:Task<Void,Never>?
     // Optional C1 experiment only. One task and one bound proof on this existing
     // native attempt. Never passed into the native command yet.
+    private var pendingReadyAudioAdmission:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?
     private var experimentalAudioPrepareTask:Task<Void,Never>?
     private var experimentalAudioSpentMediaID:UUID?
     private var experimentalAudioLease:HLSVerifiedStartupPrefix.MacWinnerLease?
@@ -768,6 +798,11 @@ nonisolated struct MacRelatedReturnStack {
         view.retireStartupVideoHandoff = { [weak self,weak view] in
             guard let self,let view,self.nativeSurface===view else{return}
             self.nativeRelay?.discardVideoStartupHandoff()
+            if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled {
+                self.pendingReadyAudioAdmission?.retire()
+                self.cancelExperimentalAudioProof()
+                if let attempt=self.nativeGeneration {self.native.cancelLateExperimentalAudioProposal(expected:attempt)}
+            }
         }
         view.onDrawableChange = { [weak self, weak view] pixels in
             guard let self, let view, self.nativeSurface === view else { return }
@@ -809,6 +844,7 @@ nonisolated struct MacRelatedReturnStack {
         earlyAudioRefreshOwner.cancelUntransferred()
     }
     private func cancelExperimentalAudioProof(){
+        pendingReadyAudioAdmission?.retire();pendingReadyAudioAdmission=nil
         experimentalAudioPrepareTask?.cancel();experimentalAudioPrepareTask=nil
         experimentalAudioLease?.discard();experimentalAudioLease=nil
         if let owner=experimentalAudioOwner{nativeRelay?.discardExperimentalAudioRoute(for:owner)}
@@ -824,6 +860,9 @@ nonisolated struct MacRelatedReturnStack {
         guard MPVAudioStartupPrecheck.experimentalOwnerBoundHandoffEnabled,
               generation==mediaID,nativeGeneration==attempt,catalog.isCurrentSelection(plan),
               plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",
+              (!MPVAudioStartupPrecheck.readyAudioHandoffEnabled ||
+                (plan.networkSelection.excludeBiliMCDN && !MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled &&
+                    !MacEarlyTerminalAudioFirstPolicy.enabled)),
               !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true,
               !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
               plan.audioProbePrefixBytes>1,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
@@ -833,6 +872,34 @@ nonisolated struct MacRelatedReturnStack {
               let tap=startupTapIntent,tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
               let video=plan.variant.videoStream,let audio=plan.variant.audioStream,
               PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
+        if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled {
+            let auth=catalog.snapshot()
+            let accountScope=(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
+            let chain=MPVChainFailedVideoURLMemory.Key.make(bvid:movie.bvid,cid:cid,videoStream:video,
+                accountScope:accountScope,networkGeneration:plan.scope.networkGeneration)
+            guard plan.confirmedColdAudioTapID==tap.id,let measurement=startupTapAttempt,
+                  StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement),
+                  StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid),
+                  playURLLoadCoordinator.activeEntryIntent == .newOpen,
+                  auth.isLoggedIn,auth.isPurposeEnabled,let mid=auth.accountMID,mid>0,
+                  plan.accountMID==mid,plan.credentialVersion==auth.version,
+                  NSApp.isActive,!PlaybackEnvironment.current.isLowPowerModeEnabled,
+                  !PlaybackEnvironment.current.isThermallyElevated,NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi,
+                  MPVStableVideoRangeRelayPolicy.stored(),nativeResumeTime==0,initialCloudResume==nil,lateCloudResume==nil,
+                  gesturePreviewSeconds==nil,!ready,!plan.usesAudioCompatibilityFallback,
+                  confirmedUnplayableVideoURLs.isEmpty,chainFailedVideoURLMemory.urls(for:chain).isEmpty,
+                  audioRecoveryFailedURLs.isEmpty,plan.knownFailedAudioCandidates.isEmpty,
+                  manifest.data.dash?.video?.contains(video)==true,manifest.data.dash?.audio?.contains(audio)==true,
+                  !plan.audioCandidates.isEmpty,
+                  plan.audioCandidates.allSatisfy({url in
+                      !url.isPCDNOrMCDNURL && BiliDeclaredMediaPolicy.acceptsRelay(url) &&
+                      plan.networkSelection.permitsDeclaredMediaURL(url) &&
+                      ([audio.baseURL]+(audio.backupURL ?? [])).contains(url.absoluteString) &&
+                      MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(url)
+                  }),
+                  let primary=plan.videoCandidates.first,!primary.isPCDNOrMCDNURL,
+                  MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(primary) else{return nil}
+        }
         return .init(mediaID:mediaID,attempt:attempt,tapID:tap.id,accountMID:plan.accountMID,credentialVersion:plan.credentialVersion,
             network:plan.scope,networkSelection:plan.networkSelection,streamSource:plan.streamSource,
             bvid:movie.bvid,cid:cid,seekEpoch:0,reusableUntil:manifest.expiresAt,video:video,audio:audio)
@@ -843,6 +910,16 @@ nonisolated struct MacRelatedReturnStack {
     private func beginExperimentalAudioProof(origin:HLSVerifiedStartupPrefix.MacWinnerOrigin,
         precheck:Task<MacAudioPrecheckResult,Never>,relay:MPVStableVideoRangeRelay) {
         guard experimentalAudioPrepareTask==nil else{return}
+        // Capture the same originating owner as the native late take. At
+        // producer time the video listener may not yet have a local URL.
+        let lateStrict=MPVAudioStartupPrecheck.readyAudioHandoffEnabled
+        let ownerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:lateStrict)
+        let ongoingOwnerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:false)
+        let production=MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled
+        let admissionAllowed:@Sendable ()->Bool={
+            ownerAllowed() && (!production || (!PlaybackEnvironment.current.isLowPowerModeEnabled &&
+                !PlaybackEnvironment.current.isThermallyElevated))
+        }
         experimentalAudioPrepareTask=Task{@MainActor [weak self] in
             let result=await precheck.value
             if let self,!Task.isCancelled,self.experimentalAudioProofObservation?.attempt==origin.attempt {
@@ -853,7 +930,8 @@ nonisolated struct MacRelatedReturnStack {
             guard let lease=result.outcome.verifiedWinner else{return}
             guard let self,!Task.isCancelled,self.nativeRelay===relay,
                   let plan=self.activePlan,self.experimentalAudioOrigin(plan:plan,mediaID:origin.mediaID,attempt:origin.attempt)==origin,
-                  lease.origin==origin,let raw=result.outcome.deferredInitialPrimary,let winner=URL(string:raw) else {
+                  lease.origin==origin,(!lateStrict || ownerAllowed()),
+                  let raw=result.outcome.deferredInitialPrimary,let winner=URL(string:raw) else {
                 if let self,self.experimentalAudioProofObservation?.attempt==origin.attempt{
                     self.experimentalAudioProofObservation?.phase = .ownerChanged
                 }
@@ -862,26 +940,25 @@ nonisolated struct MacRelatedReturnStack {
             let receipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
                 confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
                 unconfirmed:result.outcome.unconfirmedProbeURLs)
-            guard let bound=lease.bind(current:origin,videoScope:relay.scope,winner:winner,receipt:receipt,
+            guard (!production || receipt.exactFailedURLs.isEmpty),
+                  let bound=lease.bind(current:origin,videoScope:relay.scope,winner:winner,receipt:receipt,
                 currentNetworkGeneration:NetworkPathSnapshot.shared.networkGeneration) else{
                     self.experimentalAudioProofObservation?.phase = .bindRejected
                     lease.discard();return
             }
+            guard !lateStrict || admissionAllowed() else{lease.discard();return}
             self.experimentalAudioLease=lease;self.experimentalAudioOwner=bound.owner
             self.experimentalAudioProofObservation?.boundAt=CACurrentMediaTime()
             self.experimentalAudioProofObservation?.phase = .tailPreparing
-            let accountStore=self.catalog.account
             do {
                 let prepared=try await relay.prepareExperimentalAudioRoute(prefix:bound.prefix,owner:bound.owner,
                     deadlineAt:CACurrentMediaTime()+1,enabled:true,isCurrentOwner:{
-                        guard lease.isLive,origin.network.isCurrent(),origin.networkSelection == .current(),
-                              origin.streamSource == .stored(),!NetworkPathSnapshot.shared.usesCellular,
-                              !NetworkPathSnapshot.shared.isLowDataModeEnabled else{return false}
-                        // Existing SessionStore thread-safe snapshot; compare only
-                        // owner/version. Never send or retain current credentials.
-                        let current=accountStore.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
-                        return current.accountMID==origin.accountMID && current.version==origin.credentialVersion
-                    })
+                        lease.isLive && ongoingOwnerAllowed()
+                    },isCurrentAdmission:lateStrict ? admissionAllowed:nil)
+                // The Relay uses this captured predicate at each admission
+                // and publication boundary. Re-check before exposing the
+                // observation, too, without disturbing a valid taken route.
+                if lateStrict,!ownerAllowed(){return}
                 if self.experimentalAudioProofObservation?.attempt==origin.attempt {
                     self.experimentalAudioProofObservation?.prepareDisposition=prepared
                     self.experimentalAudioProofObservation?.tailAt=CACurrentMediaTime()
@@ -899,11 +976,104 @@ nonisolated struct MacRelatedReturnStack {
         }
     }
 
-    /// C1 observes a ready-only opportunity immediately before entering
-    /// launchNativeEngine, not the later actual native enqueue. It then releases
-    /// everything. C2 will own token attachment/ACK, not this gate.
-    private func finishExperimentalAudioProofBeforeNativeLaunch(_ launch:PreparedNativeLaunch)->MacMPVBackend.ExperimentalAudioAttachment? {
-        guard experimentalAudioPrepareTask != nil || experimentalAudioProofObservation?.attempt==launch.attempt else{return nil}
+    /// One captured account/network/expiry policy for producer and consumer.
+    /// Legacy C3 producer keeps its existing policy; late adds strict expiry
+    /// and explicit network availability from first tail admission.
+    private func experimentalAudioOwnerAuthorization(origin:HLSVerifiedStartupPrefix.MacWinnerOrigin,
+        lateStrict:Bool)->(@Sendable ()->Bool) {
+        let accountStore=catalog.account
+        let production=MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled
+        return {
+            guard origin.network.isCurrent(),origin.networkSelection == .current(),
+                  origin.streamSource == .stored(),!NetworkPathSnapshot.shared.usesCellular,
+                  !NetworkPathSnapshot.shared.isLowDataModeEnabled,
+                  (!lateStrict || (NetworkPathSnapshot.shared.networkUnavailable != true &&
+                    PlayURLMediaExpiration.isReusable(expirationDate:origin.reusableUntil))),
+                  (!production || !lateStrict || NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi) else{return false}
+            let auth=accountStore.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
+            return auth.accountMID==origin.accountMID && auth.version==origin.credentialVersion &&
+                (!production || (auth.isLoggedIn && auth.isPurposeEnabled && (auth.accountMID ?? 0)>0))
+        }
+    }
+
+    private func experimentalAudioAuthorization(origin:HLSVerifiedStartupPrefix.MacWinnerOrigin,
+        relay:MPVStableVideoRangeRelay,videoURL:URL)->(@Sendable ()->Bool) {
+        let ownerAllowed=experimentalAudioOwnerAuthorization(origin:origin,
+            lateStrict:MPVAudioStartupPrecheck.readyAudioHandoffEnabled)
+        return {
+            ownerAllowed() && PlayURLMediaExpiration.isReusable(expirationDate:origin.reusableUntil) &&
+                relay.authorizesLocalPlaybackURL(videoURL)
+        }
+    }
+
+    /// Legacy C1 takes at enqueue. Late-ready ablation transfers only an
+    /// already-bound and already-reserved exact owner, never waits or launches
+    /// a second probe/tail. The native queue takes once at FILE_LOADED.
+    private func finishExperimentalAudioProofBeforeNativeLaunch(_ launch:PreparedNativeLaunch)
+        -> (MacMPVBackend.ExperimentalAudioAttachment?,MacMPVBackend.ExperimentalAudioLateTake?) {
+        guard experimentalAudioPrepareTask != nil || experimentalAudioProofObservation?.attempt==launch.attempt else{return(nil,nil)}
+        if MPVAudioStartupPrecheck.readyAudioHandoffEnabled,
+           let lease=experimentalAudioLease,lease.isLive,let owner=experimentalAudioOwner,
+           let relay=launch.relay,nativeRelay===relay,let plan=activePlan,
+           plan.networkSelection.excludeBiliMCDN,launch.absoluteAudioDeadline==nil,
+           experimentalAudioOrigin(plan:plan,mediaID:launch.mediaID,attempt:launch.attempt)==lease.origin,
+           let raw=launch.deferredPrimary,owner.attempt == .desktop(launch.attempt),owner.seekEpoch==0,
+           owner.relayScope.approvedURLs.map(\.absoluteString)==[raw.absoluteString],
+           let receipt=launch.audioReceipt,receipt.isValid,receipt.nativeSubmittedURLs.isEmpty,
+           receipt.decodedURL==nil,receipt.matchesDeclaredStream(plan.variant.audioStream),
+           receipt.admittedURLs.contains(raw),!receipt.exactFailedURLs.contains(raw) {
+            let reservation=relay.experimentalAudioReservationDisposition(for:owner)
+            let authorization=experimentalAudioAuthorization(origin:lease.origin,relay:relay,videoURL:launch.url)
+            let production=MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled
+            let productionSurfaceAllowed:Bool = {
+                guard production else{return true}
+                guard let view=nativeSurface,let window=view.window,NSApp.isActive,window.isKeyWindow,
+                    window.isVisible,window.occlusionState.contains(.visible),!view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
+                    MacReadyAudioHandoffPolicy.permitsPinnedVideo(relay.pinnedDeclaredVideoURL(for:launch.url),first:plan.videoCandidates.first)
+                else{return false}
+                return true
+            }()
+            if productionSurfaceAllowed,MacReadyAudioHandoffPolicy.permitsReservation(ready:reservation == .ready,pending:reservation == .tailPending,
+                production:production),authorization() {
+                let foreground=production ? MacReadyAudioHandoffPolicy.PendingForegroundAdmission():nil
+                pendingReadyAudioAdmission=foreground
+                let localAdmission:(@Sendable ()->Bool)?
+                if let foreground {
+                    localAdmission={
+                        foreground.isCurrent && !PlaybackEnvironment.current.isLowPowerModeEnabled &&
+                            !PlaybackEnvironment.current.isThermallyElevated
+                    }
+                }else{localAdmission=nil}
+                let proposed=MacMPVBackend.ExperimentalAudioLateTake(raw:raw,owner:owner,lease:lease,relay:relay,
+                    authorization:authorization,preparation:experimentalAudioPrepareTask,localAdmission:localAdmission)
+                var fields:[String:Any]=["event":"experimentalAudioOwnerBoundProofC1","bvid":current?.bvid ?? "local",
+                    "mediaGeneration":launch.mediaID.uuidString,"nativeAttemptID":launch.attempt.uuidString,
+                    "nativeTokenSubmitted":false,"nativeTokenTransferred":false,
+                    "c1GateReason":"lateOwnerTransferred","lateEnqueueReservation":reservation.rawValue]
+                if let observation=experimentalAudioProofObservation,observation.attempt==launch.attempt{
+                    fields.merge(observation.fields(nativeGateAt:CACurrentMediaTime())){_,new in new}
+                }
+                MacPlaybackDiagLogger.write(fields)
+                // Producer already bound and entered the existing relay reservation;
+                // moving the task handle does not cancel it or create another task.
+                experimentalAudioPrepareTask=nil;experimentalAudioLease=nil;experimentalAudioOwner=nil
+                experimentalAudioProofObservation=nil
+                return(nil,proposed)
+            }
+        }
+        if MPVAudioStartupPrecheck.readyAudioHandoffEnabled {
+            // This is the FILE_LOADED-only arm. Ineligible/unbound owners use
+            // the existing raw precheck result, never a hidden enqueue take.
+            var fields:[String:Any]=["event":"experimentalAudioOwnerBoundProofC1","bvid":current?.bvid ?? "local",
+                "mediaGeneration":launch.mediaID.uuidString,"nativeAttemptID":launch.attempt.uuidString,
+                "preNativeEnqueueOpportunity":false,"nativeTokenSubmitted":false,"nativeTokenTransferred":false,
+                "c1GateReason":"lateNoBoundReservation"]
+            if let observation=experimentalAudioProofObservation,observation.attempt==launch.attempt{
+                fields.merge(observation.fields(nativeGateAt:CACurrentMediaTime())){_,new in new}
+            }
+            MacPlaybackDiagLogger.write(fields);cancelExperimentalAudioProof()
+            return(nil,nil)
+        }
         var attachment:MacMPVBackend.ExperimentalAudioAttachment?
         var ready=false
         var gateReason=launch.relay==nil ? "noVideoRelay":"noBoundProof"
@@ -919,18 +1089,7 @@ nonisolated struct MacRelatedReturnStack {
                 gateReason=MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled ? "nativeInputNotEligible":"nativeAttachmentDisabled"
                 if MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled,let raw=launch.deferredPrimary,
                    launch.absoluteAudioDeadline==nil {
-                let origin=lease.origin,accountStore=catalog.account,videoURL=launch.url
-                // This fence remains valid independently of the disposable
-                // prefix lease, including an exact local-to-raw retirement.
-                let authorization:@Sendable ()->Bool={
-                    guard origin.network.isCurrent(),origin.networkSelection == .current(),
-                          origin.streamSource == .stored(),!NetworkPathSnapshot.shared.usesCellular,
-                          !NetworkPathSnapshot.shared.isLowDataModeEnabled,
-                          PlayURLMediaExpiration.isReusable(expirationDate:origin.reusableUntil),
-                          relay.authorizesLocalPlaybackURL(videoURL) else{return false}
-                    let auth=accountStore.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
-                    return auth.accountMID==origin.accountMID && auth.version==origin.credentialVersion
-                }
+                    let authorization=experimentalAudioAuthorization(origin:lease.origin,relay:relay,videoURL:launch.url)
                     attachment = .init(token:token,raw:raw,owner:owner,lease:lease,relay:relay,authorization:authorization)
                     gateReason="tokenTransferred"
                 }
@@ -953,7 +1112,7 @@ nonisolated struct MacRelatedReturnStack {
             experimentalAudioPrepareTask=nil;experimentalAudioLease=nil;experimentalAudioOwner=nil
             experimentalAudioProofObservation=nil
         }else{cancelExperimentalAudioProof()}
-        return attachment
+        return(attachment,nil)
     }
 
     private func cancelNativePreparation(){
@@ -1519,10 +1678,11 @@ nonisolated struct MacRelatedReturnStack {
         }
         guard let launch=nativeSession.take(for:attempt,surfaceReady:true) else{return}
         preNativeRetainedPlan=nil
-        let experimental=finishExperimentalAudioProofBeforeNativeLaunch(launch)
+        let (experimental,lateTake)=finishExperimentalAudioProofBeforeNativeLaunch(launch)
         launchNativeEngine(url:launch.url,relay:launch.relay,view:view,mediaID:launch.mediaID,attempt:launch.attempt,
             audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease,audioReceipt:launch.audioReceipt,
-            experimentalAudio:experimental,absoluteAudioDeadline:launch.absoluteAudioDeadline,rawRebuildAuthorization:launch.rawRebuildAuthorization)
+            experimentalAudio:experimental,absoluteAudioDeadline:launch.absoluteAudioDeadline,rawRebuildAuthorization:launch.rawRebuildAuthorization,
+            experimentalAudioLateTake:lateTake)
     }
     /// Actual sole unresolved MCDN command is now in flight. Reserve the one
     /// existing same-spec recovery request. Only a verified fresh candidate
@@ -2065,8 +2225,9 @@ nonisolated struct MacRelatedReturnStack {
     }
     private func experimentalAudioUnavailable(){
         invalidateStartupTap("experimentalAudioUnavailable")
-        ready=false;loadingPlayback=false;nativeStage="实验音频线路不可用"
-        playbackIssue="实验音频线路不可用，请重试"
+        ready=false;loadingPlayback=false
+        nativeStage=MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled ? "音频线路不可用":"实验音频线路不可用"
+        playbackIssue=MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled ? "音频线路不可用，请重试":"实验音频线路不可用，请重试"
         stopRelay(next:.terminal)
     }
 
@@ -2113,7 +2274,8 @@ nonisolated struct MacRelatedReturnStack {
             restart.lease?.dispose();experimentalAudioUnavailable();return
         }
         activeBackupProbeLease=restart.lease
-        ready=false;loadingPlayback=true;nativeStage="实验音频已退役，恢复直连"
+        ready=false;loadingPlayback=true
+        nativeStage=MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled ? "正在恢复音频线路":"实验音频已退役，恢复直连"
         if let tap=startupTapIntent {
             startupTapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(tap,bvid:current?.bvid ?? "")
             startupStage("prepareMs")
@@ -2127,8 +2289,8 @@ nonisolated struct MacRelatedReturnStack {
 
     private func launchNativeEngine(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?,audioReceipt:SharedAudioAttemptReceipt?,
         experimentalAudio:MacMPVBackend.ExperimentalAudioAttachment?=nil,absoluteAudioDeadline:DispatchTime?=nil,
-        rawRebuildAuthorization:(@Sendable ()->Bool)?=nil){
-        guard validateAudioRecoveryCDN() else{backupProbeLease?.dispose();experimentalAudio?.discard();return}
+        rawRebuildAuthorization:(@Sendable ()->Bool)?=nil,experimentalAudioLateTake:MacMPVBackend.ExperimentalAudioLateTake?=nil){
+        guard validateAudioRecoveryCDN() else{backupProbeLease?.dispose();experimentalAudio?.discard();experimentalAudioLateTake?.discard();return}
         let launchPlan=activePlan
         audioReadyNativeAttempt=nil
         mpvSubmitClock=CACurrentMediaTime();audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;fileLoadedMilliseconds=nil;view.metalLayer.clear();controlsPending=false
@@ -2148,6 +2310,22 @@ nonisolated struct MacRelatedReturnStack {
         if nativeResumeTime != 0 || nativeResumePaused || editingSeek || !NSApp.isActive || view.window?.isKeyWindow != true {
             relay?.discardVideoStartupHandoff()
         }
+        if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled,
+           let late=experimentalAudioLateTake,!late.authorization() {
+            late.discard();backupProbeLease?.dispose();experimentalAudioUnavailable();return
+        }
+        let admittedLateTake:MacMPVBackend.ExperimentalAudioLateTake? = {
+            guard let late=experimentalAudioLateTake else{return nil}
+            if MPVAudioStartupPrecheck.productionReadyAudioHandoffEnabled,
+               (nativeResumeTime != 0 || nativeResumePaused || editingSeek || gesturePreviewSeconds != nil ||
+                !NSApp.isActive || view.window?.isKeyWindow != true || view.window?.isVisible != true ||
+                view.window?.occlusionState.contains(.visible) != true || view.isHiddenOrHasHiddenAncestor ||
+                view.alphaValue<=0.01 || late.localAdmission?() == false) {
+                pendingReadyAudioAdmission?.retire();pendingReadyAudioAdmission=nil
+                late.discard();return nil
+            }
+            return late
+        }()
         let timingObserver:MacMPVBackend.StartupTimingObserver?
         if let intent=startupTapIntent,let measurementID=startupTapAttempt{
             timingObserver={nativeID,timing in
@@ -2252,6 +2430,7 @@ nonisolated struct MacRelatedReturnStack {
            nativeResumeTime<=0.25,!nativeResumePaused,!editingSeek {
             relay.admitNativeBodyHealthSample(sessionID:attempt.uuidString,planScope:plan.scope,playbackURL:url)
         }
+        let lateCallbackAuthorization=admittedLateTake?.authorization
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],audioAttemptReceipt:audioReceipt,
                     allowsRetainedCompatibility:activePlan.map(allowsRetainedAudioRecovery) ?? false,
                     directVideoEvidenceEligible:directVideoEvidenceEligible,
@@ -2259,7 +2438,7 @@ nonisolated struct MacRelatedReturnStack {
                     drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil,
                     onStartupTiming:timingObserver,onAudioEvidence:audioObserver,onRawDrawable:rawObserver,
                     experimentalAudio:experimentalAudio,absoluteAudioDeadline:absoluteAudioDeadline,
-                    rawRebuildAuthorization:rawRebuildAuthorization,restoreMute:nativeResumeMuted){[weak self] resultID,status in
+                    rawRebuildAuthorization:rawRebuildAuthorization,restoreMute:nativeResumeMuted,experimentalAudioLateTake:admittedLateTake){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{
                     if case .experimentalAudioRetired(let restart)=status{restart.lease?.dispose()}
@@ -2298,6 +2477,28 @@ nonisolated struct MacRelatedReturnStack {
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){
                     if case .experimentalAudioRetired(let restart)=status{restart.lease?.dispose()}
                     self.close();return
+                }
+                // Queue authorization is checked before publishing each
+                // late raw event. MainActor delivery is asynchronous; repeat
+                // the exact same owner check before startup recovery, health
+                // or readiness side effects. Never fence ordinary post-ready
+                // playback with an expired startup proof.
+                if let lateCallbackAuthorization {
+                    let requiresOwner:Bool
+                    switch status {
+                    case .audioReady,.audioTrying,.audioFailed,.audioExhausted,.advancing:
+                        requiresOwner = true
+                    case .failed:
+                        requiresOwner = !self.ready
+                    default:
+                        requiresOwner = false
+                    }
+                    if requiresOwner,!lateCallbackAuthorization(){
+                        // A queued startup callback must neither publish stale
+                        // health nor retire an already accepted healthy stream.
+                        if !self.ready {self.experimentalAudioUnavailable()}
+                        return
+                    }
                 }
                 switch status {
                 case .experimentalPlaybackRetired:return
