@@ -2245,6 +2245,11 @@ nonisolated enum SharedPlayURLCodecFallbackTransaction {
             }catch{
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled{throw CancellationError()}
                 lastError=error
+                if let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
+                    // This is an inner stage; returning best here would hide the
+                    // denial from the outer transaction and start another route.
+                    throw denial
+                }
                 guard allowsCodecFallbackAfterAnyError || SharedPlayURLCodecPolicy.shouldTryAlternatePlayURLCodec(after:error) else{
                     if terminalErrorsStayTerminal{throw error}
                     break
@@ -2259,6 +2264,11 @@ nonisolated enum SharedPlayURLCodecFallbackTransaction {
 /// admission deliberately excludes legacy cross-credential DASH merges and
 /// extra webpage GET; the established mobile path keeps its original stages.
 nonisolated enum SharedFullPlayURLFallbackTransaction {
+    /// A final service rejection isn't a missing manifest or a codec miss.
+    static func serviceDenial(_ error: Error) -> BiliAPIError? {
+        guard let api = error as? BiliAPIError, case .api(let code, _) = api, code == -351 || code == -352 else { return nil }
+        return api
+    }
     enum Stage:String,Sendable,CaseIterable {
         case configuredWBI="wbiPrimary",webWBI="wbiWebQualityProbe",configuredLegacy="legacyPrimary"
         case anonymousMetadata,anonymousLegacy="legacyAnonymousFallback",webpage="webpagePlayInfo"
@@ -2343,6 +2353,16 @@ nonisolated enum SharedFullPlayURLFallbackTransaction {
             }catch{
                 if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled{throw CancellationError()}
                 onFeedback(.init(stage:stage,disposition:.failed,data:nil,error:error))
+                if let denial = serviceDenial(error) {
+                    // Only an already obtained playable candidate can finish a mobile
+                    // transaction. Never request another profile, codec or webpage.
+                    if case .establishedMobile = admission, let best,
+                       SharedPlayURLCodecPolicy.startupCandidateQuality(in: best, requestedQuality: requestedQuality) != nil {
+                        onFeedback(.init(stage:stage,disposition:.bestFallback,data:best,error:denial))
+                        return best.withoutAudioRecoveryLaneOrigin()
+                    }
+                    throw denial
+                }
                 if case .authenticatedOnly=admission,!permitsAuthenticatedContinuation(after:error){throw error}
                 // Existing mobile preserves the prior last error when its final
                 // webpage request fails, unless it already has a usable fallback.

@@ -8,7 +8,7 @@ enum PlayURLApplyResult: Equatable {
 }
 
 private enum PlayURLRecoveryOutcome: Equatable {
-    case recovered, discarded
+    case recovered, discarded, serviceDenied
     case failed(PlayURLLoadOwner)
 }
 
@@ -471,6 +471,10 @@ extension VideoDetailViewModel {
             guard !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad, playURLLoadStartTime == now,
                   startupPlayURLGeneration == requestGeneration, isCurrentPlaybackContext(bvid: loadBVID, cid: cid)
             else { return }
+            if let result = finishServiceDenial(error, owner: rootOwner.replacingGeneration(requestGeneration)) {
+                signpostMessage = result
+                return
+            }
             if await restartIfPageHydrated(requestGeneration) {
                 signpostMessage = "bvid=\(loadBVID) page hydrated after error"
                 return
@@ -1193,11 +1197,11 @@ extension VideoDetailViewModel {
             currentKey: { [self] in self.currentNoDeclaredCandidatesAttemptKey(cid: cid) },
             invalidateCaches: { [self] in
                 guard ownsPlayURLLoad(loadOwner.replacingGeneration(expectedGeneration)) else { return }
-                await PlayURLCache.shared.invalidate(bvid: bvid)
+                await PlayURLCache.shared.invalidate(bvid: bvid, cid: cid)
                 guard ownsPlayURLLoad(loadOwner.replacingGeneration(expectedGeneration)) else { return }
-                await VideoPreloadCenter.shared.invalidatePlayURLCache(for: bvid)
+                await VideoPreloadCenter.shared.invalidatePlayURLCache(for: bvid, cid: cid)
                 guard ownsPlayURLLoad(loadOwner.replacingGeneration(expectedGeneration)) else { return }
-                await self.api.clearCachedPlayURLFailures(bvid: bvid)
+                await self.api.clearCachedPlayURLFailures(bvid: bvid, cid: cid)
                 guard ownsPlayURLLoad(loadOwner.replacingGeneration(expectedGeneration)) else { return }
                 self.cancelStartupPlayURLTask()
                 expectedGeneration = startupPlayURLGeneration
@@ -1305,6 +1309,7 @@ extension VideoDetailViewModel {
             _ = await discardIfScopeChanged(loadOwner.context.playbackScope, expectedGeneration)
             return "bvid=\(bvid) noDeclaredCandidates cancelled"
         case .failed(let refreshError):
+            if let result = finishServiceDenial(refreshError, owner: loadOwner.replacingGeneration(expectedGeneration)) { return result }
             if await restartIfPageHydrated(expectedGeneration) {
                 return "bvid=\(bvid) noDeclaredCandidates page hydrated"
             }
@@ -1312,9 +1317,6 @@ extension VideoDetailViewModel {
                 return "bvid=\(bvid) noDeclaredCandidates scope changed"
             }
             guard ownsPlayURLLoad(loadOwner.replacingGeneration(expectedGeneration)) else { return "bvid=\(bvid) noDeclaredCandidates stale" }
-            if case BiliAPIError.api(let code, _) = refreshError, code == -351 || code == -352 {
-                playbackFallbackMessage = "播放接口被临时限制，请稍后重试"
-            }
             resetPlayURLStateForFailure(refreshError.localizedDescription)
             return "bvid=\(bvid) noDeclaredCandidates failed \(refreshError.localizedDescription)"
         }
@@ -1360,6 +1362,8 @@ extension VideoDetailViewModel {
             error, owner: owner, scopeToken: scopeToken, cdnPreference: cdnPreference,
             discardIfScopeChanged: discardIfScopeChanged, restartIfPageHydrated: restartIfPageHydrated)
         {
+        case .serviceDenied:
+            return "bvid=\(loadBVID) service denied during recovery"
         case .recovered:
             return "bvid=\(loadBVID) recovered after failure"
         case .discarded:
@@ -1406,6 +1410,26 @@ extension VideoDetailViewModel {
             return nil
         }
     }
+    /// Do not let page hydration, cache eviction, or an additional network recovery
+    /// turn a final service denial into another request. A retired load has no UI rights.
+    private func finishServiceDenial(_ error: Error, owner: PlayURLLoadOwner) -> String? {
+        guard let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) else { return nil }
+        guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
+              playURLLoadCoordinator.owns(owner.loadID, entryIntent: owner.entryIntent),
+              startupPlayURLGeneration == owner.generation, playURLLoadStartTime == owner.context.loadStartedAt,
+              detail.bvid == owner.bvid, selectedCID == owner.cid else { return "service denied, superseded" }
+        // The same owner can gain a page mapping while the request is in flight.
+        // Do not bind a URL from the old mapping; only complete the pending UI.
+        if currentCacheApplyContext() != owner.context {
+            resetPlayURLStateForFailure("播放环境或账号已变更，请重试")
+        } else {
+            resetPlayURLStateForFailure(denial.localizedDescription)
+            playbackFallbackMessage = "播放接口被临时限制，请稍后重试"
+        }
+        PlayerMetricsLog.record(.network, metricsID: owner.bvid, title: detail.title,
+            message: "service denied, no automatic retry: \(denial.localizedDescription)")
+        return "bvid=\(owner.bvid) service denied"
+    }
     private func recoverPlayURLAfterFailure(
         _ error: Error, owner: PlayURLLoadOwner, scopeToken: VideoPreloadCenter.ScopeToken,
         cdnPreference: PlaybackCDNPreference,
@@ -1427,22 +1451,15 @@ extension VideoDetailViewModel {
             return .failed(owner.replacingGeneration(expectedGeneration))
         }
         let message = error.localizedDescription
-        if case BiliAPIError.api(let code, _) = error, code == -351 || code == -352 {
-            PlayerMetricsLog.record(
-                .network, metricsID: loadBVID, title: detail.title,
-                message: "skip immediate retry after rate limit \(message)")
-            playbackFallbackMessage = "播放接口被临时限制，请稍后重试"
-            return .failed(owner.replacingGeneration(expectedGeneration))
-        }
         PlayerMetricsLog.record(
             .network, metricsID: loadBVID, title: detail.title, message: "retry after failure \(message)")
-        await PlayURLCache.shared.invalidate(bvid: loadBVID)
+        await PlayURLCache.shared.invalidate(bvid: loadBVID, cid: cid)
         if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
-        await VideoPreloadCenter.shared.invalidatePlayURLCache(for: loadBVID)
+        await VideoPreloadCenter.shared.invalidatePlayURLCache(for: loadBVID, cid: cid)
         if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
-        await api.clearCachedPlayURLFailures(bvid: loadBVID)
+        await api.clearCachedPlayURLFailures(bvid: loadBVID, cid: cid)
         if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
         cancelStartupPlayURLTask()
@@ -1471,6 +1488,7 @@ extension VideoDetailViewModel {
                 return .failed(owner.replacingGeneration(expectedGeneration))
             }
         } catch {
+            if finishServiceDenial(error, owner: owner.replacingGeneration(expectedGeneration)) != nil { return .serviceDenied }
             if await checkInterrupted(expectedGeneration) { return .discarded }
             guard stillOwnsRecovery(), !Self.isExpectedPlayURLCancellation(error) else { return .discarded }
             PlayerMetricsLog.record(
@@ -1479,7 +1497,7 @@ extension VideoDetailViewModel {
         }
         if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
-        await api.clearCachedPlayURLFailures(bvid: loadBVID)
+        await api.clearCachedPlayURLFailures(bvid: loadBVID, cid: cid)
         if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
         cancelStartupPlayURLTask()
@@ -1516,6 +1534,7 @@ extension VideoDetailViewModel {
                 throw BiliAPIError.emptyPlayURL
             }
         } catch {
+            if finishServiceDenial(error, owner: owner.replacingGeneration(expectedGeneration)) != nil { return .serviceDenied }
             if await checkInterrupted(expectedGeneration) { return .discarded }
             guard stillOwnsRecovery(), !Self.isExpectedPlayURLCancellation(error) else { return .discarded }
             PlayerMetricsLog.record(

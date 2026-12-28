@@ -490,7 +490,9 @@ extension BiliAPIClient {
             "playURLStage stage=\(stage, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) elapsedMs=\(elapsed, format: .fixed(precision: 1), privacy: .public) variants=\(variants.count, privacy: .public) playable=\(playableVariants.count, privacy: .public) highest=\(data?.highestPlayableQuality ?? 0, privacy: .public) durl=\((data?.durl?.isEmpty == false), privacy: .public) dash=\((data?.dash?.video?.isEmpty == false), privacy: .public) qualities=\(qualities.isEmpty ? "-" : qualities, privacy: .public) raw=\(data?.rawPlayURLSummary ?? "-", privacy: .public)"
         )
     }
-    func clearCachedPlayURLFailures(bvid: String) async { await state.clearPlayURLFailuresAndTasks(containing: bvid) }
+    func clearCachedPlayURLFailures(bvid: String, cid: Int? = nil) async {
+        await state.clearPlayURLFailuresAndTasks(containing: bvid, cid: cid)
+    }
     func clearPlaybackPerformanceTestState(bvid: String) async {
         await state.clearPlayURLFailuresAndTasks(containing: bvid)
         await state.clearVideoDetailTasks(containing: bvid)
@@ -616,7 +618,10 @@ extension BiliAPIClient {
             logPlayURLStage("\(stage)CachedFailure", bvid: bvid, cid: cid, start: start, error: cachedFailure)
             throw cachedFailure
         }
-        if let existingTask = await state.playURLStageTask(for: cacheKey) {
+        // Do not join an operation issued on the old path. Service cooldowns
+        // deliberately retain their credential-scoped key across path changes.
+        let stageKey = cacheKey + "|net=\(NetworkPathSnapshot.shared.networkGeneration)"
+        if let existingTask = await state.playURLStageTask(for: stageKey) {
             logPlayURLStage("\(stage)Joined", bvid: bvid, cid: cid, start: start)
             return try await Self.awaitSharedTask(existingTask.task)
         }
@@ -627,17 +632,17 @@ extension BiliAPIClient {
             try Task.checkCancellation()
             do {
                 let value = try await operation()
-                await state.clearPlayURLStageTask(for: cacheKey, id: requestID)
+                await state.clearPlayURLStageTask(for: stageKey, id: requestID)
                 return value
             } catch {
-                await state.clearPlayURLStageTask(for: cacheKey, id: requestID)
+                await state.clearPlayURLStageTask(for: stageKey, id: requestID)
                 logPlayURLStage(stage, bvid: bvid, cid: cid, start: start, error: error)
                 await state.storePlayURLFailure(error, for: cacheKey)
                 throw error
             }
         }
         let request = PendingPlayURLStageRequest(id: requestID, task: task)
-        if let existingTask = await state.insertPlayURLStageTaskIfAbsent(request, for: cacheKey) {
+        if let existingTask = await state.insertPlayURLStageTaskIfAbsent(request, for: stageKey) {
             task.cancel()
             await startGate.open()
             logPlayURLStage("\(stage)JoinedAfterRace", bvid: bvid, cid: cid, start: start)
@@ -817,7 +822,8 @@ extension BiliAPIClient {
             }
     }
     nonisolated func shouldRefreshWBIKeys(after error: Error) -> Bool {
-        shouldTryAlternatePlayURLCodec(after: error) || Self.isWBIRiskControlError(error)
+        // The inner signed request already owns its single bounded -352 key refresh.
+        shouldTryAlternatePlayURLCodec(after: error)
     }
     nonisolated func shouldRetryWBIAnonymously(after error: Error) -> Bool {
         guard let biliError = error as? BiliAPIError else { return false }
@@ -927,7 +933,7 @@ extension BiliAPIClient {
         }
     }
     func appEndpointPlayURLRescue(bvid: String, cid: Int, requestedQuality: Int, raceStart: CFTimeInterval,
-        lastError: Error?) async -> StartupPlayURLRaceResult? {
+        lastError: Error?) async throws -> StartupPlayURLRaceResult? {
         let start = CACurrentMediaTime()
         let context = await playbackAPIRequestContext()
         guard let accessKey = context.appAccessKey, !accessKey.isEmpty else {
@@ -955,6 +961,7 @@ extension BiliAPIClient {
                     result: "failure", requestedQuality: requestedQuality,
                     elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: start), lastError: error,
                     data: nil), bvid: bvid)
+            if let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) { throw denial }
             return nil
         }
     }
@@ -1356,6 +1363,12 @@ extension BiliAPIClient {
                     racedData: racedStartupResult?.data, effectiveDeadline: effectiveDeadline)
                 throw error
             }
+            if bestStartupData == nil, let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
+                recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus: "serviceDenied",
+                    selectedData: nil, outcome: "serviceDenied", racedData: racedStartupResult?.data,
+                    effectiveDeadline: effectiveDeadline)
+                throw denial
+            }
             fullFallbackStatus = "failure"
             logPlayURLStage("startupFullFallback", bvid: bvid, cid: cid, start: requestStart, error: error)
         }
@@ -1442,6 +1455,9 @@ extension BiliAPIClient {
         StartupWBIRouteHintKey(bvid: bvid, cid: cid, requestedQuality: requestedQuality, accountMID: accountMID,
             credentialVersion: credentialVersion)
     }
+    nonisolated static func admittedStartupRouteHint(_ hint: StartupWBIRouteHint?, allowsWebpageForCID: Bool) -> StartupWBIRouteHint? {
+        hint == .webpageOnly && !allowsWebpageForCID ? nil : hint
+    }
     nonisolated static let webpageHedgePromotionGraceNanoseconds = SharedStartupPlayURLRace.webpageHedgePromotionGraceNanoseconds
     func fetchRacedStartupPlayURL(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
         requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource,
@@ -1451,29 +1467,38 @@ extension BiliAPIClient {
         let raceSuspensionStart = StartupPlayURLAppSuspensionTracker.shared.capture()
         let wbiStageTracker = StartupPlayURLWBIStageTracker()
         let suppressionStatus = await startupWBISuppressionStatus()
+        // No alternate endpoint is a substitute for a still-active service rejection.
+        switch suppressionStatus?.reason {
+        case "api.-351": throw BiliAPIError.api(code: -351, message: "播放接口被临时限制")
+        case "api.-352": throw BiliAPIError.api(code: -352, message: "播放接口被临时限制")
+        default: break
+        }
         let piliPlusStyleEnabled = PiliPlusStylePlayURLSelectionExperiment.stored()
         let prefetchedContext: PlaybackAPIRequestContext?
+        let allowsWebpageForCID = allowsWebpageFallback ?? (cid <= 0 || page != nil)
         let routeHint: StartupWBIRouteHint?
         if piliPlusStyleEnabled {
             let context = await playbackAPIRequestContext()
             prefetchedContext = context
-            routeHint = await state.startupWBIRouteHint(
+            let storedHint = await state.startupWBIRouteHint(
                 for: Self.startupWBIRouteHintKey(
                     bvid: bvid, cid: cid, requestedQuality: requestedQuality, accountMID: context.currentUserMID,
                     credentialVersion: context.playbackCredentialVersion))
+            routeHint = Self.admittedStartupRouteHint(storedHint, allowsWebpageForCID: allowsWebpageForCID)
         } else {
             prefetchedContext = nil
             routeHint = nil
         }
         let shouldRaceWBI = suppressionStatus == nil && routeHint != .webpageOnly
+        guard shouldRaceWBI || allowsWebpageForCID else { return nil } // no eligible startup race route
         let playbackEnvironment = PlaybackEnvironment.current
         let startupGrace = playbackEnvironment.preferredPlayURLStartupGrace
         let schedulingDecision = await StartupPlayURLRoutePerformanceStore.shared.decision(
             networkClass: playbackEnvironment.networkClass, wbiAvailable: shouldRaceWBI
         ).preferringWBIForPiliPlus(piliPlusStyleEnabled: piliPlusStyleEnabled, wbiAvailable: shouldRaceWBI)
-        let allowsWebpageForCID = allowsWebpageFallback ?? (cid <= 0 || page != nil)
         let routingPlan = StartupPlayURLRoutingPlan(schedulingDecision: schedulingDecision,
             shouldRaceWBI: shouldRaceWBI, piliPlusStyleEnabled: piliPlusStyleEnabled,
+            allowsWebpage: allowsWebpageForCID,
             allowsDelayedHedge: allowsWebpageForCID && requestSource.recordsSchedulerFeedback && !playbackEnvironment.shouldPreferConservativePlayback)
         let schedulerBaseMessage = shouldRaceWBI
             ? (routingPlan.defersWebpageFallbackUntilWBIFailure && !routingPlan.startsWebpageHedge
@@ -1556,7 +1581,10 @@ extension BiliAPIClient {
                 }
             },onGraceExpired:{[self] in logPlayURLStage("startupRaceGraceExpired",bvid:bvid,cid:cid,start:raceStart)},
             onCancellation:{emitHedgeDiagnostic("externalCancel",$0)})
-        guard !Task.isCancelled else{return nil}
+        try Task.checkCancellation()
+        if let error = outcome.lastError, let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
+            throw denial
+        }
         var best=outcome.best
         if let best{
             if !best.data.hasPlayableMediaQuality(requestedQuality),!best.isVerifiedUnavailablePreferredFallback{
@@ -1565,7 +1593,7 @@ extension BiliAPIClient {
         }else if let error=outcome.lastError{
             logPlayURLStage("startupRaceFailed",bvid:bvid,cid:cid,start:raceStart,error:error)
         }
-        if best==nil,let rescue=await appEndpointPlayURLRescue(bvid:bvid,cid:cid,requestedQuality:requestedQuality,
+        if best==nil,let rescue=try await appEndpointPlayURLRescue(bvid:bvid,cid:cid,requestedQuality:requestedQuality,
             raceStart:raceStart,lastError:outcome.lastError){
             logPlayURLStage("startupAppEndpointRescueAccepted",bvid:bvid,cid:cid,start:raceStart,data:rescue.data)
             best=rescue

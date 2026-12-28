@@ -426,7 +426,9 @@ actor StartupWBIRouteHintStore {
             entries[$0.key] = nil
         }
     }
-    func clear(containing bvid: String) { entries.keys.filter { $0.bvid == bvid }.forEach { entries[$0] = nil } }
+    func clear(containing bvid: String, cid: Int? = nil) {
+        entries.keys.filter { $0.bvid == bvid && (cid == nil || $0.cid == cid) }.forEach { entries[$0] = nil }
+    }
     func clear() { entries.removeAll() }
 }
 
@@ -830,7 +832,11 @@ nonisolated enum SharedStartupPlayURLRace {
                             guard !Task.isCancelled,!startedDeferred.withLock({$0}) else{return cancelled}
                             return StartupPlayURLAttempt(stage:"startupWebpageHedge",route:.webpage,elapsedMilliseconds:elapsed,
                                 data:data,error:nil,isAuthoritativePlayURLSource:true)
-                        }catch{return cancelled}
+                        }catch{
+                            guard let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) else {return cancelled}
+                            return StartupPlayURLAttempt(stage:"startupWebpageHedge",route:.webpage,elapsedMilliseconds:nil,
+                                data:nil,error:denial,isAuthoritativePlayURLSource:true)
+                        }
                     }
                 }
                 if !routingPlan.defersWebpageFallbackUntilWBIFailure{
@@ -888,6 +894,12 @@ nonisolated enum SharedStartupPlayURLRace {
                 }
                 if let error=attempt.error{
                     lastError=error;observedErrors.append(error)
+                    if let denial = SharedFullPlayURLFallbackTransaction.serviceDenial(error) {
+                        webpageHedge?.task.cancel()
+                        queue.finishAndCancelRemaining()
+                        await onObservation(.init(attempt:attempt,hasRequestedMedia:false,accepted:false,fallbackStatus:await status()))
+                        return Outcome(best:best,lastError:denial,observedErrors:observedErrors)
+                    }
                     if attempt.data==nil{await onObservation(.init(attempt:attempt,hasRequestedMedia:false,accepted:false,fallbackStatus:await status()))}
                     startDeferred=attempt.route == .wbi
                 }

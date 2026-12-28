@@ -275,15 +275,20 @@ actor BiliAPIClientState {
     func clearPlayURLStageTask(for key: String, id: UUID) {
         if playURLStageTasks[key]?.id == id { playURLStageTasks[key] = nil }
     }
-    func clearPlayURLFailuresAndTasks(containing bvid: String) async {
+    func clearPlayURLFailuresAndTasks(containing bvid: String, cid: Int? = nil) async {
         guard !bvid.isEmpty else { return }
-        await startupWBIRouteHints.clear(containing: bvid)
-        for key in playURLFailureCache.keys.filter({ $0.contains("|\(bvid)|") }) { playURLFailureCache[key] = nil }
-        for key in playURLStageTasks.keys.filter({ $0.contains("|\(bvid)|") }) {
+        await startupWBIRouteHints.clear(containing: bvid, cid: cid)
+        let identity = "|\(bvid)|" + (cid.map { "\($0)|" } ?? "")
+        // A retry invalidates local work, not an unexpired service denial.
+        for (key, failure) in playURLFailureCache where key.contains(identity)
+            && SharedFullPlayURLFallbackTransaction.serviceDenial(failure.error) == nil {
+            playURLFailureCache[key] = nil
+        }
+        for key in playURLStageTasks.keys.filter({ $0.contains(identity) }) {
             playURLStageTasks[key]?.task.cancel()
             playURLStageTasks[key] = nil
         }
-        for key in playURLRequestTasks.keys.filter({ $0.cacheKey.bvid == bvid }) {
+        for key in playURLRequestTasks.keys.filter({ $0.cacheKey.bvid == bvid && (cid == nil || $0.cacheKey.cid == cid) }) {
             playURLRequestTasks[key]?.task.cancel()
             playURLRequestTasks[key] = nil
         }
