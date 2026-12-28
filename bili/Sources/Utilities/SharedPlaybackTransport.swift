@@ -768,20 +768,357 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         }
     }
 }
+nonisolated enum StartupLaunchCacheDisposition: String, Equatable, Sendable {
+    case hit
+    case miss
+    case unknown
+
+    static func from(rawValue: String?) -> Self {
+        switch rawValue {
+        case "hit", "ready", "joined", "cacheOther":
+            return .hit
+        case "miss", "unusableFallback":
+            return .miss
+        default:
+            return .unknown
+        }
+    }
+
+    static func displayTitle(disposition: Self, rawValue: String?) -> String {
+        switch disposition {
+        case .hit:
+            switch rawValue {
+            case "ready": return "命中（预热已就绪）"
+            case "joined": return "命中（复用预热）"
+            default: return "命中"
+            }
+        case .miss:
+            return "未命中"
+        case .unknown:
+            return "未记录"
+        }
+    }
+}
+
+nonisolated enum StartupLaunchEngineMarker: String, Equatable, Sendable {
+    case mpv
+    case avplayer
+    case unknown
+
+    static func from(rawValue: String?) -> Self {
+        guard let normalized = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else { return .unknown }
+        if normalized.contains("mpv") { return .mpv }
+        if normalized.contains("avplayer") || normalized.contains("hls") { return .avplayer }
+        return .unknown
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .mpv: return "MPV"
+        case .avplayer: return "AVPlayer"
+        case .unknown: return "未记录"
+        }
+    }
+}
+
+nonisolated enum StartupLaunchTotalEvidenceKind: String, Equatable, Sendable {
+    case qualifiedDrawable
+    case engineFirstFrameMarker
+    case pending
+    case failed
+    case excludedResume
+    case unrecorded
+
+    var displayTitle: String {
+        switch self {
+        case .qualifiedDrawable: return "首帧上屏证据"
+        case .engineFirstFrameMarker: return "引擎首帧标记"
+        case .pending: return "等待首帧"
+        case .failed: return "未成功起播"
+        case .excludedResume: return "续播不计冷启动"
+        case .unrecorded: return "未记录"
+        }
+    }
+}
+
+nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
+    let ownerID: UUID
+    let tapID: UUID
+    let bvid: String
+    let cid: Int?
+    let attemptID: UUID?
+    let attemptIndex: Int
+    let source: String
+    let apiReadyMs: Double?
+    let loadSubmittedMs: Double?
+    let fileLoadedMs: Double?
+    let audioReadyMs: Double?
+    let videoAdvanceMs: Double?
+    let qualifiedDrawableMs: Double?
+    let engineFirstFrameMarkerMs: Double?
+    let detailReadyMs: Double?
+    let apiAdmittedMs: Double?
+    let viewModelInitMs: Double?
+    let totalMs: Double?
+    let totalEvidenceKind: StartupLaunchTotalEvidenceKind
+    let cacheDisposition: StartupLaunchCacheDisposition
+    let rawCacheDisposition: String?
+    let playURLSource: String?
+    let engineMarker: StartupLaunchEngineMarker
+    let isResumeExcluded: Bool
+    let failureReason: String?
+    let invalidationReason: String?
+
+    func matches(
+        ownerID: UUID,
+        tapID: UUID? = nil,
+        bvid: String,
+        cid: Int?,
+        attemptID: UUID? = nil
+    ) -> Bool {
+        guard self.ownerID == ownerID, !bvid.isEmpty, self.bvid == bvid else { return false }
+        if let tapID, self.tapID != tapID { return false }
+        if let expectedCID = cid {
+            guard self.cid == expectedCID || (self.cid == nil && tapID == self.tapID) else { return false }
+        } else if self.cid != nil {
+            return false
+        }
+        if let attemptID, self.attemptID != attemptID { return false }
+        return true
+    }
+}
+
+nonisolated enum StartupStageMeasurementState: Equatable, Sendable {
+    case sequential(deltaMs: Double)
+    case parallel(deltaMs: Double, endOffsetMs: Double)
+    case unrecorded
+}
+
+nonisolated struct StartupDiagnosticsStageRow: Equatable, Sendable {
+    let title: String
+    let value: String
+    let state: StartupStageMeasurementState
+}
+
+nonisolated struct StartupDiagnosticsRow: Equatable, Sendable {
+    let title: String
+    let value: String
+}
+
+nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
+    static let unrecordedText = "未记录"
+    static let phaseNote = "同次点击单调时钟 6 段拆分；并行阶段会标注早于前项毫秒数，未观测阶段显示未记录（不以 0 ms 代替）。"
+    static let stageTitles: [String] = [
+        "点击 → 取流完成",
+        "取流完成 → 播放器提交",
+        "提交 → 文件打开",
+        "文件打开 → 音频就绪",
+        "音频就绪 → 视频推进",
+        "视频推进 → 首帧上屏证据",
+    ]
+
+    let totalText: String
+    let totalEvidenceKind: StartupLaunchTotalEvidenceKind
+    let totalMs: Double?
+    let stageRows: [StartupDiagnosticsStageRow]
+    let contextRows: [StartupDiagnosticsRow]
+    let snapshot: StartupLaunchDiagnosticsSnapshot?
+
+    var exportLines: [String] {
+        var lines: [String] = [
+            "总首帧：\(totalText)",
+            Self.phaseNote,
+        ]
+        lines.append(contentsOf: stageRows.map { "\($0.title)：\($0.value)" })
+        lines.append(contentsOf: contextRows.map { "\($0.title)：\($0.value)" })
+        return lines
+    }
+
+    static func formatMilliseconds(_ value: Double) -> String {
+        "\(Int(value.rounded())) ms"
+    }
+
+    static func formatOffsetMilliseconds(_ value: Double?) -> String {
+        guard let value, value.isFinite, value >= 0 else { return unrecordedText }
+        return "距点击 +\(Int(value.rounded())) ms"
+    }
+
+    static func evaluateStage(
+        title: String,
+        startMs: Double?,
+        endMs: Double?,
+        isExcluded: Bool
+    ) -> StartupDiagnosticsStageRow {
+        guard !isExcluded,
+              let startMs, let endMs,
+              startMs.isFinite, endMs.isFinite,
+              startMs >= 0, endMs >= 0
+        else {
+            return StartupDiagnosticsStageRow(title: title, value: unrecordedText, state: .unrecorded)
+        }
+        let delta = endMs - startMs
+        if delta < 0 {
+            let leadMs = max(1, Int((-delta).rounded()))
+            let endOffset = Int(endMs.rounded())
+            return StartupDiagnosticsStageRow(
+                title: title,
+                value: "并行（早于前项 \(leadMs) ms · 距点击 +\(endOffset) ms）",
+                state: .parallel(deltaMs: delta, endOffsetMs: endMs))
+        }
+        return StartupDiagnosticsStageRow(
+            title: title,
+            value: formatMilliseconds(delta),
+            state: .sequential(deltaMs: delta))
+    }
+
+    static func make(
+        snapshot: StartupLaunchDiagnosticsSnapshot?,
+        fallbackEngineFirstFrameMs: Int? = nil,
+        fallbackEngine: StartupLaunchEngineMarker = .unknown,
+        isPending: Bool = false,
+        didFail: Bool = false,
+        isResume: Bool = false
+    ) -> Self {
+        let excluded: Bool = {
+            if let snapshot {
+                if snapshot.isResumeExcluded { return true }
+                if snapshot.qualifiedDrawableMs != nil || snapshot.engineFirstFrameMarkerMs != nil { return false }
+                return isResume
+            }
+            return isResume
+        }()
+        let totalKind: StartupLaunchTotalEvidenceKind
+        let totalMs: Double?
+        let totalText: String
+
+        if let snapshot {
+            if excluded {
+                totalKind = .excludedResume
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            } else if let qualified = snapshot.qualifiedDrawableMs, qualified.isFinite, qualified >= 0 {
+                totalKind = .qualifiedDrawable
+                totalMs = qualified
+                totalText = "\(formatMilliseconds(qualified))（\(totalKind.displayTitle)）"
+            } else if let engineMarkerMs = snapshot.engineFirstFrameMarkerMs, engineMarkerMs.isFinite, engineMarkerMs >= 0 {
+                totalKind = .engineFirstFrameMarker
+                totalMs = engineMarkerMs
+                totalText = "\(formatMilliseconds(engineMarkerMs))（\(totalKind.displayTitle)）"
+            } else if snapshot.failureReason != nil || didFail {
+                totalKind = .failed
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            } else if snapshot.invalidationReason != nil {
+                totalKind = .unrecorded
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            } else {
+                totalKind = .pending
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            }
+        } else {
+            if isResume {
+                totalKind = .excludedResume
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            } else if let fallbackMs = fallbackEngineFirstFrameMs, fallbackMs >= 0 {
+                totalKind = .engineFirstFrameMarker
+                totalMs = Double(fallbackMs)
+                totalText = "\(fallbackMs) ms（\(totalKind.displayTitle)）"
+            } else if didFail {
+                totalKind = .failed
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            } else if isPending {
+                totalKind = .pending
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            } else {
+                totalKind = .unrecorded
+                totalMs = nil
+                totalText = totalKind.displayTitle
+            }
+        }
+
+        let tapMs: Double? = snapshot != nil ? 0.0 : nil
+        let stageRows: [StartupDiagnosticsStageRow] = [
+            evaluateStage(title: stageTitles[0], startMs: tapMs, endMs: snapshot?.apiReadyMs, isExcluded: excluded),
+            evaluateStage(title: stageTitles[1], startMs: snapshot?.apiReadyMs, endMs: snapshot?.loadSubmittedMs, isExcluded: excluded),
+            evaluateStage(title: stageTitles[2], startMs: snapshot?.loadSubmittedMs, endMs: snapshot?.fileLoadedMs, isExcluded: excluded),
+            evaluateStage(title: stageTitles[3], startMs: snapshot?.fileLoadedMs, endMs: snapshot?.audioReadyMs, isExcluded: excluded),
+            evaluateStage(title: stageTitles[4], startMs: snapshot?.audioReadyMs, endMs: snapshot?.videoAdvanceMs, isExcluded: excluded),
+            evaluateStage(title: stageTitles[5], startMs: snapshot?.videoAdvanceMs, endMs: snapshot?.qualifiedDrawableMs, isExcluded: excluded),
+        ]
+
+        let effectiveEngine: StartupLaunchEngineMarker = {
+            if let snapEngine = snapshot?.engineMarker, snapEngine != .unknown { return snapEngine }
+            return fallbackEngine
+        }()
+        let cacheText = excluded
+            ? unrecordedText
+            : StartupLaunchCacheDisposition.displayTitle(
+                disposition: snapshot?.cacheDisposition ?? .unknown,
+                rawValue: snapshot?.rawCacheDisposition)
+
+        var contextRows: [StartupDiagnosticsRow] = [
+            StartupDiagnosticsRow(title: "详情就绪", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.detailReadyMs)),
+            StartupDiagnosticsRow(title: "取流准入", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.apiAdmittedMs)),
+            StartupDiagnosticsRow(title: "取流就绪", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.apiReadyMs)),
+            StartupDiagnosticsRow(title: "VM 初始化", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.viewModelInitMs)),
+            StartupDiagnosticsRow(title: "取流缓存", value: cacheText),
+            StartupDiagnosticsRow(title: "引擎与口径", value: "\(effectiveEngine.displayTitle) · \(totalKind.displayTitle)"),
+        ]
+        if !excluded, let reason = snapshot?.failureReason ?? snapshot?.invalidationReason, !reason.isEmpty {
+            contextRows.append(StartupDiagnosticsRow(title: "启动状态备注", value: reason))
+        }
+
+        return StartupDiagnosticsPresentation(
+            totalText: totalText,
+            totalEvidenceKind: totalKind,
+            totalMs: totalMs,
+            stageRows: stageRows,
+            contextRows: contextRows,
+            snapshot: snapshot)
+    }
+}
+
 @MainActor final class StartupTapMeasurementLedger {
     static let shared=StartupTapMeasurementLedger()
+    static let snapshotDidChangeNotification = Notification.Name("StartupTapMeasurementLedger.snapshotDidChange")
+    static let snapshotOwnerIDUserInfoKey = "ownerID"
+    private static let maxRetainedSnapshotOwners = 16
     private struct Record {
-        let owner: UUID
+        var owner: UUID
         var intent: StartupTapIntent
         var claimed=false
         var boundCID:Int?
         var attempt:UUID?
         var attemptIndex=0
         var data:[String:String]=[:]
+        var detailReadyMs: Double?
+        var apiAdmittedMs: Double?
+        var apiReadyMs: Double?
+        var viewModelInitMs: Double?
+        var loadSubmittedMs: Double?
+        var fileLoadedMs: Double?
+        var audioReadyMs: Double?
+        var videoAdvanceMs: Double?
+        var qualifiedDrawableMs: Double?
+        var engineFirstFrameMarkerMs: Double?
+        var rawCacheDisposition: String?
+        var playURLSource: String?
+        var engineMarker: StartupLaunchEngineMarker = .unknown
+        var isResumeExcluded = false
+        var failureReason: String?
+        var invalidationReason: String?
     }
     private let legacyOwner=UUID()
     private var records:[UUID:Record]=[:]
     private var activeByOwner:[UUID:UUID]=[:]
+    private var latestSnapshotsByOwner:[UUID:StartupLaunchDiagnosticsSnapshot]=[:]
+    private var snapshotOwnerOrder:[UUID]=[]
     private var qualifiedCacheOutcomes=StartupQualifiedCacheOutcomes()
     private let clock:()->Double
     private let eventSink:(([String:String])->Void)?
@@ -790,6 +1127,42 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
     }
     func cacheOutcomeSnapshot() -> StartupQualifiedCacheOutcomes { qualifiedCacheOutcomes }
     func resetCacheOutcomeSnapshot() { qualifiedCacheOutcomes = .init() }
+    var retainedSnapshotOwnerCount: Int { latestSnapshotsByOwner.count }
+
+    func snapshot(
+        ownerID: UUID,
+        tapID: UUID? = nil,
+        bvid: String,
+        cid: Int?,
+        attemptID: UUID? = nil
+    ) -> StartupLaunchDiagnosticsSnapshot? {
+        guard let snapshot = latestSnapshotsByOwner[ownerID],
+              snapshot.matches(ownerID: ownerID, tapID: tapID, bvid: bvid, cid: cid, attemptID: attemptID)
+        else { return nil }
+        return snapshot
+    }
+
+    func presentation(
+        ownerID: UUID,
+        tapID: UUID? = nil,
+        bvid: String,
+        cid: Int?,
+        attemptID: UUID? = nil,
+        fallbackEngineFirstFrameMs: Int? = nil,
+        fallbackEngine: StartupLaunchEngineMarker = .unknown,
+        isPending: Bool = false,
+        didFail: Bool = false,
+        isResume: Bool = false
+    ) -> StartupDiagnosticsPresentation {
+        let matched = snapshot(ownerID: ownerID, tapID: tapID, bvid: bvid, cid: cid, attemptID: attemptID)
+        return StartupDiagnosticsPresentation.make(
+            snapshot: matched,
+            fallbackEngineFirstFrameMs: fallbackEngineFirstFrameMs,
+            fallbackEngine: fallbackEngine,
+            isPending: isPending,
+            didFail: didFail,
+            isResume: isResume)
+    }
 
     @discardableResult func begin(bvid:String,cid:Int?,source:String,at:Double=CACurrentMediaTime(),
         ownerID:UUID?=nil)->StartupTapIntent? {
@@ -810,6 +1183,7 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         let record=Record(owner:owner,intent:intent)
         records[intent.id]=record;activeByOwner[owner]=intent.id
         emit(record,phase:"tap")
+        storeSnapshot(for:record)
         return intent
     }
     /// Resolve only before claim. A supplied exact CID/BVID must agree with the
@@ -822,21 +1196,39 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         record.intent=StartupTapIntent(id:intent.id,bvid:bvid,cid:cid,at:record.intent.at,source:record.intent.source)
         record.data["tapToResolutionReadyMs"]=String(format:"%.1f",(at-record.intent.at)*1000)
         records[intent.id]=record;emit(record,phase:"resolved")
+        storeSnapshot(for:record)
         return record.intent
     }
-    func claim(bvid:String,cid:Int?,at:Double=CACurrentMediaTime(),ownerID:UUID?=nil)->StartupTapIntent? {
-        guard let id=activeByOwner[ownerID ?? legacyOwner],var record=records[id],!record.claimed,
+    func claim(bvid:String,cid:Int?,at:Double=CACurrentMediaTime(),ownerID:UUID?=nil,targetOwnerID:UUID?=nil)->StartupTapIntent? {
+        let sourceOwner = ownerID ?? legacyOwner
+        guard let id=activeByOwner[sourceOwner],var record=records[id],!record.claimed,
               record.intent.matches(bvid:bvid,cid:cid,now:at) else{return nil}
-        record.claimed=true;records[id]=record;return record.intent
+        if let targetOwnerID, targetOwnerID != sourceOwner {
+            if let previous = activeByOwner[targetOwnerID], let previousRecord = records[previous] {
+                retire(previousRecord, reason: "superseded")
+            }
+            if activeByOwner[sourceOwner] == id { activeByOwner[sourceOwner] = nil }
+            if latestSnapshotsByOwner[sourceOwner]?.tapID == id {
+                latestSnapshotsByOwner.removeValue(forKey: sourceOwner)
+                snapshotOwnerOrder.removeAll { $0 == sourceOwner }
+            }
+            record.owner = targetOwnerID
+            activeByOwner[targetOwnerID] = id
+        }
+        record.claimed=true;records[id]=record
+        storeSnapshot(for:record)
+        return record.intent
     }
-    func matches(_ intent:StartupTapIntent,bvid:String,cid:Int?,at:Double=CACurrentMediaTime())->Bool {
+    func matches(_ intent:StartupTapIntent,bvid:String,cid:Int?,at:Double?=nil)->Bool {
         guard let record=records[intent.id],record.claimed,
-              record.intent.matches(bvid:bvid,cid:cid,now:at) else{return false}
+              record.intent.matches(bvid:bvid,cid:cid,now:at ?? clock()) else{return false}
         return record.boundCID==nil || record.boundCID==cid
     }
     func bind(_ intent:StartupTapIntent,bvid:String,cid:Int)->Bool {
-        guard cid>0,matches(intent,bvid:bvid,cid:cid),var record=records[intent.id] else{return false}
-        record.boundCID=cid;records[intent.id]=record;return true
+        guard cid>0,matches(intent,bvid:bvid,cid:cid,at:clock()),var record=records[intent.id] else{return false}
+        record.boundCID=cid;records[intent.id]=record
+        storeSnapshot(for:record)
+        return true
     }
     func beginAttempt(_ intent:StartupTapIntent,bvid:String)->UUID? {
         guard var record=records[intent.id],let cid=record.boundCID,
@@ -859,7 +1251,17 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
                     "nativeExpectsExternalAudio","nativeDeclaredCandidateIndex"] {
             record.data[key]=nil
         }
-        records[intent.id]=record;emit(record,phase:"attempt");return id
+        record.loadSubmittedMs = nil
+        record.fileLoadedMs = nil
+        record.audioReadyMs = nil
+        record.videoAdvanceMs = nil
+        record.qualifiedDrawableMs = nil
+        record.engineFirstFrameMarkerMs = nil
+        record.failureReason = nil
+        record.invalidationReason = nil
+        records[intent.id]=record;emit(record,phase:"attempt")
+        storeSnapshot(for:record)
+        return id
     }
     func active(_ intent:StartupTapIntent,attempt id:UUID)->Bool {
         guard let record=records[intent.id],record.attempt==id else{return false}
@@ -879,9 +1281,119 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         record.data["regionalEvidenceScope"]="initialPlannedManifest"
         records[intent.id]=record
     }
+    func recordDetailReady(_ intent: StartupTapIntent, at: Double = CACurrentMediaTime()) {
+        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+        if record.detailReadyMs == nil {
+            let ms = (at - record.intent.at) * 1000
+            record.detailReadyMs = ms
+            record.data["detailReadyMs"] = String(format: "%.1f", ms)
+            records[intent.id] = record
+            storeSnapshot(for: record)
+        }
+    }
+    func recordAPIAdmitted(_ intent: StartupTapIntent, at: Double = CACurrentMediaTime()) {
+        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+        if record.apiAdmittedMs == nil {
+            let ms = (at - record.intent.at) * 1000
+            record.apiAdmittedMs = ms
+            record.data["apiAdmittedMs"] = String(format: "%.1f", ms)
+            records[intent.id] = record
+            storeSnapshot(for: record)
+        }
+    }
+    func recordAPIReady(
+        _ intent: StartupTapIntent,
+        cacheDisposition: String? = nil,
+        playURLSource: String? = nil,
+        at: Double = CACurrentMediaTime()
+    ) {
+        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+        var changed = false
+        if record.apiReadyMs == nil {
+            let ms = (at - record.intent.at) * 1000
+            record.apiReadyMs = ms
+            record.data["apiReadyMs"] = String(format: "%.1f", ms)
+            changed = true
+        }
+        if let cacheDisposition, !cacheDisposition.isEmpty {
+            record.rawCacheDisposition = cacheDisposition
+            record.data["cache"] = cacheDisposition
+            changed = true
+        }
+        if let playURLSource, !playURLSource.isEmpty {
+            record.playURLSource = playURLSource
+            record.data["playURLSource"] = playURLSource
+            changed = true
+        }
+        if changed {
+            records[intent.id] = record
+            storeSnapshot(for: record)
+        }
+    }
+    func recordViewModelInit(
+        _ intent: StartupTapIntent,
+        engine: StartupLaunchEngineMarker? = nil,
+        at: Double = CACurrentMediaTime()
+    ) {
+        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+        var changed = false
+        if record.viewModelInitMs == nil {
+            let ms = (at - record.intent.at) * 1000
+            record.viewModelInitMs = ms
+            record.data["viewModelInitMs"] = String(format: "%.1f", ms)
+            changed = true
+        }
+        if let engine, engine != .unknown {
+            record.engineMarker = engine
+            record.data["engine"] = engine.rawValue
+            changed = true
+        }
+        if changed {
+            records[intent.id] = record
+            storeSnapshot(for: record)
+        }
+    }
+    func recordEngine(_ intent: StartupTapIntent, engine: StartupLaunchEngineMarker) {
+        guard engine != .unknown, var record = records[intent.id] else { return }
+        record.engineMarker = engine
+        record.data["engine"] = engine.rawValue
+        records[intent.id] = record
+        storeSnapshot(for: record)
+    }
+    func recordEngineFirstFrameMarker(
+        _ intent: StartupTapIntent,
+        attempt id: UUID? = nil,
+        engine: StartupLaunchEngineMarker? = nil,
+        at: Double = CACurrentMediaTime()
+    ) {
+        if let id, !active(intent, attempt: id) { return }
+        guard var record = records[intent.id], at.isFinite, at >= record.intent.at else { return }
+        if let engine, engine != .unknown {
+            record.engineMarker = engine
+            record.data["engine"] = engine.rawValue
+        }
+        if record.engineFirstFrameMarkerMs == nil {
+            let ms = (at - record.intent.at) * 1000
+            record.engineFirstFrameMarkerMs = ms
+            record.data["engineFirstFrameMarkerMs"] = String(format: "%.1f", ms)
+        }
+        records[intent.id] = record
+        storeSnapshot(for: record)
+    }
+    func recordLaunchFailure(_ intent: StartupTapIntent, attempt id: UUID? = nil, reason: String) {
+        if let id, !active(intent, attempt: id) { return }
+        guard var record = records[intent.id], record.qualifiedDrawableMs == nil, !record.isResumeExcluded else { return }
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        record.failureReason = trimmed.isEmpty ? "playbackFailed" : trimmed
+        records[intent.id] = record
+        storeSnapshot(for: record)
+    }
     func evidence(_ intent:StartupTapIntent,values:[String:String]){
         guard var record=records[intent.id] else{return}
-        record.data.merge(values){_,new in new};records[intent.id]=record
+        record.data.merge(values){_,new in new}
+        applyEvidenceMetadata(values, to: &record)
+        records[intent.id]=record
+        storeSnapshot(for:record)
     }
     func evidence(_ intent:StartupTapIntent,attempt id:UUID,values:[String:String]){
         guard active(intent,attempt:id) else{return}
@@ -889,16 +1401,29 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
     }
     func stage(_ intent:StartupTapIntent,attempt id:UUID,name:String,at:Double=CACurrentMediaTime()){
         guard active(intent,attempt:id),var record=records[intent.id],at.isFinite,at>=record.intent.at else{return}
-        if record.data[name]==nil{record.data[name]=String(format:"%.1f",(at-record.intent.at)*1000);records[intent.id]=record}
+        let ms = (at - record.intent.at) * 1000
+        var updated = false
+        if record.data[name]==nil{
+            record.data[name]=String(format:"%.1f",ms)
+            updated = true
+        }
+        if applyStageTimestamp(name: name, ms: ms, to: &record) { updated = true }
+        if updated {
+            records[intent.id]=record
+            storeSnapshot(for:record)
+        }
     }
     func complete(_ intent:StartupTapIntent,attempt id:UUID,presentedAt:Double,armedAt:Double,observedAt:Double){
-        guard active(intent,attempt:id),let record=records[intent.id],
+        guard active(intent,attempt:id),var record=records[intent.id],
             StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt),
             presentedAt>=record.intent.at else{return}
+        let qualifiedMs = (presentedAt - record.intent.at) * 1000
+        record.qualifiedDrawableMs = qualifiedMs
         qualifiedCacheOutcomes.record(record.data["cache"])
         emit(record,phase:"qualifiedDrawable",extra:[
-            "qualifiedDrawableMs":String(format:"%.1f",(presentedAt-record.intent.at)*1000),
+            "qualifiedDrawableMs":String(format:"%.1f",qualifiedMs),
             "presentationEvidence":"postAdvanceMetalDrawableUpperBound","exactVideoPTS":"unknown","visiblePixels":"unknown"])
+        storeSnapshot(for:record)
         remove(record)
     }
     func invalidate(_ intent:StartupTapIntent,reason:String){
@@ -906,11 +1431,139 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         retire(record,reason:reason)
     }
     private func retire(_ record:Record,reason:String){
-        emit(record,phase:"unknown",extra:["reason":reason]);remove(record)
+        var retired = record
+        retired.invalidationReason = reason
+        if reason == "startupResumeExcluded" || retired.data["cohort"] == "resume" {
+            retired.isResumeExcluded = true
+        }
+        emit(retired,phase:"unknown",extra:["reason":reason])
+        storeSnapshot(for:retired)
+        remove(retired)
     }
     private func remove(_ record:Record){
         records[record.intent.id]=nil
         if activeByOwner[record.owner]==record.intent.id{activeByOwner[record.owner]=nil}
+    }
+    private func parseNonNegativeDouble(_ value: String?) -> Double? {
+        guard let value, let parsed = Double(value), parsed.isFinite, parsed >= 0 else { return nil }
+        return parsed
+    }
+    private func applyEvidenceMetadata(_ values: [String: String], to record: inout Record) {
+        if let cache = values["cache"], !cache.isEmpty { record.rawCacheDisposition = cache }
+        if let playURLSource = values["playURLSource"], !playURLSource.isEmpty { record.playURLSource = playURLSource }
+        if let engine = values["engine"] {
+            let parsed = StartupLaunchEngineMarker.from(rawValue: engine)
+            if parsed != .unknown { record.engineMarker = parsed }
+        }
+        if values["cohort"] == "resume" { record.isResumeExcluded = true }
+        if record.apiReadyMs == nil, let ms = parseNonNegativeDouble(values["apiReadyMs"] ?? values["macAPIResultReceivedMs"]) {
+            record.apiReadyMs = ms
+        }
+        if record.apiAdmittedMs == nil, let ms = parseNonNegativeDouble(values["apiAdmittedMs"] ?? values["macAPIAdmittedMs"]) {
+            record.apiAdmittedMs = ms
+        }
+        if record.detailReadyMs == nil, let ms = parseNonNegativeDouble(values["detailReadyMs"] ?? values["macDetailPublishedMs"]) {
+            record.detailReadyMs = ms
+        }
+        if record.viewModelInitMs == nil, let ms = parseNonNegativeDouble(values["viewModelInitMs"]) {
+            record.viewModelInitMs = ms
+        }
+    }
+    private func applyStageTimestamp(name: String, ms: Double, to record: inout Record) -> Bool {
+        switch name {
+        case "apiReadyMs":
+            guard record.apiReadyMs == nil else { return false }
+            record.apiReadyMs = ms
+            return true
+        case "loadSubmittedMs":
+            guard record.loadSubmittedMs == nil else { return false }
+            record.loadSubmittedMs = ms
+            return true
+        case "fileLoadedMs":
+            guard record.fileLoadedMs == nil else { return false }
+            record.fileLoadedMs = ms
+            return true
+        case "audioReadyMs":
+            guard record.audioReadyMs == nil else { return false }
+            record.audioReadyMs = ms
+            return true
+        case "videoAdvanceMs":
+            guard record.videoAdvanceMs == nil else { return false }
+            record.videoAdvanceMs = ms
+            return true
+        case "restartMarkerMs":
+            guard record.engineFirstFrameMarkerMs == nil else { return false }
+            record.engineFirstFrameMarkerMs = ms
+            return true
+        default:
+            return false
+        }
+    }
+    private func makeSnapshot(from record: Record) -> StartupLaunchDiagnosticsSnapshot {
+        let totalKind: StartupLaunchTotalEvidenceKind
+        let totalMs: Double?
+        if record.isResumeExcluded {
+            totalKind = .excludedResume
+            totalMs = nil
+        } else if let qualified = record.qualifiedDrawableMs {
+            totalKind = .qualifiedDrawable
+            totalMs = qualified
+        } else if let engineMarkerMs = record.engineFirstFrameMarkerMs {
+            totalKind = .engineFirstFrameMarker
+            totalMs = engineMarkerMs
+        } else if record.failureReason != nil {
+            totalKind = .failed
+            totalMs = nil
+        } else if record.invalidationReason != nil {
+            totalKind = .unrecorded
+            totalMs = nil
+        } else {
+            totalKind = .pending
+            totalMs = nil
+        }
+        return StartupLaunchDiagnosticsSnapshot(
+            ownerID: record.owner,
+            tapID: record.intent.id,
+            bvid: record.intent.bvid,
+            cid: record.boundCID ?? record.intent.cid,
+            attemptID: record.attempt,
+            attemptIndex: record.attemptIndex,
+            source: record.intent.source,
+            apiReadyMs: record.apiReadyMs,
+            loadSubmittedMs: record.loadSubmittedMs,
+            fileLoadedMs: record.fileLoadedMs,
+            audioReadyMs: record.audioReadyMs,
+            videoAdvanceMs: record.videoAdvanceMs,
+            qualifiedDrawableMs: record.qualifiedDrawableMs,
+            engineFirstFrameMarkerMs: record.engineFirstFrameMarkerMs,
+            detailReadyMs: record.detailReadyMs,
+            apiAdmittedMs: record.apiAdmittedMs,
+            viewModelInitMs: record.viewModelInitMs,
+            totalMs: totalMs,
+            totalEvidenceKind: totalKind,
+            cacheDisposition: StartupLaunchCacheDisposition.from(rawValue: record.rawCacheDisposition),
+            rawCacheDisposition: record.rawCacheDisposition,
+            playURLSource: record.playURLSource,
+            engineMarker: record.engineMarker,
+            isResumeExcluded: record.isResumeExcluded,
+            failureReason: record.failureReason,
+            invalidationReason: record.invalidationReason)
+    }
+    private func storeSnapshot(for record: Record) {
+        let snapshot = makeSnapshot(from: record)
+        latestSnapshotsByOwner[record.owner] = snapshot
+        snapshotOwnerOrder.removeAll { $0 == record.owner }
+        snapshotOwnerOrder.append(record.owner)
+        while snapshotOwnerOrder.count > Self.maxRetainedSnapshotOwners {
+            let evicted = snapshotOwnerOrder.removeFirst()
+            latestSnapshotsByOwner.removeValue(forKey: evicted)
+        }
+        if self === Self.shared {
+            NotificationCenter.default.post(
+                name: Self.snapshotDidChangeNotification,
+                object: self,
+                userInfo: [Self.snapshotOwnerIDUserInfoKey: record.owner])
+        }
     }
     private func emit(_ record:Record,phase:String,extra:[String:String]=[:]){
         let intent=record.intent

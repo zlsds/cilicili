@@ -16,6 +16,9 @@ struct VideoDetailNetworkDiagnosticsButton: View {
 struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
     var videoTitle = ""
     var metricsID = ""
+    var selectedCID: Int?
+    var startupDiagnosticsOwnerID: UUID?
+    var startupTapID: UUID?
     var selectedPlayVariant: PlayVariant?
     var playerViewModel: PlayerStateViewModel?
     var detailLoadElapsedMilliseconds, playURLElapsedMilliseconds, relatedElapsedMilliseconds: Int?
@@ -26,6 +29,9 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
     init(viewModel: VideoDetailViewModel) {
         videoTitle = viewModel.detail.title
         metricsID = viewModel.detail.bvid
+        selectedCID = viewModel.selectedCID
+        startupDiagnosticsOwnerID = viewModel.startupDiagnosticsOwnerID
+        startupTapID = viewModel.startupTapIntent?.id
         selectedPlayVariant = viewModel.selectedPlayVariant
         playerViewModel = viewModel.stablePlayerViewModel
         detailLoadElapsedMilliseconds = viewModel.detailLoadElapsedMilliseconds
@@ -37,6 +43,9 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
     }
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.videoTitle == rhs.videoTitle && lhs.metricsID == rhs.metricsID
+            && lhs.selectedCID == rhs.selectedCID
+            && lhs.startupDiagnosticsOwnerID == rhs.startupDiagnosticsOwnerID
+            && lhs.startupTapID == rhs.startupTapID
             && lhs.selectedPlayVariant == rhs.selectedPlayVariant && lhs.playerViewModel === rhs.playerViewModel
             && lhs.detailLoadElapsedMilliseconds == rhs.detailLoadElapsedMilliseconds
             && lhs.playURLElapsedMilliseconds == rhs.playURLElapsedMilliseconds
@@ -50,6 +59,9 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
     @Published private var snapshot = VideoDetailNetworkDiagnosticsRenderSnapshot()
     var videoTitle: String { snapshot.videoTitle }
     var metricsID: String { snapshot.metricsID }
+    var selectedCID: Int? { snapshot.selectedCID }
+    var startupDiagnosticsOwnerID: UUID? { snapshot.startupDiagnosticsOwnerID }
+    var startupTapID: UUID? { snapshot.startupTapID }
     var selectedPlayVariant: PlayVariant? { snapshot.selectedPlayVariant }
     var playerViewModel: PlayerStateViewModel? { snapshot.playerViewModel }
     var detailLoadElapsedMilliseconds: Int? { snapshot.detailLoadElapsedMilliseconds }
@@ -366,31 +378,6 @@ nonisolated enum PlaybackNetworkDiagnosticsPresentationPolicy {
     }
 }
 
-/// The same startup measurements feed the compact header and the copied diagnosis.
-/// A missing duration is not a zero-duration event.
-struct PlaybackDiagnosticsStartupSummary {
-    let totalMilliseconds: Int?
-    let detailMilliseconds: Int?
-    let playURLMilliseconds: Int?
-    let playerMilliseconds: Int?
-    let prepareMilliseconds: Int?
-    let isPending: Bool
-    let didFail: Bool
-
-    var totalText: String {
-        if let totalMilliseconds { return PlaybackNetworkDiagnosticFormat.formattedMilliseconds(totalMilliseconds) }
-        if didFail { return "未成功起播" }
-        return isPending ? "等待首帧" : "未记录"
-    }
-    var stageRows: [(String, String)] {
-        [("视频详情", detailMilliseconds), ("播放地址", playURLMilliseconds),
-         ("播放器首帧", playerMilliseconds), ("播放器准备", prepareMilliseconds)].map {
-            ($0.0, PlaybackNetworkDiagnosticFormat.formattedMilliseconds($0.1))
-        }
-    }
-    static let phaseNote = "总首帧为本次启动记录；各阶段可能重叠或包含恢复等待，不直接相加。"
-}
-
 nonisolated struct PlaybackDiagnosticsRefreshKey: Equatable, Hashable {
     let metricsID: String
     let variantID: String?
@@ -474,6 +461,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
     @State private var loadedRefreshKey: PlaybackDiagnosticsRefreshKey?
     @State private var historyRefreshToken: UUID?
     @State private var networkRefreshGeneration: UInt64 = NetworkPathSnapshot.shared.networkGeneration
+    @State private var startupSnapshotRevision = 0
     init(
         diagnosticsStore: VideoDetailNetworkDiagnosticsRenderStore, relatedStore: VideoDetailRelatedRenderStore,
         libraryStore: LibraryStore
@@ -489,18 +477,43 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         guard let session = performanceObserver.session, session.metricsID == diagnosticsStore.metricsID else { return nil }
         return session
     }
-    private var startupSummary: PlaybackDiagnosticsStartupSummary {
-        let session = currentSession
+    private var startupPresentation: StartupDiagnosticsPresentation {
+        _ = startupSnapshotRevision
         let player = diagnosticsStore.playerViewModel
-        return PlaybackDiagnosticsStartupSummary(
-            totalMilliseconds: session?.firstFrameTotalMilliseconds,
-            detailMilliseconds: session?.detailLoadMilliseconds ?? diagnosticsStore.detailLoadElapsedMilliseconds,
-            playURLMilliseconds: session?.playURLMilliseconds ?? diagnosticsStore.playURLElapsedMilliseconds,
-            playerMilliseconds: session?.firstFramePlayerMilliseconds ?? player?.firstFrameElapsedMilliseconds,
-            prepareMilliseconds: session?.prepareMilliseconds ?? player?.prepareElapsedMilliseconds,
-            isPending: (player?.hasPresentedPlayback == false || (session?.openedAt != nil && session?.firstFrameAt == nil))
-                && player?.errorMessage == nil,
-            didFail: session?.failureMessage != nil || player?.errorMessage != nil)
+        let fallbackEngine: StartupLaunchEngineMarker = {
+            guard let diag = player?.engineDiagnostics else { return .unknown }
+            switch diag.playbackPipeline {
+            case .mpvDirect:
+                return .mpv
+            case .dashLocalHLS, .liveHLSProxy, .directAVURLAsset:
+                return .avplayer
+            case .unknown:
+                return StartupLaunchEngineMarker.from(rawValue: diag.engineName)
+            }
+        }()
+        let isResume = (diagnosticsStore.resumeDiagnostics.targetTime ?? 0) > 0.25
+        let didFail = player?.errorMessage != nil
+        let isPending = (player?.hasPresentedPlayback == false) && !didFail
+        let fallbackFirstFrameMs = (player?.hasPresentedPlayback == true) ? player?.firstFrameElapsedMilliseconds : nil
+        guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID else {
+            return StartupDiagnosticsPresentation.make(
+                snapshot: nil,
+                fallbackEngineFirstFrameMs: fallbackFirstFrameMs,
+                fallbackEngine: fallbackEngine,
+                isPending: isPending,
+                didFail: didFail,
+                isResume: isResume)
+        }
+        return StartupTapMeasurementLedger.shared.presentation(
+            ownerID: ownerID,
+            tapID: diagnosticsStore.startupTapID,
+            bvid: diagnosticsStore.metricsID,
+            cid: diagnosticsStore.selectedCID,
+            fallbackEngineFirstFrameMs: fallbackFirstFrameMs,
+            fallbackEngine: fallbackEngine,
+            isPending: isPending,
+            didFail: didFail,
+            isResume: isResume)
     }
     private var routeSummary: PlaybackDiagnosticsRouteSummary {
         let diag = diagnosticsStore.playerViewModel?.engineDiagnostics
@@ -588,6 +601,13 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             .onReceive(NotificationCenter.default.publisher(for: .biliPlaybackNetworkClassDidChange)) { _ in
                 networkRefreshGeneration = NetworkPathSnapshot.shared.networkGeneration
             }
+            .onReceive(NotificationCenter.default.publisher(for: StartupTapMeasurementLedger.snapshotDidChangeNotification)) { notification in
+                guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID,
+                      let updatedOwnerID = notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDUserInfoKey] as? UUID,
+                      updatedOwnerID == ownerID
+                else { return }
+                startupSnapshotRevision &+= 1
+            }
         }.onDisappear {
             historyRefreshToken = nil
             cancelPlaybackCDNProbe()
@@ -597,15 +617,16 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         }.onChange(of: diagnosticsStore.metricsID) { _, _ in cancelPlaybackCDNProbe() }
     }
     private var startupOverviewSection: some View {
-        let summary = startupSummary
+        let startup = startupPresentation
         return Section {
             VStack(alignment: .leading, spacing: 6) {
                 Text("总首帧").font(.subheadline).foregroundStyle(.secondary)
-                Text(summary.totalText).font(.title.weight(.semibold)).monospacedDigit()
-                Text(PlaybackDiagnosticsStartupSummary.phaseNote)
+                Text(startup.totalText).font(.title.weight(.semibold)).monospacedDigit()
+                Text(StartupDiagnosticsPresentation.phaseNote)
                     .font(.caption2).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            ForEach(summary.stageRows, id: \.0) { diagnosticRow($0.0, $0.1) }
+            ForEach(startup.stageRows, id: \.title) { diagnosticRow($0.title, $0.value) }
+            ForEach(startup.contextRows, id: \.title) { diagnosticRow($0.title, $0.value) }
             diagnosticRow("取流来源", PlaybackNetworkDiagnosticFormat.playURLSourceTitle(diagnosticsStore.lastPlayURLSource))
         } header: { Text("启动速度") }
     }
@@ -896,13 +917,11 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         let compat = CellularBiliTrafficCompatibility.currentState
         let srcDiag = player?.engineDiagnostics
         let resume = diagnosticsStore.resumeDiagnostics
-        let startup = startupSummary
+        let startup = startupPresentation
         var lines = [
             "播放器网络诊断", "视频：\(diagnosticsStore.videoTitle)", "BVID：\(diagnosticsStore.metricsID)",
-            "总首帧：\(startup.totalText)",
-            PlaybackDiagnosticsStartupSummary.phaseNote,
         ]
-        lines += startup.stageRows.map { "\($0.0)：\($0.1)" }
+        lines += startup.exportLines
         lines += routeSummary.rows.map { "\($0.0)：\($0.1)" }
         lines += [
             "实际 CDN：未观测重定向",

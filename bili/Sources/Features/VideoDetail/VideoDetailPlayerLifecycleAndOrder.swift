@@ -584,7 +584,7 @@ extension VideoDetailViewModel {
             }
             resolvedCDNPreference = .automatic
             recordRegionalEvidence()
-            return PlayerStateViewModel(
+            let playerViewModel = PlayerStateViewModel(
                 videoURL: resolvedVideoURL, audioURL: resolvedAudioURL,
                 videoStream: isAudioOnly ? nil : variant.videoStream,
                 audioStream: listenAudioVariant?.stream ?? variant.audioStream,
@@ -600,11 +600,18 @@ extension VideoDetailViewModel {
                     referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
                 artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
                 playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
+            if let measuredTap {
+                StartupTapMeasurementLedger.shared.recordViewModelInit(
+                    measuredTap,
+                    engine: resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine),
+                    at: CACurrentMediaTime())
+            }
+            return playerViewModel
         } else {
             resolvedCDNPreference = libraryStore.effectivePlaybackCDNPreference
         }
         recordRegionalEvidence()
-        return PlayerStateViewModel(
+        let playerViewModel = PlayerStateViewModel(
             videoURL: resolvedVideoURL, audioURL: resolvedAudioURL,
             videoStream: isAudioOnly ? nil : variant.videoStream,
             audioStream: listenAudioVariant?.stream ?? variant.audioStream,
@@ -620,6 +627,34 @@ extension VideoDetailViewModel {
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
             playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
+        if let measuredTap {
+            StartupTapMeasurementLedger.shared.recordViewModelInit(
+                measuredTap,
+                engine: resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine),
+                at: CACurrentMediaTime())
+        }
+        return playerViewModel
+    }
+    private func resolvedStartupEngineMarker(
+        for playerViewModel: PlayerStateViewModel? = nil,
+        resolvedEngine: PlayerRenderingEngine? = nil
+    ) -> StartupLaunchEngineMarker {
+        if let diag = playerViewModel?.engineDiagnostics {
+            switch diag.playbackPipeline {
+            case .mpvDirect:
+                return .mpv
+            case .dashLocalHLS, .liveHLSProxy, .directAVURLAsset:
+                return .avplayer
+            case .unknown:
+                let parsed = StartupLaunchEngineMarker.from(rawValue: diag.engineName)
+                if parsed != .unknown { return parsed }
+            }
+        }
+        #if canImport(Libmpv)
+            if resolvedEngine is MPVPlayerRenderingEngine { return .mpv }
+        #endif
+        if resolvedEngine != nil { return .avplayer }
+        return libraryStore.playbackEnginePreference == .mpv ? .mpv : .avplayer
     }
     private func makeVideoStartupAuthorizationSeed(tap:StartupTapIntent,variant:PlayVariant,selectedURL:URL,
         resumeTime:TimeInterval,scope:PlaybackCDNRouteHealthScope)->MPVMobileVideoStartupAuthorizationSeed? {
@@ -728,6 +763,11 @@ extension VideoDetailViewModel {
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
                 let variant = self.selectedPlayVariant
             else { return }
+            if let intent = self.startupTapIntent {
+                StartupTapMeasurementLedger.shared.recordLaunchFailure(
+                    intent,
+                    reason: message ?? PlayerEngineError.unsupportedMedia.localizedDescription)
+            }
             let preservedIntent = playerViewModel.consumeFailurePlaybackIntent()
             self.finishPlaybackStartupWaiters(with: .failed)
             if self.restoreCompatibleVideoListenAudioAfterFailure(message) { return }
@@ -742,6 +782,12 @@ extension VideoDetailViewModel {
         }
         playerViewModel.onFirstFramePresented = { [weak self, weak playerViewModel] in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
+            if let intent = self.startupTapIntent {
+                StartupTapMeasurementLedger.shared.recordEngineFirstFrameMarker(
+                    intent,
+                    engine: self.resolvedStartupEngineMarker(for: playerViewModel),
+                    at: CACurrentMediaTime())
+            }
             self.isSwitchingVideoListenMode = false
             self.finishPlaybackStartupWaiters(with: .firstFrame)
             if let msg = self.playbackFallbackMessage,
