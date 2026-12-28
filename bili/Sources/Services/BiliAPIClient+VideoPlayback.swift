@@ -1468,12 +1468,6 @@ extension BiliAPIClient {
         let raceSuspensionStart = StartupPlayURLAppSuspensionTracker.shared.capture()
         let wbiStageTracker = StartupPlayURLWBIStageTracker()
         let suppressionStatus = await startupWBISuppressionStatus()
-        // No alternate endpoint is a substitute for a still-active service rejection.
-        switch suppressionStatus?.reason {
-        case "api.-351": throw BiliAPIError.api(code: -351, message: "播放接口被临时限制")
-        case "api.-352": throw BiliAPIError.api(code: -352, message: "播放接口被临时限制")
-        default: break
-        }
         let piliPlusStyleEnabled = PiliPlusStylePlayURLSelectionExperiment.stored()
         let prefetchedContext: PlaybackAPIRequestContext?
         let allowsWebpageForCID = allowsWebpageFallback ?? (cid <= 0 || page != nil)
