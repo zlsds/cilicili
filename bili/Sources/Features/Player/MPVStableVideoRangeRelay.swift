@@ -504,6 +504,10 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
             !environment.isThermallyElevated && !environment.isLowDataModeEnabled &&
             !NetworkPathSnapshot.shared.usesCellular && NetworkPathSnapshot.shared.networkUnavailable != true
     }
+    static func signedURLHasReusableExpiry(_ url:URL,now:Date=Date())->Bool {
+        guard let expiry=PlayURLMediaExpiration.expirationTimestamp(in:url.absoluteString),expiry.isFinite else{return false}
+        return expiry-now.timeIntervalSince1970>PlayURLMediaExpiration.safetyMargin
+    }
     struct Authorization: Sendable {
         let networkGeneration: UInt64
         let reusableUntil: Date

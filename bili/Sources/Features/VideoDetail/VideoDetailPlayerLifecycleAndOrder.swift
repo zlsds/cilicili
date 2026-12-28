@@ -628,13 +628,11 @@ extension VideoDetailViewModel {
               let data=currentPlayURLData,let video=variant.videoStream,
               data.dash?.video?.contains(video)==true,
               ([video.baseURL]+(video.backupURL ?? [])).contains(selectedURL.absoluteString),
-              !selectedURL.isPCDNOrMCDNURL,
-              let timestamp=PlayURLMediaExpiration.expirationTimestamp(in:selectedURL.absoluteString),
-              timestamp.isFinite else{return nil}
+              !selectedURL.isPCDNOrMCDNURL else{return nil}
         let now=Date()
         let expiration=PlayURLMediaExpiration.expirationDate(for:data,storedAt:now,
             fallbackTTL:StartupSpeculationPolicy.readyTTL)
-        guard timestamp-now.timeIntervalSince1970>PlayURLMediaExpiration.safetyMargin,
+        guard MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(selectedURL,now:now),
               PlayURLMediaExpiration.isReusable(expirationDate:expiration,now:now) else{return nil}
         let network=SharedDeclaredPlaybackNetworkSelection.current()
         guard MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network) else{return nil}
@@ -643,7 +641,7 @@ extension VideoDetailViewModel {
         let credential=session.requestAccountScope(for:.playback,multiAccountEnabled:settings.multiAccountEnabled,
             guestModeEnabled:settings.guestModeEnabled).credential
         // No guessed anonymous scope or retained credentials in the seed.
-        guard !settings.guestModeEnabled,credential.isLoggedIn,credential.isPurposeEnabled,let mid=credential.accountMID else{return nil}
+        guard !settings.guestModeEnabled,credential.isLoggedIn,credential.isPurposeEnabled,let mid=credential.accountMID,mid>0 else{return nil}
         let version=credential.version,codec=VideoCodecPreference.stored()
         let hardware=PlaybackHardwareDecodePolicy.stored(),backup=PlaybackAudioURLPolicy.stored()
         let authorization=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:scope.networkGeneration,

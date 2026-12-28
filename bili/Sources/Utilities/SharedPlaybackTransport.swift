@@ -772,6 +772,9 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         let elapsed=clock()-record.intent.at
         return elapsed>=0 && elapsed<=30
     }
+    func isInitialAttempt(_ intent:StartupTapIntent,attempt id:UUID)->Bool {
+        active(intent,attempt:id) && records[intent.id]?.attemptIndex==1
+    }
     /// Original planned manifest only, before any native attempt. A later
     /// compatibility/recovery plan must not relabel previous tap-global evidence.
     func initialRegionalEvidence(_ intent:StartupTapIntent,values:@autoclosure ()->[String:String]){

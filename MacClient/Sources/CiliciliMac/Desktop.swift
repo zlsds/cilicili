@@ -1090,6 +1090,8 @@ nonisolated struct MacRelatedReturnStack {
             guard MPVVideoOpenRangeHandoff.enabled,NSApp.isActive,
                   MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
                   scope.approvedURLs.first?.absoluteString==preferred.absoluteString,!preferred.isPCDNOrMCDNURL,
+                  MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(preferred),
+                  let accountMID=plan.accountMID,accountMID>0,
                   recoveryAttemptCount==0,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
                   !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime==0,
                   let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
@@ -1101,7 +1103,7 @@ nonisolated struct MacRelatedReturnStack {
                 guard MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
                       plan.networkSelection == .current(),plan.streamSource == .stored() else{return false}
                 let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
-                return auth.accountMID==plan.accountMID && auth.version==plan.credentialVersion
+                return auth.accountMID==accountMID && auth.version==plan.credentialVersion && auth.isLoggedIn && auth.isPurposeEnabled
             })
         }()
         do{

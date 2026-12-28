@@ -4079,7 +4079,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let authorizedVideoSeed:MPVMobileVideoStartupAuthorizationSeed? = {
                 guard MPVVideoOpenRangeHandoff.enabled,let seed=videoStartupSeed,
                       let tap=source.startupTapIntent,let attempt=tapAttempt,
-                      StartupTapMeasurementLedger.shared.active(tap,attempt:attempt),
+                      StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:attempt),
                       StartupTapMeasurementLedger.shared.matches(tap,bvid:seed.bvid,cid:seed.cid),
                       !isAudioOnly,!source.isLiveStream,source.resumeTime==0,source.usesAutomaticCDNSelection,
                       !primaryURL.isFileURL,!primaryURL.isPCDNOrMCDNURL,confirmedFailedDirectVideoURLs.isEmpty,
