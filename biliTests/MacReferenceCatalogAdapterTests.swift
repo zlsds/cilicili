@@ -685,7 +685,7 @@ import XCTest
         XCTAssertFalse(context.owns(ownerID: newID))
         XCTAssertNil(context.sourceForPlatformTransition(base: base, position: 17.5, mode: .video))
         XCTAssertNil(context.sourceForAVTransition(base: base, position: 17.5, mode: .video))
-        XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"surface/decoder transitions must not re-fetch PlayURL")
+        XCTAssertEqual(MacReferenceHTTPFixture.events(),platformEvents,"surface/decoder transitions must not re-fetch PlayURL")
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         #endif
     }
