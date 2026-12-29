@@ -237,9 +237,20 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
         }
         return .miss
     }
-    /// Desktop claim transfers ownership, never leaves a cancellable speculative entry behind.
+    /// Mutable in-flight and not-yet-opened speculative packages transfer
+    /// ownership. An already committed opened READY package is immutable:
+    /// a confirmed route can borrow it before UI assignment, but an obsolete
+    /// pending route may not evict that existing cache merely by preparing.
+    /// No freshness/recency renewal occurs until the actual opened commit.
     mutating func claim(_ key: Key, now: Date, maximumPendingAge: TimeInterval? = nil) -> Claim {
         let result = eligible(key, now: now, maximumPendingAge: maximumPendingAge)
+        if case .ready(let ready) = result, ready.retentionClass == .openedStartup {
+            // Cancel the unrelated speculative in-flight owner just as a
+            // detached READY claim did; retain only the original immutable
+            // committed owner/order/date/expiry, never promote its borrower.
+            removePending(key, cancel: true)
+            return result
+        }
         let record = records.removeValue(forKey: key)
         if case .pending = result {} else { record?.pending?.task.cancel() }
         return result
