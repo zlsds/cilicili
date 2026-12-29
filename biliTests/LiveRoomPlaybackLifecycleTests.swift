@@ -667,16 +667,32 @@ import XCTest
         let defaults=UserDefaults(suiteName:name)!
         defer { defaults.removePersistentDomain(forName:name) }
         let lock=NSLock()
-        var requestScopes:[Bool]=[]
+        var webScopes:[Bool]=[]
+        // Block only the chosen flight's synthetic response, not the MainActor.
+        // Any legitimate Android hedge in that flight waits on the same gate.
+        let firstGate=DispatchGroup(), abaGate=DispatchGroup(), logoutGate=DispatchGroup()
+        firstGate.enter();abaGate.enter();logoutGate.enter()
+        let gates:[Int:DispatchGroup]=[1:firstGate,3:abaGate,5:logoutGate]
+        var released=Set<Int>()
+        func release(_ ordinal:Int) {
+            if released.insert(ordinal).inserted { gates[ordinal]?.leave() }
+        }
+        defer { release(1);release(3);release(5) }
         let roomID=Int.random(in:10_000_000...90_000_000)
         LiveRoomListenModeStubURLProtocol.requestHandler={ req in
             let url=try XCTUnwrap(req.url)
             let isAuthenticated=req.value(forHTTPHeaderField:"Cookie")?.contains("SESSDATA=fixture-session") == true
-            if url.path.contains("getRoomPlayInfo") {
-                let ordinal=lock.withLock { requestScopes.append(isAuthenticated);return requestScopes.count }
-                if isAuthenticated || ordinal==3 { Thread.sleep(forTimeInterval:0.18) }
+            let platform=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="platform"})?.value
+            let ordinal=lock.withLock {
+                if url.path.contains("getRoomPlayInfo"),platform=="web" { webScopes.append(isAuthenticated) }
+                return webScopes.count
             }
-            let extra=isAuthenticated ? "?scope=old" : "?scope=guest"
+            if url.path.contains("getRoomPlayInfo"),let gate=gates[ordinal] {
+                guard gate.wait(timeout:.now()+5) == .success else { throw URLError(.timedOut) }
+            }
+            // Unique owner marker lets us verify stale results were rejected
+            // without confusing the guest-recommend preference with logout.
+            let extra="?owner=\(ordinal)"
             let codec:[String:Any]=["codec_name":"avc","current_qn":400,"accept_qn":[400],
                 "base_url":"/fixture.mp4","url_info":[["host":"https://example.com","extra":extra]]]
             let fmt:[String:Any]=["format_name":"mp4","codec":[codec]]
@@ -688,6 +704,8 @@ import XCTest
         defer { LiveRoomListenModeStubURLProtocol.requestHandler=nil }
         let config=URLSessionConfiguration.ephemeral
         config.protocolClasses=[LiveRoomListenModeStubURLProtocol.self]
+        config.httpCookieStorage=nil
+        config.httpShouldSetCookies=false
         let store=LibraryStore(userDefaults:defaults)
         let sessionStore=SessionStore(keychain:KeychainStore.inMemory(service:name))
         try sessionStore.saveLoginCookies(["SESSDATA":"fixture-session","DedeUserID":"12345","bili_jct":"fixture-csrf"],credentialKind:.web)
@@ -696,38 +714,65 @@ import XCTest
         let accountVersion=sessionStore.accountConfigurationVersion
         let center=LiveRoomPreloadCenter()
         defer { center.reset() }
-        let old=Task { try await center.claimOrFetch(roomID:roomID,quality:400,api:api) }
-        for _ in 0..<100 {
-            if lock.withLock({requestScopes.count})>0 { break }
-            try await Task.sleep(for:.milliseconds(5))
+        func waitForWeb(_ expected:Int) async throws {
+            for _ in 0..<200 {
+                if lock.withLock({webScopes.count})>=expected { break }
+                try await Task.sleep(for:.milliseconds(5))
+            }
+            XCTAssertEqual(lock.withLock{webScopes.count},expected)
         }
-        XCTAssertEqual(lock.withLock{requestScopes},[true])
+        func assertRejected(_ task:Task<PreloadedLiveStreamResult,Error>,_ reason:String) async {
+            do { _=try await task.value;XCTFail(reason) }
+            catch is CancellationError {} // scope boundary, not arbitrary transport failure
+            catch { XCTFail("Expected scope cancellation, got \(error)") }
+        }
+        func assertOwner(_ result:PreloadedLiveStreamResult,_ ordinal:Int,authenticated:Bool) {
+            XCTAssertTrue(result.candidates.first?.url.absoluteString.contains("owner=\(ordinal)")==true)
+            XCTAssertEqual(result.headers["Cookie"]?.contains("fixture-session")==true,authenticated)
+        }
+
+        let old=Task { try await center.claimOrFetch(roomID:roomID,quality:400,api:api) }
+        try await waitForWeb(1)
+        let beforeFirstToggle=store.threadSafeRequestSettings().cloudHistoryPrivacyGeneration
         store.setGuestModeEnabled(true)
         XCTAssertTrue(api.requestSnapshot().guestModeEnabled)
-        XCTAssertEqual(sessionStore.accountConfigurationVersion,accountVersion,"guest toggle intentionally independent of config version")
+        XCTAssertEqual(store.threadSafeRequestSettings().cloudHistoryPrivacyGeneration,beforeFirstToggle+1)
+        XCTAssertEqual(sessionStore.accountConfigurationVersion,accountVersion)
+        release(1)
+        await assertRejected(old,"Old recommendation scope must not deliver after preference toggle")
         let fresh=try await center.claimOrFetch(roomID:roomID,quality:400,api:api)
-        do { _=try await old.value; XCTFail("Old authenticated flight must not deliver its URL/headers to guest scope") } catch {}
-        XCTAssertEqual(lock.withLock{requestScopes},[true,false])
-        XCTAssertTrue(fresh.candidates.first?.url.absoluteString.contains("scope=guest")==true)
-        XCTAssertFalse(fresh.headers["Cookie"]?.contains("fixture-session")==true)
-        // A guest→authenticated→guest ABA has identical Boolean/MID/credential
-        // values at final admission, but a different privacy epoch.
+        // 游客推荐模式 affects homepage recommendations only, not live auth.
+        XCTAssertEqual(lock.withLock{webScopes},[true,true])
+        assertOwner(fresh,2,authenticated:true)
+
         let aba=Task { try await center.claimOrFetch(roomID:roomID,quality:400,api:api) }
-        for _ in 0..<100 {
-            if lock.withLock({requestScopes.count})>2 { break }
-            try await Task.sleep(for:.milliseconds(5))
-        }
-        XCTAssertEqual(lock.withLock{requestScopes},[true,false,false])
+        try await waitForWeb(3)
         let privacyBefore=store.threadSafeRequestSettings().cloudHistoryPrivacyGeneration
         store.setGuestModeEnabled(false)
         store.setGuestModeEnabled(true)
         XCTAssertTrue(api.requestSnapshot().guestModeEnabled)
         XCTAssertEqual(store.threadSafeRequestSettings().cloudHistoryPrivacyGeneration,privacyBefore+2)
         XCTAssertEqual(sessionStore.accountConfigurationVersion,accountVersion)
-        do { _=try await aba.value;XCTFail("Guest ABA must retire the old flight even with no intervening new demand") } catch {}
+        release(3)
+        await assertRejected(aba,"Guest ABA must retire the old flight even if the final Boolean is unchanged")
         let postABA=try await center.claimOrFetch(roomID:roomID,quality:400,api:api)
-        XCTAssertEqual(lock.withLock{requestScopes},[true,false,false,false])
-        XCTAssertTrue(postABA.candidates.first?.url.absoluteString.contains("scope=guest")==true)
+        XCTAssertEqual(lock.withLock{webScopes},[true,true,true,true])
+        assertOwner(postABA,4,authenticated:true)
+
+        // Real credential transition, independent of the recommendation flag.
+        let loggingOut=Task { try await center.claimOrFetch(roomID:roomID,quality:400,api:api) }
+        try await waitForWeb(5)
+        let beforeLogout=api.requestSnapshot()
+        try sessionStore.logout()
+        let afterLogout=api.requestSnapshot()
+        XCTAssertFalse(afterLogout.isLoggedIn)
+        XCTAssertNil(afterLogout.currentUserMID)
+        XCTAssertNotEqual(afterLogout.playbackCredentialVersion,beforeLogout.playbackCredentialVersion)
+        release(5)
+        await assertRejected(loggingOut,"Logged-out owner must not deliver old authenticated stream or headers")
+        let loggedOut=try await center.claimOrFetch(roomID:roomID,quality:400,api:api)
+        XCTAssertEqual(lock.withLock{webScopes},[true,true,true,true,true,false])
+        assertOwner(loggedOut,6,authenticated:false)
     }
     private func makeViewModel(defaults: UserDefaults, keychainService: String) -> LiveRoomViewModel {
         let libraryStore = LibraryStore(userDefaults: defaults)
