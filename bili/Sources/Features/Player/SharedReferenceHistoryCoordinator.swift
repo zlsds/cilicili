@@ -37,6 +37,9 @@ import Foundation
     private var late: Late?
     private var hasPrepared = false
 
+    /// An admitted history source may determine a nonzero initial target after
+    /// Catalog resolves; do not pre-start a cold-only transport before that proof.
+    var hasAutomaticResumeAdmission:Bool { admission != nil }
     var hasPending: Bool { task != nil }
     var hasInitial: Bool { initial != nil }
     var hasLate: Bool { late != nil }
