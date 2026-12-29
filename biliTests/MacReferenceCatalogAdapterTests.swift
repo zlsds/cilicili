@@ -121,6 +121,18 @@ import XCTest
             XCTAssertEqual(receipt.trace.cacheDisposition,"ready")
             XCTAssertNil(receipt.trace.coldStartupProof)
             XCTAssertNotNil(receipt.take(bvid:Self.bvid,cid:Self.cid))
+            // This is a genuine confirmed owner. A delayed old related row
+            // presenting an obsolete media identity must not inherit its
+            // focused-preload permission, even with the same account/scope.
+            let staleNeighbor=VideoItem(bvid:"BV1Q541167Qg",aid:nil,title:"stale row",pic:nil,desc:nil,duration:nil,
+                pubdate:nil,owner:nil,stat:nil,cid:333,pages:nil,dimension:nil)
+            XCTAssertEqual(coordinator.preloadSpeculative(staleNeighbor,preferredQuality:library.effectivePreferredVideoQuality,
+                cdnPreference:library.effectivePlaybackCDNPreference,expectedAccountScope:accountScope,
+                intent:.visibleCandidate,source:"relatedRow",sequential:true,
+                expectedActiveMediaID:UUID(),expectedActiveScope:catalog.referenceStartupScopeIdentity()),.declined)
+            XCTAssertEqual(coordinator.preloadSpeculative(staleNeighbor,preferredQuality:library.effectivePreferredVideoQuality,
+                cdnPreference:library.effectivePlaybackCDNPreference,expectedAccountScope:accountScope,
+                intent:.visibleCandidate,source:"relatedRow",sequential:true),.declined)
             XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
             #else
             let box=TraceBox()
