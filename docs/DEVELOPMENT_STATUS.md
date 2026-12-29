@@ -2,6 +2,12 @@
 
 更新于 2026-12-27（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## Live HLS 独立稳态缓冲（隔离候选）
+
+- 只对已首帧、真实 live HLS（直连/现有 proxy）且 Wi-Fi/wired 同类非保守环境使用 3 秒前向偏好；startup 0.06 秒、VOD、蜂窝/受限/低电/温控和现有 AV 自动等待逻辑不变。可信的单一 seekable 窗口可限制增量，未知或近边缘不视作零前向可用，不做 seek、不搬移播放位置、不承诺实际下载/时延。
+- 环境切换复用既有 network-class/低数据、省电与温控通知；只有当前已就绪、实际首帧归属一致的 live 视频 item 才重算前向偏好，及时恢复对应旧基线。每个 item 既有通知释放路径负责清理，不影响 VOD、待机预热或旧 item。
+- exact 1156 原创无声滚动 fMP4 Simulator seed17，每arm22秒，6/6 有效；direct 1.15 秒长帧间隔2次共2.83秒，direct 3/6秒及 proxy 1.15/3/6秒均0次。是实际 AV 解码样本加本地 HTTP 中段延迟证据，不是真实B站/蜂窝结果。3秒候选需真实场景回归，未装机未发布。
+
 ## 三端共用 transport flight 所有权（隔离未发布）
 
 - `SharedPlaybackTransportFlight` 统一真实 HTTP Task 所有权、consumer 和退休状态。移动端现有 PlayURL pipeline 与 stage 两级 registry 都采用 retained consumer：取消单个等待者不取消共享HTTP，既有 soft deadline/风险、路由、请求键和画质选择不变。显式撤销 owner 才标记退休并取消原 Task；正常完成封存 publication 但已持有的 waiter 可消费结果。API 的 PlayURLCache 在自身 actor 同步写入时核验原 owner publication authority，退休后晚返回不能写入。

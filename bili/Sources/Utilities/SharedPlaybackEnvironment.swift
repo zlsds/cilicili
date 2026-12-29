@@ -99,6 +99,55 @@ nonisolated struct PlaybackEnvironment: Sendable {
     }
 }
 
+/// AVPlayer's preferred forward duration is advisory, not retention/seek
+/// control. Keep startup/VOD and conservative network/resource policies intact.
+/// The existing wifi class includes unconstrained Wi-Fi and wired paths.
+nonisolated enum LiveHLSSteadyBufferPolicy {
+    static let wifiTarget:TimeInterval=3
+
+    // Item authority is required for both a live increase and a later
+    // environment-driven restoration. Never treat missing item proof as a
+    // missing (but otherwise valid) seekable window.
+    static func canUpdate(isLiveHLS: Bool, hasPresentedFirstFrame: Bool,
+                          isCurrentItemReady: Bool, isStartupFastStartActive: Bool,
+                          isStandbyPrewarm: Bool) -> Bool {
+        isLiveHLS && hasPresentedFirstFrame && isCurrentItemReady
+            && !isStartupFastStartActive && !isStandbyPrewarm
+    }
+
+    static func admits(isLiveHLS: Bool, hasPresentedFirstFrame: Bool, isCurrentItemReady: Bool,
+                       isStartupFastStartActive: Bool, isStandbyPrewarm: Bool,
+                       environment: PlaybackEnvironment) -> Bool {
+        canUpdate(isLiveHLS: isLiveHLS, hasPresentedFirstFrame: hasPresentedFirstFrame,
+                  isCurrentItemReady: isCurrentItemReady, isStartupFastStartActive: isStartupFastStartActive,
+                  isStandbyPrewarm: isStandbyPrewarm)
+            && environment.networkClass == .wifi && !environment.shouldPreferConservativePlayback
+    }
+
+    /// A single finite seekable window containing the current item time
+    /// can cap an increase by its total span. Do not use end-current:
+    /// live AVPlayer may already report a zero edge gap while buffering
+    /// newly arriving segments. An absent/ambiguous range is not a zero limit.
+    static func trustworthyWindowSpan(start:TimeInterval,end:TimeInterval,current:TimeInterval)->TimeInterval? {
+        guard start.isFinite,end.isFinite,current.isFinite,end>start,
+              current>=start-0.10,current<=end+0.10 else{return nil}
+        let span=end-start
+        return span.isFinite && span>0 ? span:nil
+    }
+
+    static func target(base: TimeInterval, isLiveHLS: Bool, hasPresentedFirstFrame: Bool,
+                       isCurrentItemReady: Bool, isStartupFastStartActive: Bool, isStandbyPrewarm: Bool,
+                       environment: PlaybackEnvironment, seekableWindowSpan: TimeInterval? = nil) -> TimeInterval {
+        guard admits(isLiveHLS: isLiveHLS, hasPresentedFirstFrame: hasPresentedFirstFrame,
+                     isCurrentItemReady: isCurrentItemReady, isStartupFastStartActive: isStartupFastStartActive,
+                     isStandbyPrewarm: isStandbyPrewarm, environment: environment)
+        else { return base }
+        let cap=seekableWindowSpan.flatMap{$0.isFinite && $0>0 ? $0:nil} ?? wifiTarget
+        // Never lower the existing policy, including an independently larger target.
+        return max(base,min(wifiTarget,cap))
+    }
+}
+
 // Debug-only arms for the current, already-playing VOD item. This is an
 // AVPlayer preference estimated from advertised bandwidth, not a cache quota.
 nonisolated enum PiPCurrentForwardBufferExperiment: Int, Sendable {
