@@ -7,6 +7,7 @@ import XCTest
 
 @testable import bili
 
+#if DEBUG
 final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     @MainActor func testTelegramProgressThumbTracksPlaybackPosition() {
         let width: CGFloat = 200
@@ -3599,6 +3600,8 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         return defaults
     }
 }
+
+#endif
 
 @MainActor final class PlayerLifecycleEngineSpy: PlayerRenderingEngine {
     var hasMedia = true
