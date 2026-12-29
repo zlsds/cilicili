@@ -649,6 +649,15 @@ nonisolated enum MacPlaybackDiagLogger{
         onRound:@escaping @MainActor (SharedReferenceDASHPreparation)->Void,
         onRelay:@escaping @MainActor (MPVStableVideoRangeRelay?)->Void,
         onVideoFailures:@escaping @MainActor (Set<URL>)->Void) async throws ->PreparedRound {
+        // A caller cannot convert a rejected/foreign/previously failed
+        // original declaration into a direct reference seed. Initial local
+        // candidates require actual relay proof, not an arbitrary loopback.
+        if let initialDirectURL {
+            guard BiliDeclaredMediaPolicy.acceptsRelay(initialDirectURL),
+                  Self.orderedVideoCandidates(preferred:initialDirectURL,plan:plan,excluded:initialExcludedVideo).contains(initialDirectURL),
+                  case .success=Self.resolveScope(plan:plan,preferred:initialDirectURL,sessionID:relaySessionID,excluded:initialExcludedVideo)
+            else{retire();throw Failure.noVideoDeclaration}
+        }
         var round=self,excluded=initialExcludedVideo,seedDirect=initialDirectURL
         var succeeded=false
         defer{if !succeeded{round.retire()}}
