@@ -10,6 +10,135 @@ import XCTest
 @testable import bili
 
 final class DeterministicAVPlayerTransportTests: XCTestCase {
+    @MainActor func testExternalLiveRollingHLSJitterAB() async throws {
+        let env=ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["CILI_LIVE_LAB_ENABLE"]=="1","Explicit local synthetic lab only")
+        let port=try XCTUnwrap(env["CILI_LIVE_LAB_PORT"].flatMap(UInt16.init))
+        let token=try XCTUnwrap(env["CILI_LIVE_LAB_TOKEN"])
+        XCTAssertGreaterThan(port,0)
+        guard token.count==48, token.allSatisfy({$0.isHexDigit}) else {throw PlaybackFixtureError.timedOut("invalid loopback token")}
+        let candidate=env["CILI_LIVE_LAB_EXPECT_WIFI_STEADY_3"]=="1"
+        let seconds=env["CILI_LIVE_LAB_SECONDS"].flatMap(Double.init) ?? 22
+        guard seconds.isFinite,seconds>=20,seconds<=60 else{throw PlaybackFixtureError.timedOut("unsupported finite fixture duration")}
+        if candidate {
+            try XCTSkipUnless(PlaybackEnvironment.current.networkClass == .wifi &&
+                !PlaybackEnvironment.current.shouldPreferConservativePlayback,"Healthy Wi-Fi fixture only")
+        }
+        let arms:[(String,Bool,Double?)]=candidate ? [
+            ("direct-candidate",false,nil),("proxy-candidate",true,nil)] : [
+            ("direct-base",false,nil),("proxy-3",true,3),("direct-6",false,6),
+            ("proxy-base",true,nil),("direct-3",false,3),("proxy-6",true,6)]
+        var measured=0
+        for (name,usesProxy,steadyOverride) in arms {
+            let upstream=try XCTUnwrap(URL(string:"http://127.0.0.1:\(port)/\(token)/\(name)/live.m3u8"))
+            do {
+                let row=try await observeExternalLiveArm(name:name,upstream:upstream,usesProxy:usesProxy,override:steadyOverride,seconds:seconds)
+                if candidate {
+                    XCTAssertEqual(try XCTUnwrap(row["startupBuffer"] as? Double),0.06,accuracy:0.001)
+                    XCTAssertEqual(try XCTUnwrap(row["defaultSteady"] as? Double),3,accuracy:0.001)
+                    XCTAssertEqual(try XCTUnwrap(row["finalSteady"] as? Double),3,accuracy:0.001)
+                }
+                let bytes=try JSONSerialization.data(withJSONObject:row,options:[.sortedKeys])
+                let message=try XCTUnwrap(String(data:bytes,encoding:.utf8))
+                print("LIVE_LAB_RESULT "+message)
+                let attachment=XCTAttachment(string:message);attachment.name="live-"+name;attachment.lifetime = .keepAlways;add(attachment)
+                if (row["frameCount"] as? Int ?? 0)>0 {measured+=1}
+            } catch {
+                print("LIVE_LAB_ERROR arm=\(name) type=\(type(of:error))")
+                XCTFail("Live arm \(name) failed before observation: \(type(of:error))")
+            }
+        }
+        XCTAssertEqual(measured,arms.count,"Every arm must observe decoded frame progress; an empty row is not a pass")
+    }
+
+    @MainActor private func observeExternalLiveArm(name:String,upstream:URL,usesProxy:Bool,override:Double?,seconds:Double) async throws->[String:Any] {
+        // Production policy explicitly rejects local upstreams. Exercise the exact
+        // proxy by constructing it independently with an owned test-only loopback
+        // source, then pass its local playlist to the exact engine. No policy override.
+        let proxy:LiveHLSLocalPrefetchProxy? = usesProxy ? try .init(primaryURL:upstream,headers:[:],metricsID:"live-lab-"+name):nil
+        defer{proxy?.stop()}
+        let playbackURL:URL
+        if let proxy {playbackURL=try await proxy.start()} else {playbackURL=upstream}
+        let source=PlayerStreamSource(metricsID:"live-lab-"+name,videoURL:playbackURL,audioURL:nil,
+            videoStream:nil,audioStream:nil,alternateVideoRenditions:[],referer:"",httpHeaders:[:],
+            title:"Original generated silent fMP4 live fixture",durationHint:nil,isLiveStream:true,isLiveHLS:true,
+            liveHLSFormat:"fmp4",resumeTime:0,dynamicRange:.sdr,cdnPreference:.automatic)
+        let engine=AVPlayerHLSBridgeEngine(),host=PlaybackTestSurfaceHost()
+        defer{engine.stop();host.close()}
+        engine.attachSurface(host.surface)
+        var firstFrameAt:Double?
+        engine.onFirstFrame={_ in if firstFrameAt==nil{firstFrameAt=CACurrentMediaTime()}}
+        let started=CACurrentMediaTime()
+        try await engine.prepare(source:source)
+        let item=try XCTUnwrap(engine.debugCurrentPlayerItem)
+        let initialPreference=item.preferredForwardBufferDuration
+        // Independent decoder-output sampling; not an app screenshot or clock proxy.
+        // The engine can detach its transient startup output after its first frame.
+        let output=AVPlayerItemVideoOutput(pixelBufferAttributes:[
+            kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
+        item.add(output)
+        defer{item.remove(output)}
+        engine.play()
+        try await waitUntil("actual live first frame "+name,timeout:15) {firstFrameAt != nil}
+        let ready=try XCTUnwrap(firstFrameAt)
+        let baselineSteady=item.preferredForwardBufferDuration
+        if let override {item.preferredForwardBufferDuration=override}
+        let applied=item.preferredForwardBufferDuration
+        let observationStart=CACurrentMediaTime(),end=observationStart+seconds
+        var frames:[(wall:Double,pts:Double)]=[],ahead:[Double]=[],lag:[Double]=[]
+        var waitingSamples=0,totalSamples=0,overrideMismatches=0
+        while CACurrentMediaTime()<end {
+            guard engine.debugCurrentPlayerItem===item else{throw PlaybackFixtureError.timedOut("item replaced during live "+name)}
+            let now=CACurrentMediaTime(),time=output.itemTime(forHostTime:now)
+            if time.isValid,output.hasNewPixelBuffer(forItemTime:time) {
+                var shown=CMTime.invalid
+                if output.copyPixelBuffer(forItemTime:time,itemTimeForDisplay:&shown) != nil,
+                   shown.seconds.isFinite,frames.last.map({shown.seconds>$0.pts+0.001}) ?? true {
+                    frames.append((now-observationStart,shown.seconds))
+                }
+            }
+            let current=item.currentTime().seconds
+            if current.isFinite {
+                if let r=item.loadedTimeRanges.map(\.timeRangeValue).first(where:{$0.start.seconds<=current+0.10 && $0.end.seconds>=current}) {
+                    let value=max(0,r.end.seconds-current);if value.isFinite{ahead.append(value)}
+                } else {ahead.append(0)}
+                if let edge=item.seekableTimeRanges.map(\.timeRangeValue.end.seconds).filter(\.isFinite).max() {
+                    lag.append(max(0,edge-current))
+                }
+            }
+            totalSamples+=1
+            if engine.danmakuSyncPlayer?.timeControlStatus == .waitingToPlayAtSpecifiedRate{waitingSamples+=1}
+            if let override,abs(item.preferredForwardBufferDuration-override)>0.001{overrideMismatches+=1}
+            try await Task.sleep(for:.milliseconds(60))
+        }
+        func median(_ v:[Double])->Double? {let a=v.sorted();return a.isEmpty ? nil:a[a.count/2]}
+        let gaps=zip(frames,frames.dropFirst()).map{$1.wall-$0.wall}
+        var measuredGaps=gaps
+        if let last=frames.last {measuredGaps.append(max(0,CACurrentMediaTime()-observationStart-last.wall))}
+        let long=measuredGaps.filter{$0>=0.6}
+        var row:[String:Any]=[
+            "arm":name,"path":usesProxy ? "ownedExactLocalPrefetchProxy":"direct",
+            "requestedSteady":override.map{String($0)} ?? "engineDefault","startupBuffer":initialPreference,
+            "defaultSteady":baselineSteady,"appliedSteady":applied,"finalSteady":item.preferredForwardBufferDuration,
+            "startupMs":(ready-started)*1000,"frameCount":frames.count,
+            "observedSeconds":CACurrentMediaTime()-observationStart,"waitingSamples":waitingSamples,"samples":totalSamples,
+            "overrideMismatches":overrideMismatches,"longFrameGapCount":long.count,"longFrameGapTotalS":long.reduce(0,+),
+            "longestFrameGapS":measuredGaps.max() ?? 0,"decodedAdvanceS":(frames.last?.pts ?? 0)-(frames.first?.pts ?? 0),
+            "frameClock":"actual decoded sample only; not physical display","lagClock":"seekable edge-current item time",
+            "audio":"synthetic silence; audible output not tested","networkClass":PlaybackEnvironment.current.networkClass.rawValue
+        ]
+        if let first=frames.first {row["firstIndependentFrameS"]=first.wall}
+        if let a=median(ahead){row["medianBufferAheadS"]=a}
+        if let l=median(lag){row["medianLiveEdgeLagS"]=l}
+        if let proxy {
+            let m=await proxy.metricsSnapshot()
+            row["proxyPlaylistCount"]=m.playlistCount;row["proxyCacheHits"]=m.cacheHits;row["proxyCoalescedHits"]=m.coalescedHits
+            row["proxyOnDemandMisses"]=m.onDemandMisses;row["proxyPrefetchCompleted"]=m.prefetchCompleted
+        }
+        return row
+    }
+
+
     @MainActor func testDirectLiveHLSKeepsAutomaticStallWaitingAfterFirstFrame() async throws {
         let (server, source) = try await DeterministicDASHPlaybackFixture.makeDirectHLS()
         defer { server.stop() }
