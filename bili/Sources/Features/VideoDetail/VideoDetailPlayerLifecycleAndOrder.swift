@@ -886,7 +886,6 @@ extension VideoDetailViewModel {
             let beforePlayerGen = self.startupPlayerGeneration
             let beforePlayURLGen = self.startupPlayURLGeneration
             let beforeRecoveryAttempts = self.playbackRecoveryAttemptCount
-            let beforeFallbackMessage = self.playbackFallbackMessage
             self.handlePlaybackError(
                 message ?? PlayerEngineError.unsupportedMedia.localizedDescription, reason: reason, for: variant,
                 preservedPlaybackIntent: preservedIntent)
@@ -895,7 +894,7 @@ extension VideoDetailViewModel {
                 || self.playbackRecoveryAttemptCount != beforeRecoveryAttempts
                 || self.playVariantSwitchTask != nil
                 || self.playbackRecoveryReloadTask != nil
-                || (self.playbackFallbackMessage != beforeFallbackMessage && self.playbackFallbackMessage != nil)
+                || self.hasPendingOfflineStartupRecovery
                 || self.playURLState.isLoading
             if !didTriggerRecovery,
                let provenance = startupProvenance,

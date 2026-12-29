@@ -663,6 +663,10 @@ extension VideoDetailViewModel {
         return created
     }
 
+    var hasPendingOfflineStartupRecovery: Bool {
+        Self.offlineRecoveryStateMap.object(forKey: self)?.pendingOfflineRecovery != nil
+    }
+
     private var reconnectFence: PlaybackReconnectFence {
         let player = stablePlayerViewModel
         return PlaybackReconnectFence(
