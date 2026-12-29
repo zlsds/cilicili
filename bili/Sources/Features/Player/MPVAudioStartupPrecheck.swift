@@ -23,6 +23,11 @@ nonisolated enum MPVAudioStartupPrecheck {
             deadlineAt = mediaNow + seconds
             deadline = clockNow.advanced(by: .milliseconds(Int((seconds * 1000).rounded())))
         }
+        /// Recheck after a reserved candidate returned permission for an
+        /// ordinary probe, immediately before the actual ordinary request.
+        func permitsOrdinaryProbe(now:ContinuousClock.Instant = .now,cancelled:Bool = Task.isCancelled)->Bool {
+            !cancelled && now < deadline
+        }
     }
 
     static let maxConcurrency = 3

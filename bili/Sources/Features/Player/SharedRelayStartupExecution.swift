@@ -11,6 +11,97 @@ nonisolated enum SharedRelayStartupExecution {
         var elapsedMs: Double { (workerDoneAt - scheduledAt) * 1_000 }
     }
 
+    /// An actual current audio-terminal observation may be resolved before
+    /// the ordinary video join. A desktop exact redirect recovery has a
+    /// stronger upstream authorization; it is NOT inferred from generic
+    /// unavailability. Each adapter must prove its evidence before calling.
+    enum EarlyAudioEvidence: Sendable {
+        case notTerminal
+        case currentAttemptTerminal
+        case exactRedirectRecoveryAuthorized
+    }
+    static func shouldResolveEarlyAudio(videoJoinStarted: Bool, evidence: EarlyAudioEvidence) -> Bool {
+        guard !videoJoinStarted else{return false}
+        switch evidence {
+        case .notTerminal:return false
+        case .currentAttemptTerminal,.exactRedirectRecoveryAuthorized:return true
+        }
+    }
+
+    enum AudioPreparationInput: Sendable {
+        /// Explicit no external track, local/progressive or manual/direct
+        /// media. Nil fallback is preserved (no synthetic requirement).
+        case direct(files:[URL],fallback:[URL]?)
+        /// Only the actual owned automatic external-audio precheck result.
+        case prechecked(MPVAudioStartupPrecheck.Outcome,receipt:SharedAudioAttemptReceipt?)
+    }
+    enum AudioRecoveryReason: String, Sendable {
+        case confirmedExhausted
+        case transientUnavailable
+        case noAdmissibleCandidate
+    }
+    struct PreparedSelection: Sendable {
+        let video:URL
+        let audioFiles:[URL]
+        let fallbackAudio:[URL]?
+        let deferredInitialPrimary:URL?
+    }
+    enum PreparationAdmission: Sendable {
+        case stale
+        case recoverAudio(AudioRecoveryReason)
+        case submit(PreparedSelection)
+        var selection:PreparedSelection? {
+            if case .submit(let selection)=self {return selection}
+            return nil
+        }
+        var diagnosticLabel:String {
+            switch self {
+            case .stale:return "stale"
+            case .recoverAudio(let reason):return reason.rawValue
+            case .submit:return "submit"
+            }
+        }
+    }
+
+    /// Common final admission of the actual resolved video leg and audio
+    /// result. The caller owns video selection, native surface, exact account
+    /// scope and recovery/reuse proof; final native submission must still
+    /// revalidate those fences. This method never performs network I/O,
+    /// fabricates a confirmed failure or changes the selected representation.
+    static func admitPreparation(video:URL,ownerCurrent:Bool,audio:AudioPreparationInput) -> PreparationAdmission {
+        guard ownerCurrent else{return .stale}
+        switch audio {
+        case .direct(let files,let fallback):
+            return .submit(.init(video:video,audioFiles:files,fallbackAudio:fallback,deferredInitialPrimary:nil))
+        case .prechecked(let outcome,let receipt):
+            guard let receipt else{return .recoverAudio(.noAdmissibleCandidate)}
+            guard receipt.isValid,receipt.decodedURL==nil,receipt.nativeSubmittedURLs.isEmpty else{return .stale}
+            if outcome.noUsableAudioThisAttempt {
+                return .recoverAudio(!outcome.transientUnavailableURLs.isEmpty
+                    ? .transientUnavailable : .confirmedExhausted)
+            }
+            // Every candidate originates in the actual precheck. No repaired
+            // or normalized signed URL, failed candidate, or foreign route
+            // is inserted. Retain other still-valid candidates if one is bad.
+            let admitted=Set(receipt.admittedURLs.map(\.absoluteString))
+            let failed=Set(receipt.exactFailedURLs.map(\.absoluteString))
+            func exact(_ raw:String) -> URL? {
+                guard let url=URL(string:raw),url.absoluteString==raw,url.scheme != nil,
+                      admitted.contains(raw),!failed.contains(raw) else{return nil}
+                return url
+            }
+            let audioFiles=outcome.audioFiles.compactMap(exact)
+            let fallback=(outcome.fallbackAudio ?? []).compactMap(exact)
+            let deferred=outcome.deferredInitialPrimary.flatMap(exact)
+            guard !audioFiles.isEmpty || !fallback.isEmpty || deferred != nil else{
+                return .recoverAudio(.noAdmissibleCandidate)
+            }
+            // A confirmed external track must be verified by native playback,
+            // even when there is no fallback. The empty array is intentional.
+            return .submit(.init(video:video,audioFiles:audioFiles,fallbackAudio:fallback,deferredInitialPrimary:deferred))
+        }
+    }
+
     static func launch(
         start: @escaping @Sendable () async throws -> URL,
         stop: @escaping @Sendable () -> Void
