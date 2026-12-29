@@ -7394,7 +7394,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         isAwaitingAudioSessionActivation = true
         syncImmediateUnpauseAllowed()
 
-        audioSession.activate(
+        audioSession.activateDetailed(
             when: { [weak self] in
                 guard let self else { return false }
                 let isEligible = self.isCurrentGeneration(expectedPlaybackGeneration)
@@ -7412,14 +7412,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 return true
             },
-            completion: { [weak self] succeeded in
+            completion: { [weak self] outcome in
                 guard let self else { return }
                 guard self.isCurrentGeneration(expectedPlaybackGeneration),
                       self.audioSessionActivationGeneration == activationGeneration
                 else { return }
                 if let source = self.source {
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
-                        message: "mpvAudioSessionActivateV1 gen=\(self.playbackGeneration) activationGen=\(activationGeneration) succeeded=\(succeeded ? 1 : 0)")
+                        message: "mpvAudioSessionActivateV1 gen=\(self.playbackGeneration) activationGen=\(activationGeneration) succeeded=\(outcome.succeeded ? 1 : 0) outcome=\(outcome.diagnosticValue) admittedEpoch=\(sessionEpoch) currentEpoch=\(self.audioSession.activationEpoch)")
                 }
                 self.isAwaitingAudioSessionActivation = false
                 self.syncImmediateUnpauseAllowed()
@@ -7427,36 +7427,56 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     self.isBlockedByAudioSessionActivation = false
                     return
                 }
-                guard succeeded && self.audioSession.isActiveForPlayback else {
-                    // One retry for a transient system failure, never across a pause, handoff,
-                    // output loss, interruption or media-services reset. On final failure,
-                    // transition cleanly out of `.buffering` to a recoverable paused state.
-                    if mayRetry && self.audioSession.activationEpoch == sessionEpoch {
+                guard outcome.succeeded && self.audioSession.isActiveForPlayback else {
+                    let retryEpoch = self.audioSession.activationEpoch
+                    // One retry only for a same-epoch system failure or an
+                    // epoch change caused ONLY by our own deactivation.
+                    if outcome.allowsSingleRetry(mayRetry: mayRetry, originalEpoch: sessionEpoch, currentEpoch: retryEpoch) {
                         self.isBlockedByAudioSessionActivation = true
+                        // Polling/play must not start an additional retry while
+                        // the bounded retry is waiting.
+                        self.isAwaitingAudioSessionActivation = true
+                        self.syncImmediateUnpauseAllowed()
                         self.publishPlaybackState(.buffering)
                         Task { @MainActor [weak self] in
                             try? await Task.sleep(for: .milliseconds(250))
                             guard let self, self.isCurrentGeneration(expectedPlaybackGeneration),
-                                  self.audioSessionActivationGeneration == activationGeneration,
-                                  self.audioSession.activationEpoch == sessionEpoch, self.wantsPlayback,
-                                  self.canActivatePlaybackAudio, self.hasMedia, !self.hasFailedCurrentMedia else { return }
+                                  self.audioSessionActivationGeneration == activationGeneration else { return }
+                            self.isAwaitingAudioSessionActivation = false
+                            guard self.wantsPlayback, self.canActivatePlaybackAudio, self.hasMedia,
+                                  !self.hasFailedCurrentMedia else {
+                                self.isBlockedByAudioSessionActivation = false
+                                self.syncImmediateUnpauseAllowed()
+                                return
+                            }
+                            guard self.audioSession.activationEpoch == retryEpoch else {
+                                self.finishAudioSessionTerminalPause(activationGeneration: activationGeneration,
+                                    reason: "retryEpochChanged")
+                                return
+                            }
                             self.configureAudioSession(mayRetry: false)
                         }
                     } else {
-                        self.isBlockedByAudioSessionActivation = false
-                        self.wantsPlayback = false
-                        self.syncImmediateUnpauseAllowed()
-                        if let source = self.source {
-                            PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
-                                message: "mpvAudioSessionActivateTerminalPauseV1 gen=\(self.playbackGeneration) activationGen=\(activationGeneration)")
-                        }
-                        self.publishPlaybackState(.paused)
-                        self.onPlaybackIntentChange?(false)
+                        self.finishAudioSessionTerminalPause(activationGeneration: activationGeneration,
+                            reason: outcome.diagnosticValue)
                     }
                     return
                 }
                 self.startMPVPlaybackNow()
             })
+    }
+
+    private func finishAudioSessionTerminalPause(activationGeneration: Int, reason: String) {
+        isAwaitingAudioSessionActivation = false
+        isBlockedByAudioSessionActivation = false
+        wantsPlayback = false
+        syncImmediateUnpauseAllowed()
+        if let source {
+            PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
+                message: "mpvAudioSessionActivateTerminalPauseV1 gen=\(playbackGeneration) activationGen=\(activationGeneration) reason=\(reason)")
+        }
+        publishPlaybackState(.paused)
+        onPlaybackIntentChange?(false)
     }
 
     func deactivateAudioSessionImmediatelyForRouteLoss() {

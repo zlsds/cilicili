@@ -1263,7 +1263,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard playbackContentMode == .audioOnly, !isTerminated else { return }
         let itemKey = audioInterruptionItemKey
         switch signal {
-        case .systemInterruption, .appInactive:
+        case .systemInterruption, .appInactive, .unknownInactive:
             let hadPlaybackIntent = wantsAutoplay || isPlaying || playbackSnapshot().isPlaying
             if hadPlaybackIntent {
                 audioInterruptionIntent.play(itemKey, rate: Float(playbackRate.rawValue))

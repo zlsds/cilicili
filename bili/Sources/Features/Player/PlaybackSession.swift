@@ -237,6 +237,7 @@ nonisolated enum PlaybackAudioSessionSignal: Equatable, Sendable {
     case systemInterruption
     case recommendation(Bool)
     case appInactive
+    case unknownInactive
     case outputLost
 }
 
@@ -270,13 +271,15 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
 
     @available(iOS 27, *)
     static func decodeDidBecomeInactive(userInfo: [AnyHashable: Any]?) -> PlaybackAudioSessionSignal {
-        guard let state = userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext,
-            state.source == .system
-        else { return .appInactive }
-        if let reason = state.interruptionContext?.reason, reason != .default {
-            return .outputLost
+        guard let state = userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+        else { return .unknownInactive }
+        switch state.source {
+        case .app: return .appInactive
+        case .system:
+            if let reason = state.interruptionContext?.reason, reason != .default { return .outputLost }
+            return .systemInterruption
+        @unknown default: return .unknownInactive
         }
-        return .systemInterruption
     }
 
     @available(iOS 27, *)
@@ -326,6 +329,33 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
     }
 }
 
+nonisolated enum PlaybackAudioActivationInvalidation: String, Sendable {
+    case systemInterruption, outputLost, unknownInactive, unownedAppInactive, mediaReset, explicit, unknown
+}
+nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
+    case active
+    case systemFailure
+    case staleOwnedDeactivation
+    case staleExternal(PlaybackAudioActivationInvalidation)
+    var succeeded: Bool { self == .active }
+    var diagnosticValue: String {
+        switch self {
+        case .active: "active"
+        case .systemFailure: "systemFailure"
+        case .staleOwnedDeactivation: "staleOwnedDeactivation"
+        case .staleExternal(let reason): "staleExternal:\(reason.rawValue)"
+        }
+    }
+    func allowsSingleRetry(mayRetry: Bool, originalEpoch: UInt64, currentEpoch: UInt64) -> Bool {
+        guard mayRetry else { return false }
+        switch self {
+        case .systemFailure: return originalEpoch == currentEpoch
+        case .staleOwnedDeactivation: return true
+        default: return false
+        }
+    }
+}
+
 /// AVAudioSession is process-wide: a new player must wait for the old player's
 /// deactivation before activating. Only the blocking system call leaves MainActor.
 @MainActor final class PlaybackAudioSession {
@@ -341,6 +371,9 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
     private var pendingDeactivation, pendingActivation, pendingGraceDeactivation: Task<Void, Never>?
     private var activePermit: PlaybackAudioSessionPermit?
     private(set) var activationEpoch: UInt64 = 0
+    // A later owned deactivation must not erase any external invalidation.
+    private var externalInvalidationEpoch: UInt64 = 0
+    private var lastExternalInvalidation: PlaybackAudioActivationInvalidation = .unknown
     private var isSessionActive: Bool { activePermit != nil }
     var playbackPermit: PlaybackAudioSessionPermit? { isActiveForPlayback ? activePermit : nil }
     private func clearActivePermit() {
@@ -392,9 +425,9 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
                         [weak self] notification in
                         let signal = PlaybackAudioSessionEventDecoder.decodeDidBecomeInactive(
                             userInfo: notification.userInfo)
-                        Task { @MainActor [weak self] in
-                            self?.handleSessionSignal(signal)
-                        }
+                        // Already delivered on .main: do not reorder an old app
+                        // deactivation behind the next activation with another hop.
+                        MainActor.assumeIsolated { self?.handleSessionSignal(signal) }
                     })
                 observers.append(
                     center.addObserver(
@@ -402,9 +435,7 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
                     ) { [weak self] notification in
                         let signal = PlaybackAudioSessionEventDecoder.decodeResumptionRecommendation(
                             userInfo: notification.userInfo)
-                        Task { @MainActor [weak self] in
-                            self?.handleSessionSignal(signal)
-                        }
+                        MainActor.assumeIsolated { self?.handleSessionSignal(signal) }
                     })
             } else {
                 observers.append(
@@ -413,25 +444,23 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
                         guard let signal = PlaybackAudioSessionEventDecoder.decodeLegacyInterruption(
                             userInfo: notification.userInfo)
                         else { return }
-                        Task { @MainActor [weak self] in
-                            self?.handleSessionSignal(signal)
-                        }
+                        MainActor.assumeIsolated { self?.handleSessionSignal(signal) }
                     })
             }
             observers.append(
                 center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
                     [weak self] notification in
+                    let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+                    PlayerMetricsLog.diagnostic("audioSessionRouteV1 reason=\(reason.map(String.init) ?? "unknown")")
                     guard let signal = PlaybackAudioSessionEventDecoder.decodeRouteChange(
                         userInfo: notification.userInfo)
                     else { return }
-                    Task { @MainActor [weak self] in
-                        self?.handleSessionSignal(signal)
-                    }
+                    MainActor.assumeIsolated { self?.handleSessionSignal(signal) }
                 })
             observers.append(
                 center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) {
                     [weak self] _ in
-                    Task { @MainActor [weak self] in self?.invalidateActiveState() }
+                    MainActor.assumeIsolated { self?.invalidateActiveState(reason: .mediaReset) }
                 })
             if deactivationGraceNanoseconds > 0 {
                 observers.append(
@@ -450,17 +479,31 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
     deinit { for observer in notificationObservers { NotificationCenter.default.removeObserver(observer) } }
     private func handleSessionSignal(_ signal: PlaybackAudioSessionSignal) {
         switch signal {
-        case .systemInterruption, .appInactive, .outputLost:
-            invalidateActiveState()
-        case .recommendation:
-            break
+        case .appInactive:
+            // The pending owned deactivation already revoked the permit and
+            // epoch. A new activation cannot start before that operation drains.
+            // An unowned/delayed app signal after it drains remains unsafe.
+            if pendingDeactivation != nil, !isSessionActive {
+                PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=appInactive coalesced=1 epoch=\(activationEpoch)")
+            } else { invalidateActiveState(reason: .unownedAppInactive) }
+        case .systemInterruption: invalidateActiveState(reason: .systemInterruption)
+        case .outputLost: invalidateActiveState(reason: .outputLost)
+        case .unknownInactive: invalidateActiveState(reason: .unknownInactive)
+        case .recommendation(let resume):
+            PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=recommendation resume=\(resume) epoch=\(activationEpoch)")
         }
     }
-    func invalidateActiveState() {
+    #if DEBUG
+        func debugHandleSessionSignalForTest(_ signal: PlaybackAudioSessionSignal) { handleSessionSignal(signal) }
+    #endif
+    func invalidateActiveState(reason: PlaybackAudioActivationInvalidation = .explicit) {
         pendingGraceDeactivation?.cancel()
         pendingGraceDeactivation = nil
         activationEpoch &+= 1
+        externalInvalidationEpoch &+= 1
+        lastExternalInvalidation = reason
         clearActivePermit()
+        PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=\(reason.rawValue) coalesced=0 epoch=\(activationEpoch) externalEpoch=\(externalInvalidationEpoch)")
     }
     func prewarmIfNeeded(when isCurrent: @escaping @MainActor () -> Bool = { true }) {
         guard asyncActivateOperation != nil, !isSessionActive, !isDeactivating, pendingActivation == nil else { return }
@@ -522,12 +565,28 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
     }
     func activate(force: Bool = false, when isCurrent: @escaping @MainActor () -> Bool,
         completion: @escaping @MainActor (Bool) -> Void) {
-        activate(epoch: activationEpoch, force: force, when: isCurrent, completion: completion)
+        activateDetailed(force: force, when: isCurrent, completion: { completion($0.succeeded) })
     }
-    private func activate(epoch: UInt64, force: Bool, when isCurrent: @escaping @MainActor () -> Bool,
-        completion: @escaping @MainActor (Bool) -> Void) {
+    func activateDetailed(force: Bool = false, when isCurrent: @escaping @MainActor () -> Bool,
+        completion: @escaping @MainActor (PlaybackAudioActivationOutcome) -> Void) {
+        activate(epoch: activationEpoch, externalEpoch: externalInvalidationEpoch, force: force,
+            when: isCurrent, completion: completion)
+    }
+    private func invalidatedOutcome(epoch: UInt64, externalEpoch: UInt64) -> PlaybackAudioActivationOutcome {
+        if externalEpoch != externalInvalidationEpoch { return .staleExternal(lastExternalInvalidation) }
+        if epoch != activationEpoch { return .staleOwnedDeactivation }
+        return .staleExternal(.unknown)
+    }
+    private func activate(epoch: UInt64, externalEpoch: UInt64, force: Bool,
+        when isCurrent: @escaping @MainActor () -> Bool,
+        completion: @escaping @MainActor (PlaybackAudioActivationOutcome) -> Void) {
+        func finishInvalidated() {
+            let outcome = invalidatedOutcome(epoch: epoch, externalEpoch: externalEpoch)
+            PlayerMetricsLog.diagnostic("audioActivationOutcomeV1 outcome=\(outcome.diagnosticValue) admittedEpoch=\(epoch) currentEpoch=\(activationEpoch) admittedExternalEpoch=\(externalEpoch) currentExternalEpoch=\(externalInvalidationEpoch)")
+            completion(outcome)
+        }
         guard isCurrent() else { return }
-        guard epoch == activationEpoch else { completion(false); return }
+        guard epoch == activationEpoch else { finishInvalidated(); return }
         if let graceTask = pendingGraceDeactivation {
             graceTask.cancel()
             pendingGraceDeactivation = nil
@@ -535,17 +594,17 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
         if let pendingDeactivation {
             Task {
                 await pendingDeactivation.value
-                activate(epoch: epoch, force: force, when: isCurrent, completion: completion)
+                activate(epoch: epoch, externalEpoch: externalEpoch, force: force, when: isCurrent, completion: completion)
             }
             return }
         if !force, isSessionActive {
             guard isCurrent() else { return }
-            completion(true)
+            completion(.active)
             return }
         func finish(_ succeeded: Bool) {
             guard isCurrent() else { return }
             guard epoch == activationEpoch, !isDeactivating, pendingGraceDeactivation == nil else {
-                completion(false)
+                finishInvalidated()
                 return
             }
             if succeeded {
@@ -553,20 +612,20 @@ nonisolated struct PlaybackAudioSessionEligibility: Equatable, Sendable {
             } else {
                 clearActivePermit()
             }
-            completion(succeeded)
+            completion(succeeded ? .active : .systemFailure)
         }
         if let asyncActivateOperation {
             if let pendingActivation {
                 Task {
                     await pendingActivation.value
-                    activate(epoch: epoch, force: force, when: isCurrent, completion: completion)
+                    activate(epoch: epoch, externalEpoch: externalEpoch, force: force, when: isCurrent, completion: completion)
                 }
                 return }
             guard isCurrent() else { return }
             let task = Task {
                 guard isCurrent(), epoch == activationEpoch else {
                     pendingActivation = nil
-                    if isCurrent() { completion(false) }
+                    if isCurrent() { finishInvalidated() }
                     return
                 }
                 let succeeded: Bool = await withCheckedContinuation { continuation in
