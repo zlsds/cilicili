@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import XCTest
 import os
@@ -164,6 +165,111 @@ import os
         XCTAssertEqual(deactivateCount.withLock { $0 }, 0)
         XCTAssertTrue(session.isActiveForPlayback)
     }
+
+    func testBenignHeadsetRouteChangesDoNotInvalidateSession() {
+        for reason in [AVAudioSession.RouteChangeReason.newDeviceAvailable,.categoryChange,.routeConfigurationChange] {
+            XCTAssertNil(PlaybackAudioSessionEventDecoder.decodeRouteChange(userInfo:[
+                AVAudioSessionRouteChangeReasonKey:NSNumber(value:reason.rawValue)
+            ]))
+        }
+        XCTAssertEqual(PlaybackAudioSessionEventDecoder.decodeRouteChange(userInfo:[
+            AVAudioSessionRouteChangeReasonKey:NSNumber(value:AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue)
+        ]),.outputLost)
+    }
+
+    #if DEBUG
+    func testAppInactiveDuringOwnedDeactivationDoesNotInvalidateQueuedCurrentPlay() async throws {
+        let held = HeldAudioDeactivation()
+        defer { held.release() }
+        var count = 0
+        var outcome: PlaybackAudioActivationOutcome?
+        let session = PlaybackAudioSession(deactivate: { held.run() }, activate: { count += 1; return true })
+        session.deactivate { _,_ in }
+        try await wait { held.started }
+        let admittedEpoch = session.activationEpoch
+        session.activateDetailed(when: { true }) { outcome = $0 }
+        session.debugHandleSessionSignalForTest(.appInactive)
+        XCTAssertEqual(session.activationEpoch, admittedEpoch)
+        held.release()
+        try await wait { outcome != nil }
+        XCTAssertEqual(outcome, .active)
+        XCTAssertEqual(count, 1)
+        XCTAssertTrue(session.isActiveForPlayback)
+    }
+
+    func testTrueInterruptionOrOutputLossDuringOwnedDeactivationNeverPermitsRetry() async throws {
+        for (signal, reason) in [(PlaybackAudioSessionSignal.systemInterruption, PlaybackAudioActivationInvalidation.systemInterruption),
+            (.outputLost,.outputLost), (.unknownInactive,.unknownInactive)] {
+            let held = HeldAudioDeactivation()
+            defer { held.release() }
+            var count = 0
+            var outcome: PlaybackAudioActivationOutcome?
+            let session = PlaybackAudioSession(deactivate: { held.run() }, activate: { count += 1; return true })
+            session.deactivate { _,_ in }
+            try await wait { held.started }
+            let epoch = session.activationEpoch
+            session.activateDetailed(when: { true }) { outcome = $0 }
+            session.debugHandleSessionSignalForTest(signal)
+            session.debugHandleSessionSignalForTest(.appInactive)
+            held.release()
+            try await wait { outcome != nil }
+            XCTAssertEqual(outcome, .staleExternal(reason))
+            XCTAssertFalse(outcome?.allowsSingleRetry(mayRetry:true,originalEpoch:epoch,currentEpoch:session.activationEpoch) == true)
+            XCTAssertEqual(count, 0)
+            XCTAssertFalse(session.isActiveForPlayback)
+        }
+    }
+
+    func testLateUnownedAppInactiveRemainsUnsafeAndExplicitPauseWins() async throws {
+        let held = HeldAudioDeactivation()
+        defer { held.release() }
+        var intent = true
+        var outcome: PlaybackAudioActivationOutcome?
+        let session = PlaybackAudioSession(usesBackgroundActivation:true,deactivate:{ true },asyncActivate:{ held.run() })
+        session.activateDetailed(when:{ intent }) { outcome = $0 }
+        try await wait { held.started }
+        let epoch = session.activationEpoch
+        session.debugHandleSessionSignalForTest(.appInactive)
+        held.release()
+        try await wait { outcome != nil }
+        XCTAssertEqual(outcome, .staleExternal(.unownedAppInactive))
+        XCTAssertFalse(outcome?.allowsSingleRetry(mayRetry:true,originalEpoch:epoch,currentEpoch:session.activationEpoch) == true)
+        XCTAssertFalse(session.isActiveForPlayback)
+
+        let second = HeldAudioDeactivation()
+        defer { second.release() }
+        let other = PlaybackAudioSession(usesBackgroundActivation:true,deactivate:{ true },asyncActivate:{ second.run() })
+        intent = true
+        other.activateDetailed(when:{ intent }) { _ in XCTFail("Explicitly paused owner cannot commit or retry") }
+        try await wait { second.started }
+        intent = false
+        second.release()
+        var newOwnerOutcome: PlaybackAudioActivationOutcome?
+        other.activateDetailed(when:{ true }) { newOwnerOutcome = $0 }
+        second.release()
+        try await wait { newOwnerOutcome != nil }
+        XCTAssertEqual(newOwnerOutcome, .active)
+        XCTAssertEqual(second.callCount, 2)
+    }
+
+    func testOnlyOwnedEpochCancellationAllowsBoundedRetry() async throws {
+        let held = HeldAudioDeactivation()
+        defer { held.release() }
+        var outcome: PlaybackAudioActivationOutcome?
+        let session = PlaybackAudioSession(usesBackgroundActivation:true,deactivate:{ true },asyncActivate:{ held.run() })
+        let epoch = session.activationEpoch
+        session.activateDetailed(when:{ true }) { outcome = $0 }
+        try await wait { held.started }
+        session.deactivate { _,_ in }
+        held.release()
+        try await wait { outcome != nil }
+        XCTAssertEqual(outcome, .staleOwnedDeactivation)
+        XCTAssertTrue(outcome?.allowsSingleRetry(mayRetry:true,originalEpoch:epoch,currentEpoch:session.activationEpoch) == true)
+        XCTAssertFalse(outcome?.allowsSingleRetry(mayRetry:false,originalEpoch:epoch,currentEpoch:session.activationEpoch) == true)
+        XCTAssertFalse(PlaybackAudioActivationOutcome.systemFailure.allowsSingleRetry(mayRetry:true,originalEpoch:epoch,currentEpoch:session.activationEpoch))
+        XCTAssertFalse(session.isActiveForPlayback)
+    }
+    #endif
 
     private func wait(_ predicate: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(3)

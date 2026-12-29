@@ -46,6 +46,70 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         XCTAssertFalse(admitted.withDirectExternalStream(url: video, isLive: false).prefersBackupAudioURL)
     }
 
+    #if DEBUG && canImport(Libmpv)
+    @MainActor func testMPVBoundedActivationRetryCoalescesPlayAndRespectsOwnerPauseAndRouteLoss() async throws {
+        enum Intervention: CaseIterable { case none, pause, routeLoss, interruption, ownerLost }
+        for intervention in Intervention.allCases {
+            var activationCount = 0
+            let session = PlaybackAudioSession(deactivate: { true }, activate: {
+                activationCount += 1
+                return activationCount > 1
+            })
+            let engine = MPVPlayerRenderingEngine(audioSession: session)
+            // No source/media URL, runtime load, or network. Existing debug
+            // fixture admits the production engine's audio readiness path.
+            let player = PlayerStateViewModel(videoURL:nil,audioURL:nil,title:"audio activation owner fixture",
+                referer:"https://example.invalid",engine:engine)
+            let surface = UIView(frame:CGRect(x:0,y:0,width:320,height:180))
+            engine.attachSurface(surface)
+            ActivePlaybackCoordinator.shared.activate(player)
+            // Observe native control state without involving unrelated VM
+            // watchdog/UI recovery loops in this engine-level fixture.
+            engine.onPlaybackStateChange = { _ in }
+            engine.onPlaybackIntentChange = { _ in }
+            defer {
+                ActivePlaybackCoordinator.shared.unregister(player)
+                player.stop()
+                engine.detachSurface(surface)
+            }
+            engine.debugPrepareExternalAudioWait(wantsPlayback:true)
+            XCTAssertTrue(engine.canActivatePlaybackAudio)
+            engine.debugConfigureAudioSessionForTest(mayRetry:true)
+            XCTAssertEqual(activationCount,1)
+            XCTAssertTrue(engine.debugIsBlockedByAudioSessionActivationForTest)
+            // Repeated play requests during the 250 ms retry window must join
+            // that one attempt instead of launching another system activation.
+            engine.play();engine.play();engine.play()
+            XCTAssertEqual(activationCount,1)
+            switch intervention {
+            case .none: break
+            case .pause: engine.pause()
+            case .routeLoss: session.debugHandleSessionSignalForTest(.outputLost)
+            case .interruption: session.debugHandleSessionSignalForTest(.systemInterruption)
+            case .ownerLost: ActivePlaybackCoordinator.shared.deactivate(player)
+            }
+            let deadline=Date().addingTimeInterval(2)
+            while engine.debugIsBlockedByAudioSessionActivationForTest, Date()<deadline {
+                try await Task.sleep(for:.milliseconds(5))
+            }
+            XCTAssertFalse(engine.debugIsBlockedByAudioSessionActivationForTest)
+            if intervention == .none {
+                XCTAssertEqual(activationCount,2)
+                XCTAssertTrue(session.isActiveForPlayback)
+                engine.play();engine.play()
+                XCTAssertEqual(activationCount,2,"Already-active session needs no extra activation")
+            } else {
+                // Give the real scheduled retry its full grace even when
+                // explicit pause synchronously cleared the blocked marker.
+                try await Task.sleep(for:.milliseconds(400))
+                XCTAssertEqual(activationCount,1,"Retired/interrupted owner must never retry")
+                XCTAssertFalse(session.isActiveForPlayback)
+                if intervention != .ownerLost { XCTAssertFalse(engine.debugWantsPlaybackForTest) }
+            }
+        }
+    }
+    #endif
+
     func testSurfaceResizeCropFallbackRemainsForUnpatchedOrIdleRenderer() {
         for native in [false, true] {
             for frames in [false, true] {
