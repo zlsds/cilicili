@@ -560,6 +560,9 @@ extension VideoDetailViewModel {
             transientFeedbackToast=VideoDetailTransientToast(message:"参考后端当前无法切换此清晰度")
             return
         }
+        // Same explicit manual rendition intent as Desktop: no queued
+        // automatic history seek may race this native replacement.
+        receipt.historyCoordinator.invalidate()
         cancelPlayVariantSwitchTask()
         let token=UUID(),owner=player.referencePlaybackOwnerID
         playVariantSwitchToken=token;isSwitchingPlayQuality=true;pendingPlayVariantID=variant.id
