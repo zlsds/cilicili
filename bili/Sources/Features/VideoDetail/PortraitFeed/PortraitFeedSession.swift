@@ -768,19 +768,26 @@ nonisolated enum PortraitFeedPagingPolicy {
     /// metadata borrower, but not claim foreground authority before navigation.
     func prepareReferencePortraitCommit(to video:VideoItem) {
         guard let owner,owner.isMacReferenceRoute,isPresentationActive,owner.allowsPortraitFeedPaging,
-              currentVideo?.bvid==owner.detail.bvid,video.bvid != owner.detail.bvid else{return}
+              currentVideo?.bvid==owner.detail.bvid,video.bvid != owner.detail.bvid,
+              let origin=owner.macReferenceReceipt,origin.isCurrentScope() else{return}
         neighborPreloadTask?.cancel();neighborPreloadTask=nil
         let coordinator=owner.api.macReferenceCoordinator
         coordinator.cancelSpeculative(ownedBy:referenceSpeculationOwner,preserving:video.bvid)
         let account=PlaybackAccountScopeIdentity.make(libraryStore:owner.libraryStore,sessionStore:owner.api.sessionStore)
         _=coordinator.preloadSpeculative(video,preferredQuality:owner.libraryStore.effectivePreferredVideoQuality,
             cdnPreference:owner.libraryStore.effectivePlaybackCDNPreference,expectedAccountScope:account,
-            intent:.pressedCandidate,source:"portraitCommit",owner:referenceSpeculationOwner,sequential:true)
+            intent:.pressedCandidate,source:"portraitCommit",owner:referenceSpeculationOwner,sequential:true,
+            expectedActiveMediaID:origin.id,expectedActiveScope:coordinator.catalog.referenceStartupScopeIdentity())
     }
     private func preloadReferenceNeighbors(owner:VideoDetailViewModel,current:VideoItem,neighbors:[VideoItem],coverURLs:[URL]) {
         let api=owner.api,coordinator=api.macReferenceCoordinator
         let quality=owner.libraryStore.effectivePreferredVideoQuality,cdn=owner.libraryStore.effectivePlaybackCDNPreference
         let account=PlaybackAccountScopeIdentity.make(libraryStore:owner.libraryStore,sessionStore:api.sessionStore)
+        // At initial mount the genuine pending receipt can still own the
+        // current foreground; after waiting only that exact owner may admit.
+        guard let originID=owner.macReferenceReceipt?.id ?? owner.activeMacReferencePending?.id
+            ?? owner.playbackOptions.macReferencePending?.id else{return}
+        let originScope=coordinator.catalog.referenceStartupScopeIdentity()
         coordinator.cancelSpeculative(ownedBy:referenceSpeculationOwner,preserving:neighbors.first?.bvid)
         neighborPreloadTask=Task(priority:.utility){[weak self,weak owner] in
             guard let self,let owner,owner.canPreloadPortraitNeighbors(for:current.bvid),
@@ -789,14 +796,17 @@ nonisolated enum PortraitFeedPagingPolicy {
                 !Task.isCancelled && self.isPresentationActive && self.currentVideo?.bvid==current.bvid
                     && owner.canPreloadPortraitNeighbors(for:current.bvid)
                     && owner.stablePlayerViewModel?.hasPresentedPlayback==true
+                    && owner.macReferenceReceipt?.id==originID
                     && owner.macReferenceReceipt?.isCurrentScope()==true
+                    && coordinator.catalog.referenceStartupScopeIdentity()==originScope
                     && PlaybackAccountScopeIdentity.make(libraryStore:owner.libraryStore,sessionStore:api.sessionStore)==account
             }
             guard currentOwner(),!PlaybackEnvironment.current.shouldPreferConservativePlayback else{return}
             for video in neighbors {
                 guard currentOwner() else{return}
                 let outcome=coordinator.preloadSpeculative(video,preferredQuality:quality,cdnPreference:cdn,
-                    expectedAccountScope:account,intent:.visibleCandidate,source:"portraitNeighbor",owner:self.referenceSpeculationOwner,sequential:true)
+                    expectedAccountScope:account,intent:.visibleCandidate,source:"portraitNeighbor",owner:self.referenceSpeculationOwner,sequential:true,
+                    expectedActiveMediaID:originID,expectedActiveScope:originScope)
                 if outcome != .declined {
                     _=await coordinator.awaitSpeculativeReady(video,owner:self.referenceSpeculationOwner,
                         expectedAccountScope:account,preferredQuality:quality,cdnPreference:cdn)
