@@ -945,7 +945,11 @@ extension VideoDetailViewModel {
             self.isAwaitingInitialManualPlayback = false
             self.isAwaitingRelatedVideoReturnPlayback = false
         }
-        playerViewModel.resolveAirPlayDirectStream = { [weak self] preferredQuality in
+        playerViewModel.resolveAirPlayDirectStream = { [weak self,weak playerViewModel] preferredQuality in
+            if let self,self.isMacReferenceRoute {
+                guard let playerViewModel,self.stablePlayerViewModel===playerViewModel else{throw CatalogError.changedScope}
+                return try await playerViewModel.resolveReferenceCastProjection(preferredQuality:preferredQuality)
+            }
             guard let self,
                   let cid = self.selectedCID ?? self.detail.cid,
                   cid > 0

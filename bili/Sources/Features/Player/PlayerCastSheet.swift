@@ -1060,6 +1060,10 @@ struct PlayerCastMediaRequest {
         }()
 
         let resolveVOD: (_ preferredQuality: Int?) async throws -> BiliAPIClient.CastResolvedMedia = { preferredQuality in
+            if detailViewModel.isMacReferenceRoute || viewModel.referencePlaybackContext != nil {
+                guard detailViewModel.stablePlayerViewModel===viewModel else{throw CatalogError.changedScope}
+                return try await viewModel.resolveReferenceCastProjection(preferredQuality:preferredQuality)
+            }
             guard let cid = detailViewModel.selectedCID ?? detailViewModel.detail.cid, cid > 0 else {
                 throw BiliAPIError.emptyPlayURL
             }
@@ -2255,7 +2259,8 @@ struct PlayerCastSheet: View {
     }
 
     private func prefetchCastQualitiesIfNeeded() {
-        guard !request.isLive, resolvedAvailableQualities.isEmpty else { return }
+        guard !request.isLive,request.localPlayer?.referencePlaybackContext==nil,
+              resolvedAvailableQualities.isEmpty else { return }
         qualityPrefetchTask?.cancel()
         let targetQuality = preferredQualityQN ?? request.initialQuality
         qualityPrefetchTask = Task { @MainActor in

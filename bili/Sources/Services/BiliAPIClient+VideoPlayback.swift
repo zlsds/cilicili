@@ -1036,6 +1036,8 @@ extension BiliAPIClient {
         let qualityTitle: String?
         let actualQuality: Int?
         let availableQualities: [CastQualityOption]
+        let referenceCastPermit:ReferenceCastPermit?
+        @MainActor var isReferenceCastAuthorized:Bool {referenceCastPermit?.isCurrent() ?? true}
 
         var actualQualityDescription: String? { qualityTitle }
 
@@ -1049,7 +1051,8 @@ extension BiliAPIClient {
             isLive: Bool,
             qualityTitle: String?,
             actualQuality: Int? = nil,
-            availableQualities: [CastQualityOption] = []
+            availableQualities: [CastQualityOption] = [],
+            referenceCastPermit:ReferenceCastPermit?=nil
         ) {
             self.url = url
             self.backupURLs = backupURLs
@@ -1061,6 +1064,7 @@ extension BiliAPIClient {
             self.qualityTitle = qualityTitle
             self.actualQuality = actualQuality
             self.availableQualities = availableQualities
+            self.referenceCastPermit=referenceCastPermit
         }
     }
     func fetchCastPlayURL(
