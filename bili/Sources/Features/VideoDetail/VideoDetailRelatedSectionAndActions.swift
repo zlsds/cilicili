@@ -372,6 +372,9 @@ private struct VideoDetailRelatedRow: View, Equatable {
     @Binding var preloadedVideoIDs: Set<String>
     let api: BiliAPIClient
     let runtimeSettings: VideoDetailRuntimeSettingsSnapshot
+    let referenceOriginMediaID:UUID?
+    let referenceOriginScope:DesktopCatalog.StartupWarmKey?
+    let referenceOriginAccount:String?
     func beginPreloadIfNeeded(_ video: VideoItem) async {
         #if DEBUG
             let codecPolicy = VideoCodecPreference.stored().rawValue
@@ -456,10 +459,14 @@ private struct VideoDetailRelatedRow: View, Equatable {
             let relatedPrefetchID: String? = nil
         #endif
         if MacReferencePlaybackMode.isEnabled {
-            api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:preferredQuality,
+            guard let referenceOriginMediaID,let referenceOriginScope,let referenceOriginAccount else{
+                preloadedVideoIDs.remove(video.bvid);return
+            }
+            let outcome=api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:preferredQuality,
                 cdnPreference:runtimeSettings.effectivePlaybackCDNPreference,
-                expectedAccountScope:PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore),
-                intent:.visibleCandidate,source:"relatedRow",sequential:true)
+                expectedAccountScope:referenceOriginAccount,intent:.visibleCandidate,source:"relatedRow",sequential:true,
+                expectedActiveMediaID:referenceOriginMediaID,expectedActiveScope:referenceOriginScope)
+            if outcome == .declined{preloadedVideoIDs.remove(video.bvid)}
         }else{
             await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                 video, api: api, preferredQuality: preferredQuality,
@@ -541,6 +548,18 @@ struct VideoDetailRelatedSection: View {
             isAccessibilityDynamicType: dynamicTypeSize.isAccessibilitySize,
             coverAspectRatio: videoCoverAspectRatio)
         let items = store.relatedItems
+        // Capture identity with the actual rendered list, not after a delayed
+        // row Task wakes on a different active player/account.
+        let referenceOrigin:MobileMacReferencePlaybackReceipt? = {
+            guard MacReferencePlaybackMode.isEnabled,
+                  let receipt=ActivePlaybackCoordinator.shared.currentActivePlayer()?.referencePlaybackContext?.receipt,
+                  receipt.movie.bvid==store.sourceBVID,receipt.isCurrentScope() else{return nil}
+            return receipt
+        }()
+        let referenceOriginScope=referenceOrigin.map{_ in dependencies.api.macReferenceCoordinator.catalog.referenceStartupScopeIdentity()}
+        let referenceOriginAccount=referenceOrigin.map{_ in
+            PlaybackAccountScopeIdentity.make(libraryStore:dependencies.api.libraryStore,sessionStore:dependencies.api.sessionStore)
+        }
         let showsLoading = items.isEmpty && (store.state == .idle || store.state.isLoading)
         VStack(alignment: .leading, spacing: VideoDetailRelatedStyle.sectionSpacing) {
             VideoDetailRelatedHeader(isLoading: showsLoading).padding(.horizontal, layout.horizontalPadding)
@@ -560,7 +579,8 @@ struct VideoDetailRelatedSection: View {
                             .task(id: item.id) {
                                 await VideoDetailRelatedPreloadActions(
                                     preloadedVideoIDs: $preloadedRelatedVideos, api: dependencies.api,
-                                    runtimeSettings: runtimeSettings
+                                    runtimeSettings:runtimeSettings,referenceOriginMediaID:referenceOrigin?.id,
+                                    referenceOriginScope:referenceOriginScope,referenceOriginAccount:referenceOriginAccount
                                 ).beginPreloadIfNeeded(item.video)
                             }
                         }
@@ -578,7 +598,8 @@ struct VideoDetailRelatedSection: View {
                                 .task(id: item.id) {
                                     await VideoDetailRelatedPreloadActions(
                                         preloadedVideoIDs: $preloadedRelatedVideos, api: dependencies.api,
-                                        runtimeSettings: runtimeSettings
+                                        runtimeSettings:runtimeSettings,referenceOriginMediaID:referenceOrigin?.id,
+                                        referenceOriginScope:referenceOriginScope,referenceOriginAccount:referenceOriginAccount
                                     ).beginPreloadIfNeeded(item.video)
                                 }
                                 if item.id != lastID { Divider().padding(.leading, layout.dividerLeadingPadding) }

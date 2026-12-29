@@ -254,7 +254,8 @@ nonisolated enum MacReferencePlaybackMode {
     /// scope, request owner, budget and signed result. Never call the old
     /// mobile API/preload planner or start a second media producer here.
     @discardableResult func preloadSpeculative(_ video:VideoItem,preferredQuality:Int?,cdnPreference:PlaybackCDNPreference,
-        expectedAccountScope:String?,intent:PlaybackEntryIntent,source:String,owner:UUID?=nil,sequential:Bool=false)->StartupSpeculativeAdmission {
+        expectedAccountScope:String?,intent:PlaybackEntryIntent,source:String,owner:UUID?=nil,sequential:Bool=false,
+        expectedActiveMediaID:UUID?=nil,expectedActiveScope:DesktopCatalog.StartupWarmKey?=nil)->StartupSpeculativeAdmission {
         guard MacReferencePlaybackMode.isEnabled,intent.isSpeculative,!Task.isCancelled,
               UIApplication.shared.applicationState == .active,!video.isPGCEpisode,
               PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)==expectedAccountScope,
@@ -265,13 +266,23 @@ nonisolated enum MacReferencePlaybackMode {
         // neighbor is a real after-first-frame UI signal, not an alternate
         // foreground owner; normal Catalog environment/pressure gate remains.
         let neighborSignal=source.hasPrefix("related") || source.hasPrefix("portrait") || source.hasPrefix("listen")
+        // Diagnostic source names never confer a focused-playback exemption.
+        // Delayed neighbor signals must bring the actual originating media
+        // owner's full captured Catalog scope, even if another video with
+        // the same account/BVID is now playing.
+        if neighborSignal || expectedActiveMediaID != nil || expectedActiveScope != nil {
+            guard let expectedActiveMediaID,let expectedActiveScope,
+                  activeOwner==expectedActiveMediaID,catalog.referenceStartupScopeIdentity()==expectedActiveScope
+            else{return .declined}
+        }
         var afterFirstFrameNeighbor=false
         if let activeOwner {
             guard let player,let context=player.referencePlaybackContext,context.receipt.id==activeOwner,
                   context.receipt.isCurrentScope(),player.hasPresentedPlayback,!player.isPreparing,!player.isBuffering
             else{return .declined}
             guard context.receipt.movie.bvid != video.bvid else{return .declined}
-            afterFirstFrameNeighbor=neighborSignal
+            afterFirstFrameNeighbor=expectedActiveMediaID==context.receipt.id &&
+                expectedActiveScope==catalog.referenceStartupScopeIdentity()
         }
         let movie=Movie(video),key=catalog.startupSpeculationIdentity(movie)
         let coverage=catalog.visibleStartupCoverage()
