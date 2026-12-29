@@ -339,6 +339,101 @@ nonisolated final class SharedVerifiedLinkPartClaim<Scope: Equatable & Sendable>
     }
 }
 
+/// Real explicit-foreground transport reservation. The intent clock and
+/// transport identity are minted before /view, never from a measurement tap.
+/// A handle may complete while awaiting verification, but it remains private
+/// until the exact part, current scope, and one-shot owner claim all agree.
+nonisolated final class SharedExplicitLinkRawReservation<Scope:Equatable & Sendable,Handle:Sendable>: @unchecked Sendable {
+    struct Transfer:Sendable {
+        let handle:Handle
+        let ownerID:UUID
+        let part:BiliPlaybackLinkAdmission.ExactPart
+        let scope:Scope
+        let intentAt,verifiedAt:UInt64
+    }
+    private enum Phase {case reserved,verified,transferred,retired}
+    let ownerID:UUID
+    let part:BiliPlaybackLinkAdmission.ExactPart
+    let scope:Scope
+    let intentAt:UInt64
+    private let lock=NSLock()
+    private var phase:Phase = .reserved
+    private var pending:BiliPlaybackLinkAdmission.Pending<Handle>?
+    private var verifiedClaim:SharedVerifiedLinkPartClaim<Scope>?
+    init?(part:BiliPlaybackLinkAdmission.ExactPart,scope:Scope,ownerID:UUID=UUID(),
+        intentAt:UInt64=DispatchTime.now().uptimeNanoseconds) {
+        guard !part.bvid.isEmpty,part.cid>0,intentAt<=UInt64.max-20_000_000_000 else{return nil}
+        self.part=part;self.scope=scope;self.ownerID=ownerID;self.intentAt=intentAt
+    }
+    /// The adapter registers its actual owner before starting transport. Late
+    /// attachment after cancellation retires the incoming transport immediately.
+    @discardableResult func attach(_ handle:Handle,cancel:@escaping @Sendable ()->Void)->Bool {
+        let attached=lock.withLock {
+            guard (phase == .reserved || phase == .verified),pending==nil else{return false}
+            pending = .init(handle:handle,cancel:cancel)
+            return true
+        }
+        if !attached{cancel()}
+        return attached
+    }
+    var isReserved:Bool { lock.withLock{phase == .reserved || phase == .verified} }
+    /// Before launch or during the adapter's actual owner checks, reject an
+    /// expired/canceled reservation. A transferred owner retains its authority;
+    /// its adapter's own cancellation lifetime then governs the raw flight.
+    func permitsProducer(ownerID:UUID,now:UInt64=DispatchTime.now().uptimeNanoseconds)->Bool {
+        lock.withLock {
+            ownerID==self.ownerID && phase != .retired && now>=intentAt && now-intentAt<=20_000_000_000
+                && !Task.isCancelled && (pending != nil || phase == .transferred)
+        }
+    }
+    func verify(admission:BiliPlaybackLinkAdmission,authoritativeBVID:String,authoritativeAID:Int?,
+        defaultCID:Int?,pages:[VideoPage]?,currentScope:Scope?,
+        now:UInt64=DispatchTime.now().uptimeNanoseconds)->Bool {
+        let claim=SharedVerifiedLinkPartClaim.verified(admission:admission,authoritativeBVID:authoritativeBVID,
+            authoritativeAID:authoritativeAID,defaultCID:defaultCID,pages:pages,capturedScope:scope,
+            currentScope:currentScope,now:now)
+        let accepted=lock.withLock {
+            guard phase == .reserved,now>=intentAt,now-intentAt<=20_000_000_000,
+                  let claim,claim.part==part else{return false}
+            verifiedClaim=claim;phase = .verified
+            return true
+        }
+        if !accepted{retire()}
+        return accepted
+    }
+    /// Only the registered actual owner may consume the verified reservation.
+    /// Rejection retires an untransferred handle; retiring an old route after
+    /// transfer cannot cancel the new transport consumer.
+    func take(ownerID:UUID,bvid:String,cid:Int,currentScope:Scope?,
+        now:UInt64=DispatchTime.now().uptimeNanoseconds)->Transfer? {
+        let result:(Transfer?,BiliPlaybackLinkAdmission.Pending<Handle>?)=lock.withLock {
+            guard phase == .reserved || phase == .verified else{return (nil,nil)}
+            guard phase == .verified,ownerID==self.ownerID,now>=intentAt,now-intentAt<=20_000_000_000,
+                  let claim=verifiedClaim,let pending,
+                  claim.take(bvid:bvid,cid:cid,currentScope:currentScope,now:now) else {
+                let discarded=pending
+                pending=nil;verifiedClaim=nil;phase = .retired
+                return (nil,discarded)
+            }
+            self.pending=nil;verifiedClaim=nil;phase = .transferred
+            return (.init(handle:pending.handle,ownerID:ownerID,part:part,scope:scope,
+                intentAt:intentAt,verifiedAt:claim.verifiedAt),nil)
+        }
+        result.1?.cancel()
+        return result.0
+    }
+    func retire() {
+        let discarded:BiliPlaybackLinkAdmission.Pending<Handle>?=lock.withLock {
+            guard phase == .reserved || phase == .verified else{return nil}
+            let old=pending
+            pending=nil;verifiedClaim=nil;phase = .retired
+            return old
+        }
+        discarded?.cancel()
+    }
+    deinit { retire() }
+}
+
 nonisolated enum BiliPlaybackLinkPartSelection {
     /// Both platforms validate the exact selected part against authoritative detail.
     static func selectedCID(page:Int?,cid:Int?,defaultCID:Int?,pages:[VideoPage]?) throws -> Int? {
