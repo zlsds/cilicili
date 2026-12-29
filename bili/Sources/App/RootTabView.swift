@@ -1307,6 +1307,47 @@ struct RootTabView: View {
                     playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"
                 }
                 return
+            }else if case .referencePortraitFeed=route {
+                // Same confirmed owner; only the portrait presentation is platform-specific.
+            }else if case .referencePortraitDetail=route {
+                // The explicit target, when present, belongs to the shared pending receipt.
+            }else if case .portraitFeed(let portrait)=route {
+                if !SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:portrait.startVideo) {
+                    cancelPlaybackLinkResolution();recentPlaybackPreloadGate.cancelAdmission()
+                    do {
+                        let pending=try dependencies.api.macReferenceCoordinator.beginCard(video:portrait.startVideo)
+                        openVideoPayload(video:portrait.startVideo,route:.referencePortraitFeed(portrait,pending),
+                            traceSource:traceSource,suppressTransitionAnimation:suppressTransitionAnimation,
+                            prewarmsStartup:false,acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
+                    }catch{playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"}
+                    return
+                }
+            }else if case .portraitDetail(let portrait)=route {
+                if !SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:portrait.video) {
+                    cancelPlaybackLinkResolution();recentPlaybackPreloadGate.cancelAdmission()
+                    do {
+                        let pending:MobileMacReferencePending
+                        if let target=portrait.initialResumeTime,target.isFinite,target>0.25,
+                           let cid=VideoDetailViewModel.portraitPlaybackCID(for:portrait.video) {
+                            pending=try dependencies.api.macReferenceCoordinator.beginExplicitResume(video:portrait.video,target:target,cid:cid)
+                        }else{pending=try dependencies.api.macReferenceCoordinator.beginCard(video:portrait.video)}
+                        openVideoPayload(video:portrait.video,route:.referencePortraitDetail(portrait,pending),
+                            traceSource:traceSource,suppressTransitionAnimation:suppressTransitionAnimation,
+                            prewarmsStartup:false,acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
+                    }catch{playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"}
+                    return
+                }
+            }else if case .comment(let comment)=route {
+                if !SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:comment.video) {
+                    cancelPlaybackLinkResolution();recentPlaybackPreloadGate.cancelAdmission()
+                    do {
+                        let pending=try dependencies.api.macReferenceCoordinator.beginCard(video:comment.video)
+                        openVideoPayload(video:comment.video,route:.referenceCard(comment.video,pending,comment.anchor),
+                            traceSource:traceSource,suppressTransitionAnimation:suppressTransitionAnimation,
+                            prewarmsStartup:false,acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
+                    }catch{playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"}
+                    return
+                }
             }else{
                 playbackLinkIssue="此入口尚未迁移至 Mac 参考后端"
                 return
