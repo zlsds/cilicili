@@ -3246,6 +3246,12 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             webPagePlayInfoStreamFetch:{ request,_ in recorder.record(request); throw BiliAPIError.emptyPlayURL })
         api.libraryStore.setPreferredVideoQuality(80)
         api.libraryStore.setCellularPreferredVideoQuality(80)
+        // makeAPI uses a separate suite. The preload broker reads the
+        // standard codec/audio/hardware preferences; make both participating
+        // request scopes identical instead of accidentally bypassing the broker.
+        api.libraryStore.setVideoCodecPreference(.forceH264)
+        api.libraryStore.setPrefersBackupAudioURL(PlaybackAudioURLPolicy.stored())
+        api.libraryStore.setForceHardwareDecodeEnabled(PlaybackHardwareDecodePolicy.stored())
         // Real manifest adoption, but never start a media engine or its
         // AV/HLS prewarm. CDN auto remains unchanged to exercise its ordinary
         // scope; this response has no backups and probes wait for first frame.
@@ -3268,6 +3274,26 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         }
         XCTAssertFalse(model.currentPlaybackIntent())
         XCTAssertFalse(model.currentPrefersLocalHLSWarmup)
+        let context = VideoDetailCacheApplyContext(playbackScope:model.currentPlaybackSourceContextScope(),
+            preferredQuality:model.adaptiveStartupPreferredQuality,targetQuality:model.targetPlaybackPreferredQuality,
+            manuallySelected:model.didSelectPlayVariantManually,manuallySelectedQuality:model.manuallySelectedPlayVariantQuality,
+            effectiveCDNKey:api.libraryStore.effectivePlaybackCDNPreference.cacheKey,
+            codecKey:api.libraryStore.videoCodecPreference.rawValue,
+            networkProtocolKey:PlaybackCDNRouteHealthScope.current().protocolFamily,
+            prefersBackupAudioURL:api.libraryStore.prefersBackupAudioURL,loadStartedAt:nil)
+        // Validate the actual same match gate used by the VM, not merely a
+        // successful direct lookup on a different test-only scope.
+        XCTAssertEqual(scope.codecKey,context.codecKey)
+        XCTAssertEqual(scope.accountScope,context.playbackScope.accountScope)
+        XCTAssertEqual(scope.networkEpoch,context.playbackScope.networkGeneration)
+        XCTAssertEqual(scope.cdnKey,context.effectiveCDNKey)
+        XCTAssertEqual(scope.networkProtocolKey,context.networkProtocolKey)
+        XCTAssertEqual(scope.prefersBackupAudioURL,context.prefersBackupAudioURL)
+        XCTAssertEqual(scope.requiresHardwareDecode,api.libraryStore.forceHardwareDecodeEnabled)
+        XCTAssertEqual(scope.streamSource,api.libraryStore.playbackStreamSourcePreference)
+        XCTAssertTrue(context.matches(scope))
+        XCTAssertNil(model.selectedPageNumber,"P1 is normalized to nil on both real adapters")
+        XCTAssertEqual(model.requestedPlaybackQuality,80)
         let fixture = try JSONDecoder.bili.decode(BiliResponse<PlayURLData>.self,
             from:Data(Self.playableDASHResponse(quality:80).utf8))
         let fixturePayload = try XCTUnwrap(fixture.data)
@@ -3283,14 +3309,27 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             let ready = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,
                 maximumPendingWait:0,scopeToken:scope)
             XCTAssertNotNil(ready.pendingOrCached)
+            let receipt = try XCTUnwrap(ready.pendingReceipt)
+            let expected = StartupPlayURLLookupIdentity(bvid:bvid,cid:cid,page:model.selectedPageNumber)
+            XCTAssertEqual(receipt.entryIdentity,expected)
+            XCTAssertEqual(receipt.lookupIdentity,expected)
+            XCTAssertTrue(context.matches(receipt))
+            let reopened = await center.reopenStartupPlayURL(receipt,expected:expected)
+            XCTAssertNotNil(reopened,"the exact ready receipt must remain reopenable by the foreground scope")
         } else if arm == .pending {
             await center.preloadPlayInfo(bvid:bvid,cid:cid,page:nil,api:api,preferredQuality:80,
                 cdnPreference:cdn,priority:.userInitiated,preloadSource:"foregroundOwnerFixture",expectedAccountScope:account)
             await fulfillment(of:[requestStarted],timeout:3)
+            let pending = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:model.selectedPageNumber,
+                preferredQuality:80,maximumPendingWait:0,scopeToken:scope)
+            XCTAssertNil(pending.pendingOrCached)
+            XCTAssertNotNil(pending.pendingJoinBeginAt,"the matching higher preload broker owner must still be pending")
         } else if arm == .supersede {
             foreign = Task {try await api.fetchStartupPlayURL(bvid:bvid,cid:cid,preferredQuality:80,requestSource:.foreground)}
             await fulfillment(of:[requestStarted],timeout:3)
         }
+        let loadAdmittedAt = CACurrentMediaTime()
+        let pendingGrace = PlaybackEnvironment.current.preferredPlayURLStartupGrace
         let loading = Task {await model.loadPlayURLIfNeeded()}
         if arm == .cold {
             await fulfillment(of:[requestStarted],timeout:3)
@@ -3317,6 +3356,12 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             }
             XCTAssertNotNil(joined,"real VM must observe existing PlayURL HTTP owner before release")
             XCTAssertNotNil(model.startupPlayURLRequest)
+            if arm == .pending {
+                // Response remains held; lower coalescing can begin only after
+                // the real higher pending observer's configured grace expires.
+                XCTAssertGreaterThanOrEqual(CACurrentMediaTime()-loadAdmittedAt,
+                    Double(pendingGrace)/1_000_000_000-0.01)
+            }
             if arm == .supersede {
                 let retiring = try XCTUnwrap(model.startupPlayURLRequest)
                 // Match the actual UI route exit, not just its invalidation
