@@ -28,6 +28,18 @@ nonisolated enum SharedRelayStartupExecution {
         }
     }
 
+    enum PreparationOwnerDisposition: Equatable, Sendable {case current,superseded,staleScope}
+    /// Recheck after owned suspension and before any result side effect.
+    static func preparationOwnerDisposition(generationCurrent:Bool,cancelled:Bool,scopeCurrent:Bool,
+        capturedContextToken:String,currentContextToken:String)->PreparationOwnerDisposition {
+        guard generationCurrent,!cancelled else{return .superseded}
+        guard scopeCurrent,capturedContextToken==currentContextToken else{return .staleScope}
+        return .current
+    }
+    static func localVideoAnchorStillCurrent(admitted:URL,current:URL?,sameRelay:Bool)->Bool {
+        sameRelay && current?.absoluteString==admitted.absoluteString
+    }
+
     enum AudioPreparationInput: Sendable {
         /// Explicit no external track, local/progressive or manual/direct
         /// media. Nil fallback is preserved (no synthetic requirement).
