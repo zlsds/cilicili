@@ -154,8 +154,11 @@ nonisolated enum BiliNetworkRetry {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 do { try beforeStart?() } catch { continuation.resume(throwing: error); return }
+                let traceTokenBox = OSAllocatedUnfairLock<UUID?>(initialState: nil)
                 let task = session.dataTask(with: request) { data, response, error in
-                    traceContext?.recordFinish(for: request)
+                    let succeeded = error == nil && data != nil
+                        && ((response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? (response != nil))
+                    traceContext?.recordFinish(token: traceTokenBox.withLock { $0 }, succeeded: succeeded)
                     priorityHandle?.unbind()
                     if let error {
                         continuation.resume(throwing: error)
@@ -165,8 +168,9 @@ nonisolated enum BiliNetworkRetry {
                 }
                 priorityHandle?.bind(task: task, fallbackPriority: priority)
                 if priorityHandle == nil { task.priority = priority }
+                let token = traceContext?.beginResume(for: request)
+                traceTokenBox.withLock { $0 = token }
                 taskBox.bind(task)
-                traceContext?.recordResume(for: request)
                 task.resume()
             }
         } onCancel: { taskBox.cancel() }

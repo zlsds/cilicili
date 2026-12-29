@@ -693,25 +693,48 @@ nonisolated enum StartupPlayURLTraceSource: String, Sendable, Equatable {
     case unknown
 }
 
-/// Request-scoped passive monotonic HTTP resume/finish observer for exact-owner
-/// startup PlayURL / webpage requests. Strictly bound via `@TaskLocal` to the
-/// foreground fetch task; never records URLs, tokens, cookies, or account IDs,
-/// and ignores requests whose path/query identity does not match `(bvid, cid)`.
+/// Request-scoped passive monotonic HTTP & coordinator provenance observer for
+/// exact-owner startup PlayURL requests. Bound strictly via `@TaskLocal`; never
+/// stores raw URLs, headers, cookies, tokens, or account IDs.
+/// Single-request `singleHTTPResumeAt`/`singleHTTPFinishAt` are emitted ONLY when
+/// exactly ONE `(bvid, cid)`-proven transport request resumed AND completed its
+/// actual callback without races, retries, or losing legs.
 nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
     @TaskLocal static var current: BiliPlayURLRequestTraceContext?
 
+    enum CoordinatorOrigin: String, Sendable, Equatable {
+        case exactMemory
+        case pendingJoin
+        case ownerRequest
+    }
+
     struct Snapshot: Equatable, Sendable {
-        let resumeAt: Double?
-        let finishAt: Double?
+        let singleHTTPResumeAt: Double?
+        let singleHTTPFinishAt: Double?
         let matchedRequestCount: Int
+        let envelopeStartAt: Double?
+        let envelopeEndAt: Double?
+        let coordinatorOrigin: CoordinatorOrigin?
+        let coordinatorPendingJoinBeginAt: Double?
+        let coordinatorPendingJoinEndAt: Double?
     }
 
     let expectedBVID: String
     let expectedCID: Int
-    private struct State {
-        var resumeAt: Double?
+    private struct RequestRecord {
+        let resumeAt: Double
         var finishAt: Double?
+        var succeeded: Bool = false
+    }
+    private struct State {
+        var requests: [UUID: RequestRecord] = [:]
         var matchedRequestCount: Int = 0
+        var hasUnprovenPlayURLActivity: Bool = false
+        var firstResumeAt: Double?
+        var lastFinishAt: Double?
+        var coordinatorOrigin: CoordinatorOrigin?
+        var coordinatorPendingJoinBeginAt: Double?
+        var coordinatorPendingJoinEndAt: Double?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -720,52 +743,125 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
         self.expectedCID = cid
     }
 
+    /// Requires BOTH exact `bvid` and exact `cid` query parameters on PlayURL
+    /// endpoints. Webpage `/video/<bvid>` (no CID proof) and PGC requests missing
+    /// `bvid` return `false` so they stay explicitly `"unknown"`.
     static func matchesIdentity(_ request: URLRequest, bvid: String, cid: Int) -> Bool {
         guard !bvid.isEmpty, cid > 0, let url = request.url else { return false }
         let path = url.path
-        if path == "/x/player/wbi/playurl"
+        guard path == "/x/player/wbi/playurl"
             || path == "/x/player/playurl"
             || path == "/pgc/player/web/playurl"
-            || path == "/pgc/player/web/v2/playurl"
-        {
-            guard let query = url.query, !query.isEmpty else { return false }
-            var foundCID: String?
-            var foundBVID: String?
-            for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
-                guard let eq = pair.firstIndex(of: "=") else { continue }
-                let k = pair[..<eq]
-                let v = pair[pair.index(after: eq)...]
-                if k == "cid" { foundCID = String(v) }
-                else if k == "bvid" { foundBVID = String(v) }
+            || path == "/pgc/player/web/v2/playurl",
+            let query = url.query, !query.isEmpty
+        else { return false }
+        var foundCID: String?
+        var foundBVID: String?
+        for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
+            guard let eq = pair.firstIndex(of: "=") else { continue }
+            let k = pair[..<eq]
+            let v = pair[pair.index(after: eq)...]
+            if k == "cid" { foundCID = String(v) }
+            else if k == "bvid" { foundBVID = String(v) }
+        }
+        return foundCID == String(cid) && foundBVID == bvid
+    }
+
+    @discardableResult
+    func beginResume(for request: URLRequest, at: Double = CACurrentMediaTime()) -> UUID? {
+        guard at.isFinite else { return nil }
+        guard Self.matchesIdentity(request, bvid: expectedBVID, cid: expectedCID) else {
+            if let path = request.url?.path,
+               path == "/pgc/player/web/playurl" || path == "/pgc/player/web/v2/playurl" {
+                state.withLock { $0.hasUnprovenPlayURLActivity = true }
             }
-            guard foundCID == String(cid) else { return false }
-            if let foundBVID { return foundBVID == bvid }
-            return path.hasPrefix("/pgc/")
+            return nil
         }
-        if path == "/video/\(bvid)" || path == "/video/\(bvid)/" {
-            return true
-        }
-        return false
-    }
-
-    func recordResume(for request: URLRequest, at: Double = CACurrentMediaTime()) {
-        guard at.isFinite, Self.matchesIdentity(request, bvid: expectedBVID, cid: expectedCID) else { return }
+        let token = UUID()
         state.withLock { s in
-            if s.resumeAt == nil { s.resumeAt = at }
+            s.requests[token] = RequestRecord(resumeAt: at, finishAt: nil, succeeded: false)
             s.matchedRequestCount += 1
+            if let existing = s.firstResumeAt {
+                s.firstResumeAt = min(existing, at)
+            } else {
+                s.firstResumeAt = at
+            }
+        }
+        return token
+    }
+
+    func recordFinish(token: UUID?, succeeded: Bool = true, at: Double = CACurrentMediaTime()) {
+        guard let token, at.isFinite else { return }
+        state.withLock { s in
+            guard var record = s.requests[token], record.finishAt == nil else { return }
+            guard at >= record.resumeAt else { return }
+            record.finishAt = at
+            record.succeeded = succeeded
+            s.requests[token] = record
+            if let existing = s.lastFinishAt {
+                s.lastFinishAt = max(existing, at)
+            } else {
+                s.lastFinishAt = at
+            }
         }
     }
 
-    func recordFinish(for request: URLRequest, at: Double = CACurrentMediaTime()) {
-        guard at.isFinite, Self.matchesIdentity(request, bvid: expectedBVID, cid: expectedCID) else { return }
+    func recordUnprovenPlayURLActivity() {
+        state.withLock { $0.hasUnprovenPlayURLActivity = true }
+    }
+
+    func recordCoordinatorExactMemoryHit(bvid: String, cid: Int) {
+        guard bvid == expectedBVID, cid == expectedCID else { return }
         state.withLock { s in
-            guard s.matchedRequestCount > 0 else { return }
-            s.finishAt = at
+            if s.coordinatorOrigin == nil { s.coordinatorOrigin = .exactMemory }
+        }
+    }
+
+    func recordCoordinatorPendingJoin(bvid: String, cid: Int, beginAt: Double, endAt: Double) {
+        guard bvid == expectedBVID, cid == expectedCID, beginAt.isFinite, endAt.isFinite, endAt >= beginAt else { return }
+        state.withLock { s in
+            if s.coordinatorOrigin == nil {
+                s.coordinatorOrigin = .pendingJoin
+                s.coordinatorPendingJoinBeginAt = beginAt
+                s.coordinatorPendingJoinEndAt = endAt
+            }
+        }
+    }
+
+    func recordCoordinatorOwnerRequest(bvid: String, cid: Int) {
+        guard bvid == expectedBVID, cid == expectedCID else { return }
+        state.withLock { s in
+            if s.coordinatorOrigin == nil { s.coordinatorOrigin = .ownerRequest }
         }
     }
 
     func snapshot() -> Snapshot {
-        state.withLock { Snapshot(resumeAt: $0.resumeAt, finishAt: $0.finishAt, matchedRequestCount: $0.matchedRequestCount) }
+        state.withLock { s in
+            let isSingleCompletedHTTP: Bool = {
+                guard !s.hasUnprovenPlayURLActivity,
+                      s.matchedRequestCount == 1,
+                      s.requests.count == 1,
+                      let only = s.requests.values.first,
+                      only.succeeded,
+                      let finishAt = only.finishAt,
+                      finishAt >= only.resumeAt,
+                      s.coordinatorOrigin != .exactMemory,
+                      s.coordinatorOrigin != .pendingJoin
+                else { return false }
+                return true
+            }()
+            let singleResume = isSingleCompletedHTTP ? s.requests.values.first?.resumeAt : nil
+            let singleFinish = isSingleCompletedHTTP ? s.requests.values.first?.finishAt : nil
+            return Snapshot(
+                singleHTTPResumeAt: singleResume,
+                singleHTTPFinishAt: singleFinish,
+                matchedRequestCount: s.matchedRequestCount,
+                envelopeStartAt: s.matchedRequestCount > 0 ? s.firstResumeAt : nil,
+                envelopeEndAt: s.matchedRequestCount > 0 ? s.lastFinishAt : nil,
+                coordinatorOrigin: s.coordinatorOrigin,
+                coordinatorPendingJoinBeginAt: s.coordinatorPendingJoinBeginAt,
+                coordinatorPendingJoinEndAt: s.coordinatorPendingJoinEndAt)
+        }
     }
 }
 
@@ -2308,24 +2404,17 @@ private nonisolated final class BiliWebPagePlayInfoStreamingDelegate: NSObject, 
     func fetch(session: URLSession, request: URLRequest, priority: Float) async throws
         -> BiliWebPagePlayInfoStreamResult {
         let taskBox = CancellableSessionTaskBox()
-        let traceContext = BiliPlayURLRequestTraceContext.current
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task=makeSuspendedTask(session:session,request:request,priority:priority,
-                    continuation:continuation,onFinish:traceContext.map { ctx in
-                        { @Sendable in ctx.recordFinish(for: request) }
-                    })
-                taskBox.bind(task)
-                traceContext?.recordResume(for: request)
-                task.resume()
+                let task=makeSuspendedTask(session:session,request:request,priority:priority,continuation:continuation)
+                taskBox.bind(task);task.resume()
             }
         } onCancel: { taskBox.cancel() }
     }
     func makeSuspendedTask(session:URLSession,request:URLRequest,priority:Float,
-        continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,
-        onFinish:(@Sendable ()->Void)?=nil)->URLSessionDataTask{
+        continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>)->URLSessionDataTask{
         let handler=BiliWebPagePlayInfoStreamHandler(continuation:continuation,
-            strictPageResponse:strictPageResponse,maxReceivedBytes:maxReceivedBytes,onFinish:onFinish)
+            strictPageResponse:strictPageResponse,maxReceivedBytes:maxReceivedBytes)
         let task=session.dataTask(with:request);task.priority=priority
         lock.withLock{handlers[task.taskIdentifier]=handler}
         return task
@@ -2363,11 +2452,9 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
     private var response:URLResponse?
     private let strictPageResponse:Bool
     private let maxReceivedBytes:Int?
-    private let onFinish:(@Sendable ()->Void)?
     init(continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,
-        strictPageResponse:Bool,maxReceivedBytes:Int?,onFinish:(@Sendable ()->Void)?=nil){
+        strictPageResponse:Bool,maxReceivedBytes:Int?){
         self.continuation=continuation;self.strictPageResponse=strictPageResponse;self.maxReceivedBytes=maxReceivedBytes
-        self.onFinish=onFinish
     }
     func receive(response:URLResponse)->Bool{
         let resolved:(CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,BiliWebPagePlayInfoStreamResult)?=lock.withLock{
@@ -2378,7 +2465,6 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
             return (continuation,makeResult(json:nil,fullPageData:nil))
         }
         guard let (cont,result)=resolved else{return true}
-        onFinish?()
         cont.resume(returning:result);return false
     }
     func receive(data:Data)->Bool{
@@ -2397,7 +2483,6 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
             return nil
         }
         guard let (cont,result)=resolved else{return false}
-        onFinish?()
         cont.resume(with:result);return true
     }
     func complete(error: Error?) {
@@ -2410,10 +2495,7 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
                 guard response != nil else { return (continuation, .failure(URLError(.badServerResponse))) }
                 return (continuation, .success(makeResult(json: parser.append(Data()), fullPageData: parser.buffer)))
             }
-        if let outcome {
-            onFinish?()
-            outcome.0.resume(with: outcome.1)
-        }
+        outcome?.0.resume(with: outcome!.1)
     }
     private func makeResult(json: String?, fullPageData: Data?) -> BiliWebPagePlayInfoStreamResult {
         let expected = response?.expectedContentLength ?? NSURLSessionTransferSizeUnknown

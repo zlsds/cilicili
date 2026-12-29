@@ -28,6 +28,75 @@ nonisolated struct VideoDetailCacheApplyContext:Equatable,Sendable {
             && scope.prefersBackupAudioURL == prefersBackupAudioURL && scope.networkProtocolKey == networkProtocolKey
     }
 }
+/// Candidate-local passive trace timestamps held strictly in local state until
+/// final `await validate()` + non-empty variant commit in `applyPlayURLDataResult`.
+nonisolated struct StartupPlayURLCandidateTrace: Equatable, Sendable {
+    let source: StartupPlayURLTraceSource
+    let rawResultAt: Double?
+    let readyPublishedAt: Double?
+    let verifiedProofPassAt: Double?
+    let httpTrace: BiliPlayURLRequestTraceContext.Snapshot?
+
+    static func fromForegroundPayload(_ payload: ScopedPlayURLPayload, rawResultAt: Double) -> Self {
+        let trace = payload.httpTrace
+        let resolvedSource: StartupPlayURLTraceSource = switch trace?.coordinatorOrigin {
+        case .exactMemory: .cacheReady
+        case .pendingJoin: .pending
+        case .ownerRequest: .foreground
+        case nil: .unknown
+        }
+        return Self(
+            source: resolvedSource,
+            rawResultAt: rawResultAt,
+            readyPublishedAt: nil,
+            verifiedProofPassAt: nil,
+            httpTrace: trace)
+    }
+
+    func committedFields(tapAt: Double, variantSelectAt: Double, adoptAt: Double) -> [String: String] {
+        var fields: [String: String] = [
+            "apiTraceSource": source.rawValue,
+            "apiRawResultMs": StartupTapMeasurementLedger.formatTraceOffset(rawResultAt, since: tapAt),
+            "apiVerifiedProofPassMs": StartupTapMeasurementLedger.formatTraceOffset(verifiedProofPassAt, since: tapAt),
+            "apiHTTPResumeMs": StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleHTTPResumeAt, since: tapAt),
+            "apiHTTPFinishMs": StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleHTTPFinishAt, since: tapAt),
+            "apiHTTPCount": httpTrace.map { String($0.matchedRequestCount) } ?? "unknown",
+            "apiHTTPEnvelopeStartMs": (httpTrace?.matchedRequestCount ?? 0) > 1
+                ? StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.envelopeStartAt, since: tapAt)
+                : "unknown",
+            "apiHTTPEnvelopeEndMs": (httpTrace?.matchedRequestCount ?? 0) > 1
+                ? StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.envelopeEndAt, since: tapAt)
+                : "unknown",
+            "apiCoordinatorPendingJoinBeginMs": httpTrace?.coordinatorOrigin == .pendingJoin
+                ? StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.coordinatorPendingJoinBeginAt, since: tapAt)
+                : "unknown",
+            "apiCoordinatorPendingJoinEndMs": httpTrace?.coordinatorOrigin == .pendingJoin
+                ? StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.coordinatorPendingJoinEndAt, since: tapAt)
+                : "unknown",
+            "apiVariantSelectMs": StartupTapMeasurementLedger.formatTraceOffset(variantSelectAt, since: tapAt),
+            "apiAdoptMs": StartupTapMeasurementLedger.formatTraceOffset(adoptAt, since: tapAt),
+        ]
+        if let publishedAt = readyPublishedAt, publishedAt.isFinite, tapAt.isFinite {
+            if publishedAt >= tapAt {
+                fields["apiReadyPublishMs"] = StartupTapMeasurementLedger.formatTraceOffset(publishedAt, since: tapAt)
+                fields["apiReadyPublishRelation"] = "postTap"
+            } else {
+                fields["apiReadyPublishMs"] = "unknown"
+                fields["apiReadyPublishRelation"] = "preTap"
+            }
+        } else {
+            fields["apiReadyPublishMs"] = "unknown"
+            fields["apiReadyPublishRelation"] = "unknown"
+        }
+        return fields
+    }
+
+    static func fallbackFields(tapAt: Double, variantSelectAt: Double, adoptAt: Double) -> [String: String] {
+        Self(source: .unknown, rawResultAt: nil, readyPublishedAt: nil, verifiedProofPassAt: nil, httpTrace: nil)
+            .committedFields(tapAt: tapAt, variantSelectAt: variantSelectAt, adoptAt: adoptAt)
+    }
+}
+
 nonisolated struct ScopedPlayURLPayload: Sendable {
     let data: PlayURLData
     let owner: PlayURLLoadOwner
@@ -346,7 +415,7 @@ extension VideoDetailViewModel {
             }
             return
         }
-        recordStartupPlayURLTrace(owner: rootOwner, at: scopeAcquiredAt) { tapAt in
+        recordStartupPlayURLTraceAssumingOwned(bvid: rootOwner.bvid, cid: rootOwner.cid) { tapAt in
             ["apiScopeAcquiredMs": StartupTapMeasurementLedger.formatTraceOffset(scopeAcquiredAt, since: tapAt)]
         }
         do {
@@ -410,19 +479,9 @@ extension VideoDetailViewModel {
             }
             if await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration) { return }
             guard ownsPlayURLLoad(networkOwner) else { return }
-            recordStartupPlayURLTrace(owner: networkOwner, overwriteExisting: true) { tapAt in
-                [
-                    "apiTraceSource": StartupPlayURLTraceSource.foreground.rawValue,
-                    "apiRawResultMs": StartupTapMeasurementLedger.formatTraceOffset(rawResultAt, since: tapAt),
-                    "apiHTTPResumeMs": StartupTapMeasurementLedger.formatTraceOffset(resolved.httpTrace?.resumeAt, since: tapAt),
-                    "apiHTTPFinishMs": StartupTapMeasurementLedger.formatTraceOffset(resolved.httpTrace?.finishAt, since: tapAt),
-                    "apiReadyPublishMs": "unknown",
-                    "apiReadyPublishRelation": "unknown",
-                    "apiVerifiedProofPassMs": "unknown",
-                ]
-            }
+            let networkCandidateTrace = StartupPlayURLCandidateTrace.fromForegroundPayload(resolved, rawResultAt: rawResultAt)
             let data = resolved.data
-            // Synchronous same-turn reuse of configured variants (zero awaits between check and resolution log).
+            // Diagnostic-only same-turn reuse of configured variants (final selection in applyPlayURLDataResult re-evaluates fresh).
             let configuredNetworkVariants = playVariants(from: data)
             guard configuredNetworkVariants.contains(where: \.isPlayable) else {
                 if isMPVAutoDeclaredMode, !isCodecFilteredOutInMPVAutoMode(data) {
@@ -478,7 +537,8 @@ extension VideoDetailViewModel {
             if historyGateElapsedMs > 0 {
                 Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
             }
-            switch await applyNetworkPlayURLData(resolved, cdnPreference: cdnPreference)
+            switch await applyNetworkPlayURLData(resolved, cdnPreference: cdnPreference,
+                candidateTrace: networkCandidateTrace)
             {
             case .applied:
                 signpostMessage = "bvid=\(loadBVID) network applied"
@@ -601,21 +661,9 @@ extension VideoDetailViewModel {
             data.startupCIDBoundIdentity?.matches(bvid:identity.bvid,cid:identity.cid) != true{return false}
         return true
     }
-    private func recordStartupPlayURLTrace(
-        owner: PlayURLLoadOwner,
-        at _: Double = CACurrentMediaTime(),
-        overwriteExisting: Bool = false,
-        build: (Double) -> [String: String]
-    ) {
-        guard ownsPlayURLLoad(owner),
-              let intent = startupTapIntent,
-              StartupTapMeasurementLedger.shared.matches(intent, bvid: owner.bvid, cid: owner.cid)
-        else { return }
-        let fields = build(intent.at)
-        StartupTapMeasurementLedger.shared.recordPlayURLTrace(
-            intent, bvid: owner.bvid, cid: owner.cid, values: fields, overwriteExisting: overwriteExisting)
-    }
-    private func recordStartupPlayURLTraceForActiveIntent(
+    /// Caller has already verified `ownsPlayURLLoad` or `validate()` on this exact
+    /// synchronous turn without any intervening `await`.
+    private func recordStartupPlayURLTraceAssumingOwned(
         bvid: String,
         cid: Int?,
         overwriteExisting: Bool = false,
@@ -629,18 +677,6 @@ extension VideoDetailViewModel {
         let fields = build(intent.at)
         StartupTapMeasurementLedger.shared.recordPlayURLTrace(
             intent, bvid: bvid, cid: cid, values: fields, overwriteExisting: overwriteExisting)
-    }
-    private static func readyPublishTraceFields(publishedAt: Double?, tapAt: Double) -> [String: String] {
-        guard let publishedAt, publishedAt.isFinite, tapAt.isFinite else {
-            return ["apiReadyPublishMs": "unknown", "apiReadyPublishRelation": "unknown"]
-        }
-        if publishedAt >= tapAt {
-            return [
-                "apiReadyPublishMs": StartupTapMeasurementLedger.formatTraceOffset(publishedAt, since: tapAt),
-                "apiReadyPublishRelation": "postTap",
-            ]
-        }
-        return ["apiReadyPublishMs": "unknown", "apiReadyPublishRelation": "preTap"]
     }
     private func resolveCachedPlayURLForStartup(
         cid:Int,page:Int?,scopeToken:VideoPreloadCenter.ScopeToken,cacheContext:VideoDetailCacheApplyContext,
@@ -657,12 +693,13 @@ extension VideoDetailViewModel {
             scopeToken: scopeToken)
         let cacheLookupExitAt = CACurrentMediaTime()
         guard ownsPlayURLLoad(loadOwner) else{return nil}
-        recordStartupPlayURLTrace(owner: loadOwner) { tapAt in
+        // Attempt-level cache lookup observation; kept separate from the eventually committed candidate.
+        recordStartupPlayURLTraceAssumingOwned(bvid: loadOwner.bvid, cid: loadOwner.cid) { tapAt in
             [
                 "apiCacheLookupEnterMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupEnterAt, since: tapAt),
                 "apiCacheLookupExitMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupExitAt, since: tapAt),
-                "apiPendingJoinBeginMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinBeginAt, since: tapAt),
-                "apiPendingJoinEndMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinEndAt, since: tapAt),
+                "apiPreloadPendingJoinBeginMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinBeginAt, since: tapAt),
+                "apiPreloadPendingJoinEndMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinEndAt, since: tapAt),
             ]
         }
         startupTapCacheDisposition=lookup.pendingOrCached == nil ? "miss" : (
@@ -719,9 +756,8 @@ extension VideoDetailViewModel {
     ) async -> String? {
         guard !isPlaybackInvalidatedForNavigation else { return "bvid=\(detail.bvid) invalidated" }
         guard ownsPlayURLLoad(loadOwner), owner.context.matches(owner.receipt),currentCacheApplyContext()==owner.context else{return nil}
-        // Proven-safe synchronous same-turn reuse: identical configured policy & immutable PlayURLData, zero awaits.
+        let needsStartupRefetch = shouldRefetchForStartupQuality(data)
         let variants = playVariants(from: data)
-        let needsStartupRefetch = !variants.contains(where: \.isPlayable)
         let exactTarget = hasRequestedPlayableVariant(in: variants)
         let verifiedFallback: Bool = {
             guard !exactTarget, !didSelectPlayVariantManually, !detail.isPGCEpisode,
@@ -742,7 +778,7 @@ extension VideoDetailViewModel {
         }()
         let verifiedProofPassAt: Double? = verifiedFallback ? CACurrentMediaTime() : nil
         if needsStartupRefetch || (!exactTarget && !verifiedFallback) {
-            if loadOwner.entryIntent.allowsNetworkFailureCacheFallback, variants.contains(where: \.isPlayable),
+            if loadOwner.entryIntent.allowsNetworkFailureCacheFallback, isPlayablePlayURLData(data),
                 (deferredFallback?.highestPlayableQuality ?? -1)<data.highestPlayableQuality
             {
                 deferredFallback=(owner,fallbackSource,data.highestPlayableQuality)
@@ -754,15 +790,14 @@ extension VideoDetailViewModel {
             return nil
         }
         guard isCurrentPlaybackContext(bvid:detail.bvid,cid:cid,page:page) else{return "bvid=\(detail.bvid) invalidated"}
-        recordStartupPlayURLTrace(owner: loadOwner, overwriteExisting: true) { tapAt in
-            var fields = Self.readyPublishTraceFields(publishedAt: readyPublishedAt, tapAt: tapAt)
-            fields["apiTraceSource"] = traceSource.rawValue
-            fields["apiRawResultMs"] = StartupTapMeasurementLedger.formatTraceOffset(rawResultAt, since: tapAt)
-            fields["apiVerifiedProofPassMs"] = StartupTapMeasurementLedger.formatTraceOffset(verifiedProofPassAt, since: tapAt)
-            return fields
-        }
+        let candidateTrace = StartupPlayURLCandidateTrace(
+            source: traceSource,
+            rawResultAt: rawResultAt,
+            readyPublishedAt: readyPublishedAt,
+            verifiedProofPassAt: verifiedProofPassAt,
+            httpTrace: nil)
         let applyResult = await applyPlayURLDataResult(data, cid: cid, page: page, source: loadedSource,
-            cacheOwner: owner, loadOwner: loadOwner)
+            cacheOwner: owner, loadOwner: loadOwner, candidateTrace: candidateTrace)
         if applyResult != .redirected {
             recordPlayURLApplyOutcome(applyResult, owner: loadOwner, source: loadedSource)
         }
@@ -862,12 +897,14 @@ extension VideoDetailViewModel {
         })
     }
     private func applyNetworkPlayURLData(
-        _ payload: ScopedPlayURLPayload, cdnPreference: PlaybackCDNPreference
+        _ payload: ScopedPlayURLPayload, cdnPreference: PlaybackCDNPreference,
+        candidateTrace: StartupPlayURLCandidateTrace? = nil
     ) async -> PlayURLApplyResult {
         let owner = payload.owner
         guard ownsPlayURLLoad(owner) else { return .discarded }
         let result = await applyPlayURLDataResult(payload.data, cid: owner.cid, page: owner.page, source: "network",
-            skipsHistoryResumeCheck: true, capturedContextScope: owner.context.playbackScope, loadOwner: owner)
+            skipsHistoryResumeCheck: true, capturedContextScope: owner.context.playbackScope, loadOwner: owner,
+            candidateTrace: candidateTrace)
         if result != .redirected { recordPlayURLApplyOutcome(result, owner: owner, source: "network") }
         if result == .applied { storeVerifiedPlayURLInPreloadCenter(payload, cdnPreference: cdnPreference) }
         return result
@@ -877,7 +914,8 @@ extension VideoDetailViewModel {
         allowsHistoryCIDRedirect: Bool = true, capturedContextScope:PlaybackSourceContextScope?=nil,
         cacheOwner:VideoDetailCachePlaybackOwner?=nil,
         requiredCacheContext:VideoDetailCacheApplyContext?=nil,loadOwner:PlayURLLoadOwner?=nil,
-        resolutionNote:String?=nil,resolutionError:Error?=nil
+        resolutionNote:String?=nil,resolutionError:Error?=nil,
+        candidateTrace: StartupPlayURLCandidateTrace? = nil
     ) async -> PlayURLApplyResult {
         if let loadOwner, !ownsPlayURLLoad(loadOwner) { return .discarded }
         let bvid=detail.bvid
@@ -1009,11 +1047,6 @@ extension VideoDetailViewModel {
             selectedVariant=selected
         }
         let afterVariantSelection=CACurrentMediaTime()
-        if stillOwnsLoad() {
-            recordStartupPlayURLTraceForActiveIntent(bvid: bvid, cid: cid) { tapAt in
-                ["apiVariantSelectMs": StartupTapMeasurementLedger.formatTraceOffset(afterVariantSelection, since: tapAt)]
-            }
-        }
         let postStageStart=CACurrentMediaTime()
         let prefersLocalHLSWarmup=currentPrefersLocalHLSWarmup
         if prefersLocalHLSWarmup {
@@ -1039,9 +1072,6 @@ extension VideoDetailViewModel {
         if historyGateElapsedMs>0{Self.recordStartupHistoryGateElapsed(historyGateElapsedMs,for:self)}
         let adoptAt = CACurrentMediaTime()
         currentPlayURLData=data
-        recordStartupPlayURLTraceForActiveIntent(bvid: bvid, cid: cid) { tapAt in
-            ["apiAdoptMs": StartupTapMeasurementLedger.formatTraceOffset(adoptAt, since: tapAt)]
-        }
         currentPlayURLContextScope=cacheOwner?.context.playbackScope ?? capturedContextScope
         applyVideoListenAudioVariants(from: data)
         lastPlayURLSource = source
@@ -1089,6 +1119,12 @@ extension VideoDetailViewModel {
         }
         playVariants = variants
         selectedPlayVariant = selectedVariant
+        recordStartupPlayURLTraceAssumingOwned(bvid: bvid, cid: cid, overwriteExisting: true) { tapAt in
+            if let candidateTrace {
+                return candidateTrace.committedFields(tapAt: tapAt, variantSelectAt: afterVariantSelection, adoptAt: adoptAt)
+            }
+            return StartupPlayURLCandidateTrace.fallbackFields(tapAt: tapAt, variantSelectAt: afterVariantSelection, adoptAt: adoptAt)
+        }
         PlaybackCDNProbeCoordinator.shared.bindPlaybackSource(self)
         logSelectedPlayVariant(selectedVariant, availableVariants: variants, source: source)
         #if DEBUG

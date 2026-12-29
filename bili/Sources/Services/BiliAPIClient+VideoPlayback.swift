@@ -519,9 +519,13 @@ extension BiliAPIClient {
             PlayerMetricsLog.logger.info(
                 "playURLRequestJoined source=\(source, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) qn=\(requestedQuality, privacy: .public)"
             )
-            return try await awaitPendingPlayURLRequest(existingRequest.task, role: "joined", source: source,
+            let joinBeginAt = CACurrentMediaTime()
+            let joinedData = try await awaitPendingPlayURLRequest(existingRequest.task, role: "joined", source: source,
                 bvid: bvid, cid: cid, requestID: existingRequest.id, requestedQuality: requestedQuality,
                 isStartup: isStartup, coordinatorStart: coordinatorStart)
+            BiliPlayURLRequestTraceContext.current?.recordCoordinatorPendingJoin(
+                bvid: bvid, cid: cid, beginAt: joinBeginAt, endAt: CACurrentMediaTime())
+            return joinedData
         }
         let requestID = UUID()
         let startGate = PendingPlayURLRequestStartGate()
@@ -564,10 +568,15 @@ extension BiliAPIClient {
             PlayerMetricsLog.logger.info(
                 "playURLRequestJoinedAfterRace source=\(source, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) qn=\(requestedQuality, privacy: .public)"
             )
-            return try await awaitPendingPlayURLRequest(existingRequest.task, role: "raceJoined", source: source,
+            let joinBeginAt = CACurrentMediaTime()
+            let joinedData = try await awaitPendingPlayURLRequest(existingRequest.task, role: "raceJoined", source: source,
                 bvid: bvid, cid: cid, requestID: existingRequest.id, requestedQuality: requestedQuality,
                 isStartup: isStartup, coordinatorStart: coordinatorStart)
+            BiliPlayURLRequestTraceContext.current?.recordCoordinatorPendingJoin(
+                bvid: bvid, cid: cid, beginAt: joinBeginAt, endAt: CACurrentMediaTime())
+            return joinedData
         }
+        BiliPlayURLRequestTraceContext.current?.recordCoordinatorOwnerRequest(bvid: bvid, cid: cid)
         await startGate.open()
         return try await awaitPendingPlayURLRequest(
             task, role: "owner", source: source, bvid: bvid, cid: cid, requestID: requestID,
@@ -1224,6 +1233,7 @@ extension BiliAPIClient {
             PlayerMetricsLog.logger.info(
                 "playURLStartupMemoryCacheHit bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) qn=\(requestedQuality, privacy: .public)"
             )
+            BiliPlayURLRequestTraceContext.current?.recordCoordinatorExactMemoryHit(bvid: bvid, cid: cid)
             let verified = cached.verifiedStartupFallback != nil
             Task(priority: .utility) { [self] in
                 await recordStartupSchedulerMessage("startupAPIOrigin=exactMemory lowerProof=\(verified ? "present" : "none")", bvid: bvid)
@@ -1985,6 +1995,7 @@ extension BiliAPIClient {
     }
     func fetchWebPagePlayInfo(bvid: String, page: Int?, referer: String, cookieHeader: String?) async throws
         -> PlayURLData {
+        BiliPlayURLRequestTraceContext.current?.recordUnprovenPlayURLActivity()
         let canonicalID = BiliVideoID.canonicalPlayableID(bvid)
         guard var components = URLComponents(string: "https://www.bilibili.com/video/\(canonicalID)/") else {
             throw BiliAPIError.invalidURL
