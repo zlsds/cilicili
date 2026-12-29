@@ -997,7 +997,10 @@ struct RootTabView: View {
             let destination=await resolve(api)
             guard !Task.isCancelled,playbackLinkResolutionID==id,selectedTab==tab,activeRootNavigationPathCount==pathCount,
                   identity==UploaderSpaceRequestIdentity(api.requestSnapshot(purpose:.playback)),
-                  searchQuery==nil || searchViewModelHolder.viewModel?.query.trimmingCharacters(in:.whitespacesAndNewlines)==searchQuery else{return}
+                  searchQuery==nil || searchViewModelHolder.viewModel?.query.trimmingCharacters(in:.whitespacesAndNewlines)==searchQuery else{
+                if case .videoPart(let route)=destination {route.macReferenceReceipt?.retire()}
+                return
+            }
             playbackLinkResolutionTask=nil
             routeAppLinkDestination(destination)
         }
@@ -1006,7 +1009,19 @@ struct RootTabView: View {
         switch destination {
         case .video(let video): openVideoPayload(video:video,route:.video(video),traceSource:"directVideo",acceptsAction:false)
         case .videoPart(let route):
-            openVideoPayload(video:route.video,route:.part(route),traceSource:"directVideoPart",prewarmsStartup:false,acceptsAction:false)
+            if let reference=route.macReferenceReceipt {
+                guard reference.isCurrent(),
+                      !InAppMiniPlayerCoordinator.shared.hasRetainedSession(for:route.video),
+                      !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for:route.video) else{
+                    reference.retire()
+                    playbackLinkIssue="Mac 参考后端要求新的冷播放窗口"
+                    return
+                }
+                openVideoPayload(video:route.video,route:.part(route),traceSource:"macReferenceShared",
+                    prewarmsStartup:false,acceptsAction:reference.isCardDemand,confirmedAdmissionOverride:reference.confirmedAt)
+            }else{
+                openVideoPayload(video:route.video,route:.part(route),traceSource:"directVideoPart",prewarmsStartup:false,acceptsAction:false)
+            }
         case .videoComment(let route): openVideoPayload(video:route.video,route:.comment(route),traceSource:"directVideoComment",acceptsAction:false)
         case .pgc(let route):openPgcSeasonRoute(route)
         case .playbackUnavailable(let message):playbackLinkIssue=message
@@ -1235,9 +1250,35 @@ struct RootTabView: View {
     }
     private func openVideoPayload(
         video: VideoItem, route: StartupMeasuredVideoPayload, traceSource: String, suppressTransitionAnimation: Bool = false,
-        prewarmsStartup:Bool=true,acceptsAction:Bool=true
+        prewarmsStartup:Bool=true,acceptsAction:Bool=true,confirmedAdmissionOverride:Double?=nil
     ) {
-        let confirmedAdmissionAt = CACurrentMediaTime()
+        if MacReferencePlaybackMode.isEnabled {
+            if case .part(let part)=route,part.macReferenceReceipt != nil {
+                // Already resolved by the common Catalog; do not resolve twice.
+            }else if case .video(let seed)=route {
+                guard !InAppMiniPlayerCoordinator.shared.hasRetainedSession(for:seed),
+                      !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for:seed) else{
+                    playbackLinkIssue="Mac 参考后端要求新的冷播放窗口"
+                    return
+                }
+                recentPlaybackPreloadGate.cancelAdmission()
+                startPlaybackLinkResolution{api in
+                    do {
+                        let reference=try await api.macReferenceCoordinator.openCard(video:seed)
+                        return .videoPart(.init(video:reference.video,selectedCID:reference.cid,
+                            commentAnchor:nil,macReferenceReceipt:reference))
+                    }catch is CancellationError {return .playbackUnavailable("参考后端请求已取消")}
+                    catch {return .playbackUnavailable("Mac 参考后端仅支持已迁移的从头播放 UGC DASH：\(error.localizedDescription)")}
+                }
+                return
+            }else{
+                playbackLinkIssue="此入口尚未迁移至 Mac 参考后端"
+                return
+            }
+        }
+        // Reference mode begins its real shared backend before navigation;
+        // retain that confirmed-demand clock, never synthesize a physical tap.
+        let confirmedAdmissionAt = confirmedAdmissionOverride ?? CACurrentMediaTime()
         homePortraitFeedOpenGate.cancel()
         AppOrientationLock.restorePortrait()
         InAppMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
@@ -1277,6 +1318,7 @@ struct RootTabView: View {
         }
     }
     func beginSpeculativePlaybackPreload(for video: VideoItem) {
+        guard !MacReferencePlaybackMode.isEnabled else{return}
         let store = dependencies.libraryStore, api = dependencies.api
         let preferred = store.effectivePreferredVideoQuality, cdn = store.effectivePlaybackCDNPreference
         let accountScope = PlaybackAccountScopeIdentity.make(libraryStore: store, sessionStore: dependencies.sessionStore)
@@ -1290,7 +1332,7 @@ struct RootTabView: View {
         _ = schedulePlaybackPreload(for: video)
     }
     private func schedulePlaybackPreload(for video: VideoItem) -> Task<Void, Never>? {
-        guard !video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode else {
+        guard !MacReferencePlaybackMode.isEnabled,!video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode else {
             recentPlaybackPreloadGate.cancelAdmission()
             return nil
         }

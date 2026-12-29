@@ -369,6 +369,11 @@ nonisolated final class BiliAPIClient: @unchecked Sendable {
     let webPagePlayInfoStreamFetch: @Sendable (URLRequest, Float) async throws -> BiliWebPagePlayInfoStreamResult
     let state = BiliAPIClientState()
     let riskControl = BiliAPIRiskControl()
+    #if os(iOS)
+    // This adapter has no independent login or risk store. It calls the same
+    // actual Catalog source that Mac invokes, using this client's authority.
+    @MainActor lazy var macReferenceCoordinator=MobileMacReferenceCoordinator(api:self)
+    #endif
     private let readCoalescingSourceID = UUID()
     static let uploaderLogger = Logger(subsystem: "cc.bili", category: "Uploader")
     init(

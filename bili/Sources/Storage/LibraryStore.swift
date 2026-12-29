@@ -179,6 +179,14 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     private var cloudHistoryPrivacyGeneration = 0
     private let threadSafeRequestSettingsLock = OSAllocatedUnfairLock(initialState: ThreadSafeRequestSettings())
+    func sharedMacReferenceCatalogAuthority()->SharedReferenceCatalogAuthority {
+        .init(defaults:userDefaults,accountPolicy:{[weak self] in
+            guard let self else{return .init(multiAccountEnabled:false,guestModeEnabled:true,privacyGeneration:Int.max)}
+            let settings=self.threadSafeRequestSettings()
+            return .init(multiAccountEnabled:settings.multiAccountEnabled,
+                guestModeEnabled:settings.guestModeEnabled,privacyGeneration:settings.cloudHistoryPrivacyGeneration)
+        })
+    }
     nonisolated func threadSafeRequestSettings() -> ThreadSafeRequestSettings {
         threadSafeRequestSettingsLock.withLock { $0 }
     }
