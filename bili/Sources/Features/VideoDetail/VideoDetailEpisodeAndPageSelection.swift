@@ -1600,7 +1600,7 @@ extension VideoDetailViewModel {
     func saveCurrentPlaybackProgressBeforeContentSwitch() {
         if isMacReferenceRoute {
             if let player=stablePlayerViewModel {
-                _=player.saveReferenceHistoryProgress(currentPlaybackResumeTime(),duration:player.duration)
+                _=player.saveReferenceHistoryProgress(currentPlaybackResumeTime(),duration:player.duration,closing:true)
             }
             return
         }

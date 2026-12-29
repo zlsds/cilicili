@@ -3713,7 +3713,7 @@ nonisolated struct MacRelatedReturnStack {
     private let localHistory = MacLocalHistory(catalog: DesktopCatalog.shared)
     private var historyWriteOwner: SharedPlaybackHistoryWriteOwner?
     private let historyProgressLane = SharedPlaybackHistoryProgressLane()
-    private var finalizingHistoryPlaybackID: UUID?
+    private var finalizingHistoryPlaybackID: UUID? {catalog.referenceHistoryFinalization.mediaID}
 #if canImport(Libmpv)
     private let referenceHistory = SharedReferenceHistoryCoordinator()
 #endif
@@ -4448,7 +4448,7 @@ nonisolated struct MacRelatedReturnStack {
 #endif
         }
         if previous[.historyWrite] != current[.historyWrite] {
-            historyWriteOwner=nil; finalizingHistoryPlaybackID=nil; historyProgressLane.cancel()
+            historyWriteOwner=nil; catalog.referenceHistoryFinalization.retire(); historyProgressLane.cancel()
         }
         if playbackChanged{clearCardStartup();close()}
         else if mainChanged || interactionChanged{
@@ -4515,7 +4515,7 @@ nonisolated struct MacRelatedReturnStack {
         let closingAID=detailAID
 #endif
         historyWriteOwner=nil
-        finalizingHistoryPlaybackID=nil
+        catalog.referenceHistoryFinalization.retire()
         historyProgressLane.cancel(preservingLast:true)
         resetDetailContent();nativeMuted=false;shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0;gesturePreviewSeconds=nil
         speedBoostPhase = .idle; speedBoostRate = PlayerSpeedBoostPolicy.defaultBoostRate; isSpeedBoostLockHighlighted = false
@@ -4526,7 +4526,7 @@ nonisolated struct MacRelatedReturnStack {
 #if canImport(Libmpv)
         if let plan=activePlan,catalog.isCurrent(plan),let movie=current,let cid=currentCID,
            let owner=closingHistoryOwner,catalog.historyWriteOwner()==owner,owner.scope==localHistory.writeScope{
-            finalizingHistoryPlaybackID=closingID
+            catalog.referenceHistoryFinalization.begin(closingID,lane:historyProgressLane)
             // Start the snapshot immediately on runtime queue. The result is tagged with the
             // prior media UUID and will be committed only while that exact scoped entry exists.
             let (result,continuation)=AsyncStream<(Double?,Double?,CFTimeInterval)>.makeStream()
@@ -4820,7 +4820,7 @@ nonisolated struct MacRelatedReturnStack {
         // Once the successor starts, no deferred final snapshot may initiate or
         // fall back to a new network POST, even for the same BV/CID.
         if finalizingHistoryPlaybackID != nil {
-            finalizingHistoryPlaybackID=nil;historyProgressLane.cancel(preservingLast:true)
+            catalog.referenceHistoryFinalization.retire();historyProgressLane.cancel(preservingLast:true)
         }
         selectedRoute = u.isFileURL ? nil : .selected(url:u)
 #if canImport(Libmpv)
