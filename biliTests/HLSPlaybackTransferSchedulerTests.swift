@@ -202,6 +202,16 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             let foreign=SharedAudioAttemptReceipt(admitted:[])
             guard case .stale=owner.prepare(video:prepared.selection.video,receipt:foreign,ownerCurrent:true)
             else{return XCTFail("A foreign receipt cannot read this owner's existing grant")}
+            guard case .submit(let staged)=owner.prepare(video:prepared.selection.video,receipt:prepared.receipt,ownerCurrent:true)
+            else{return XCTFail("Direct adapter staging must read the actual existing PreparedRound grant")}
+            XCTAssertEqual(staged.video,prepared.selection.video)
+            XCTAssertEqual(staged.audioFiles,prepared.selection.audioFiles)
+            XCTAssertEqual(staged.fallbackAudio,prepared.selection.fallbackAudio)
+            XCTAssertEqual(staged.deferredInitialPrimary,prepared.selection.deferredInitialPrimary)
+            guard case .stale=owner.prepare(video:prepared.selection.video,receipt:prepared.receipt,ownerCurrent:false)
+            else{return XCTFail("Retired adapter cannot read the PreparedRound")}
+            XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+            XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"])
             XCTAssertFalse(owner.take(selection:prepared.selection,ownerCurrent:false,actualRelay:relay))
             XCTAssertFalse(owner.take(selection:prepared.selection,ownerCurrent:true,actualRelay:nil))
             XCTAssertTrue(owner.take(selection:prepared.selection,ownerCurrent:true,actualRelay:relay))
