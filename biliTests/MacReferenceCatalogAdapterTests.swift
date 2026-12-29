@@ -145,6 +145,10 @@ import XCTest
             XCTAssertTrue(context.currentPlan.audioCandidates.contains(try XCTUnwrap(exactAV.audioURL)))
             XCTAssertTrue(exactAV.alternateVideoRenditions.isEmpty)
             XCTAssertEqual(exactAV.advertisedAudio.count,1)
+            XCTAssertEqual(player.canTransitionReferenceListen(to:.video,position:0),
+                AVPlayerHLSBridgeEngine.canPrepareStreamSource(exactAV))
+            XCTAssertFalse(player.canTransitionReferenceListen(to:.video,position:-1))
+            XCTAssertTrue(context.owns(ownerID:player.referencePlaybackOwnerID))
             let events=MacReferenceHTTPFixture.events()
             XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
             XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
