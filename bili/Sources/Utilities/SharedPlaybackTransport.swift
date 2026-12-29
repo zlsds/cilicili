@@ -855,6 +855,7 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
         case ownerRequest
     }
 
+    enum OwnerStage:Sendable {case decodeStart,decodeFinish,decodeReturned,wbiSelection,coordinatorPublish,coordinatorResume}
     struct Snapshot: Equatable, Sendable {
         /// Single observed owner-task PlayURL HTTP resume/finish timestamps only;
         /// never winning/adopted HTTP identity or full RTT.
@@ -866,6 +867,12 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
         let coordinatorOrigin: CoordinatorOrigin?
         let coordinatorPendingJoinBeginAt: Double?
         let coordinatorPendingJoinEndAt: Double?
+        var singleOwnerDecodeStartAt:Double?=nil
+        var singleOwnerDecodeFinishAt:Double?=nil
+        var singleOwnerDecodeReturnedAt:Double?=nil
+        var singleOwnerWBISelectionAt:Double?=nil
+        var singleOwnerCoordinatorPublishAt:Double?=nil
+        var singleOwnerCoordinatorResumeAt:Double?=nil
     }
 
     let expectedBVID: String
@@ -884,6 +891,12 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
         var coordinatorOrigin: CoordinatorOrigin?
         var coordinatorPendingJoinBeginAt: Double?
         var coordinatorPendingJoinEndAt: Double?
+        var ownerDecodeStartAt:Double?
+        var ownerDecodeFinishAt:Double?
+        var ownerDecodeReturnedAt:Double?
+        var ownerWBISelectionAt:Double?
+        var ownerCoordinatorPublishAt:Double?
+        var ownerCoordinatorResumeAt:Double?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -976,6 +989,48 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
         }
     }
 
+    /// Passive same exact owner timeline. The final snapshot suppresses all
+    /// stage stamps on retries, hedges, pending/cache joins and missing proof.
+    func ownerDecodeObserver(for request:URLRequest)->(@Sendable (Bool,Double)->Void)? {
+        guard Self.matchesIdentity(request,bvid:expectedBVID,cid:expectedCID) else{return nil}
+        return {[self] started,at in
+            recordOwnerStage(started ? .decodeStart:.decodeFinish,bvid:expectedBVID,cid:expectedCID,at:at)
+        }
+    }
+    func recordOwnerDecodeReturned(_ request:URLRequest,at:Double=CACurrentMediaTime()) {
+        guard Self.matchesIdentity(request,bvid:expectedBVID,cid:expectedCID) else{return}
+        recordOwnerStage(.decodeReturned,bvid:expectedBVID,cid:expectedCID,at:at)
+    }
+    func recordOwnerStage(_ stage:OwnerStage,bvid:String,cid:Int,at:Double=CACurrentMediaTime()) {
+        guard bvid==expectedBVID,cid==expectedCID,at.isFinite else{return}
+        state.withLock { s in
+            guard !s.hasUnprovenPlayURLActivity,s.coordinatorOrigin == .ownerRequest,
+                  s.matchedRequestCount==1,s.requests.count==1,
+                  let request=s.requests.values.first,request.succeeded,
+                  let finish=request.finishAt,at>=finish else{return}
+            switch stage {
+            case .decodeStart:
+                guard s.ownerDecodeStartAt==nil else{return};s.ownerDecodeStartAt=at
+            case .decodeFinish:
+                guard let start=s.ownerDecodeStartAt,at>=start,s.ownerDecodeFinishAt==nil else{return}
+                s.ownerDecodeFinishAt=at
+            case .decodeReturned:
+                guard let finish=s.ownerDecodeFinishAt,at>=finish,s.ownerDecodeReturnedAt==nil else{return}
+                s.ownerDecodeReturnedAt=at
+            case .wbiSelection:
+                guard let decode=s.ownerDecodeReturnedAt,at>=decode,s.ownerWBISelectionAt==nil else{return}
+                s.ownerWBISelectionAt=at
+            case .coordinatorPublish:
+                guard let decode=s.ownerDecodeReturnedAt,at>=(s.ownerWBISelectionAt ?? decode),
+                      s.ownerCoordinatorPublishAt==nil else{return}
+                s.ownerCoordinatorPublishAt=at
+            case .coordinatorResume:
+                guard let publish=s.ownerCoordinatorPublishAt,at>=publish,
+                      s.ownerCoordinatorResumeAt==nil else{return}
+                s.ownerCoordinatorResumeAt=at
+            }
+        }
+    }
     func recordUnprovenPlayURLActivity() {
         state.withLock { $0.hasUnprovenPlayURLActivity = true }
     }
@@ -1030,7 +1085,13 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
                 envelopeEndAt: s.matchedRequestCount > 0 ? s.lastFinishAt : nil,
                 coordinatorOrigin: s.coordinatorOrigin,
                 coordinatorPendingJoinBeginAt: s.coordinatorPendingJoinBeginAt,
-                coordinatorPendingJoinEndAt: s.coordinatorPendingJoinEndAt)
+                coordinatorPendingJoinEndAt: s.coordinatorPendingJoinEndAt,
+                singleOwnerDecodeStartAt:isSingleCompletedHTTP ? s.ownerDecodeStartAt:nil,
+                singleOwnerDecodeFinishAt:isSingleCompletedHTTP ? s.ownerDecodeFinishAt:nil,
+                singleOwnerDecodeReturnedAt:isSingleCompletedHTTP ? s.ownerDecodeReturnedAt:nil,
+                singleOwnerWBISelectionAt:isSingleCompletedHTTP ? s.ownerWBISelectionAt:nil,
+                singleOwnerCoordinatorPublishAt:isSingleCompletedHTTP ? s.ownerCoordinatorPublishAt:nil,
+                singleOwnerCoordinatorResumeAt:isSingleCompletedHTTP ? s.ownerCoordinatorResumeAt:nil)
         }
     }
 }

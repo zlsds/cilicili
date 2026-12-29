@@ -1254,7 +1254,8 @@ nonisolated extension PlayURLData {
         Set((acceptQuality ?? []) + (supportFormats ?? []).compactMap(\.quality))
     }
     nonisolated func targetQualityAvailabilitySummary(
-        _ requestedQuality: Int, cdnPreference: PlaybackCDNPreference = .automatic) -> String {
+        _ requestedQuality: Int, cdnPreference: PlaybackCDNPreference = .automatic,
+        responseProjection:CanonicalVariantProjection?=nil) -> String {
         func qualityList(_ values: [Int]) -> String {
             var seen = Set<Int>()
             let unique = values.filter { seen.insert($0).inserted }
@@ -1271,10 +1272,13 @@ nonisolated extension PlayURLData {
         let dashSummary = visible.isEmpty ? "-" : visible.joined(separator: ",") + (omitted > 0 ? ",+\(omitted)" : "")
         let targetStreams = allVideoStreams.filter { $0.id == requestedQuality }
         let targetRates = targetStreams.compactMap { DASHStream.numericFrameRate(from: $0.frameRate) }
-        let isPlayable = hasPlayableMediaQuality(requestedQuality)
+        let isPlayable = responseProjection?.hasPlayableMediaQuality(requestedQuality)
+            ?? hasPlayableMediaQuality(requestedQuality)
+        let explicitlyUnavailable = responseProjection?.hasExplicitlyUnavailableQuality(requestedQuality)
+            ?? hasExplicitlyUnavailableQuality(requestedQuality)
         let reason =
             if isPlayable { "playable" }
-            else if hasExplicitlyUnavailableQuality(requestedQuality) { "notAdvertised" }
+            else if explicitlyUnavailable { "notAdvertised" }
             else if targetStreams.isEmpty { "noVideoStream" }
             else if !targetStreams.contains(where: { $0.playURL(cdnPreference: cdnPreference) != nil }) { "videoURLMissing" }
             else if targetStreams.allSatisfy({ !$0.isHardwareDecodingCompatibleVideo }) { "hardwareFiltered" }
@@ -2155,6 +2159,9 @@ nonisolated struct PiliPlusWBIQualityAttempt: Sendable {
     let selectionElapsedMilliseconds: Double?
     let responseDiagnostic: String?
     let error: Error?
+    // Response-local projection retained only for that selected attempt's
+    // diagnostic formatter; never reused for later routing/quality decisions.
+    var diagnosticProjection:PlayURLData.CanonicalVariantProjection?=nil
     var isSuccessful: Bool { error == nil && data != nil && selectedQuality != nil }
 }
 
@@ -2263,6 +2270,25 @@ nonisolated enum SharedPlayURLCodecPolicy {
             throw BiliAPIError.emptyPlayURL
         }
         return data
+    }
+    /// One response-local variant projection for the existing shared WBI
+    /// validation and selection transaction. Each platform passes its existing
+    /// policy snapshot; no cache, route state or media authority is retained.
+    struct PreparedPiliPlusResponse:Sendable {
+        let data:PlayURLData
+        let projection:PlayURLData.CanonicalVariantProjection
+        let selectedQuality:Int?
+    }
+    static func preparePiliPlusResponse(_ data:PlayURLData,
+        policy:PlayURLData.CanonicalVariantProjection.Policy,requestedQuality:Int,
+        buildVariants:((PlayURLData,PlayURLData.CanonicalVariantProjection.Policy)->[PlayVariant])?=nil)
+        throws -> PreparedPiliPlusResponse {
+        // Service denial stays terminal before building a projection.
+        if let code=data.code,code != 0 {throw BiliAPIError.api(code:code,message:data.message)}
+        let projection=data.canonicalVariantProjection(policy:policy,buildVariants:buildVariants)
+        let playable=try requirePlayablePayload(data,projection:projection)
+        return .init(data:playable,projection:projection,
+            selectedQuality:projection.startupCandidateQuality(requestedQuality:requestedQuality))
     }
     /// CID proof is minted only from the caller's actual signed CID request.
     static func validatedPiliPlusResponse(_ data:PlayURLData,selectedQuality:Int?,requestedQuality:Int,
