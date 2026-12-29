@@ -1305,6 +1305,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var airPlayRouteCancellable: AnyCancellable?
     @ObservationIgnored private var airPlayDirectSwitchTask: Task<String?, Never>?
     @ObservationIgnored private var airPlayDirectStreamURL: URL?
+    @ObservationIgnored private var referenceAirPlaySwitchID:UUID?
+    @ObservationIgnored private var referenceAirPlayRecoveryRevision:UInt64?
+    @ObservationIgnored private var referenceAirPlayRecoveryContext:ObjectIdentifier?
+
     @ObservationIgnored private var audioInterruptionState = VideoListenAudioInterruptionState()
     @ObservationIgnored private var audioInterruptionIntent = PlaybackInterruptionIntent<String>()
     private var audioInterruptionItemKey: String {
@@ -2138,8 +2142,127 @@ enum PlayerScrubInteractionSource: String, Sendable {
             airPlayAvailableQualities = media.availableQualities
         }
     }
+    /// Stage one shared Catalog projection in a detached native AV candidate.
+    /// No old renderer is paused/stopped before actual candidate readiness and
+    /// exact current owner, seek, intent, network, plan and signed permit checks.
+    private func switchReferenceAirPlay(preferredQuality:Int?,forceFresh:Bool=false,
+        preservedIntentOverride:Bool?=nil) async throws -> BiliAPIClient.CastResolvedMedia {
+        guard !isTerminated,!isAudioOnlyPlayback,!isPictureInPictureActive,!isCustomPictureInPictureStarting,
+              !isAppInBackground,mediaPreparationTask==nil,referenceNativeRecoveryTask==nil,
+              let context=referencePlaybackContext,let fence=referenceOwnerFence(for:engine),engine.hasMedia else{throw PlayerEngineError.unsupportedMedia}
+        let old=engine,revision=context.planGeneration,id=UUID()
+        let hadAirPlayRoute=DLNACastSessionManager.shared.isAirPlayRouteActive
+        referenceAirPlaySwitchID=id
+        suppressesAutomaticAirPlayExternalPlayback=false
+        isSwitchingAirPlayDirectStream=true;airPlayDirectStreamErrorMessage=nil
+        defer{if referenceAirPlaySwitchID==id{referenceAirPlaySwitchID=nil;isSwitchingAirPlayDirectStream=false}}
+        let current:@MainActor @Sendable ()->Bool={[weak self,weak old,weak context] in
+            guard let self,let old,let context else{return false}
+            return !Task.isCancelled && !self.isAppInBackground && !self.suppressesAutomaticAirPlayExternalPlayback
+                && (!hadAirPlayRoute || DLNACastSessionManager.shared.isAirPlayRouteActive)
+                && self.referenceAirPlaySwitchID==id && self.referencePlaybackContext===context
+                && context.planGeneration==revision && self.referenceOwnerFenceIsCurrent(fence,for:old)
+                && !self.isUserSeeking && !self.isCustomPictureInPictureStarting
+        }
+        let media=try await resolveReferenceCastProjection(preferredQuality:preferredQuality,
+            forceFresh:forceFresh,additionalOwnerFence:current)
+        guard current(),let permit=media.referenceCastPermit,permit.isCurrent() else{throw CatalogError.changedScope}
+        let candidate=AVPlayerHLSBridgeEngine()
+        var adopted=false
+        defer{if !adopted{candidate.discardStagedReferenceCastItem()}}
+        try await candidate.stageReferenceCastItem(media:media,base:streamSource,ownerCurrent:current)
+        guard current(),permit.isCurrent() else{throw CatalogError.changedScope}
+        let position=currentTime.isFinite ? max(0,currentTime):0
+        try await candidate.stageReferenceCastPosition(position,permit:permit,ownerCurrent:current)
+        guard current(),permit.isCurrent(),
+              candidate.commitStagedReferenceCastItem(permit:permit,ownerID:referencePlaybackOwnerID,planGeneration:revision)
+        else{throw CatalogError.changedScope}
+        // From here to candidate binding there is no suspension point. Keep the
+        // original current canonical plan untouched; only native presentation changes.
+        let intent=preservedIntentOverride ?? wantsAutoplay
+        mediaPreparationGeneration &+= 1
+        cancelActivePlaybackTracking()
+        errorMessage=nil;lastFailureReason=nil;failedAttemptFenceActive=false
+        if let frame=old.currentVideoFrameImage(){rememberUsablePlaybackSnapshotImage(frame)}
+        isCurrentPlaybackSurfaceReadyForDisplay=false
+        old.onPlaybackStateChange=nil;old.onPlaybackIntentChange=nil;old.onLoadingProgressChange=nil
+        old.onFirstFrame=nil;old.onExternalPlaybackActiveChange=nil;old.setViewModel(nil)
+        old.stop()
+        releasePictureInPictureController()
+        engine=candidate;adopted=true
+        bindEngine(candidate,restoreVolumeState:true)
+        candidate.setVideoGravity(currentVideoGravity)
+        candidate.setPictureInPictureEnabled(isPictureInPictureEnabled)
+        candidate.setAutomaticPictureInPictureFromInlineAllowed(allowsAutomaticPictureInPictureFromInline)
+        if let view=surfaceView {
+            candidate.attachSurface(view.drawableView)
+            attachSurface(view,prefersNativePlaybackControls:prefersNativePlaybackControls)
+        }
+        airPlayDirectStreamURL=media.url;isUsingAirPlayDirectStream=true
+        recordAirPlayResolvedQualityMetadata(from:media,requestedQuality:preferredQuality)
+        if position>0.25{_ = updatePlaybackTime(position,force:true,countsAsNaturalPlayback:false)}
+        if timeObserver==nil{startTimeObserver()}
+        candidate.setExternalPlaybackAllowed(true)
+        wantsAutoplay=intent
+        if intent{candidate.play()}else{candidate.pause()}
+        isExternalPlaybackActivePublished=candidate.isExternalPlaybackActive
+        syncRemotePlaybackControls(forceNowPlayingTimeUpdate:true)
+        return media
+    }
+    /// An actual terminal cast item may spend one fresh same-quality cast
+    /// projection per canonical owner revision. This is not DASH recovery.
+    private func retryCurrentReferenceAirPlayProjection(av:AVPlayerHLSBridgeEngine,permit:ReferenceCastPermit,
+        reason:HLSBridgeFailureReason?,preservedIntent:Bool)->Bool {
+        guard let context=referencePlaybackContext,context.owns(ownerID:referencePlaybackOwnerID),
+              av.currentReferenceCastPermit===permit,av.hasCurrentReferenceFailedCastItem,
+              let reason,[.urlExpired,.rangeUnsupported,.serverUnavailable,.timeout,.network,.terminalStall].contains(reason.category),
+              let quality=airPlayDirectStreamQuality,quality>0,DLNACastSessionManager.shared.isAirPlayRouteActive,
+              referenceAirPlayRecoveryContext != ObjectIdentifier(context) || referenceAirPlayRecoveryRevision != context.planGeneration,
+              airPlayDirectSwitchTask==nil,referenceAirPlaySwitchID==nil,
+              let fence=referenceOwnerFence(for:av) else{return false}
+        referenceAirPlayRecoveryContext=ObjectIdentifier(context);referenceAirPlayRecoveryRevision=context.planGeneration
+        let task=Task<String?,Never>{@MainActor [weak self,weak av,weak context] in
+            guard let self else{return nil}
+            defer{if !Task.isCancelled{self.airPlayDirectSwitchTask=nil}}
+            guard let av,let context else{return nil}
+            do {
+                _=try await self.switchReferenceAirPlay(preferredQuality:quality,forceFresh:true,
+                    preservedIntentOverride:preservedIntent)
+                return nil
+            } catch {
+                guard !Task.isCancelled,self.referencePlaybackContext===context,
+                      self.referenceOwnerFenceIsCurrent(fence,for:av),av.matchesReferenceCastItem(permit) else{return nil}
+                self.recordPlaybackFailure(message:reason.playbackMessage,reason:reason)
+                self.playbackPhase = .failed(self.errorMessage)
+                self.onPlaybackFailureWithReason?(self.errorMessage,self.lastFailureReason)
+                self.onPlaybackFailure?(self.errorMessage)
+                return error.localizedDescription
+            }
+        }
+        airPlayDirectSwitchTask=task
+        return true
+    }
+    private func ensureReferenceAirPlay(preferredQuality:Int?) async -> String? {
+        if let av=engine as? AVPlayerHLSBridgeEngine,let permit=av.currentReferenceCastPermit,
+           permit.isCurrent(),isUsingAirPlayDirectStream,!av.hasCurrentReferenceFailedCastItem,
+           preferredQuality==nil || airPlayDirectStreamQuality==preferredQuality {
+            suppressesAutomaticAirPlayExternalPlayback=false
+            av.setExternalPlaybackAllowed(true);airPlayDirectStreamErrorMessage=nil;return nil
+        }
+        if let existing=airPlayDirectSwitchTask{return await existing.value}
+        let task=Task<String?,Never>{@MainActor [weak self] in
+            guard let self else{return nil}
+            do{_ = try await self.switchReferenceAirPlay(preferredQuality:preferredQuality);return nil}
+            catch{guard !Task.isCancelled,!self.isTerminated else{return nil};return error.localizedDescription}
+        }
+        airPlayDirectSwitchTask=task
+        let result=await task.value
+        // Exit/quality/replacement may already have retired this operation.
+        if !task.isCancelled {airPlayDirectSwitchTask=nil;airPlayDirectStreamErrorMessage=result}
+        return result
+    }
     @discardableResult func ensureAirPlayDirectStreamIfNeeded(preferredQuality: Int? = nil) async -> String? {
-        guard referencePlaybackContext == nil else { return "参考后端尚未迁移 AirPlay 独立取流" }
+        if referencePlaybackContext != nil{return await ensureReferenceAirPlay(preferredQuality:preferredQuality)}
         guard !isTerminated, !isAudioOnlyPlayback else { return nil }
         suppressesAutomaticAirPlayExternalPlayback = false
         if isUsingAirPlayDirectStream && !usesLocalHLSBridgeForPlayback {
@@ -2200,9 +2323,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
         preferredQuality: Int,
         resolveMedia: ((_ preferredQuality: Int) async throws -> BiliAPIClient.CastResolvedMedia)? = nil
     ) async throws -> BiliAPIClient.CastResolvedMedia {
-        guard referencePlaybackContext == nil, !isTerminated, !isAudioOnlyPlayback else {
-            throw BiliAPIError.emptyPlayURL
+        if referencePlaybackContext != nil {
+            airPlayDirectSwitchTask?.cancel();airPlayDirectSwitchTask=nil
+            return try await switchReferenceAirPlay(preferredQuality:preferredQuality)
         }
+        guard !isTerminated, !isAudioOnlyPlayback else {throw BiliAPIError.emptyPlayURL}
         airPlayDirectSwitchTask?.cancel()
         airPlayDirectSwitchTask = nil
         isSwitchingAirPlayDirectStream = true
