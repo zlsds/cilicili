@@ -839,6 +839,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         return context.sourceForPlatformTransition(base:streamSource,position:position,mode:mode)?.videoURL != nil
     }
+    /// A manually selected exact rendition is still subject to the actual
+    /// captured AV presentation's existing decoder/SegmentBase capability.
+    /// This preview does not mutate the native owner or consume a request.
+    func canPrepareReferenceManualAVPlan(_ candidate:MacDeclaredPlaybackPlan,position:TimeInterval)->Bool {
+        guard !isTerminated,let context=referencePlaybackContext,
+              context.owns(ownerID:referencePlaybackOwnerID),
+              context.receipt.enginePreference == .avPlayer else{return false}
+        return context.canPrepareRecoveredAVTransition(candidate,base:streamSource,position:position)
+    }
     struct ReferenceOwnerFence:Equatable {
         let ownerID:UUID
         let engineID:ObjectIdentifier
