@@ -4440,9 +4440,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         playbackRecoveryWatchdogTask?.cancel()
         playbackRecoveryWatchdogTask = nil
         let initialSnapshot = engine.snapshot(durationHint: durationHint)
-        let shouldResumeAfterSeek = isUserSeeking
-            ? (shouldResumePlaybackAfterUserScrub || wantsAutoplay)
-            : (wantsAutoplay || (playbackPhase != .paused && (isPlaying || initialSnapshot.isPlaying)))
+        // A delayed decoder/first-frame callback can make the visible phase
+        // look playing after an explicit pause. Only user playback intent (or
+        // the saved intent of the still-current drag) may authorize a resume.
+        let shouldResumeAfterSeek = wantsAutoplay || (isUserSeeking && shouldResumePlaybackAfterUserScrub)
         let externalAudioEpoch = isUserSeeking
             ? (scrubExternalAudioEpoch ?? currentScrubExternalAudioEpoch) : currentScrubExternalAudioEpoch
         scrubExternalAudioEpoch = externalAudioEpoch
@@ -4652,9 +4653,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         markUserSeekIntent()
         cancelSeekRecoveryTracking()
         let initialSnapshot = engine.snapshot(durationHint: durationHint)
-        let shouldResumeAfterSeek = isUserSeeking
-            ? (shouldResumePlaybackAfterUserScrub || wantsAutoplay)
-            : (wantsAutoplay || (playbackPhase != .paused && (isPlaying || initialSnapshot.isPlaying)))
+        // A delayed decoder/first-frame callback can make the visible phase
+        // look playing after an explicit pause. Only user playback intent (or
+        // the saved intent of the still-current drag) may authorize a resume.
+        let shouldResumeAfterSeek = wantsAutoplay || (isUserSeeking && shouldResumePlaybackAfterUserScrub)
         let externalAudioEpoch = isUserSeeking
             ? (scrubExternalAudioEpoch ?? currentScrubExternalAudioEpoch) : currentScrubExternalAudioEpoch
         scrubExternalAudioEpoch = externalAudioEpoch
@@ -4711,8 +4713,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             scrubExternalAudioEpoch = currentScrubExternalAudioEpoch
         }
         committedSeekRevealAudioPermit = nil
-        shouldResumePlaybackAfterUserScrub =
-            continuingSeekWantsPlayback || wantsAutoplay || isPlaying || playbackPhase == .playing
+        // An engine presentation callback is not a new user play request.
+        shouldResumePlaybackAfterUserScrub = continuingSeekWantsPlayback || wantsAutoplay
         if activeUserScrubSource == nil {
             activeUserScrubSource = source
             activeUserScrubStartedAt = CACurrentMediaTime()
