@@ -21,8 +21,9 @@ import XCTest
 
     private enum PendingCase:Equatable {case dropUnclaimed,supersedeHeld,retryFailure}
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
+    private enum AdvertisedAVFixture:Equatable {case autoCodec,forcedHEVC,progressive}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -32,10 +33,15 @@ import XCTest
         defaults.set(true,forKey:CiliPrivacyStorage.incognito)
         defaults.set(80,forKey:SharedPlaybackQualityPreference.preferredKey)
         defaults.set(80,forKey:SharedPlaybackQualityPreference.cellularKey)
-        defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
+        let fixtureCodec:VideoCodecPreference = if let advertisedAVFixture {
+            advertisedAVFixture == .forcedHEVC ? .forceHEVC : .fallbackWithoutAV1
+        }else{.forceH264}
+        if advertisedAVFixture != nil,!PlaybackCodecPolicy.canDecodeHEVC{throw XCTSkip("Actual HEVC decode unavailable on this test host")}
+        defaults.set(fixtureCodec.rawValue,forKey:VideoCodecPreference.storageKey)
         let configuration=URLSessionConfiguration.ephemeral
         configuration.protocolClasses=[MacReferenceHTTPFixture.self]
-        MacReferenceHTTPFixture.reset(holdsViewForWBI:knownCID)
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:knownCID,advertisedAVFixture:advertisedAVFixture != nil,
+            includesProgressive:advertisedAVFixture == .progressive)
         #if os(macOS)
         let account=SessionStore(keychain:.inMemoryOnly(service:namespace))
         try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"],credentialKind:.web)
@@ -45,7 +51,7 @@ import XCTest
         let catalog=DesktopCatalog(account:account,configuration:configuration,historyDefaults:defaults,referenceAuthority:authority)
         #else
         let library=LibraryStore(userDefaults:defaults)
-        library.setVideoCodecPreference(.forceH264)
+        library.setVideoCodecPreference(fixtureCodec)
         library.setPreferredVideoQuality(80)
         library.setPlaybackEnginePreference(ordinaryMode == .avPlayerPaused ? .avPlayer:.mpv)
         library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused && ordinaryMode != .manualBase && ordinaryMode != .avPlayerPaused)
@@ -238,6 +244,43 @@ import XCTest
             XCTAssertTrue(context.currentPlan.audioCandidates.contains(try XCTUnwrap(exactAV.audioURL)))
             XCTAssertTrue(exactAV.alternateVideoRenditions.isEmpty)
             XCTAssertEqual(exactAV.advertisedAudio.count,1)
+            if let advertisedAVFixture {
+                XCTAssertEqual(v.videoStream?.videoCodecFamily,.hevc)
+                XCTAssertFalse(AVPlayerHLSBridgeEngine.canPrepareStreamSource(exactAV),"Selected HEVC deliberately lacks index")
+                let events=MacReferenceHTTPFixture.events(),owner=player.referencePlaybackOwnerID
+                let result=context.advertisedAVFallback(ownerID:owner,base:base)
+                if advertisedAVFixture == .forcedHEVC {
+                    XCTAssertNil(result,"Forced HEVC cannot silently select advertised H264")
+                    XCTAssertEqual(context.currentPlan.variant,v)
+                }else{
+                    let next=try XCTUnwrap(result)
+                    XCTAssertEqual(next.variant.quality,v.quality)
+                    XCTAssertEqual(next.manualManifest?.cid,Self.cid)
+                    XCTAssertEqual(next.manualManifest?.bvid,Self.bvid)
+                    XCTAssertTrue(context.canPrepareRecoveredAVTransition(next,base:base,position:0))
+                    if advertisedAVFixture == .progressive {
+                        XCTAssertTrue(SharedReferenceDASHPreparation.isSingleProgressive(next))
+                        XCTAssertEqual(next.variant.videoURL?.lastPathComponent,"v80.mp4")
+                        XCTAssertNil(next.variant.audioStream)
+                    }else{
+                        XCTAssertEqual(next.variant.videoStream?.videoCodecFamily,.h264)
+                        XCTAssertTrue(MPVAudioCompatibilityPolicy.sameSpec(try XCTUnwrap(next.variant.audioStream),try XCTUnwrap(v.audioStream)))
+                    }
+                    XCTAssertNil(context.advertisedAVFallback(ownerID:UUID(),base:base))
+                    let old=context.currentPlan
+                    XCTAssertNil(context.commitAdvertisedAVFallback(next,expected:old,ownerID:UUID(),base:base,apply:{_ in XCTFail("foreign owner applied");return true}))
+                    let committed=try XCTUnwrap(context.commitAdvertisedAVFallback(next,expected:old,ownerID:owner,base:base,apply:{_ in true}))
+                    XCTAssertEqual(committed.videoURL,next.variant.videoURL)
+                    XCTAssertEqual(context.currentPlan.variant,next.variant)
+                    XCTAssertNil(context.advertisedAVFallback(ownerID:owner,base:base),"Exactly one compatibility attempt")
+                    XCTAssertTrue(context.owns(ownerID:owner))
+                }
+                XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"Advertised fallback must never launch a new PlayURL")
+                XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
+                XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
+                XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+                return
+            }
             XCTAssertEqual(player.canTransitionReferenceListen(to:.video,position:0),
                 AVPlayerHLSBridgeEngine.canPrepareStreamSource(exactAV))
             XCTAssertFalse(player.canTransitionReferenceListen(to:.video,position:-1))
@@ -871,6 +914,15 @@ import XCTest
     func testActualInitialAVPlayerPreferenceUsesSameSharedCatalogAndPresentationOwner() async throws {
         try await run(knownCID:false,ordinaryMode:.avPlayerPaused)
     }
+    func testActualAVAdvertisedSameQualityHEVCToH264Fallback() async throws {
+        try await run(knownCID:false,ordinaryMode:.avPlayerPaused,advertisedAVFixture:.autoCodec)
+    }
+    func testActualAVAdvertisedFallbackRespectsForcedHEVC() async throws {
+        try await run(knownCID:false,ordinaryMode:.avPlayerPaused,advertisedAVFixture:.forcedHEVC)
+    }
+    func testActualAVAdvertisedSingleDURLFallbackBeforeCodec() async throws {
+        try await run(knownCID:false,ordinaryMode:.avPlayerPaused,advertisedAVFixture:.progressive)
+    }
     func testManualBaseURLUsesActualSharedCatalogWithoutAutomaticGrant() async throws {
         try await run(knownCID:false,ordinaryMode:.manualBase)
     }
@@ -927,17 +979,25 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     nonisolated(unsafe) private static var holdFirstManually=false
     nonisolated(unsafe) private static var failFirstView=false
     nonisolated(unsafe) private static var omitAudio=false
+    nonisolated(unsafe) private static var advertisedAVFixture=false
+    nonisolated(unsafe) private static var fixtureProgressive=false
     nonisolated(unsafe) private static var fence=DispatchSemaphore(value:0)
     private let cancellationLock=NSLock()
     private var stopped=false
     private var manualHeldView=false
-    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false) {
+    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false,advertisedAVFixture:Bool=false,includesProgressive:Bool=false) {
         lock.lock();defer{lock.unlock()}
         eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;omitAudio=omitSelectedAudio
-        failFirstView=failsFirstView;fence=DispatchSemaphore(value:0)
+        failFirstView=failsFirstView;self.advertisedAVFixture=advertisedAVFixture;fixtureProgressive=includesProgressive;fence=DispatchSemaphore(value:0)
     }
     private static func currentPlayData()->String {
-        lock.withLock{omitAudio ? playData.replacingOccurrences(of:"\"id\":30280",with:"\"id\":30216"):playData}
+        lock.withLock{
+            if advertisedAVFixture {
+                let dash=Self.avFallbackPlayData
+                return fixtureProgressive ? dash.replacingOccurrences(of:#""quality":80,"#,with:#""quality":80,"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/v80.mp4?deadline=1999999999"}],"#):dash
+            }
+            return omitAudio ? playData.replacingOccurrences(of:"\"id\":30280",with:"\"id\":30216"):playData
+        }
     }
     static func events()->[String]{lock.lock();defer{lock.unlock()};return eventLog}
     private static func record(_ event:String){lock.lock();defer{lock.unlock()};eventLog.append(event)}
@@ -984,6 +1044,7 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
             respond(#"{"code":-404,"message":"unexpected fixture request"}"#)
         }
     }
+    private static let avFallbackPlayData = #"{"quality":80,"accept_quality":[80,64],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v80-hevc.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"hev1.1.6.L120.90","codecid":12,"width":1920,"height":1080,"frameRate":"30"},{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v80-avc.m4s?deadline=1999999999","bandwidth":2100000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30","SegmentBase":{"Initialization":"0-100","indexRange":"101-300"}}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a80.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2","SegmentBase":{"Initialization":"0-100","indexRange":"101-300"}}]}}"#
     private static let playData = #"{"quality":80,"accept_quality":[80,64],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"},{"id":64,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v64.m4s?deadline=1999999999","bandwidth":1100000,"codecs":"avc1.640028","codecid":7,"width":1280,"height":720,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}"#
     private func respond(_ body:String){
         guard let url=request.url,let response=HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",
