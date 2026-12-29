@@ -1767,7 +1767,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     @discardableResult func switchToExternalDirectStream(url: URL, headers: [String: String]) -> Bool {
-        guard !isTerminated else { return false }
+        guard referencePlaybackContext == nil, !isTerminated else { return false }
         suppressesAutomaticAirPlayExternalPlayback = false
         let switched = engine.switchToExternalDirectStream(url: url, headers: headers)
         if switched {
@@ -1790,6 +1790,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     @discardableResult func ensureAirPlayDirectStreamIfNeeded(preferredQuality: Int? = nil) async -> String? {
+        guard referencePlaybackContext == nil else { return "参考后端尚未迁移 AirPlay 独立取流" }
         guard !isTerminated, !isAudioOnlyPlayback else { return nil }
         suppressesAutomaticAirPlayExternalPlayback = false
         if isUsingAirPlayDirectStream && !usesLocalHLSBridgeForPlayback {
@@ -1850,7 +1851,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         preferredQuality: Int,
         resolveMedia: ((_ preferredQuality: Int) async throws -> BiliAPIClient.CastResolvedMedia)? = nil
     ) async throws -> BiliAPIClient.CastResolvedMedia {
-        guard !isTerminated, !isAudioOnlyPlayback else {
+        guard referencePlaybackContext == nil, !isTerminated, !isAudioOnlyPlayback else {
             throw BiliAPIError.emptyPlayURL
         }
         airPlayDirectSwitchTask?.cancel()
@@ -3436,11 +3437,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             guard let self else { return }
             do {
                 let preparationSource = self.streamSourceForPreparation()
-                if preservesActiveSessionItem {
-                    try await self.engine.preparePreservingCurrentItemUntilReplacement(source: preparationSource)
-                } else {
-                    try await self.engine.prepare(source: preparationSource)
-                }
+                try await self.preparePlatformMedia(source: preparationSource, using: self.engine,
+                    generation: preparationGeneration, preservesCurrentItem: preservesActiveSessionItem)
                 let liveAllowsDetachedSurface =
                     !self.expectsForegroundLocalVideoDisplay && self.allowsPlaybackRecoveryWithDetachedSurface
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration,
@@ -3471,6 +3469,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     self.refreshPlaybackState()
                 }
             } catch {
+                if error is ReferencePlatformPreparationRetired {
+                    self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
+                    return
+                }
                 let liveAllowsDetachedSurface =
                     !self.expectsForegroundLocalVideoDisplay && self.allowsPlaybackRecoveryWithDetachedSurface
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration,
@@ -3567,6 +3569,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     var isStandbyPrewarmFailed: Bool { didFailStandbyPrewarm || engine.needsMediaRecovery || errorMessage != nil }
     /// Silently preloads and decodes the standby next video offscreen without activating audio focus or NowPlaying.
     func prepareForStandbyPrewarm() {
+        guard referencePlaybackContext == nil else { return }
         guard !isTerminated, !engine.hasMedia, mediaPreparationTask == nil else { return }
         let hasPlayableSource =
             playbackContentMode == .audioOnly ? streamSource.audioURL != nil : streamSource.videoURL != nil
@@ -3587,7 +3590,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         mediaPreparationTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             do {
-                try await self.engine.prepare(source: preparationSource)
+                try await self.preparePlatformMedia(source: preparationSource, using: self.engine, generation: preparationGeneration)
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration
                 else {
                     self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
@@ -3634,6 +3637,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     /// Starts preparing a direct live stream immediately before the UIKit/SwiftUI player surface finishes mounting,
     /// shaving off surface-construction latency while keeping audio muted until the first frame presents.
     func prepareForImmediateLiveStartup() {
+        guard referencePlaybackContext == nil else { return }
         guard !isTerminated, isLiveStream, playbackContentMode == .video, !engine.hasMedia,
             mediaPreparationTask == nil, allowsPlaybackInCurrentApplicationState,
             !DLNACastSessionManager.shared.isAirPlayRouteActive
@@ -3657,7 +3661,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         mediaPreparationTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
-                try await self.engine.prepare(source: preparationSource)
+                try await self.preparePlatformMedia(source: preparationSource, using: self.engine, generation: preparationGeneration)
                 guard !Task.isCancelled, !self.isTerminated,
                     preparationGeneration == self.mediaPreparationGeneration,
                     ActivePlaybackCoordinator.shared.isActive(self)
@@ -4196,6 +4200,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         isStopping = true
         isTerminated = true
+        // A deliberate handoff moves the presentation lease before old-player
+        // stop. Only the VM still owning that exact lease can retire it.
+        referencePlaybackContext?.retire(ownerID: referencePlaybackOwnerID)
         isHybridMiniPlayerHandoffTarget = false
         isCustomPictureInPictureStarting = false
         isSwappedToAVPlayerForMPVBackgroundPiP = false
@@ -5344,7 +5351,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let preparationGeneration = mediaPreparationGeneration
         pendingEngineFirstFrameTime = nil
         let initialPreparationSource = streamSourceForPreparation()
-        let prefersAirPlayDirectOnStartup = DLNACastSessionManager.shared.isAirPlayRouteActive
+        let prefersAirPlayDirectOnStartup = referencePlaybackContext == nil && DLNACastSessionManager.shared.isAirPlayRouteActive
             && !suppressesAutomaticAirPlayExternalPlayback
             && !isAudioOnlyPlayback && airPlayDirectStreamURL == nil && resolveAirPlayDirectStream != nil
         if !prefersAirPlayDirectOnStartup {
@@ -5376,7 +5383,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
                     return
                 }
-                try await self.engine.prepare(source: effectivePreparationSource)
+                try await self.preparePlatformMedia(source: effectivePreparationSource, using: self.engine, generation: preparationGeneration)
                 let stillAuthorized = isDetachedMPVPrepare
                     ? ActivePlaybackCoordinator.shared.isActive(self) && self.canActivatePlayback(allowsDetachedSurface: true)
                     : self.canActivatePlayback(generation: baselineSurfaceGeneration)
@@ -5413,6 +5420,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 }
                 signpostMessage = "id=\(self.metricsID) success elapsed=\(self.elapsedMessage())"
             } catch {
+                if error is ReferencePlatformPreparationRetired {
+                    self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
+                    return
+                }
                 let stillAuthorized = isDetachedMPVPrepare
                     ? ActivePlaybackCoordinator.shared.isActive(self) && self.canActivatePlayback(allowsDetachedSurface: true)
                     : self.canActivatePlayback(generation: baselineSurfaceGeneration)
@@ -5446,7 +5457,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func startStartupMediaWarmup(for source: PlayerStreamSource) {
         startupMediaWarmupTask?.cancel()
         startupMediaWarmupTask = nil
-        guard engine.prefersLocalHLSWarmup else { return }
+        guard referencePlaybackContext == nil, engine.prefersLocalHLSWarmup else { return }
         let playbackTime = source.resumeTime > 0.25 ? source.resumeTime : nil
         guard let videoURL = source.videoURL, let audioURL = source.audioURL, let videoStream = source.videoStream,
             let audioStream = source.audioStream, videoStream.segmentBase?.indexByteRange != nil,
@@ -5475,6 +5486,55 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     "prepareWarm=\(didWarm ? "ok" : "skip") target=\(targetDescription) elapsed=\(String(format: "%.0fms", elapsed))"
             )
         }
+    }
+    /// OS transitions borrow the currently owned reference plan. Native engines
+    /// still own their presentation and preparation generations; this never
+    /// creates a new PlayURL or substitutes the legacy mobile route planner.
+    private struct ReferencePlatformPreparationRetired: Error {}
+    private func preparePlatformMedia(
+        source: PlayerStreamSource, using candidate: PlayerRenderingEngine,
+        generation: Int, preservesCurrentItem: Bool = false
+    ) async throws {
+        guard let context = referencePlaybackContext else {
+            if preservesCurrentItem {
+                try await candidate.preparePreservingCurrentItemUntilReplacement(source: source)
+            } else { try await candidate.prepare(source: source) }
+            return
+        }
+        let owner = referencePlaybackOwnerID
+        let capturedPlanGeneration = context.planGeneration
+        func currentReferencePreparation() -> Bool {
+            !Task.isCancelled && !isTerminated && engine === candidate && mediaPreparationGeneration == generation
+                && referencePlaybackContext === context && context.owns(ownerID: owner)
+                && (!(candidate is AVPlayerHLSBridgeEngine) || context.planGeneration == capturedPlanGeneration)
+        }
+        guard currentReferencePreparation() else { throw ReferencePlatformPreparationRetired() }
+        let preparedSource: PlayerStreamSource
+        if candidate is AVPlayerHLSBridgeEngine {
+            guard let current = context.sourceForAVTransition(base: source, position: source.resumeTime, mode: source.playbackContentMode),
+                  AVPlayerHLSBridgeEngine.canPrepareStreamSource(current) else { throw PlayerEngineError.unsupportedMedia }
+            preparedSource = current
+        } else if let mpvEngine = candidate as? MPVPlayerRenderingEngine {
+            guard let current = context.sourceForPlatformTransition(base: source, position: source.resumeTime, mode: source.playbackContentMode),
+                  source.playbackContentMode == .video else { throw PlayerEngineError.unsupportedMedia }
+            preparedSource = current
+            context.configureReferenceMPV(mpvEngine, ownerCurrent: { [weak self, weak candidate, weak context] in
+                guard let self, let candidate, let context else { return false }
+                return !self.isTerminated && self.engine === candidate && self.mediaPreparationGeneration == generation
+                    && self.referencePlaybackContext === context && context.owns(ownerID: owner)
+            })
+        } else { throw PlayerEngineError.unsupportedMedia }
+        do {
+            if preservesCurrentItem {
+                try await candidate.preparePreservingCurrentItemUntilReplacement(source: preparedSource)
+            } else { try await candidate.prepare(source: preparedSource) }
+        } catch {
+            guard currentReferencePreparation(), !(error is CancellationError) else {
+                throw ReferencePlatformPreparationRetired()
+            }
+            throw error
+        }
+        guard currentReferencePreparation() else { throw ReferencePlatformPreparationRetired() }
     }
     private func streamSourceForPreparation() -> PlayerStreamSource {
         let baseSource: PlayerStreamSource = if let directURL = airPlayDirectStreamURL, !isAudioOnlyPlayback {
@@ -6668,7 +6728,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         mediaPreparationTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
-                try await self.engine.prepare(source: preparationSource)
+                try await self.preparePlatformMedia(source: preparationSource, using: self.engine, generation: preparationGeneration)
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration,
                     self.hasCurrentSurface(generation: baselineSurfaceGeneration),
                     ActivePlaybackCoordinator.shared.isActive(self) else {
@@ -6698,6 +6758,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     self.refreshPlaybackState()
                 }
             } catch {
+                if error is ReferencePlatformPreparationRetired {
+                    self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
+                    return
+                }
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration,
                     self.hasCurrentSurface(generation: baselineSurfaceGeneration),
                     ActivePlaybackCoordinator.shared.isActive(self) else {
@@ -7152,6 +7216,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func currentStandbyStreamSource() -> PlayerStreamSource? {
         let source = streamSourceForPreparation()
+        if let context = referencePlaybackContext {
+            guard context.owns(ownerID: referencePlaybackOwnerID) else { return nil }
+            return context.sourceForAVTransition(base: source, position: source.resumeTime, mode: source.playbackContentMode)
+        }
         guard source.videoURL != nil || source.audioURL != nil else { return nil }
         return source
     }
@@ -7213,12 +7281,22 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func beginStandbyPictureInPictureHandoffToAVPlayer() {
         guard !isTerminated, !isSwappedToAVPlayerForMPVBackgroundPiP else { return }
+        let source = streamSourceForPreparation()
+        let resumeTime = max(currentTime, engine.snapshot(durationHint: durationHint).currentTime ?? 0)
+        if let context = referencePlaybackContext {
+            guard context.owns(ownerID: referencePlaybackOwnerID),
+                  let current = context.sourceForAVTransition(base: source, position: resumeTime, mode: source.playbackContentMode),
+                  AVPlayerHLSBridgeEngine.canPrepareStreamSource(current) else {
+                // The standby clip is not a valid user playback item. Reject PiP
+                // before detaching the current native engine; normal didStop owns UI cleanup.
+                didFailStandbyPiPHandoff = true
+                standbyPiPAnchor?.pictureInPictureController?.stopPictureInPicture()
+                return
+            }
+        }
         guard let anchor = standbyPiPAnchor,
             let handoff = anchor.detachAndTakeOwnershipForHandoff()
         else { return }
-
-        let source = streamSourceForPreparation()
-        let resumeTime = max(currentTime, engine.snapshot(durationHint: durationHint).currentTime ?? 0)
         let targetRate = playbackRate
         let targetVolume = volume
         let targetMuted = isMuted
@@ -7293,7 +7371,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         standbyPiPHandoffTask = Task { @MainActor [weak self, weak avEngine] in
             defer {
                 self?.endStandbyPiPBackgroundTask(bgTaskID)
-                if let self, !Task.isCancelled {
+                if let self, let avEngine, !Task.isCancelled,
+                   self.engine === avEngine, self.mediaPreparationGeneration == handoffGeneration {
                     self.standbyPiPHandoffTask = nil
                 }
             }
@@ -7302,7 +7381,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 return
             }
             do {
-                try await avEngine.prepare(source: source.withResumeTime(resumeTime))
+                try await self.preparePlatformMedia(source: source.withResumeTime(resumeTime), using: avEngine, generation: handoffGeneration)
                 guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine, self.mediaPreparationGeneration == handoffGeneration else {
                     anchor.disableLooping()
                     return
@@ -7324,7 +7403,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 )
             } catch {
                 anchor.disableLooping()
-                guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine, self.mediaPreparationGeneration == handoffGeneration else { return }
+                guard !(error is ReferencePlatformPreparationRetired), !Task.isCancelled, !self.isTerminated,
+                      self.engine === avEngine, self.mediaPreparationGeneration == handoffGeneration else { return }
                 PlayerMetricsLog.diagnostic(
                     "mpvStandbyPiP handoffFailed id=\(self.metricsID) err=\(error.localizedDescription)"
                 )
@@ -7388,6 +7468,19 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return
         }
 
+        if let context = referencePlaybackContext {
+            let prospectiveTime = max(standbyPiPPendingResumeTime ?? engine.snapshot(durationHint: durationHint).currentTime ?? currentTime, 0)
+            let prospectiveSource = streamSourceForPreparation()
+            guard context.owns(ownerID: referencePlaybackOwnerID),
+                  context.sourceForPlatformTransition(base: prospectiveSource, position: prospectiveTime,
+                    mode: prospectiveSource.playbackContentMode) != nil else {
+                // Keep the existing AV item and its playback state intact until
+                // the shared provider supplies a valid current plan.
+                needsRestoreMPVOnForeground = true
+                PlayerMetricsLog.diagnostic("referencePiPReturn=awaitingCurrentPlan")
+                return
+            }
+        }
         pictureInPictureInlineRecoveryTask?.cancel()
         pictureInPictureInlineRecoveryTask = nil
         standbyPiPHandoffTask?.cancel()
@@ -7467,7 +7560,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             guard let self, let mpvEngine else { return }
             do {
-                try await mpvEngine.prepare(source: source.withResumeTime(returnTime))
+                try await self.preparePlatformMedia(source: source.withResumeTime(returnTime), using: mpvEngine, generation: generation)
                 guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine, self.mediaPreparationGeneration == generation else { return }
                 mpvEngine.setVolume(targetVolume)
                 mpvEngine.setMuted(targetMuted)
@@ -7483,7 +7576,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     "mpvStandbyPiP returnedToMPV id=\(self.metricsID) resume=\(String(format: "%.2fs", returnTime)) shouldResume=\(shouldResume)"
                 )
             } catch {
-                guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine, self.mediaPreparationGeneration == generation else { return }
+                guard !(error is ReferencePlatformPreparationRetired), !Task.isCancelled, !self.isTerminated,
+                      self.engine === mpvEngine, self.mediaPreparationGeneration == generation else { return }
                 PlayerMetricsLog.diagnostic(
                     "mpvStandbyPiP returnToMPVFailed id=\(self.metricsID) err=\(error.localizedDescription)"
                 )
