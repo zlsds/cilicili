@@ -125,8 +125,14 @@ nonisolated struct SharedAudioAttemptReceipt: Equatable, Sendable, CustomStringC
     var debugDescription:String { description }
     var exactFailedURLs: Set<URL> { confirmedProbeFailures.union(nativeTerminalFailures) }
     var hasExhaustedEligible: Bool {
-        isValid && decodedURL == nil && (!admittedURLs.isEmpty || !scopedExcludedURLs.isEmpty)
-            && admittedURLs.isSubset(of:exactFailedURLs)
+        guard isValid,decodedURL==nil else{return false}
+        // No actual candidate was admitted: host-level scoped exclusions
+        // alone are not proof of object exhaustion. A previous exact chain
+        // may still authorize recovery if every scoped URL really failed.
+        if admittedURLs.isEmpty {
+            return !scopedExcludedURLs.isEmpty && scopedExcludedURLs.isSubset(of:exactFailedURLs)
+        }
+        return admittedURLs.isSubset(of:exactFailedURLs)
     }
     func matchesDeclaredStream(_ stream: DASHStream?) -> Bool {
         guard let stream else { return false }
