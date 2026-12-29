@@ -3,6 +3,129 @@ import XCTest
 
 final class Build1154StartupDiagnosticsLedgerTests: XCTestCase {
 
+    @MainActor func testRouteReceiptsNeverClaimAnotherPartOrPhysicalAction() throws {
+        var now=500.0
+        let ledger=StartupTapMeasurementLedger(clock:{now})
+        let root=UUID(),vmA=UUID(),vmB=UUID()
+        let physical=try XCTUnwrap(ledger.begin(bvid:"BVRoute1",cid:111,source:"homeCard",at:now))
+        // First direct open does not consume the unclaimed true physical token.
+        now+=0.05
+        let a=ledger.admitRoute(bvid:"BVRoute1",expectedCID:111,initialCID:111,at:now,ownerID:root,action:nil,measure:true)
+        XCTAssertNotEqual(a.measurementID,physical.id)
+        XCTAssertNil(ledger.claim(bvid:"BVRoute1",cid:111,at:now))
+        now+=0.05
+        let b=ledger.admitRoute(bvid:"BVRoute1",expectedCID:112,initialCID:112,at:now,ownerID:root,action:nil,measure:true)
+        XCTAssertNotEqual(a.routeID,b.routeID)
+        XCTAssertNil(ledger.claimRoute(a,bvid:"BVRoute1",cid:111,at:now,targetOwnerID:vmA))
+        XCTAssertNil(ledger.claimRoute(b,bvid:"BVRoute1",cid:111,at:now,targetOwnerID:vmA))
+        let claimed=try XCTUnwrap(ledger.claimRoute(b,bvid:"BVRoute1",cid:112,at:now,targetOwnerID:vmB))
+        XCTAssertEqual(claimed.id,b.measurementID)
+        XCTAssertTrue(claimed.measurementOnly)
+        XCTAssertNil(ledger.claimRoute(b,bvid:"BVRoute1",cid:112,at:now,targetOwnerID:vmA))
+        let exactAction=try XCTUnwrap(ledger.begin(bvid:"BVRoute1",cid:112,source:"homeCard",at:now))
+        now+=0.05
+        let accepted=ledger.admitRoute(bvid:"BVRoute1",expectedCID:nil,initialCID:112,at:now,ownerID:root,action:exactAction,measure:true)
+        XCTAssertEqual(accepted.measurementID,exactAction.id)
+        let transferred=try XCTUnwrap(ledger.claimRoute(accepted,bvid:"BVRoute1",cid:112,at:now,targetOwnerID:vmA))
+        XCTAssertFalse(transferred.measurementOnly)
+        XCTAssertEqual(transferred,exactAction)
+        let disabled=ledger.admitRoute(bvid:"BVRoute1",expectedCID:112,initialCID:112,at:now,ownerID:root,action:nil,measure:false)
+        XCTAssertNil(ledger.claimRoute(disabled,bvid:"BVRoute1",cid:112,at:now,targetOwnerID:UUID()))
+    }
+
+    @MainActor func testConfirmedAdmissionOnlyIsNotPhysicalTapAndKeepsExactBoundOwner() throws {
+        var now=300.0
+        var emitted:[[String:String]]=[]
+        let ledger=StartupTapMeasurementLedger(clock:{now},eventSink:{emitted.append($0)})
+        let pending=UUID(), owner=UUID()
+        let direct=try XCTUnwrap(ledger.beginConfirmedAdmissionOnly(bvid:"BVDirect1",cid:nil,at:now,ownerID:pending))
+        XCTAssertTrue(direct.measurementOnly)
+        XCTAssertEqual(emitted.last?["phase"],"admission")
+        XCTAssertEqual(emitted.last?["physicalTapAvailable"],"0")
+        XCTAssertFalse(emitted.contains{$0["phase"]=="tap"})
+        XCTAssertNil(ledger.claim(bvid:"BVWrong",cid:109,at:now,ownerID:pending,targetOwnerID:owner))
+        let claimed=try XCTUnwrap(ledger.claim(bvid:"BVDirect1",cid:109,at:now+0.01,ownerID:pending,targetOwnerID:owner))
+        XCTAssertEqual(claimed,direct)
+        XCTAssertTrue(ledger.bind(direct,bvid:"BVDirect1",cid:109))
+        XCTAssertFalse(ledger.bind(direct,bvid:"BVDirect1",cid:110))
+        ledger.recordEngine(direct,engine:.mpv)
+        let attempt=try XCTUnwrap(ledger.beginAttempt(direct,bvid:"BVDirect1"))
+        now=300.8
+        ledger.complete(direct,attempt:UUID(),presentedAt:300.7,armedAt:300.6,observedAt:now)
+        ledger.complete(direct,attempt:attempt,presentedAt:0,armedAt:300.6,observedAt:now)
+        XCTAssertNil(ledger.snapshot(ownerID:owner,tapID:direct.id,bvid:"BVDirect1",cid:109)?.admissionToQualifiedDrawableMs)
+        ledger.complete(direct,attempt:attempt,presentedAt:300.7,armedAt:300.6,observedAt:now)
+        let snapshot=try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:direct.id,bvid:"BVDirect1",cid:109))
+        XCTAssertTrue(snapshot.confirmedAdmissionMeasurementOnly)
+        XCTAssertEqual(try XCTUnwrap(snapshot.admissionToQualifiedDrawableMs),700,accuracy:0.001)
+        XCTAssertEqual(emitted.last?["physicalTapAvailable"],"0")
+        XCTAssertEqual(emitted.last?["startupMeasurementID"],direct.id.uuidString)
+        XCTAssertEqual(emitted.last?["startupOwnerID"],owner.uuidString)
+        XCTAssertEqual(emitted.last?["presentationEvidence"],"postAdvanceMetalDrawableUpperBound")
+        XCTAssertFalse(emitted.contains{$0["phase"]=="tap"})
+        XCTAssertNil(ledger.snapshot(ownerID:pending,tapID:direct.id,bvid:"BVDirect1",cid:109))
+    }
+
+    @MainActor func testAdmissionOnlyDoesNotDisplaceExistingAcceptedAction() throws {
+        var now=400.0
+        let ledger=StartupTapMeasurementLedger(clock:{now})
+        let owner=UUID()
+        let tap=try XCTUnwrap(ledger.begin(bvid:"BVExisting",cid:110,source:"fixture",at:now,ownerID:owner))
+        now+=0.1
+        XCTAssertNil(ledger.beginConfirmedAdmissionOnly(bvid:"BVDifferent",cid:nil,at:now,ownerID:owner))
+        XCTAssertEqual(ledger.claim(bvid:"BVExisting",cid:110,at:now,ownerID:owner),tap)
+        XCTAssertFalse(tap.measurementOnly)
+    }
+
+    @MainActor func testConfirmedAdmissionUsesSameClockAndExactQualifiedOwner() throws {
+        var now=100.0
+        var emitted:[[String:String]]=[]
+        let ledger=StartupTapMeasurementLedger(clock:{now},eventSink:{emitted.append($0)})
+        let pendingOwner=UUID(),owner=UUID()
+        let token=try XCTUnwrap(ledger.begin(bvid:"BVAdmission1",cid:101,source:"fixture",at:now,ownerID:pendingOwner))
+        XCTAssertFalse(ledger.recordConfirmedAdmission(bvid:"BVAdmission1",cid:102,at:now+0.05,ownerID:pendingOwner))
+        XCTAssertFalse(ledger.recordConfirmedAdmission(bvid:"BVAdmission1",cid:101,at:now+0.05,ownerID:pendingOwner,expectedTapID:UUID()))
+        XCTAssertTrue(ledger.recordConfirmedAdmission(bvid:"BVAdmission1",cid:101,at:now+0.1,ownerID:pendingOwner,expectedTapID:token.id))
+        XCTAssertFalse(ledger.recordConfirmedAdmission(bvid:"BVAdmission1",cid:101,at:now+0.2,ownerID:pendingOwner))
+        _ = try XCTUnwrap(ledger.claim(bvid:"BVAdmission1",cid:101,at:now+0.15,ownerID:pendingOwner,targetOwnerID:owner))
+        XCTAssertTrue(ledger.bind(token,bvid:"BVAdmission1",cid:101))
+        let old=try XCTUnwrap(ledger.beginAttempt(token,bvid:"BVAdmission1"))
+        let current=try XCTUnwrap(ledger.beginAttempt(token,bvid:"BVAdmission1"))
+        now=100.7
+        ledger.complete(token,attempt:old,presentedAt:100.6,armedAt:100.5,observedAt:100.6)
+        ledger.complete(token,attempt:current,presentedAt:0,armedAt:100.5,observedAt:now)
+        XCTAssertTrue(ledger.active(token,attempt:current))
+        ledger.complete(token,attempt:current,presentedAt:100.65,armedAt:100.5,observedAt:now)
+        let snapshot=try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:token.id,bvid:"BVAdmission1",cid:101,attemptID:current))
+        XCTAssertEqual(try XCTUnwrap(snapshot.confirmedAdmissionOffsetMs),100,accuracy:0.001)
+        XCTAssertEqual(try XCTUnwrap(snapshot.qualifiedDrawableMs),650,accuracy:0.001)
+        XCTAssertEqual(try XCTUnwrap(snapshot.admissionToQualifiedDrawableMs),550,accuracy:0.001)
+        XCTAssertEqual(emitted.last?["admissionToQualifiedDrawableMs"],"550.0")
+        XCTAssertEqual(emitted.last?["startupOwnerID"],owner.uuidString)
+        XCTAssertEqual(emitted.last?["presentationEvidence"],"postAdvanceMetalDrawableUpperBound")
+        XCTAssertNil(ledger.snapshot(ownerID:UUID(),tapID:token.id,bvid:"BVAdmission1",cid:101))
+    }
+
+    @MainActor func testAdmissionResumeEngineMarkerDoesNotBecomeQualifiedDrawable() throws {
+        var now=200.0
+        var emitted:[[String:String]]=[]
+        let ledger=StartupTapMeasurementLedger(clock:{now},eventSink:{emitted.append($0)})
+        let owner=UUID()
+        let token=try XCTUnwrap(ledger.begin(bvid:"BVAdmission2",cid:102,source:"fixture",at:now,ownerID:owner))
+        XCTAssertTrue(ledger.recordConfirmedAdmission(bvid:"BVAdmission2",cid:102,at:now+0.05,ownerID:owner))
+        _ = try XCTUnwrap(ledger.claim(bvid:"BVAdmission2",cid:102,at:now+0.06,ownerID:owner))
+        XCTAssertTrue(ledger.bind(token,bvid:"BVAdmission2",cid:102))
+        let resume=try XCTUnwrap(ledger.beginResumeMeasurement(token,owner:owner,cid:102,target:42))
+        now=200.5
+        ledger.recordResumeFrame(resume,source:.mpvEngine,at:now)
+        let snapshot=try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:token.id,bvid:"BVAdmission2",cid:102))
+        XCTAssertNil(snapshot.admissionToQualifiedDrawableMs)
+        XCTAssertEqual(try XCTUnwrap(snapshot.admissionToResumeUnqualifiedFrameMs),450,accuracy:0.001)
+        XCTAssertEqual(emitted.last?["targetLandingVerified"],"false")
+        XCTAssertNil(emitted.last?["admissionToQualifiedDrawableMs"])
+    }
+
+
     @MainActor
     func testCompleteSixStageLaunchComputesExactDeltasAndPreservesQualifiedSnapshotAfterCompletion() throws {
         var now = 1000.0

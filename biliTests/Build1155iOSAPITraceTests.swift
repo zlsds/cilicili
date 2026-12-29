@@ -815,7 +815,9 @@ final class Build1155iOSAPITraceTests: XCTestCase {
     private static func makeIsolatedVideoDetailVM(
         session: URLSession,
         bvid: String,
-        pages: [(cid: Int, page: Int)]
+        pages: [(cid: Int, page: Int)],
+        startupRouteMeasurement:StartupRouteMeasurementReceipt?=nil,
+        explicitCID:Int?=nil
     ) throws -> (VideoDetailViewModel, SessionStore, String) {
         let namespace = "cc.bili.tests.ios-trace-bind.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: namespace))
@@ -846,7 +848,9 @@ final class Build1155iOSAPITraceTests: XCTestCase {
             api: api,
             libraryStore: library,
             sessionStore: sessionStore,
-            sponsorBlockService: .shared)
+            sponsorBlockService: .shared,
+            playbackOptions:VideoDetailPlaybackOptions(initialSelectedPageCID:explicitCID),
+            startupRouteMeasurement:startupRouteMeasurement)
         return (vm, sessionStore, namespace)
     }
 
@@ -891,6 +895,35 @@ final class Build1155iOSAPITraceTests: XCTestCase {
             {"code":0,"message":"0","data":{"quality":80,"accept_quality":[80],"accept_description":["1080P"],"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/\(marker).mp4"}],"support_formats":[{"quality":80,"format":"mp4","new_description":"1080P","display_desc":"1080P","codecs":["avc1.640032"]}]\(lastCIDField)\(lastTimeField)}}
             """
         return (response, Data(body.utf8))
+    }
+
+    @MainActor
+    func testRealVMInitUsesExactRootRouteReceiptNotGlobalPhysicalTap() throws {
+        let ledger=StartupTapMeasurementLedger.shared
+        let bvid="BVRouteVM1156",root=UUID(),cidA=44643111101,cidB=44643111102
+        let physical=try XCTUnwrap(ledger.begin(bvid:bvid,cid:cidB,source:"homeCard"))
+        defer { ledger.invalidate(physical,reason:"fixtureCleanup");ledger.clearSnapshot(ownerID:root) }
+        let a=ledger.admitRoute(bvid:bvid,expectedCID:cidA,initialCID:cidA,at:CACurrentMediaTime(),
+            ownerID:root,action:nil,measure:true)
+        let b=ledger.admitRoute(bvid:bvid,expectedCID:cidB,initialCID:cidB,at:CACurrentMediaTime(),
+            ownerID:root,action:nil,measure:true)
+        let session=makeMockSession(),pages=[(cid:cidA,page:1),(cid:cidB,page:2)]
+        let (vmA,_,nsA)=try Self.makeIsolatedVideoDetailVM(session:session,bvid:bvid,pages:pages,
+            startupRouteMeasurement:a,explicitCID:cidA)
+        defer { vmA.clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot:true);UserDefaults(suiteName:nsA)?.removePersistentDomain(forName:nsA) }
+        XCTAssertEqual(vmA.selectedCID,cidA)
+        XCTAssertNil(vmA.startupTapIntent,"late destination cannot consume newer route or global physical receipt")
+        let (vmB,_,nsB)=try Self.makeIsolatedVideoDetailVM(session:session,bvid:bvid,pages:pages,
+            startupRouteMeasurement:b,explicitCID:cidB)
+        defer { vmB.clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot:true);UserDefaults(suiteName:nsB)?.removePersistentDomain(forName:nsB) }
+        XCTAssertEqual(vmB.selectedCID,cidB)
+        XCTAssertEqual(vmB.startupTapIntent?.id,b.measurementID)
+        XCTAssertEqual(vmB.startupTapIntent?.measurementOnly,true)
+        XCTAssertNotEqual(vmB.startupTapIntent?.id,physical.id)
+        let (duplicate,_,nsDup)=try Self.makeIsolatedVideoDetailVM(session:session,bvid:bvid,pages:pages,
+            startupRouteMeasurement:b,explicitCID:cidB)
+        defer { duplicate.clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot:true);UserDefaults(suiteName:nsDup)?.removePersistentDomain(forName:nsDup) }
+        XCTAssertNil(duplicate.startupTapIntent)
     }
 
     @MainActor
