@@ -1362,21 +1362,28 @@ extension UIApplication {
         let resume=reference.commitInitialResumeTarget()
         let wantsPlayback=shouldResumePlayback ?? reference.initialWantsPlayback
         isAwaitingInitialManualPlayback = !wantsPlayback
+        let rate=playbackRate ?? BiliPlaybackRate(rawValue:libraryStore.defaultPlaybackRate) ?? .x10
         updateStablePlayerViewModelIfNeeded(resumeTimeOverride:resume,shouldResumePlayback:wantsPlayback,
-            playbackRateOverride:playbackRate)
+            playbackRateOverride:rate)
         scheduleMacReferenceRenditionOptions(plan,receipt:reference)
     }
     /// User-selected part/episode and automatic/related advance share the
     /// same Catalog entry as Mac. UI resets and native teardown are adapters;
     /// no legacy detail fetch, PlayURL request, or preload owner is created.
-    func switchMacReferenceContent(to target:VideoItem,preferredCID:Int?,preservesPlaybackIntent:Bool=false) {
+    func switchMacReferenceContent(to target:VideoItem,preferredCID:Int?) {
         guard isMacReferenceRoute,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation else{return}
-        let priorIntent=currentPlaybackIntent(),rate=stablePlayerViewModel?.playbackRate
+        let decision=SharedPlaybackEntryDecision.resolve(
+            requestedEntry:target.isPGCEpisode || target.prefersPGCPlaceholder ? .manualPage:nil,
+            explicitResume:false,preferredCID:preferredCID,previousBVID:detail.bvid,nextBVID:target.bvid,
+            previousWantsPlayback:currentPlaybackIntent(),autoplay:libraryStore.videoDetailAutoplayEnabled,
+            playbackIntentOverride:pendingAutomaticPlaybackIntent)
+        let defaultRate=BiliPlaybackRate(rawValue:libraryStore.defaultPlaybackRate) ?? .x10
+        let rate=decision.retainsRate ? (stablePlayerViewModel?.playbackRate ?? defaultRate):defaultRate
         saveCurrentPlaybackProgressBeforeContentSwitch()
         let pending:MobileMacReferencePending
         do {
-            pending=try preferredCID.map{try api.macReferenceCoordinator.beginPart(video:target,cid:$0)}
-                ?? api.macReferenceCoordinator.beginCard(video:target)
+            pending=try preferredCID.map{try api.macReferenceCoordinator.beginPart(video:target,cid:$0,entryDecision:decision)}
+                ?? api.macReferenceCoordinator.beginCard(video:target,entryDecision:decision)
         }catch{
             transientFeedbackToast=VideoDetailTransientToast(message:"Mac 参考后端：\(error.localizedDescription)")
             return
@@ -1392,7 +1399,7 @@ extension UIApplication {
         detail=target;selectedCID=preferredCID ?? target.cid
         hasResolvedDetailMetadata=false
         state = .loading;playURLState = .loading
-        let wantsPlayback=preservesPlaybackIntent ? priorIntent:(pendingAutomaticPlaybackIntent ?? pending.initialWantsPlayback)
+        let wantsPlayback=pending.initialWantsPlayback
         referenceContentSwitchTask=Task(priority:.userInitiated){[weak self] in
             guard let self else{return}
             defer{

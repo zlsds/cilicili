@@ -1426,7 +1426,7 @@ extension VideoDetailViewModel {
         guard !isPlaybackTerminatedForNavigation else { return }
         if isMacReferenceRoute {
             if selectedCID != page.cid{
-                switchMacReferenceContent(to:detail,preferredCID:page.cid,preservesPlaybackIntent:true)
+                switchMacReferenceContent(to:detail,preferredCID:page.cid)
             }
             return
         }
