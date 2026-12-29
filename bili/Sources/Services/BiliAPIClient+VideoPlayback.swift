@@ -803,23 +803,34 @@ extension BiliAPIClient {
                         codecPreference:codec,tryLook:tryLook)
                     let base:PlayURLData
                     let requestStartedAt=DispatchTime.now().uptimeNanoseconds
+                    let foregroundLease = StartupPlayURLRequestLease.foregroundTransportOwner
+                    let ownerProof = OSAllocatedUnfairLock<MPVExhaustedAudioLaneRecovery.ForegroundTransportOwnerProof?>(initialState:nil)
+                    let observeOwner: @Sendable (UInt64) -> Void = { startedAt in
+                        guard let lease = foregroundLease, lease.isActive else { return }
+                        ownerProof.withLock { $0 = .init(ownerID:lease.ownerID,startedAt:startedAt) }
+                    }
                     do{
                         let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
                             query:WBISigner.sign(query,keys:currentKeys),referer:referer,userAgent:userAgent(for:streamSource),
-                            cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh)
+                            cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh,
+                            onTransportOwnerSuccess:observeOwner)
                         base=try requirePlayURLData(response,requirePlayablePayload:true)
                     }catch where allowRiskRefresh && Self.isWBIRiskControlError(error){
+                        // Any adopted retry must prove its own physical read owner.
+                        ownerProof.withLock { $0 = nil }
                         let refreshedKeys=try await refreshWBIKeysAfterRiskControl()
                         let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
                             query:WBISigner.sign(query,keys:refreshedKeys),referer:referer,userAgent:userAgent(for:streamSource),
-                            cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh)
+                            cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority,coalesceRead:!uncoalescedFresh,
+                            onTransportOwnerSuccess:observeOwner)
                         base=try requirePlayURLData(response,requirePlayablePayload:true)
                     }
                     var requested=requiresRequestedQuality ? try requireRequestedQualityIfNeeded(base,requestedQuality:requestedQuality):base
                     guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
                     if let scope=actualAuthenticatedScope,scope.configured==streamSource {
                         requested.audioRecoveryLaneOrigin = .init(scope:scope,profile:.standardWBI(streamSource),
-                            requestStartedAt:requestStartedAt,transportUncoalesced:uncoalescedFresh)
+                            requestStartedAt:requestStartedAt,transportUncoalesced:uncoalescedFresh,
+                            foregroundTransportOwner:ownerProof.withLock { $0 })
                     }
                     return requested
                 }
@@ -1861,6 +1872,8 @@ extension BiliAPIClient {
         var diagnosticData: PlayURLData?
         var selectionElapsed: Double?
         var responseDiagnostic: String?
+        let foregroundLease = StartupPlayURLRequestLease.foregroundTransportOwner
+        let ownerProof = OSAllocatedUnfairLock<MPVExhaustedAudioLaneRecovery.ForegroundTransportOwnerProof?>(initialState:nil)
         do {
             let requestTask = Task<BiliResponse<PlayURLData>, Error>(priority: .userInitiated) { [self] in
                 let query = Self.piliPlusStylePlayURLQuery(
@@ -1869,7 +1882,11 @@ extension BiliAPIClient {
                     base: baseURL, path: "/x/player/wbi/playurl", query: WBISigner.sign(query, keys: keys),
                     referer: "https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(bvid))",
                     userAgent: userAgent(for: .web), cookieHeader: context.cookieHeader,
-                    cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
+                    cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority,
+                    onTransportOwnerSuccess: { startedAt in
+                        guard let lease = foregroundLease, lease.isActive else { return }
+                        ownerProof.withLock { $0 = .init(ownerID:lease.ownerID,startedAt:startedAt) }
+                    })
             }
             defer { requestTask.cancel() }
             let response = try await Self.awaitSharedTask(requestTask)
@@ -1889,7 +1906,8 @@ extension BiliAPIClient {
                 requestedQuality:requestedQuality,bvid:bvid,cid:cid)
             var proven=validated.data
             if let proofScope {
-                proven.audioRecoveryLaneOrigin = .init(scope:proofScope,profile:.piliPlusWBI,requestStartedAt:requestStartedAt)
+                proven.audioRecoveryLaneOrigin = .init(scope:proofScope,profile:.piliPlusWBI,requestStartedAt:requestStartedAt,
+                    foregroundTransportOwner:ownerProof.withLock { $0 })
             }
             return PiliPlusWBIQualityAttempt(queryQuality:queryQuality,selectedQuality:validated.quality,data:proven,
                 elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: requestStart),

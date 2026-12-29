@@ -51,9 +51,7 @@ nonisolated enum MacStartupSurfaceAdmissionState:String {
 /// Production admits only the exact observed cold foreground WBI response
 /// and a ready reservation. The pending-tail ablation remains Debug-only.
 nonisolated enum MacReadyAudioHandoffPolicy {
-    enum ColdDemandDisposition:String {
-        case admitted,entryIneligible,cacheNotCold,sourceNotForeground,responseNotWBI,identityMismatch
-    }
+    typealias ColdDemandDisposition = SharedForegroundStartupAdmission.Disposition
     /// Replaces the previous bare tap UUID: the same initial media owner
     /// must still own precisely the entry and authoritative part at launch.
     struct ColdCapability:Equatable,Sendable {
@@ -82,13 +80,11 @@ nonisolated enum MacReadyAudioHandoffPolicy {
     static func coldDemandDisposition(entry:PlaybackLoadEntryIntent,cache:String,source:StartupPlayURLRequestSource,
         response:MacStartupResponseOrigin,completedAt:Double,tap:StartupTapIntent,bvid:String,cid:Int,
         requestedCID:Int?=nil,consumedSearchReceipt:Bool=false)->ColdDemandDisposition {
-        guard allowsEntry(entry:entry,tap:tap,cid:cid,requestedCID:requestedCID,
-            consumedSearchReceipt:consumedSearchReceipt) else{return .entryIneligible}
-        guard cache=="miss" else{return .cacheNotCold}
-        guard source == .foreground else{return .sourceNotForeground}
-        guard response == .wbi else{return .responseNotWBI}
-        guard cid>0,tap.matches(bvid:bvid,cid:cid,now:completedAt) else{return .identityMismatch}
-        return .admitted
+        SharedForegroundStartupAdmission.disposition(
+            entryAllowed: allowsEntry(entry:entry,tap:tap,cid:cid,requestedCID:requestedCID,
+                consumedSearchReceipt:consumedSearchReceipt), cacheMiss: cache == "miss",
+            foreground: source == .foreground, responseIsWBI: response == .wbi,
+            identityMatches: cid > 0 && tap.matches(bvid:bvid,cid:cid,now:completedAt))
     }
     static func isColdDemand(entry:PlaybackLoadEntryIntent,cache:String,source:StartupPlayURLRequestSource,
         response:MacStartupResponseOrigin,completedAt:Double,tap:StartupTapIntent,bvid:String,cid:Int,

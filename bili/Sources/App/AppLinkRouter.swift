@@ -34,6 +34,7 @@ nonisolated struct PlaybackLinkVideoPartRoute:Hashable,Sendable {
     let video:VideoItem
     let selectedCID:Int
     let commentAnchor:VideoCommentAnchor?
+    var foregroundReceipt: SharedForegroundLinkReceipt? = nil
 }
 
 nonisolated struct VideoCommentAnchor: Hashable, Sendable {
@@ -104,6 +105,7 @@ nonisolated enum AppLinkRouter {
                 let resume=sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime
                 let video:VideoItem
                 let explicitCID:Int?
+                var foregroundReceipt: SharedForegroundLinkReceipt? = nil
                 let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:aid,page:page,cid:cid)
                 if case .invalid=admission.lookup { return .playbackUnavailable("视频编号无效。") }
                 if case .deferred(let bvid)=admission.lookup {
@@ -112,6 +114,7 @@ nonisolated enum AppLinkRouter {
                         owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil,historyResumeTime:resume)
                 }else{
                     do {
+                        let originalScope = api.foregroundLinkScope()
                         let resolved=try await admission.resolve(begin:{ _ -> BiliPlaybackLinkAdmission.Pending<Never>? in
                             // The cold route has no proof of UGC and no transport lease.
                             // Do not start a general player/preload request in its place.
@@ -127,6 +130,11 @@ nonisolated enum AppLinkRouter {
                         })
                         let item=resolved.detail, selected=resolved.part?.cid
                         explicitCID=selected
+                        if selected != nil, resume == nil || (resume ?? 0) <= 0.25, !item.isPGCEpisode {
+                            foregroundReceipt = SharedForegroundLinkReceipt.verified(admission: admission,
+                                authoritativeBVID: item.bvid, authoritativeAID: item.aid, defaultCID: item.cid,
+                                pages: item.pages, capturedScope: originalScope, currentScope: api.foregroundLinkScope())
+                        }
                         video=VideoItem(bvid:item.bvid,aid:item.aid,title:item.title,pic:item.pic,desc:item.desc,duration:item.duration,
                             pubdate:item.pubdate,owner:item.owner,stat:item.stat,cid:selected ?? item.cid,pages:item.pages,dimension:item.dimension,
                             historyResumeTime:resume,historyCID:selected == nil ? item.historyCID:nil,recommendReason:item.recommendReason,
@@ -138,7 +146,7 @@ nonisolated enum AppLinkRouter {
                     }
                 }
                 let anchor=sourceURL.flatMap(VideoCommentAnchor.init(url:))
-                if let explicitCID{return .videoPart(.init(video:video,selectedCID:explicitCID,commentAnchor:anchor))}
+                if let explicitCID{return .videoPart(.init(video:video,selectedCID:explicitCID,commentAnchor:anchor,foregroundReceipt:foregroundReceipt))}
                 if let anchor{return .videoComment(.init(video:video,anchor:anchor))}
                 return .video(video)
             case .keyword,.short:return .playbackUnavailable("无法识别此播放链接。")

@@ -326,7 +326,8 @@ extension VideoDetailViewModel {
     func updateStablePlayerViewModelIfNeeded(
         resumeTimeOverride: TimeInterval? = nil, shouldResumePlayback: Bool? = nil,
         playbackRateOverride: BiliPlaybackRate? = nil, preservesPreviousPlayerUntilFirstFrame: Bool = false,
-        usesSeamlessPlaybackHandoff: Bool = false, audioControlsOverride: PlaybackRecoveryLoad.AudioControls? = nil
+        usesSeamlessPlaybackHandoff: Bool = false, audioControlsOverride: PlaybackRecoveryLoad.AudioControls? = nil,
+        foregroundGrant: SharedForegroundStartupGrant? = nil
     ) {
         guard !isPlaybackInvalidatedForNavigation else { return }
         guard let variant = selectedPlayVariant, variant.isPlayable else {
@@ -369,7 +370,8 @@ extension VideoDetailViewModel {
         defer { PlayerMetricsLog.endSignpostedInterval("PlayerCreate", signpostState, message: signpostMessage) }
         recordHLSVideoVariantPlan(startupVariant: variant, alternateVideoRenditions: [])
         let createdPlayer = makeStablePlayerViewModel(
-            variant: variant, alternateVideoRenditions: [], resumeTime: resumeTime)
+            variant: variant, alternateVideoRenditions: [], resumeTime: resumeTime,
+            foregroundGrant: shouldAutoplay && previousPlayer == nil ? foregroundGrant : nil)
         let playerViewModel = createdPlayer.playerViewModel
         guard !isPlaybackInvalidatedForNavigation else {
             playerViewModel.stop(reason: .navigation)
@@ -435,7 +437,7 @@ extension VideoDetailViewModel {
     private func makeStablePlayerViewModel(
         variant: PlayVariant, alternateVideoRenditions: [PlayerVideoRenditionSource], resumeTime: TimeInterval,
         forcedEngine: PlayerRenderingEngine? = nil,
-        allowsStartupMeasurement: Bool = true
+        allowsStartupMeasurement: Bool = true, foregroundGrant: SharedForegroundStartupGrant? = nil
     ) -> (playerViewModel: PlayerStateViewModel, startupProvenance: StartupPlayerLaunchProvenance?) {
         startupPlayerGeneration &+= 1
         let capturedPlayerGeneration = startupPlayerGeneration
@@ -641,10 +643,10 @@ extension VideoDetailViewModel {
                 mpvEngine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
-                if let tap=coldTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                if (coldTap != nil || foregroundGrant != nil),let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
                    !isAudioOnly {
                     mpvEngine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
-                        tap:tap,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
+                        tap:coldTap,foregroundGrant:foregroundGrant,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
                 } else {
                     mpvEngine.configureVideoStartupAuthorization(nil)
                 }
@@ -665,10 +667,10 @@ extension VideoDetailViewModel {
                 engine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
-                if let tap=coldTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                if (coldTap != nil || foregroundGrant != nil),let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
                    !isAudioOnly {
                     engine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
-                        tap:tap,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
+                        tap:coldTap,foregroundGrant:foregroundGrant,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
                 }
                 resolvedEngine = engine
             }
@@ -778,7 +780,7 @@ extension VideoDetailViewModel {
         if resolvedEngine != nil { return .avplayer }
         return libraryStore.playbackEnginePreference == .mpv ? .mpv : .avplayer
     }
-    private func makeVideoStartupAuthorizationSeed(tap:StartupTapIntent,variant:PlayVariant,selectedURL:URL,
+    private func makeVideoStartupAuthorizationSeed(tap:StartupTapIntent?,foregroundGrant:SharedForegroundStartupGrant?,variant:PlayVariant,selectedURL:URL,
         resumeTime:TimeInterval,scope:PlaybackCDNRouteHealthScope)->MPVMobileVideoStartupAuthorizationSeed? {
         func reject(_ reason:String)->MPVMobileVideoStartupAuthorizationSeed? {
             PlayerMetricsLog.record(.manifestStage,metricsID:detail.bvid,
@@ -789,14 +791,25 @@ extension VideoDetailViewModel {
         guard resumeTime<=0.25 else{return reject("resumeTime")}
         guard !detail.isPGCEpisode,!isPlaybackInvalidatedForNavigation,!hasPendingNavigationInterruption,
               UIApplication.shared.applicationState == .active else{return reject("pgcOrInactive")}
-        guard let cid=selectedCID,cid>0,tap.matches(bvid:detail.bvid,cid:cid,now:CACurrentMediaTime()),
-              StartupTapMeasurementLedger.shared.matches(tap,bvid:detail.bvid,cid:cid) else{return reject("tapMismatch")}
+        guard let cid=selectedCID,cid>0 else{return reject("missingCID")}
+        let measured = tap.map { $0.matches(bvid:detail.bvid,cid:cid,now:CACurrentMediaTime()) &&
+            StartupTapMeasurementLedger.shared.matches($0,bvid:detail.bvid,cid:cid) } ?? false
+        let playbackBVID = detail.bvid
+        let direct = foregroundGrant?.permits(bvid: playbackBVID, cid: cid) == true
+        guard measured || direct else{return reject(foregroundGrant == nil ? "tapMismatch" : "foregroundOwnerMismatch")}
         guard let context=currentPlayURLContextScope,context==currentPlaybackSourceContextScope(),
               context.networkGeneration==scope.networkGeneration,
               let data=currentPlayURLData,let video=variant.videoStream,
               data.dash?.video?.contains(video)==true,
               ([video.baseURL]+(video.backupURL ?? [])).contains(selectedURL.absoluteString),
               !selectedURL.isPCDNOrMCDNURL else{return reject("contextOrStream")}
+        if !measured && direct {
+            guard let audio = variant.audioStream, data.dash?.audio?.contains(audio) == true,
+                  let selectedAudioURL = variant.audioURL,
+                  ([audio.baseURL] + (audio.backupURL ?? [])).contains(selectedAudioURL.absoluteString),
+                  SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(selectedAudioURL),
+                  !selectedAudioURL.isPCDNOrMCDNURL else { return reject("directAudioIdentity") }
+        }
         let now=Date()
         let expiration=PlayURLMediaExpiration.expirationDate(for:data,storedAt:now,
             fallbackTTL:StartupSpeculationPolicy.readyTTL)
@@ -837,11 +850,11 @@ extension VideoDetailViewModel {
         }
         let authorization=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:scope.networkGeneration,
             reusableUntil:expiration,isCurrent:{
-                currentSecurityOwner() &&
+                currentSecurityOwner() && (measured || foregroundGrant?.permits(bvid: playbackBVID, cid: cid) == true) &&
                     MPVVideoOpenRangeHandoff.permitsPath(scope:scope,selection:network) &&
                     SharedDeclaredPlaybackNetworkSelection.current()==network
             },isSecurityOwnerCurrent:currentSecurityOwner)
-        return .init(bvid:detail.bvid,cid:cid,tapID:tap.id,video:video,selectedURL:selectedURL,
+        return .init(bvid:detail.bvid,cid:cid,tapID:measured ? tap?.id : nil,foregroundGrant:measured ? nil : foregroundGrant,video:video,selectedURL:selectedURL,
             dynamicRange:variant.dynamicRange,accountScope:context.accountScope,scope:scope,selection:network,
             authorization:authorization,isSecurityOwnerCurrent:currentSecurityOwner)
     }
