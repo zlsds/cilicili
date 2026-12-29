@@ -29,3 +29,10 @@
 
 - 所有开发、测试、编译在新分支；生产与测试源码逐文件相同，仅测试/文档差异。先独立审查每个真实执行器迁移，再合并并运行真实 Mac default/native 与 iOS 门禁（包括旧基线失败；不得抹消）。目前已知 7 个旧 UI/standby 断言见 `DEVELOPMENT_STATUS.md`，后续独立验证。
 - 当前只准备分支，未提升构建号，未改前端/后端行为，未构建，未安装、未推送。后续版本及实机验证需独立授权安排。
+
+
+## 1166 前的保留优化与验收边界
+
+- AV 备用音视频包预热暂不恢复：R12 的 scoped range 禁止将非当前 owner 的媒体数据写入旧 hot/disk/alias 缓存；现有 HLS rendition 全局缓存键也缺少精确当前 owner/strong validator。禁止先等待 1.15 秒后丢弃已取包。正常显式或手动 AV 切换继续走共享 Catalog 已确认计划与实际 native HLS bootstrap，不额外取流或等待。后续需要同一保留 lease 的 exact 范围/validator/representation 证明，并用真实读测试证明二次消费确实复用，旧 owner 不能发布。
+- Mac demux 管理策略已共享源码但暂保持原 native 默认 resource profile：1165 A/B 因独立 Screen Sharing 进程争夺前台，在 A 完成 5 个真实样本后安全终止，B 未执行；不能证明相同 iOS profile 的 Mac 性能或离线缓冲无回归。A 实际 native 值为 max150 MiB/back50 MiB/cache auto，cache-secs 3,600,000，hysteresis 0。后续完整同设置 A/B 和可控弱网/长断流验证前不强制切换。
+- 以上均为单独优化验收项，不是已完成实机性能提升或正常发布声明。
