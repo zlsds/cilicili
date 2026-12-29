@@ -472,6 +472,40 @@ final class LiveHLSLocalPrefetchProxyTests: XCTestCase {
         XCTAssertEqual(metrics.prefetchCompleted, 0)
     }
 
+    func testLiveTelemetryNeverEmitsRawHostOrUnderlyingErrorText() {
+        XCTAssertEqual(LiveHLSPlaybackTelemetry.hostClass(URL(string:"http://127.0.0.1:123/live.m3u8")!), "loopback")
+        XCTAssertEqual(LiveHLSPlaybackTelemetry.hostClass(URL(string:"https://cn-bj-example.bilivideo.com/secret?token=hidden")!), "biliRegional")
+        XCTAssertEqual(LiveHLSPlaybackTelemetry.hostClass(URL(string:"https://not-bilivideo.com/secret")!), "other")
+        XCTAssertEqual(LiveHLSPlaybackTelemetry.failureClass(URLError(.timedOut)), "urlError:-1001")
+        XCTAssertEqual(LiveHLSPlaybackTelemetry.failureClass(NSError(domain:"https://private.invalid/token",code:99)), "unknown")
+    }
+    func testLiveTelemetryObservesOneRealWrapperCallWithoutChangingResponse() async throws {
+        let gate = LiveSegmentCompletionGate()
+        gate.release()
+        let fetcher = GatedLivePlaylistFetcher(gate: gate)
+        let lifetime = LiveHLSProxyLifetime()
+        let telemetry = LiveHLSPlaybackTelemetry(metricsID: "live-123")
+        let url = URL(string:"https://fixture.invalid/index.m3u8?secret=fixture")!
+        let response = try await telemetry.fetch(fetcher, url:url, headers:["Cookie":"fixture-secret"],
+            timeout:4, kind:.playlist, origin:.playlist, lifetime:lifetime)
+        XCTAssertEqual(fetcher.fetchCount, 1)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(response.finalURL, url)
+        XCTAssertTrue(String(data:response.data,encoding:.utf8)?.contains("#EXTM3U") == true)
+    }
+    func testLiveWindowDeltasRejectResetSeekAndInvalidEdge() {
+        XCTAssertEqual(LivePlaybackWindowDiagnosticPolicy.counterDelta(8,previous:3,sameEvent:true),5)
+        XCTAssertNil(LivePlaybackWindowDiagnosticPolicy.counterDelta(2,previous:8,sameEvent:true))
+        XCTAssertNil(LivePlaybackWindowDiagnosticPolicy.counterDelta(8,previous:3,sameEvent:false))
+        XCTAssertEqual(LivePlaybackWindowDiagnosticPolicy.mediaAdvance(current:12,previous:10,sameSeek:true,active:true,elapsedSeconds:2),2)
+        XCTAssertNil(LivePlaybackWindowDiagnosticPolicy.mediaAdvance(current:12,previous:10,sameSeek:false,active:true,elapsedSeconds:2))
+        XCTAssertNil(LivePlaybackWindowDiagnosticPolicy.mediaAdvance(current:12,previous:10,sameSeek:true,active:true,elapsedSeconds:70))
+        XCTAssertNil(LivePlaybackWindowDiagnosticPolicy.mediaAdvance(current:1200,previous:10,sameSeek:true,active:true,elapsedSeconds:2))
+        XCTAssertEqual(LivePlaybackWindowDiagnosticPolicy.edgeDistance(current:10,latestSeekableEnd:14),4)
+        XCTAssertNil(LivePlaybackWindowDiagnosticPolicy.edgeDistance(current:20,latestSeekableEnd:14))
+        XCTAssertEqual(LivePlaybackWindowDiagnosticPolicy.declaredProtocol("https://private.invalid"),"unknown")
+    }
+
     private func waitForLiveSegmentJoins(_ store: LiveHLSSegmentPrefetchStore, count: Int) async throws {
         for _ in 0..<400 {
             if await store.metrics(playlistCount: 0, failovers: 0).coalescedHits == count { return }
