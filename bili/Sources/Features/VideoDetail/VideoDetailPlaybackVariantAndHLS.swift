@@ -619,7 +619,12 @@ extension VideoDetailViewModel {
     func scheduleMacReferenceRenditionOptions(_ plan:MacDeclaredPlaybackPlan,receipt:MobileMacReferencePlaybackReceipt) {
         guard let manifest=plan.manualManifest else{return}
         trackBackgroundTask(Task(priority:.utility){[weak self] in
-            guard let self,await self.waitForFirstFrameOrFailure(),!Task.isCancelled,
+            guard let self else{return}
+            if self.stablePlayerViewModel?.wantsAutoplay==true {
+                _=await self.waitForPlaybackStartupReleaseBounded(acceptsFailure:true,
+                    timeoutNanoseconds:MacStartupSidecarGate.deadlineNanoseconds)
+            }
+            guard !Task.isCancelled,!self.isPlaybackInvalidatedForNavigation,
                   self.macReferenceReceipt===receipt,receipt.isCurrentScope(),
                   self.activeMacReferencePlan?.variant==plan.variant else{return}
             let options=manifest.optionVariants(plan:plan).map(\.variant)
