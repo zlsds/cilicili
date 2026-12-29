@@ -789,14 +789,12 @@ nonisolated enum MacPlaybackDiagLogger{
                 }
                 guard let selectedVideo else{throw Failure.noVideoDeclaration}
                 let admission=current.prepare(video:selectedVideo,receipt:receipt,ownerCurrent:ownerCurrent(plan))
-                switch admission {
-                case .submit(let selection):
-                    succeeded=true
-                    return .init(owner:current,selection:selection,audio:checked,receipt:receipt,
-                        relay:anchor != nil ? current.relay:nil,anchor:anchor,videoElapsedMs:videoElapsed)
-                case .stale:throw Failure.ownerRetired
-                case .recoverAudio(let reason):
-                    if plan.scope.isCurrent(),!plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true {
+                // Exactly one common observed route-health update. A good
+                // backup may still prove the primary's failure; native
+                // adapters must not write a second divergent score.
+                if ownerCurrent(plan),plan.scope.isCurrent(),!plan.scope.isUnknown,
+                   NetworkPathSnapshot.shared.networkUnavailable != true {
+                    if case .stale=admission {}else{
                         for (host,why) in checked.transportFailures {
                             MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:why,isConfirmedTransportFailure:true)
                         }
@@ -804,6 +802,14 @@ nonisolated enum MacPlaybackDiagLogger{
                             MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:plan.scope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
                         }
                     }
+                }
+                switch admission {
+                case .submit(let selection):
+                    succeeded=true
+                    return .init(owner:current,selection:selection,audio:checked,receipt:receipt,
+                        relay:anchor != nil ? current.relay:nil,anchor:anchor,videoElapsedMs:videoElapsed)
+                case .stale:throw Failure.ownerRetired
+                case .recoverAudio(let reason):
                     let source:String
                     switch reason {
                     case .confirmedExhausted:source="precheck"
