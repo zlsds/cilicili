@@ -1042,9 +1042,11 @@ extension BiliAPIClient {
         try response.checkCode()
         return (response.payload ?? []).filter { $0.roomID > 0 }
     }
-    func fetchLiveRoomInfo(roomID: Int) async throws -> LiveRoomInfo {
+    func fetchLiveRoomInfo(roomID: Int, freshStatus: Bool = false) async throws -> LiveRoomInfo {
         try await getPayload(base: liveAPIURL, path: "/room/v1/Room/get_info", query: ["room_id": String(roomID)],
-            referer: "https://live.bilibili.com/\(roomID)", responseCachePolicy: .short)
+            referer: "https://live.bilibili.com/\(roomID)",
+            cachePolicy: freshStatus ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
+            responseCachePolicy: freshStatus ? nil : .short)
     }
     func fetchLiveAnchorInfo(roomID: Int) async throws -> LiveAnchorInfoData {
         try await getPayload(
@@ -1074,6 +1076,7 @@ extension BiliAPIClient {
 
     func fetchLiveStreamInfo(roomID: Int, quality: Int? = nil, onlyAudio: Bool = false) async throws
         -> LiveStreamFetchResult {
+        try Task.checkCancellation()
         var lastError: Error?
         let requestedQuality = quality ?? 10000
         let audioQuery = onlyAudio ? ["only_audio": "1"] : [:]
@@ -1092,6 +1095,7 @@ extension BiliAPIClient {
         ) { group in
             group.addTask { [self] in
                 do {
+                    try Task.checkCancellation()
                     return .attempt(
                         stageName: "web",
                         outcome: .success(
@@ -1112,11 +1116,12 @@ extension BiliAPIClient {
             var lastAttemptError: Error?
 
             func launchAndroidIfNeeded() {
-                guard !hasLaunchedAndroid else { return }
+                guard !Task.isCancelled,!hasLaunchedAndroid else { return }
                 hasLaunchedAndroid = true
                 pendingAttempts += 1
                 group.addTask { [self] in
                     do {
+                        try Task.checkCancellation()
                         return .attempt(
                             stageName: "android",
                             outcome: .success(
@@ -1129,6 +1134,10 @@ extension BiliAPIClient {
             }
 
             while let event = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return (nil,CancellationError(),collectedQualities)
+                }
                 switch event {
                 case .hedgeTimerElapsed:
                     launchAndroidIfNeeded()
@@ -1165,6 +1174,7 @@ extension BiliAPIClient {
             }
             return (nil, lastAttemptError, collectedQualities)
         }
+        try Task.checkCancellation()
         if let result = racedAttempt.result { return result }
         lastError = racedAttempt.error
         do {
@@ -1178,6 +1188,7 @@ extension BiliAPIClient {
                     candidates: legacyCandidates, qualities: LiveStreamQuality.merged(racedAttempt.qualities))
             }
         } catch { lastError = error }
+        try Task.checkCancellation()
         throw lastError ?? BiliAPIError.missingPayload
     }
     func fetchLiveDanmakuConnectionInfo(roomID: Int, cookieHeader: String? = nil, transportSession: URLSession? = nil)
@@ -1315,6 +1326,7 @@ extension BiliAPIClient {
             elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: attemptStart))
     }
     private func fetchLegacyLiveStreamCandidates(roomID: Int) async throws -> [LiveStreamURLCandidate] {
+        try Task.checkCancellation()
         let response: BiliResponse<LiveRoomPlayURLData> = try await get(
             base: liveAPIURL, path: "/room/v1/Room/playUrl",
             query: ["cid": String(roomID), "quality": "4", "platform": "h5"],
