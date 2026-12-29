@@ -115,7 +115,15 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
     private var presentationOwner:UUID?
     private var nativeSubmission:(owner:UUID,attempt:MPVDirectVideoOpenReceipt.Attempt,revision:UInt64)?
     private var nativeQueuePermit:SharedReferenceNativeQueuePermit?
-    private func retireNativeQueuePermit(){nativeQueuePermit?.retire();nativeQueuePermit=nil}
+    private var standbyRangeAuthority:SharedReferenceOwnerAuthority?
+    private func retireNativeQueuePermit(){nativeQueuePermit?.retire();nativeQueuePermit=nil;standbyRangeAuthority?.retire();standbyRangeAuthority=nil}
+    func issueStandbyRangeSecurityOwner(ownerID:UUID)->(@Sendable()->Bool)? {
+        guard owns(ownerID:ownerID) else{return nil}
+        standbyRangeAuthority?.retire()
+        let token=SharedReferenceOwnerAuthority(id:UUID()),security=securityOwner
+        standbyRangeAuthority=token
+        return {token.isLive && security()}
+    }
     func beginNativePreparation(ownerID:UUID){if owns(ownerID:ownerID){retireNativeQueuePermit();nativeSubmission=nil}}
     func issueNativeQueuePermit(ownerID:UUID,generation:Int,plan:MacDeclaredPlaybackPlan,
         validate:@escaping @Sendable ()->Bool)->SharedReferenceNativeQueuePermit? {
@@ -237,6 +245,29 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
     func sourceForPlatformTransition(base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode)->PlayerStreamSource? {
         guard isCurrentScope(),receipt.canAdoptRecoveredPlan(currentPlan) else{return nil}
         return Self.source(plan:currentPlan,base:base,position:position,mode:mode,forAV:false)
+    }
+    /// A verified ready package contains a signed declaration, not foreground
+    /// ownership. Reuse the exact AV projection without authorizing playback.
+    static func speculativeAVSource(plan:MacDeclaredPlaybackPlan,base:PlayerStreamSource)->PlayerStreamSource? {
+        guard let manifest=plan.manualManifest,PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
+              base.metricsID==manifest.bvid,base.resumeTime<=0.25,!base.isLiveStream,base.playbackContentMode == .video,
+              plan.variant.videoStream != nil,plan.variant.audioStream != nil,
+              var source=Self.source(plan:plan,base:base,position:0,mode:.video,forAV:true),
+              AVPlayerHLSBridgeEngine.canPrepareStreamSource(source) else{return nil}
+        source.startupTapIntent=nil;source.resumeMeasurement=nil
+        return source
+    }
+    /// Compare actual prepared source, excluding only presentation metadata and
+    /// measurement intent. No URL/codec/audio/header/route/position widening.
+    static func matchesSpeculativeAVSource(_ lhs:PlayerStreamSource,_ rhs:PlayerStreamSource)->Bool {
+        lhs.metricsID==rhs.metricsID && lhs.videoURL==rhs.videoURL && lhs.audioURL==rhs.audioURL
+            && lhs.videoStream==rhs.videoStream && lhs.audioStream==rhs.audioStream
+            && lhs.alternateVideoRenditions==rhs.alternateVideoRenditions && lhs.httpHeaders==rhs.httpHeaders
+            && lhs.referer==rhs.referer && lhs.dynamicRange==rhs.dynamicRange
+            && lhs.cdnPreference==rhs.cdnPreference && lhs.requestedCDNPreference==rhs.requestedCDNPreference
+            && lhs.advertisedAudio==rhs.advertisedAudio && lhs.prefersBackupAudioURL==rhs.prefersBackupAudioURL
+            && lhs.playbackContentMode == .video && rhs.playbackContentMode == .video
+            && !lhs.isLiveStream && !rhs.isLiveStream && lhs.resumeTime<=0.25 && rhs.resumeTime<=0.25
     }
     func sourceForAVTransition(base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode)->PlayerStreamSource? {
         guard isCurrentScope(),receipt.canAdoptRecoveredPlan(currentPlan) else{return nil}

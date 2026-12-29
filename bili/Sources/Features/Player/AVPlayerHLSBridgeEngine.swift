@@ -81,6 +81,95 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     }
     private var referenceNativeItem:ReferenceNativeItemReceipt?
     private var referenceTerminalItem:ReferenceNativeItemReceipt?
+    /// Speculative item has no foreground/native authority; on promotion the
+    /// existing item's transport callback changes to the actual context owner.
+    private struct ReferenceStandbyNativePreparation {
+        let id:UUID
+        let receipt:SharedSpeculativePlaybackPlanReceipt
+        var ownerCurrent:(@MainActor @Sendable ()->Bool)?
+        let securityOwner:@Sendable()->Bool
+        var promoted=false
+        var reserved=false
+    }
+    private var referenceStandbyNativePreparation:ReferenceStandbyNativePreparation?
+    #if DEBUG
+    var debugEnableStandbyRangeFenceForTest=false
+    func debugReserveStandbyRangeFenceForTest()->Bool {
+        guard let item=playerItem,isCurrentPlayerItem(item),item.status == .readyToPlay,player.rate==0 else{return false}
+        player.cancelPendingPrerolls()
+        return hlsBridge?.reserveSpeculativeTransfer()==true
+    }
+    func debugReleaseStandbyRangeFenceForTest(){hlsBridge?.releaseSpeculativeTransfer()}
+    #endif
+
+    private func referenceStandbyPreparationIsCurrent(_ id:UUID)->Bool {
+        guard let preparation=referenceStandbyNativePreparation,preparation.id==id,!isStopped else{return false}
+        if preparation.promoted{return currentReferenceNativeItem != nil}
+        return !preparation.reserved && isStandbyPrewarmMode && viewModel?.isStandbyPrewarm==true && !wantsPlayback
+            && PlayURLMediaExpiration.isReusable(expirationDate:preparation.receipt.expiresAt)
+            && preparation.ownerCurrent?()==true && preparation.securityOwner()
+    }
+    func prepareReferenceStandbySource(_ source:PlayerStreamSource,receipt:SharedSpeculativePlaybackPlanReceipt,
+        ownerCurrent:@escaping @MainActor @Sendable ()->Bool,securityOwner:@escaping @Sendable()->Bool) async throws {
+        guard isStandbyPrewarmMode,viewModel?.isStandbyPrewarm==true,viewModel?.referencePlaybackContext==nil,
+              !wantsPlayback,referenceStandbyNativePreparation==nil,ownerCurrent(),securityOwner(),
+              PlayURLMediaExpiration.isReusable(expirationDate:receipt.expiresAt),
+              let projected=ReferencePlaybackContext.speculativeAVSource(plan:receipt.plan,base:source),
+              ReferencePlaybackContext.matchesSpeculativeAVSource(projected,source) else{throw CatalogError.changedScope}
+        referenceStandbyNativePreparation = .init(id:UUID(),receipt:receipt,ownerCurrent:ownerCurrent,securityOwner:securityOwner)
+        try await prepare(source:source,preservesCurrentItemUntilReplacement:false)
+    }
+    /// Before consuming the actual READY cache, isolate its completed paused
+    /// native item from speculative new requests. Only idle exclusive bridge
+    /// may reserve; any in-flight range falls back to ordinary confirmed start.
+    func reserveReferenceStandbyForConfirmedTransfer()->Bool {
+        guard var preparation=referenceStandbyNativePreparation,!preparation.promoted,!preparation.reserved,
+              referenceStandbyPreparationIsCurrent(preparation.id),let item=playerItem,
+              isCurrentPlayerItem(item),item.status == .readyToPlay,player.rate==0,!wantsPlayback,
+              player.currentTime().seconds.isFinite,abs(player.currentTime().seconds)<=0.25,
+              item.errorLog()?.events.isEmpty != false,
+              let bridge=hlsBridge,bridge.isServerAlive,bridge.recentRemoteFailureReason()==nil else{return false}
+        player.cancelPendingPrerolls()
+        guard bridge.reserveSpeculativeTransfer() else{return false}
+        preparation.reserved=true;referenceStandbyNativePreparation=preparation
+        // A previous admitted range may have completed between the optimistic
+        // initial health check and locked reservation. Keep held on failure;
+        // the caller discards this exact candidate, never resumes speculation.
+        return bridge.recentRemoteFailureReason()==nil && item.errorLog()?.events.isEmpty != false
+    }
+    /// Called synchronously after the real Catalog confirmed claim and new
+    /// ReferencePlaybackContext bind. Broker may now be consumed; its old
+    /// speculative closure must not be used as foreground authority.
+    func bindReferenceStandbyNativeItem(context:ReferencePlaybackContext,receipt:SharedSpeculativePlaybackPlanReceipt,
+        expectedSource:PlayerStreamSource,ownerID:UUID)->Bool {
+        guard var preparation=referenceStandbyNativePreparation,!preparation.promoted,preparation.reserved,
+              let bridge=hlsBridge,bridge.isServerAlive,
+              preparation.receipt.matchesExactSpeculativeReceipt(receipt),
+              PlayURLMediaExpiration.isReusable(expirationDate:receipt.expiresAt),
+              isStandbyPrewarmMode,viewModel?.isStandbyPrewarm==true,
+              viewModel?.referencePlaybackContext===context,viewModel?.referencePlaybackOwnerID==ownerID,
+              context.owns(ownerID:ownerID),let current=source,
+              let projected=context.sourceForAVTransition(base:expectedSource,position:0,mode:.video),
+              ReferencePlaybackContext.matchesSpeculativeAVSource(current,projected),
+              ReferencePlaybackContext.matchesSpeculativeAVSource(expectedSource,projected),
+              let item=playerItem,isCurrentPlayerItem(item),item.status == .readyToPlay,
+              item.errorLog()?.events.isEmpty != false,bridge.recentRemoteFailureReason()==nil,
+              player.rate==0,!wantsPlayback,player.currentTime().seconds.isFinite,
+              abs(player.currentTime().seconds)<=0.25 else{return false}
+        guard let foregroundSecurity=context.issueStandbyRangeSecurityOwner(ownerID:ownerID) else{return false}
+        var promoted=preparation;promoted.promoted=true;promoted.ownerCurrent=nil
+        referenceStandbyNativePreparation=promoted
+        referenceNativeItem = .init(ownerID:ownerID,planGeneration:context.planGeneration,
+            playbackGeneration:playbackGeneration,itemID:ObjectIdentifier(item))
+        referenceTerminalItem=nil
+        guard bridge.releaseSpeculativeTransfer(authorization:foregroundSecurity) else{
+            referenceNativeItem=nil;referenceStandbyNativePreparation=preparation;return false
+        }
+        // Never promote an earlier offscreen readiness/first-frame witness.
+        didReportFirstFrame=false
+        return true
+    }
+
     // A projected single-DURL AirPlay item is not the canonical DASH native item.
     // Keep its actual installed native identity separate from ordinary recovery.
     struct ReferenceCastNativeItemReceipt:Equatable {
@@ -860,9 +949,11 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         if let controller, controller.player === player { controller.player = nil }
     }
     func prepare(source: PlayerStreamSource) async throws {
+        referenceStandbyNativePreparation=nil
         try await prepare(source: source, preservesCurrentItemUntilReplacement: false)
     }
     func preparePreservingCurrentItemUntilReplacement(source: PlayerStreamSource) async throws {
+        referenceStandbyNativePreparation=nil
         try await prepare(
             source: source,
             preservesCurrentItemUntilReplacement: shouldPreserveCurrentItemForActiveSessionRecovery)
@@ -873,7 +964,16 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         let referencePlanGeneration = referenceContext?.planGeneration
         let stagedCastPermit=isStagingReferenceCastItem ? stagedReferenceCastPermit:nil
         let stagedCastOwnerCurrent=isStagingReferenceCastItem ? stagedReferenceCastOwnerCurrent:nil
+        let standbyPreparationID=referenceStandbyNativePreparation?.id
         let referenceIsCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+            if let standbyPreparationID {
+                guard let self,let preparation=self.referenceStandbyNativePreparation,
+                      preparation.id==standbyPreparationID else{return false}
+                if preparation.promoted{return self.currentReferenceNativeItem != nil}
+                return !preparation.reserved && self.isStandbyPrewarmMode && self.viewModel?.isStandbyPrewarm==true && !self.wantsPlayback
+                    && preparation.ownerCurrent?()==true && preparation.securityOwner()
+                    && PlayURLMediaExpiration.isReusable(expirationDate:preparation.receipt.expiresAt)
+            }
             if let stagedCastPermit {
                 guard let self,self.isStagingReferenceCastItem,self.stagedReferenceCastPermit===stagedCastPermit,
                       stagedCastPermit.isCurrent(),stagedCastOwnerCurrent?()==true else{return false}
@@ -942,16 +1042,18 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         let prepared: PreparedPlayerItem
         do {
             #if DEBUG
-                if referenceContext != nil || stagedCastPermit != nil, let debugReferencePrepareBarrier {
+                if referenceContext != nil || stagedCastPermit != nil || standbyPreparationID != nil, let debugReferencePrepareBarrier {
                     try await debugReferencePrepareBarrier()
                 }
             #endif
             guard referenceIsCurrent(),!Task.isCancelled else{throw CancellationError()}
-            prepared = try await Self.makePlayerItem(source: source,
-                onRemoteFailure: { [weak self] reason in
-                    guard referenceIsCurrent() else { return }
-                    self?.handleHLSRemoteFailure(reason, generation: targetGeneration)
+            let bootstrapAuthorization=referenceStandbyNativePreparation?.securityOwner ?? ReferenceStandbyNetworkAuthorization.current
+            prepared = try await ReferenceStandbyNetworkAuthorization.$current.withValue(bootstrapAuthorization) {
+                try await Self.makePlayerItem(source:source,onRemoteFailure:{ [weak self] reason in
+                    guard referenceIsCurrent() else{return}
+                    self?.handleHLSRemoteFailure(reason,generation:targetGeneration)
                 })
+            }
         } catch {
             guard referenceIsCurrent() else { throw CancellationError() }
             if !preservesCurrentItemUntilReplacement {
@@ -987,6 +1089,19 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             discardPreparedPlayerItem(prepared)
             signpostMessage = "id=\(source.metricsID) cancelled"
             return }
+        let enablesStandbyRangeFence:Bool
+        #if DEBUG
+        enablesStandbyRangeFence=standbyPreparationID != nil || debugEnableStandbyRangeFenceForTest
+        #else
+        enablesStandbyRangeFence=standbyPreparationID != nil
+        #endif
+        if enablesStandbyRangeFence {
+            let security:@Sendable ()->Bool=referenceStandbyNativePreparation?.securityOwner ?? {true}
+            let owner:@MainActor @Sendable ()->Bool=referenceStandbyNativePreparation?.ownerCurrent ?? {true}
+            guard let bridge=prepared.bridge,bridge.enableSpeculativeTransferFence(securityOwner:security,ownerCurrent:owner) else{
+                discardPreparedPlayerItem(prepared);throw PlayerEngineError.unsupportedMedia
+            }
+        }
         onLoadingProgressChange?(0.58)
         recordPrepareStage(source: source, stage: "item", startedAt: prepareStart, extra:
                 "directLive=\(prepared.isDirectLiveHLS) bridge=\(prepared.bridge != nil) assets=\(prepared.assets.count)"
@@ -1037,7 +1152,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         liveHLSProxy = prepared.liveProxy
         pendingExternalDirectStreamResumeTime = nil
         pendingPreReadySeekTime = nil
-        let allowsDirectAirPlay = !isStagingReferenceCastItem && prepared.bridge == nil && prepared.liveProxy == nil && source.httpHeaders.isEmpty
+        let allowsDirectAirPlay = !isStagingReferenceCastItem && referenceStandbyNativePreparation==nil && prepared.bridge == nil && prepared.liveProxy == nil && source.httpHeaders.isEmpty
         player.allowsExternalPlayback = allowsDirectAirPlay
         player.usesExternalPlaybackWhileExternalScreenIsActive = allowsDirectAirPlay
         currentItemCreatedAt = prepared.createdAt
@@ -1236,6 +1351,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         publishPlaybackState(.paused)
     }
     func stop() {
+        referenceStandbyNativePreparation=nil
         referenceNativeItem=nil;referenceTerminalItem=nil;clearReferenceCastItem();isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil;stagedReferenceCastOwnerCurrent=nil
         setCurrentPiPForwardBufferActive(false)
         #if DEBUG
@@ -1919,6 +2035,10 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     }
     private func handleCurrentItemReadyToPlay(_ item: AVPlayerItem) {
         guard isCurrentPlayerItem(item) else { return }
+        if let preparation=referenceStandbyNativePreparation,!preparation.promoted {
+            if preparation.reserved{return}
+            if !referenceStandbyPreparationIsCurrent(preparation.id){stop();return}
+        }
         // A real presented frame may precede AVPlayerItem's ready KVO.
         // Reapply the live preference only after current readiness is proved.
         refreshLiveSteadyBuffer(for: item)
@@ -3831,6 +3951,14 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
             serverCacheState: serverState, seekPlanner: seekPlanner, server: server)
     }
     nonisolated var isServerAlive: Bool { server.isListenerAlive }
+    nonisolated func enableSpeculativeTransferFence(securityOwner:@escaping @Sendable()->Bool,
+        ownerCurrent:@escaping @MainActor @Sendable()->Bool)->Bool {
+        server.enableSpeculativeTransferFence(securityOwner:securityOwner,ownerCurrent:ownerCurrent)
+    }
+    nonisolated func reserveSpeculativeTransfer()->Bool {server.reserveSpeculativeTransfer()}
+    @discardableResult nonisolated func releaseSpeculativeTransfer(authorization:@escaping @Sendable()->Bool={true})->Bool {
+        server.releaseSpeculativeTransfer(authorization:authorization)
+    }
     nonisolated func stop() { server.stop() }
     nonisolated func alignedSeekTime(near playbackTime: TimeInterval) -> TimeInterval? {
         seekPlanner?.alignedSeekTime(near: playbackTime)
@@ -4764,12 +4892,15 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
             let lease = BiliPlaybackNetworkSessionPool.shared.playbackDataSessionLease()
             defer { withExtendedLifetime(lease) {} }
             let session = lease.session
+            let authorization=ReferenceStandbyNetworkAuthorization.current
+            let delegate=authorization.map{BiliURLSessionFactory.makePlaybackTaskRedirectDelegate(authorization:$0)}
+            try ReferenceStandbyNetworkAuthorization.check()
             if let onFirstByte, range.length <= 16 * 1024 {
                 // This buffered helper primarily fetches small SIDX/init ranges.
                 // Keep byte-wise diagnostics bounded so larger media responses
                 // retain the normal `data(for:)` path and its transfer behavior.
                 let requestStart = CACurrentMediaTime()
-                let (bytes, receivedResponse) = try await session.bytes(for: request)
+                let (bytes, receivedResponse) = try await session.bytes(for:request,delegate:delegate)
                 response = receivedResponse
                 responderURL = receivedResponse.url
                 try HLSRemoteRangeResponseValidator.validate(receivedResponse, requestedRange: range, url: url)
@@ -4792,7 +4923,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                 }
                 data = collected
             } else {
-                (data, response) = try await session.data(for: request)
+                (data, response) = try await session.data(for:request,delegate:delegate)
                 responderURL = response.url
             }
         } catch let error as URLError {
@@ -4800,6 +4931,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
         } catch {
             throw error
         }
+        try ReferenceStandbyNetworkAuthorization.check()
         do { try HLSRemoteRangeResponseValidator.validate(response, requestedRange: range, url: url) } catch {
             if let httpResponse = response as? HTTPURLResponse {
                 PlayerMetricsLog.logger.error(
@@ -5452,6 +5584,7 @@ actor HLSRenditionCache {
     private struct PendingBuild {
         let id = UUID()
         let task: Task<HLSRendition, Error>
+        let networkAuthorization=ReferenceStandbyNetworkAuthorization.current
     }
     private let ttl: TimeInterval = 30 * 60
     private let maxDiskCount = 192
@@ -5475,7 +5608,8 @@ actor HLSRenditionCache {
             .appendingPathComponent("HLSRenditionCache-v2", isDirectory: true)
         self.hasIndexedDiskDirectory = !FileManager.default.fileExists(atPath: self.rootURL.path)
     }
-    func cachedOrBuild(for key: String, builder: @escaping @Sendable () async throws -> HLSRendition) async throws -> (
+    func cachedOrBuild(for key: String, allowRevokedScopedRetry:Bool=true,
+        builder: @escaping @Sendable () async throws -> HLSRendition) async throws -> (
         rendition: HLSRendition, state: State) {
         if let hit = memory.value(for: key) { return (hit, .hit) }
         if let persisted = loadPersistedEntry(for: key) {
@@ -5484,36 +5618,46 @@ actor HLSRenditionCache {
         }
         if let pendingBuild = pendingBuilds[key] {
             do {
-                return (try await HLSCachePendingWaiter.value(
-                        of: pendingBuild.task, timeout: pendingJoinTimeoutNanoseconds), .pending)
-            } catch HLSCachePendingWaiter.Timeout.timedOut {
-                let rescueTask = Task.detached(priority: .userInitiated) { try await builder() }
-                let (rendition, rescued) = try await HLSCachePendingWaiter.race(
-                    existing: pendingBuild.task, rescue: rescueTask)
-                if rescued {
+                do {
+                    return (try await HLSCachePendingWaiter.value(
+                            of: pendingBuild.task, timeout: pendingJoinTimeoutNanoseconds), .pending)
+                } catch HLSCachePendingWaiter.Timeout.timedOut {
+                    let rescueTask = ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder)
+                    let (rendition, rescued) = try await HLSCachePendingWaiter.race(
+                        existing: pendingBuild.task, rescue: rescueTask)
+                    if rescued {
+                        if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
+                        let now = Date()
+                        memory.insert(rendition, for: key, date: now)
+                        storePersistedEntry(PersistedEntry(date: now, rendition: rendition), for: key)
+                        return (rendition, .miss)
+                    }
+                    return (rendition, .pending)
+                } catch {
                     if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
-                    let now = Date()
-                    memory.insert(rendition, for: key, date: now)
-                    storePersistedEntry(PersistedEntry(date: now, rendition: rendition), for: key)
-                    return (rendition, .miss)
+                    throw error
                 }
-                return (rendition, .pending)
-            } catch {
-                if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
-                throw error
+            }catch{
+                guard allowRevokedScopedRetry,pendingBuild.networkAuthorization?()==false else{throw error}
+                try Task.checkCancellation();try ReferenceStandbyNetworkAuthorization.check()
+                if pendingBuilds[key]?.id==pendingBuild.id{pendingBuilds[key]=nil}
+                return try await cachedOrBuild(for:key,allowRevokedScopedRetry:false,builder:builder)
             }
         }
-        let pendingBuild = PendingBuild(task: Task.detached(priority: .userInitiated) { try await builder() })
+        let pendingBuild = PendingBuild(task: ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder))
         pendingBuilds[key] = pendingBuild
         do {
             let rendition = try await pendingBuild.task.value
-            pendingBuilds[key] = nil
-            let now = Date()
-            memory.insert(rendition, for: key, date: now)
-            storePersistedEntry(PersistedEntry(date: now, rendition: rendition), for: key)
-            return (rendition, .miss)
-        } catch {
-            pendingBuilds[key] = nil
+            guard pendingBuild.networkAuthorization?() != false else{throw CancellationError()}
+            if pendingBuilds[key]?.id==pendingBuild.id {
+                pendingBuilds[key]=nil
+                let now=Date()
+                memory.insert(rendition,for:key,date:now)
+                storePersistedEntry(PersistedEntry(date:now,rendition:rendition),for:key)
+            }
+            return (rendition,.miss)
+        }catch{
+            if pendingBuilds[key]?.id==pendingBuild.id{pendingBuilds[key]=nil}
             throw error
         }
     }
@@ -5846,41 +5990,58 @@ actor HLSRoutePlanCacheStore<Plan: Sendable> {
     private struct PendingBuild {
         let id = UUID()
         let task: Task<Plan, Error>
+        let networkAuthorization=ReferenceStandbyNetworkAuthorization.current
     }
     private let pendingJoinTimeoutNanoseconds: UInt64
     private var memory = HLSTimedCache<Plan>(ttl: 6 * 60, maxCount: 24)
     private var pendingBuilds: [String: PendingBuild] = [:]
+    #if DEBUG
+    private var debugScopedPendingJoin:(@Sendable()->Void)?
+    func debugSetScopedPendingJoin(_ hook:@escaping @Sendable()->Void){debugScopedPendingJoin=hook}
+    #endif
     init(pendingJoinTimeoutNanoseconds: UInt64 = 420_000_000) {
         self.pendingJoinTimeoutNanoseconds = pendingJoinTimeoutNanoseconds
     }
-    func cachedOrBuild(for key: String, builder: @escaping @Sendable () async throws -> Plan) async throws
+    func cachedOrBuild(for key: String, allowRevokedScopedRetry:Bool=true,
+        builder: @escaping @Sendable () async throws -> Plan) async throws
         -> (plan: Plan, state: State) {
         if let hit = memory.value(for: key) { return (hit, .hit) }
         if let pendingBuild = pendingBuilds[key] {
+            #if DEBUG
+            debugScopedPendingJoin?()
+            #endif
             do {
-                return (try await HLSCachePendingWaiter.value(
-                        of: pendingBuild.task, timeout: pendingJoinTimeoutNanoseconds), .pending)
-            } catch HLSCachePendingWaiter.Timeout.timedOut {
-                let rescueTask = Task.detached(priority: .userInitiated) { try await builder() }
-                let (plan, rescued) = try await HLSCachePendingWaiter.race(
-                    existing: pendingBuild.task, rescue: rescueTask)
-                if rescued {
-                    if pendingBuilds[key]?.id == pendingBuild.id {
-                        pendingBuilds[key] = nil
-                        memory.insert(plan, for: key)
+                do {
+                    return (try await HLSCachePendingWaiter.value(
+                            of: pendingBuild.task, timeout: pendingJoinTimeoutNanoseconds), .pending)
+                } catch HLSCachePendingWaiter.Timeout.timedOut {
+                    let rescueTask = ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder)
+                    let (plan, rescued) = try await HLSCachePendingWaiter.race(
+                        existing: pendingBuild.task, rescue: rescueTask)
+                    if rescued {
+                        if pendingBuilds[key]?.id == pendingBuild.id {
+                            pendingBuilds[key] = nil
+                            memory.insert(plan, for: key)
+                        }
+                        return (plan, .skippedPending)
                     }
-                    return (plan, .skippedPending)
+                    return (plan, .pending)
+                } catch {
+                    if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
+                    throw error
                 }
-                return (plan, .pending)
-            } catch {
-                if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
-                throw error
+            }catch{
+                guard allowRevokedScopedRetry,pendingBuild.networkAuthorization?()==false else{throw error}
+                try Task.checkCancellation();try ReferenceStandbyNetworkAuthorization.check()
+                if pendingBuilds[key]?.id==pendingBuild.id{pendingBuilds[key]=nil}
+                return try await cachedOrBuild(for:key,allowRevokedScopedRetry:false,builder:builder)
             }
         }
-        let pendingBuild = PendingBuild(task: Task.detached(priority: .userInitiated) { try await builder() })
+        let pendingBuild = PendingBuild(task: ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder))
         pendingBuilds[key] = pendingBuild
         do {
             let plan = try await pendingBuild.task.value
+            guard pendingBuild.networkAuthorization?() != false else{throw CancellationError()}
             if pendingBuilds[key]?.id == pendingBuild.id {
                 pendingBuilds[key] = nil
                 memory.insert(plan, for: key)
@@ -5895,10 +6056,11 @@ actor HLSRoutePlanCacheStore<Plan: Sendable> {
         -> State {
         if memory.value(for: key) != nil { return .hit }
         guard pendingBuilds[key] == nil else { return .skippedPending }
-        let pendingBuild = PendingBuild(task: Task.detached(priority: .utility) { try await builder() })
+        let pendingBuild = PendingBuild(task: ReferenceStandbyNetworkAuthorization.detached(priority:.utility,operation:builder))
         pendingBuilds[key] = pendingBuild
         do {
             let plan = try await pendingBuild.task.value
+            guard pendingBuild.networkAuthorization?() != false else{throw CancellationError()}
             if pendingBuilds[key]?.id == pendingBuild.id {
                 pendingBuilds[key] = nil
                 memory.insert(plan, for: key)
@@ -6006,7 +6168,7 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
         }
         let pendingBuild = PendingBuild(
             epoch: invalidationEpoch,
-            task: Task.detached(priority: .userInitiated) { try await builder() })
+            task: ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder))
         pendingBuilds[key] = pendingBuild
         do {
             let bridge = try await pendingBuild.task.value
@@ -6019,7 +6181,7 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
                 bridge.stop()
                 let retryBuild = PendingBuild(
                     epoch: self.invalidationEpoch,
-                    task: Task.detached(priority: .userInitiated) { try await builder() })
+                    task: ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder))
                 pendingBuilds[key] = retryBuild
                 do {
                     let rebuilt = try await retryBuild.task.value
@@ -6162,6 +6324,7 @@ actor HLSSourcePreferenceCache {
     func recordPreferredURL(_ url: URL, for urls: [URL],
         networkClass: PlaybackEnvironment.NetworkClass = PlaybackEnvironment.current.networkClass,
         scope: PlaybackCDNRouteHealthScope? = nil) {
+        guard ReferenceStandbyNetworkAuthorization.current?() != false else{return}
         if let scope, !scope.isCurrent() { return }
         loadStoreIfNeeded()
         guard urls.contains(url) else { return }
@@ -6180,6 +6343,7 @@ actor HLSSourcePreferenceCache {
         failureReason: String? = nil, failurePenaltyMultiplier: Int = 1, metricsID: String? = nil, title: String? = nil,
         networkClass: PlaybackEnvironment.NetworkClass = PlaybackEnvironment.current.networkClass,
         scope: PlaybackCDNRouteHealthScope? = nil) {
+        guard ReferenceStandbyNetworkAuthorization.current?() != false else{return}
         if let scope, !scope.isCurrent() { return }
         loadStoreIfNeeded()
         guard urls.contains(url), let host = url.host else { return }
@@ -6213,6 +6377,7 @@ actor HLSSourcePreferenceCache {
         networkClass: PlaybackEnvironment.NetworkClass = PlaybackEnvironment.current.networkClass,
         scope: PlaybackCDNRouteHealthScope? = nil
     ) {
+        guard ReferenceStandbyNetworkAuthorization.current?() != false else{return}
         if let scope, !scope.isCurrent() { return }
         let failure = HLSBridgeRemoteFailure.reason(for: error)
         let healthScope = scope ?? PlaybackCDNRouteHealthScope.forNetworkClass(networkClass)
@@ -6230,6 +6395,7 @@ actor HLSSourcePreferenceCache {
     func recordSessionAvoidance(host: String?, reason: String, metricsID: String?, title: String? = nil,
         networkClass: PlaybackEnvironment.NetworkClass = PlaybackEnvironment.current.networkClass,
         scope: PlaybackCDNRouteHealthScope? = nil) {
+        guard ReferenceStandbyNetworkAuthorization.current?() != false else{return}
         if let scope, !scope.isCurrent() { return }
         loadStoreIfNeeded()
         guard let host else { return }
@@ -6487,6 +6653,35 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         }
     }
     nonisolated let downloadStats = RemoteDownloadStats()
+    private let standbyTransferGate=ReferenceStandbyRangeAdmissionGate()
+    private let standbyOwnerCheck=OSAllocatedUnfairLock<(@MainActor @Sendable ()->Bool)?>(initialState:nil)
+    nonisolated func enableSpeculativeTransferFence(securityOwner:@escaping @Sendable()->Bool,
+        ownerCurrent:@escaping @MainActor @Sendable()->Bool)->Bool {
+        guard standbyTransferGate.enable(authorization:securityOwner) else{return false}
+        standbyOwnerCheck.withLockUnchecked{$0=ownerCurrent}
+        return true
+    }
+    nonisolated func reserveSpeculativeTransfer()->Bool {standbyTransferGate.reserve()}
+    @discardableResult nonisolated func releaseSpeculativeTransfer(authorization:@escaping @Sendable()->Bool)->Bool {
+        failureStore.clear()
+        guard standbyTransferGate.release(authorization:authorization) else{return false}
+        standbyOwnerCheck.withLockUnchecked{$0=nil}
+        return true
+    }
+    private nonisolated func awaitStandbyRangeAdmission() async ->ReferenceStandbyRangeAdmissionGate.Admission {
+        if standbyTransferGate.requiresSpeculativeOwnerCheck {
+            return await MainActor.run {
+                if self.standbyTransferGate.requiresSpeculativeOwnerCheck {
+                    guard let owner=self.standbyOwnerCheck.withLockUnchecked({$0}),owner() else{
+                        self.standbyTransferGate.retire();return .retired
+                    }
+                }
+                return self.standbyTransferGate.admit()
+            }
+        }
+        return standbyTransferGate.admit()
+    }
+
     #if DEBUG
         let recoveryScope = RecoveryRangeScope()
     #endif
@@ -6615,6 +6810,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         tasks.forEach { $0.cancel() }
     }
     nonisolated func stop() {
+        standbyTransferGate.retire()
         cancelAllRemoteTasks()
         queue.async { [weak self] in
             guard let self else { return }
@@ -6654,9 +6850,15 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         configState.withLock { $0.remoteFailureHandler = handler }
     }
     nonisolated func recentRemoteFailureReason() -> HLSBridgeFailureReason? { failureStore.recentReason() }
-    nonisolated private func notifyRemoteFailure(_ reason: HLSBridgeFailureReason) {
-        guard let handler = remoteFailureHandler else { return }
-        Task { @MainActor in handler(reason) }
+    nonisolated private func notifyRemoteFailure(_ reason: HLSBridgeFailureReason,
+        admission:ReferenceStandbyRangeAdmissionGate.Admission) {
+        guard standbyTransferGate.allowsFailurePublication(admission),let handler = remoteFailureHandler else{return}
+        // MainActor callback can be delayed beyond the exact speculative
+        // reservation and confirmed claim. Never attribute old failures to new owner.
+        Task { @MainActor [weak self] in
+            guard self?.standbyTransferGate.allowsFailurePublication(admission)==true else{return}
+            handler(reason)
+        }
     }
     nonisolated func start(renderPlaylists: @escaping @Sendable (URL) -> HLSBridgeRenderedPlaylists) async throws
         -> HLSBridgeRenderedPlaylists {
@@ -6829,19 +7031,31 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     }
     nonisolated private func enqueueSendData(
         _ data: Data, contentType: String, request: HLSProxyRequest, totalLength: Int64, servedRange: HTTPByteRange?,
-        connectionID: ObjectIdentifier, to connection: NWConnection, trailingData: Data) {
-        queue.async {
-            guard self.isConnectionActive(connectionID) else { return }
+        connectionID: ObjectIdentifier, to connection: NWConnection, trailingData: Data) async {
+        let authorization=ReferenceStandbyNetworkAuthorization.current
+        let send: @Sendable ((@Sendable ()->Void)?) -> Void = { completion in
+            guard self.isConnectionActive(connectionID),authorization?() != false else {
+                connection.cancel();completion?();return
+            }
             self.sendData(
                 data, contentType: contentType, request: request, totalLength: totalLength, servedRange: servedRange,
-                to: connection, closesConnection: request.shouldCloseConnection, trailingData: trailingData)
+                to: connection, closesConnection: request.shouldCloseConnection, trailingData: trailingData,
+                authorization:authorization,completion:completion)
         }
+        // Keep the speculative range admitted until the queued local response drains.
+        // Ordinary playback retains its existing fire-and-forget dispatch.
+        if authorization != nil {
+            await withCheckedContinuation { (continuation:CheckedContinuation<Void,Never>) in
+                queue.async {send {continuation.resume()}}
+            }
+        } else {queue.async {send(nil)}}
     }
     nonisolated private func continueConnectionIfKeptAlive(
         _ keptAlive: Bool, connectionID: ObjectIdentifier, connection: NWConnection, trailingData: Data) {
         guard keptAlive else { return }
+        let authorization=ReferenceStandbyNetworkAuthorization.current
         queue.async { [weak self] in
-            guard let self, self.isConnectionActive(connectionID) else {
+            guard let self, self.isConnectionActive(connectionID),authorization?() != false else {
                 connection.cancel()
                 return }
             self.continueReceiving(from: connection, bufferedData: trailingData)
@@ -6852,6 +7066,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         elapsedMilliseconds: Double, traceSource: String? = nil, traceBytes: Int? = nil, cdnHost: String? = nil,
         includesTraceElapsed: Bool = true
     ) async {
+        guard ReferenceStandbyNetworkAuthorization.current?() != false else{return}
         await HLSProxyCacheMetrics.shared.record(metricsID: metricsID, path: path, source: cacheSource, bytes: bytes,
             elapsedMilliseconds: elapsedMilliseconds)
         if let startupSource {
@@ -6885,6 +7100,31 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         transform: HLSMediaSegmentTransform?, trackBitrateBps: Int = 0, request: HLSProxyRequest,
         headers: [String: String], connectionID: ObjectIdentifier, to connection: NWConnection,
         trailingData: Data = Data()) async {
+        var admission=await awaitStandbyRangeAdmission()
+        if admission == .wait {
+            let deadline=CACurrentMediaTime()+3
+            while admission == .wait && !Task.isCancelled && CACurrentMediaTime()<deadline {
+                try? await Task.sleep(for:.milliseconds(10))
+                if Task.isCancelled{break}
+                admission=await awaitStandbyRangeAdmission()
+            }
+        }
+        defer{standbyTransferGate.finish(admission)}
+        guard admission == .ordinary || admission == .tracked,!Task.isCancelled else{
+            connection.cancel();return
+        }
+        let authorization=standbyTransferGate.authorizationForAdmission(admission)
+        guard authorization?() != false else{connection.cancel();return}
+        await ReferenceStandbyNetworkAuthorization.$current.withValue(authorization) {
+            await serveAuthorizedRemoteByteRange(url:url,fallbackURLs:fallbackURLs,sourceRange:sourceRange,
+                contentType:contentType,transform:transform,trackBitrateBps:trackBitrateBps,request:request,
+                headers:headers,connectionID:connectionID,to:connection,trailingData:trailingData,admission:admission)
+        }
+    }
+    private nonisolated func serveAuthorizedRemoteByteRange(url:URL,fallbackURLs:[URL],sourceRange:HTTPByteRange,
+        contentType:String,transform:HLSMediaSegmentTransform?,trackBitrateBps:Int,request:HLSProxyRequest,
+        headers:[String:String],connectionID:ObjectIdentifier,to connection:NWConnection,trailingData:Data,
+        admission:ReferenceStandbyRangeAdmissionGate.Admission) async {
         let start = CACurrentMediaTime()
         let resolvedRange = request.range?.clamped(toLength: sourceRange.length)
         let fetchRange: HTTPByteRange = if transform != nil {
@@ -6914,6 +7154,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         #endif
         let startupMetricsID = metricsID
         if let cached = await cachedRange(fetchRange, sourceURLs: sourceURLs, transform: transform) {
+            guard ReferenceStandbyNetworkAuthorization.current?() != false else{connection.cancel();return}
             #if DEBUG
                 recoveryScope.event(recoveryTicket, "rangeFirstByte", source: "cache", bytes: cached.count)
                 recoveryScope.event(recoveryTicket, "rangeComplete", source: "cache", bytes: cached.count)
@@ -6926,7 +7167,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             await recordProxyRangeMetrics(
                 path: request.path, cacheSource: "cache", startupSource: "cache", bytes: responseData.count,
                 elapsedMilliseconds: elapsedMilliseconds, traceSource: "mediaCache")
-            enqueueSendData(responseData, contentType: contentType, request: request, totalLength: sourceRange.length,
+            await enqueueSendData(responseData, contentType: contentType, request: request, totalLength: sourceRange.length,
                 servedRange: resolvedRange, connectionID: connectionID, to: connection, trailingData: trailingData)
             return }
         do {
@@ -7010,6 +7251,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                         onFirstByte: nil, onComplete: nil)
                 #endif
             }
+            try ReferenceStandbyNetworkAuthorization.check()
             let transformedData = transform?.apply(to: fetchedData) ?? fetchedData
             let data = responseData(from: transformedData, servedRange: resolvedRange, transform: transform)
             let elapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: start)
@@ -7019,7 +7261,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             await recordProxyRangeMetrics(
                 path: request.path, cacheSource: "fetch", startupSource: "fetch", bytes: data.count,
                 elapsedMilliseconds: elapsedMilliseconds)
-            enqueueSendData(data, contentType: contentType, request: request, totalLength: sourceRange.length,
+            await enqueueSendData(data, contentType: contentType, request: request, totalLength: sourceRange.length,
                 servedRange: resolvedRange, connectionID: connectionID, to: connection, trailingData: trailingData)
         } catch {
             #if DEBUG
@@ -7028,14 +7270,17 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             let proxyFailure = HLSBridgeRemoteFailure.proxyHTTPStatus(for: error)
             let failureReason = HLSBridgeRemoteFailure.reason(for: error)
             if failureReason.category != .cancelled {
-                failureStore.record(failureReason)
-                notifyRemoteFailure(failureReason)
+                if standbyTransferGate.allowsFailurePublication(admission) {
+                    failureStore.record(failureReason)
+                    notifyRemoteFailure(failureReason,admission:admission)
+                }
                 PlayerMetricsLog.logger.error(
                     "hlsProxyRemoteFetchFailed path=\(request.path, privacy: .public) range=\(fetchRange.start, privacy: .public)-\(fetchRange.endInclusive, privacy: .public) status=\(proxyFailure.statusCode, privacy: .public) url=\(url.absoluteString, privacy: .private) error=\(error.localizedDescription, privacy: .public)"
                 )
             }
+            let authorization=ReferenceStandbyNetworkAuthorization.current
             queue.async {
-                guard self.isConnectionActive(connectionID) else { return }
+                guard self.isConnectionActive(connectionID),authorization?() != false else{connection.cancel();return}
                 self.sendError(proxyFailure.statusCode, reason: proxyFailure.reason, to: connection)
             }
         }
@@ -7180,6 +7425,8 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         _ cacheData: VideoRangeStreamCachePayload?, url: URL, primaryURL: URL, range: HTTPByteRange, path: String,
         isHedge: Bool, admission: VideoRangeCacheAdmissionReceipt) async {
         guard let cacheData else { return }
+        defer{cacheData.cleanup()}
+        guard ReferenceStandbyNetworkAuthorization.current?() != false else{return}
         do {
             let data = try cacheData.loadData()
             let storedSource = await VideoRangeCache.shared.store(
@@ -7202,7 +7449,6 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 )
             }
         }
-        cacheData.cleanup()
     }
     nonisolated private func streamHedgedStartupRange(
         _ range: HTTPByteRange, canonicalURLs: [URL], sourceURLs: [URL], environment: PlaybackEnvironment,
@@ -7241,7 +7487,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             transferSnapshot: transferSnapshot, environment: environment,
             onFirstByteReceived: onFirstByteReceived,
             onCandidateOutcome: { outcome in
-                guard healthScope.isCurrent() else { return }
+                guard ReferenceStandbyNetworkAuthorization.current?() != false,healthScope.isCurrent() else { return }
                 let startupRange = Self.isStartupCriticalMediaPath(request.path)
                 let healthHost = PlaybackCDNStartupEvidencePolicy.attributionHost(
                     requestedURL: outcome.requestedURL, responderHost: outcome.responderHost)
@@ -7299,7 +7545,12 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         let firstChunkElapsedMilliseconds = result.firstChunkElapsedMilliseconds
         let requestPath = request.path
         let metricsID = self.metricsID
+        let authorization=ReferenceStandbyNetworkAuthorization.current
         Task.detached(priority: .utility) {
+            await ReferenceStandbyNetworkAuthorization.$current.withValue(authorization) {
+                guard authorization?() != false else {
+                    cachePayload?.cleanup();return
+                }
             for stalledURL in stalledURLs where stalledURL != selectedURL {
                 await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
                     host: stalledURL.host, reason: "midstream-stall", metricsID: metricsID, networkClass: networkClass,
@@ -7336,6 +7587,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             await PlayerMetricsLog.record(.network, metricsID: metricsID ?? requestPath, message:
                     "deadlineHedge winner=\(selectedURL.host ?? "-") index=\(sourceIndex) delay=\(Int(adaptiveHedgeDelay / 1_000_000))ms first=\(Int(firstChunkElapsedMilliseconds.rounded()))ms total=\(Int(elapsedMilliseconds.rounded()))ms resumes=\(resumedCount)"
             )
+            }
         }
     }
     nonisolated private func streamParallelRange(
@@ -7390,7 +7642,12 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         let maxConcurrency = plan.maxConcurrency
         let requestPath = request.path
         let metricsID = self.metricsID
+        let authorization=ReferenceStandbyNetworkAuthorization.current
         Task.detached(priority: .utility) {
+            await ReferenceStandbyNetworkAuthorization.$current.withValue(authorization) {
+                guard authorization?() != false else {
+                    cachePayload?.cleanup();return
+                }
             for stalledURL in stalledURLs where stalledURL != resolvedURL {
                 await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
                     host: stalledURL.host, reason: "parallel-piece-stall", metricsID: metricsID,
@@ -7410,6 +7667,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 message:
                     "parallelRange pieces=\(pieceCount) conc=\(maxConcurrency) retries=\(resumedCount) bytes=\(streamedBytes / 1024)KB total=\(Int(elapsedMilliseconds.rounded()))ms"
             )
+            }
         }
     }
     nonisolated private func streamRemoteByteRange(
@@ -7470,9 +7728,31 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         var lastError: Error?
         for (index, url) in sourceURLs.enumerated() {
             try Task.checkCancellation()
-            let reservation = try await VideoRangeCache.shared.reserveExternalFetch(
+            var reservation = try await VideoRangeCache.shared.reserveExternalFetch(
                 url: url, range: range, maxCacheBytes: Self.maxStreamingCacheBytes, admission: batchAdmission)
-            switch reservation {
+            // Only an exact revoked scoped producer can authorize a second
+            // reservation of this same URL for the still-current consumer.
+            var joinedResult:Result<Data,Error>?
+            let joinedStart=CACurrentMediaTime()
+            if case .pending(let task)=reservation {
+                #if DEBUG
+                    recoveryScope.event(recoveryTicket,"rangeSource",source:"joined")
+                #endif
+                do{joinedResult = .success(try await task.value)}
+                catch {
+                    if task.hasRevokedScopedProducer,!Task.isCancelled {
+                        try ReferenceStandbyNetworkAuthorization.check()
+                        reservation=try await VideoRangeCache.shared.reserveExternalFetch(
+                            url:url,range:range,maxCacheBytes:Self.maxStreamingCacheBytes,admission:batchAdmission)
+                    } else {joinedResult = .failure(error)}
+                }
+            }
+            let finalReservation=reservation
+            if ReferenceStandbyNetworkAuthorization.current?()==false {
+                if case .reserved(let token)=finalReservation {await VideoRangeCache.shared.failExternalFetch(token,error:CancellationError())}
+                throw CancellationError()
+            }
+            switch finalReservation {
             case .cached(let data):
                 #if DEBUG
                     recoveryScope.event(recoveryTicket, "rangeFirstByte", source: "cache", bytes: data.count)
@@ -7480,7 +7760,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 #endif
                 let cachedStart = CACurrentMediaTime()
                 let responseData = transform?.apply(to: data) ?? data
-                enqueueSendData(responseData, contentType: contentType, request: request, totalLength: totalLength,
+                await enqueueSendData(responseData, contentType: contentType, request: request, totalLength: totalLength,
                     servedRange: servedRange, connectionID: connectionID, to: connection, trailingData: trailingData)
                 PlayerMetricsLog.logger.info(
                     "hlsProxyRangeStreamCacheHit path=\(request.path, privacy: .public) bytes=\(responseData.count, privacy: .public)"
@@ -7492,16 +7772,15 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                     traceSource: "mediaCache", includesTraceElapsed: false)
                 return case .pending(let task):
                 do {
-                    let joinedStart = CACurrentMediaTime()
-                    #if DEBUG
-                        recoveryScope.event(recoveryTicket, "rangeSource", source: "joined")
-                    #endif
-                    let data = try await task.value
+                    let data:Data
+                    if let joinedResult { data=try joinedResult.get() }
+                    else { data=try await task.value }
+                    try ReferenceStandbyNetworkAuthorization.check()
                     #if DEBUG
                         recoveryScope.event(recoveryTicket, "rangeComplete", source: "joined", bytes: data.count)
                     #endif
                     let responseData = transform?.apply(to: data) ?? data
-                    enqueueSendData(responseData, contentType: contentType, request: request, totalLength: totalLength,
+                    await enqueueSendData(responseData, contentType: contentType, request: request, totalLength: totalLength,
                         servedRange: servedRange, connectionID: connectionID, to: connection,
                             trailingData: trailingData)
                     PlayerMetricsLog.logger.info(
@@ -7578,8 +7857,14 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 let requestPath = request.path
                 let metricsID = self.metricsID
                 let fallbackIndex = index
+                let authorization=ReferenceStandbyNetworkAuthorization.current
                 Task.detached(priority: .utility) {
-                    if case .reserved(let token) = reservation {
+                    await ReferenceStandbyNetworkAuthorization.$current.withValue(authorization) {
+                        guard authorization?() != false else {
+                            if case .reserved(let token)=finalReservation {await VideoRangeCache.shared.failExternalFetch(token,error:CancellationError())}
+                            cacheData?.cleanup();return
+                        }
+                    if case .reserved(let token) = finalReservation {
                         if let cacheData {
                             do {
                                 let data = try cacheData.loadData()
@@ -7595,6 +7880,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                             cacheData, url: resolvedURL, primaryURL: primaryURL, range: range, path: requestPath,
                             isHedge: false, admission: admission)
                     }
+                    guard authorization?() != false else{return}
                     for stalledURL in stalledURLs where stalledURL != resolvedURL {
                         await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
                             host: stalledURL.host, reason: "midstream-resume", metricsID: metricsID,
@@ -7616,7 +7902,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                     let buffered = slowStartup
                         || Self.isSlowMediaRange(
                             path: requestPath, elapsedMilliseconds: streamElapsed, bytes: streamedBytes)
-                    if healthScope.isCurrent() {
+                    if ReferenceStandbyNetworkAuthorization.current?() != false,healthScope.isCurrent() {
                         let healthHost = PlaybackCDNStartupEvidencePolicy.attributionHost(
                             requestedURL: resolvedURL, responderHost: responderHost)
                         PlaybackCDNRouteHealthStore.shared.record(
@@ -7660,11 +7946,13 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                             "hlsProxyRangeStreamFallbackSuccess fallbackIndex=\(fallbackIndex, privacy: .public) path=\(requestPath, privacy: .public)"
                         )
                     }
+                    }
                 }
                 return } catch {
-                if case .reserved(let token) = reservation {
+                if case .reserved(let token) = finalReservation {
                     await VideoRangeCache.shared.failExternalFetch(token, error: error)
                 }
+                try ReferenceStandbyNetworkAuthorization.check()
                 await HLSSourcePreferenceCache.shared.recordFailure(
                     url: url, for: canonicalURLs, elapsedMilliseconds: 0, error: error, metricsID: metricsID,
                     networkClass: networkClass, scope: healthScope)
@@ -7688,13 +7976,14 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     nonisolated private func sendData(
         _ data: Data, contentType: String, request: HLSProxyRequest, totalLength: Int64? = nil,
         servedRange: HTTPByteRange? = nil, to connection: NWConnection, closesConnection: Bool = true,
-        trailingData: Data = Data()) {
+        trailingData: Data = Data(),authorization:(@Sendable()->Bool)?=nil,
+        completion:(@Sendable()->Void)?=nil) {
         let body = request.method == "HEAD" ? Data() : data
         let response = HLSProxyHTTPResponseBuilder.dataResponse(
             contentType: contentType, request: request, responseLength: Int64(data.count), totalLength: totalLength,
             servedRange: servedRange, closesConnection: closesConnection)
         sendResponse(statusLine: response.statusLine, headers: response.headers, body: body, to: connection,
-            closesConnection: closesConnection, trailingData: trailingData)
+            closesConnection: closesConnection,trailingData:trailingData,authorization:authorization,completion:completion)
     }
     nonisolated private func sendError(_ statusCode: Int, reason: String, to connection: NWConnection) {
         let errorResponse = HLSProxyHTTPResponseBuilder.errorResponse(statusCode: statusCode, reason: reason)
@@ -7703,11 +7992,14 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     }
     nonisolated private func sendResponse(
         statusLine: String, headers: [String: String], body: Data, to connection: NWConnection,
-        closesConnection: Bool = true, trailingData: Data = Data()) {
+        closesConnection: Bool = true, trailingData: Data = Data(),
+        authorization:(@Sendable()->Bool)?=nil,completion:(@Sendable()->Void)?=nil) {
         var response = HLSProxyHTTPResponse(statusLine: statusLine, headers: headers).headerData
         response.append(body)
+        guard authorization?() != false else {connection.cancel();completion?();return}
         connection.send(content: response, completion: .contentProcessed { [weak self] error in
-                guard error == nil, !closesConnection, let self else {
+                defer{completion?()}
+                guard authorization?() != false,error == nil, !closesConnection, let self else {
                     connection.cancel()
                     return }
                 self.continueReceiving(from: connection, bufferedData: trailingData)

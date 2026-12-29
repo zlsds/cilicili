@@ -414,6 +414,9 @@ nonisolated final class HLSProxyFailureStore: @unchecked Sendable {
         value = (reason, now)
         lock.unlock()
     }
+    nonisolated func clear() {
+        lock.lock();value=nil;lock.unlock()
+    }
     nonisolated func recentReason(maxAge: TimeInterval = 12, now: Date = Date()) -> HLSBridgeFailureReason? {
         lock.lock()
         defer { lock.unlock() }
@@ -874,10 +877,14 @@ nonisolated struct NWConnectionRangeSink: HLSRangeOutputSink {
     let connection: NWConnection
     func write(_ data: Data) async throws {
         guard !data.isEmpty else { return }
+        try ReferenceStandbyNetworkAuthorization.check()
+        let authorization=ReferenceStandbyNetworkAuthorization.current
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard authorization?() != false else { continuation.resume(throwing:CancellationError()); return }
                 connection.send(content: data, completion: .contentProcessed { error in
-                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                    if authorization?()==false { continuation.resume(throwing:CancellationError()) }
+                    else if let error { continuation.resume(throwing: error) } else { continuation.resume() }
                 })
             }
         } catch {
@@ -3353,7 +3360,8 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
     func start(request: URLRequest,maximumParkedBytes:Int?=nil) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
         lock.lock()
         let task = session!.dataTask(with: request)
-        let handler = HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:maximumParkedBytes)
+        let authorization=ReferenceStandbyNetworkAuthorization.current
+        let handler = HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:maximumParkedBytes,authorization:authorization)
         if let url=request.url,!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) {
             lock.unlock()
             handler.complete(error:HLSBridgeRemoteFailure.excludedMCDN())
@@ -3362,6 +3370,11 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         }
         handlers[ObjectIdentifier(task)] = handler
         lock.unlock()
+        guard authorization?() != false else{
+            lock.withLock {handlers.removeValue(forKey:ObjectIdentifier(task))}
+            handler.complete(error:CancellationError());task.cancel()
+            return (task,handler)
+        }
         task.resume()
         return (task, handler)
     }
@@ -3395,6 +3408,10 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
     }
     func urlSession(_:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
         newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void) {
+        if handler(for:task)?.allowsRequest==false {
+            let rejected=lock.withLock{handlers.removeValue(forKey:ObjectIdentifier(task))}
+            rejected?.complete(error:CancellationError());completionHandler(nil);task.cancel();return
+        }
         guard let url=request.url else { completionHandler(nil);return }
         let origin = task.originalRequest?.url ?? response.url ?? url
         let mcdnRejected = !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url)
@@ -3425,17 +3442,28 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         guard let handler = handler(for: dataTask) else {
             completionHandler(.cancel)
             return }
+        guard handler.allowsRequest else{
+            lock.withLock{handlers.removeValue(forKey:ObjectIdentifier(dataTask))}
+            handler.cancelStream();completionHandler(.cancel);return
+        }
         handler.receive(response: response)
         completionHandler(.allow)
     }
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        handler(for: dataTask)?.receive(data: data)
+        guard let handler=handler(for:dataTask) else{return}
+        guard handler.allowsRequest else{
+            lock.withLock{handlers.removeValue(forKey:ObjectIdentifier(dataTask))}
+            handler.cancelStream();return
+        }
+        handler.receive(data:data)
     }
     func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let removed = handlers.removeValue(forKey: ObjectIdentifier(task))
         lock.unlock()
-        removed?.complete(error: error)
+        if let removed {
+            if removed.allowsRequest{removed.complete(error:error)}else{removed.cancelStream()}
+        }
     }
     private func handler(for task: URLSessionTask) -> HLSRemoteRangeStreamHandler? {
         lock.lock()
@@ -3483,8 +3511,10 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
         defer { lock.unlock() }
         return parkedLimitFailed
     }
-    init(task: URLSessionDataTask,maximumParkedBytes:Int?=nil) {
-        self.dataTask=task;self.maximumParkedBytes=maximumParkedBytes
+    private let authorization:(@Sendable()->Bool)?
+    var allowsRequest:Bool {authorization?() != false}
+    init(task:URLSessionDataTask,maximumParkedBytes:Int?=nil,authorization:(@Sendable()->Bool)?=nil) {
+        self.dataTask=task;self.maximumParkedBytes=maximumParkedBytes;self.authorization=authorization
     }
     func releaseParkedLimit()->Bool {
         lock.lock()
@@ -3508,7 +3538,8 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
         return stream
     }
     func response() async throws -> URLResponse {
-        try await withTaskCancellationHandler {
+        guard allowsRequest else{cancelStream();throw CancellationError()}
+        let result:URLResponse=try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 if let responseResult {
@@ -3521,9 +3552,15 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
         } onCancel: {
             self.cancelStream()
         }
+        guard allowsRequest else{cancelStream();throw CancellationError()}
+        return result
     }
-    func receive(response: URLResponse) { completeResponse(.success(response)) }
+    func receive(response: URLResponse) {
+        guard allowsRequest else{cancelStream();return}
+        completeResponse(.success(response))
+    }
     func receive(data: Data) {
+        guard allowsRequest else{cancelStream();return}
         guard !data.isEmpty else { return }
         var continuationToResume: CheckedContinuation<Data?, Error>?
         var shouldSyncSuspension = false
@@ -3557,9 +3594,11 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
         if shouldSyncSuspension {
             syncTaskSuspensionIfNeeded()
         }
-        continuationToResume?.resume(returning: data)
+        if allowsRequest {continuationToResume?.resume(returning:data)}
+        else{continuationToResume?.resume(throwing:CancellationError());cancelStream()}
     }
     func complete(error: Error?) {
+        guard allowsRequest else{cancelStream();return}
         if let error {
             completeResponse(.failure(error))
         } else {
@@ -3591,7 +3630,8 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
         }
     }
     private func consumeNextChunk() async throws -> Data? {
-        try await withTaskCancellationHandler {
+        guard allowsRequest else{cancelStream();throw CancellationError()}
+        let result:Data?=try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 var immediateResult: Result<Data?, Error>?
                 var shouldSyncSuspension = false
@@ -3667,6 +3707,8 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
         } onCancel: {
             self.cancelStream()
         }
+        guard allowsRequest else{cancelStream();throw CancellationError()}
+        return result
     }
     func cancelStream() {
         completeResponse(.failure(CancellationError()))
@@ -3717,7 +3759,7 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
                 if transition.suspend {
                     transition.task.suspend()
                 } else {
-                    transition.task.resume()
+                    if allowsRequest{transition.task.resume()}else{transition.task.cancel()}
                 }
             }
             lock.lock()
