@@ -505,6 +505,7 @@ extension VideoDetailViewModel {
         guard target != playbackContentMode,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation,
               !isSwitchingPlayQuality,!isSwitchingVideoListenMode,let previous=stablePlayerViewModel,
               let context=previous.referencePlaybackContext,context.owns(ownerID:previous.referencePlaybackOwnerID),
+              context.canAdoptRecoveredPlan(context.currentPlan),
               !previous.isPictureInPictureActive,!previous.isExternalPlaybackActive,
               selectedPlayVariant?.videoURL != nil else{return}
         if enabled && currentReferenceListenChoice==nil {
