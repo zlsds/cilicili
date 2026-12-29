@@ -34,30 +34,6 @@ nonisolated final class MacCloseDrainReceipt:@unchecked Sendable {
     var completedAt:CFTimeInterval?{lock.withLock{stoppedAt}}
 }
 
-/// Run only the existing relay start off the MainActor. Its own start
-/// deadline, route selection and stop remain authoritative. The join must
-/// still validate the exact media/attempt/relay before using this result.
-nonisolated enum MacDetachedRelayStart {
-    nonisolated struct Result: Sendable {
-        let url: URL?
-        let workerDoneAt: CFTimeInterval
-    }
-    static func runMeasured(start:@Sendable () async throws->URL,stop:@Sendable ()->Void) async -> Result {
-        let url: URL? = await withTaskCancellationHandler {
-            do {
-                try Task.checkCancellation()
-                let url=try await start()
-                try Task.checkCancellation()
-                return url
-            }catch{return nil}
-        }onCancel:{stop()}
-        return Result(url: url, workerDoneAt: CACurrentMediaTime())
-    }
-    static func run(start:@Sendable () async throws->URL,stop:@Sendable ()->Void) async->URL? {
-        await runMeasured(start: start, stop: stop).url
-    }
-}
-
 /// Diagnostic parity with actual native surface admission. A reused host with
 /// valid geometry is not ready until the early confirmed-demand media owner
 /// has been bound by the real SwiftUI view callback.
@@ -887,7 +863,7 @@ nonisolated struct MacRelatedReturnStack {
     private var preflightJoinTelemetry: MacPreflightJoinTelemetry?
     private var surfaceWaitTask: Task<Void,Never>?
     private var relayStartTask:Task<Void,Never>?
-    private var relayStartOp:Task<MacDetachedRelayStart.Result,Never>?
+    private var relayStartOp:Task<SharedRelayStartupExecution.Result,Never>?
     private var nativeRelay:MPVStableVideoRangeRelay?
     private var nativeResumePaused=false
     // Only restored from an actual retired playback snapshot, never guessed.
@@ -1573,9 +1549,7 @@ nonisolated struct MacRelatedReturnStack {
             // Match mobile: the immediate signed anchor Range opens the shared connection.
             // Schedule just this same operation ahead of the queued UI join;
             // it owns the original relay's cancellation and unchanged deadline.
-            let startOp=Task.detached(priority:.userInitiated){
-                await MacDetachedRelayStart.runMeasured(start:{try await relay.start()},stop:{relay.stop()})
-            }
+            let startOp=SharedRelayStartupExecution.launch(start:{try await relay.start()},stop:{relay.stop()})
             relayStartOp=startOp
             relayStartTask=Task{@MainActor [weak self] in
                 guard let self else{startOp.cancel();relay.stop();return}

@@ -4871,7 +4871,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #if canImport(Libmpv)
             // Start relay preflight + listener bind AND bounded audio precheck concurrently with drain barrier & MPV init.
             var startedRelay: MPVStableVideoRangeRelay?
-            var relayStartTask: Task<(url: URL?, elapsedMs: Double), Never>?
+            var relayStartTask: Task<SharedRelayStartupExecution.Result, Never>?
             var audioPrecheckTask: Task<MPVAudioStartupPrecheck.Outcome, Never>?
             var openAudioReservation: MPVStableVideoRangeRelay.OpenAudioReservation?
             var openAudioOwnerAuth: (@Sendable () -> Bool)?
@@ -4990,15 +4990,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     if videoAuthorization != nil {admittedVideoSeed=authorizedVideoSeed}
                     startedRelay = relay
                     self.videoRangeRelay = relay
-                    let preflightStart = CACurrentMediaTime()
-                    relayStartTask = Task.detached(priority: .userInitiated) { () -> (url: URL?, elapsedMs: Double) in
-                        do {
-                            let localRelayURL = try await relay.start()
-                            return (localRelayURL, (CACurrentMediaTime() - preflightStart) * 1_000)
-                        } catch {
-                            return (nil, (CACurrentMediaTime() - preflightStart) * 1_000)
-                        }
-                    }
+                    relayStartTask = SharedRelayStartupExecution.launch(
+                        start: { try await relay.start() }, stop: { relay.stop() })
                 } else {
                     let routeFields = resolvedAutoPlan.map { " \($0.routeLogFields)" } ?? " origin=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host))"
                     PlayerMetricsLog.record(
@@ -5269,7 +5262,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     didEarlyShortCircuitAudio = raced.shortCircuited
                 } else {
                     relayOutcome = await withTaskCancellationHandler {
-                        await relayTask.value
+                        let r = await relayTask.value
+                        return (r.url, r.elapsedMs)
                     } onCancel: {
                         relayTask.cancel()
                         relay.stop()
