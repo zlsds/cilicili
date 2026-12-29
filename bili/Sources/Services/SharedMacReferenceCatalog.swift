@@ -1440,13 +1440,11 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             }
         }onCancel:{cancellation.cancel()}
     }
-    private func get<T:Decodable>(_ route:String,_ params:[String:String],_:T.Type,auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose,
-            base:URL?=nil,anonymous:Bool=false,allowGuestNav:Bool=false,emptyPayload:T?=nil,
-            referer:String?=nil,userAgent:String?=nil,
-            appRecommendHeaders:[String:String]=[:],extraFence:(@MainActor @Sendable ()->Bool)?=nil,
-            onRequestStarted:(@MainActor @Sendable ()->Void)?=nil,
-            demandDetailObserver:MacDemandDetailObserver?=nil,
-            onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async throws -> (T,HTTPURLResponse){
+    /// The protected Catalog API request construction is identical whether the
+    /// current actor or the exact startup owner runs the transport.
+    private func protectedGETRequest(_ route:String,_ params:[String:String],auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose,
+        base:URL?=nil,anonymous:Bool=false,referer:String?=nil,userAgent:String?=nil,
+        appRecommendHeaders:[String:String]=[:]) throws ->URLRequest {
         let url=try BiliContentEndpoint.resolvedURL(base:base ?? apiBase,path:route,query:params)
         let appRecommendation=base==appRecommendBase && route==BiliAppRecommendRequestPolicy.path && purpose == .main
         guard url.scheme=="https",["api.bilibili.com","passport.bilibili.com"].contains(url.host ?? "") ||
@@ -1469,6 +1467,17 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             req.setValue("no-cache",forHTTPHeaderField:"Cache-Control")
             req.setValue("no-cache",forHTTPHeaderField:"Pragma")
         }
+        return req
+    }
+    private func get<T:Decodable>(_ route:String,_ params:[String:String],_:T.Type,auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose,
+            base:URL?=nil,anonymous:Bool=false,allowGuestNav:Bool=false,emptyPayload:T?=nil,
+            referer:String?=nil,userAgent:String?=nil,
+            appRecommendHeaders:[String:String]=[:],extraFence:(@MainActor @Sendable ()->Bool)?=nil,
+            onRequestStarted:(@MainActor @Sendable ()->Void)?=nil,
+            demandDetailObserver:MacDemandDetailObserver?=nil,
+            onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async throws -> (T,HTTPURLResponse){
+        let req=try protectedGETRequest(route,params,auth:auth,purpose:purpose,base:base,anonymous:anonymous,
+            referer:referer,userAgent:userAgent,appRecommendHeaders:appRecommendHeaders)
         let epoch=try context(for:auth,purpose:purpose)
         #if DEBUG
         demandDetailObserver?(.requestBuilt,CACurrentMediaTime())
@@ -1496,6 +1505,102 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         if allowGuestNav,route=="/x/web-interface/nav",!auth.isLoggedIn,envelope.code == -101,let payload=envelope.payload {return(payload,http)}
         if envelope.code==0,envelope.payload==nil,let emptyPayload{return(emptyPayload,http)}
         return (try envelope.unwrap(),http)
+    }
+    /// Literal protected WBI transport, now also used for the authoritative
+    /// explicit-link /view GET. It owns one task, rejects stale scope before
+    /// socket resume and after bytes/decoding, and applies the existing risk
+    /// tracker before request and after response. No independent retry policy.
+    nonisolated private static func readProtectedOffMain<Payload:Decodable & Sendable>(_ type:Payload.Type,
+        request:URLRequest,session:URLSession,epoch:DesktopCredentialEpoch,risk:BiliAPIRiskControl,
+        ownerCurrent:@escaping @Sendable ()->Bool,onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil)
+        async throws ->(payload:Payload,response:HTTPURLResponse,decodedAt:Double) {
+        try Task.checkCancellation()
+        guard ownerCurrent() else{throw CatalogError.changedScope}
+        let fence=await risk.checkCooldownAndEpoch(for:request)
+        try Task.checkCancellation()
+        guard ownerCurrent() else{throw CatalogError.changedScope}
+        if fence.decision.isCoolingDown {
+            throw BiliAPIError.api(code:fence.decision.reasonCode,message:"接口冷却中，请稍后重试。")
+        }
+        let cancellation=DesktopRequestCancellation()
+        let taskID=UUID()
+        defer{epoch.remove(taskID)}
+        let (bytes,response):(Data,URLResponse)=try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let resumed=OSAllocatedUnfairLock(initialState:false)
+                let finish:@Sendable (Result<(Data,URLResponse),Error>)->Void = { outcome in
+                    guard resumed.withLock({done in guard !done else{return false};done=true;return true}) else{return}
+                    continuation.resume(with:outcome)
+                }
+                guard ownerCurrent() else{finish(.failure(CatalogError.changedScope));return}
+                let networkStartBox=OSAllocatedUnfairLock<Double?>(initialState:nil)
+                let dataTask=session.dataTask(with:request){data,response,error in
+                    let networkEnd=CACurrentMediaTime()
+                    if let start=networkStartBox.withLock({$0}) {
+                        onNetworkWindow?(start,networkEnd)
+                    }
+                    if let error{finish(.failure(error))}
+                    else if let data,let response{finish(.success((data,response)))}
+                    else{finish(.failure(CatalogError.unavailable))}
+                }
+                guard ownerCurrent(),epoch.addIfLive(dataTask,id:taskID) else{
+                    dataTask.cancel();finish(.failure(CatalogError.changedScope));return
+                }
+                networkStartBox.withLock{$0=CACurrentMediaTime()}
+                cancellation.start(dataTask)
+            }
+        } onCancel: { cancellation.cancel() }
+        try Task.checkCancellation()
+        guard ownerCurrent() else{throw CatalogError.changedScope}
+        guard let http=response as? HTTPURLResponse else{throw CatalogError.unavailable}
+        await risk.recordHTTPResponse(http,for:request,expectedEpoch:fence.epoch)
+        try Task.checkCancellation()
+        guard ownerCurrent() else{throw CatalogError.changedScope}
+        guard http.statusCode==200 else{throw BiliAPIError.api(code:http.statusCode,message:nil)}
+        let envelope=try JSONDecoder.bili.decode(BiliResponse<Payload>.self,from:bytes)
+        let value=try envelope.unwrap()
+        let decodedAt=CACurrentMediaTime()
+        try Task.checkCancellation()
+        guard ownerCurrent() else{throw CatalogError.changedScope}
+        return (value,http,decodedAt)
+    }
+
+    private func resolveSearchDetailOffMain(_ query:[String:String],auth:BiliAccountCredentialSnapshot,
+        expectedScope:StartupWarmScope,expectedQuality:Int,referenceOwner:SharedReferenceOwnerAuthority?,
+        onNetworkWindow:@escaping @Sendable (Double,Double)->Void) async throws ->(item:VideoItem,decodedAt:Double,actorReturnedAt:Double) {
+        let request=try protectedGETRequest(BiliContentEndpoint.detailPath,query,auth:auth,purpose:.playback)
+        let epoch=try context(for:auth,purpose:.playback)
+        scheduleRiskEpochSync()
+        let pendingRiskSync=riskEpochSyncTask
+        let account=self.account,authority=referenceAuthority,session=self.session,risk=self.risk
+        let ownerCurrent:@Sendable ()->Bool={
+            guard !epoch.isRetired,referenceOwner?.isLive ?? true else{return false}
+            let policy=authority.accountPolicy()
+            let live=account.requestAccountScope(for:.playback,multiAccountEnabled:policy.multiAccountEnabled,
+                guestModeEnabled:policy.guestModeEnabled)
+            guard live==epoch.scope,live.credential==auth else{return false}
+            // A typed confirmed reference owner includes the startup scope.
+            // Older/native search callers still own cancellation and exact
+            // playback credential; they retain the existing ability to use
+            // verified metadata after a network/profile change (but never an
+            // old raw WBI or the old startup receipt).
+            if referenceOwner != nil {
+                let current=Self.buildStartupKey(bvid:"",auth:auth,authority:authority)
+                return current.scope==expectedScope && current.preferredQuality==expectedQuality
+            }
+            return true
+        }
+        guard ownerCurrent() else{throw CatalogError.changedScope}
+        let task=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) {
+            if let pendingRiskSync {_ = await pendingRiskSync.value}
+            return try await Self.readProtectedOffMain(VideoItem.self,request:request,session:session,epoch:epoch,risk:risk,
+                ownerCurrent:ownerCurrent,onNetworkWindow:onNetworkWindow)
+        }
+        let read=try await withTaskCancellationHandler {try await task.value} onCancel:{task.cancel()}
+        let actorReturnedAt=CACurrentMediaTime()
+        try validate(epoch)
+        guard ownerCurrent() else{throw CatalogError.changedScope}
+        return (read.payload,read.decodedAt,actorReturnedAt)
     }
     /// Same signed metadata endpoint and DTO as iOS. All credential-bearing traffic
     /// stays on the existing protected API path, never the returned subtitle/mask URLs.
@@ -2573,7 +2678,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         }
         let startedAt=CACurrentMediaTime()
         let task=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) { () -> PreloadedSearchWBI.OffMainWBIHTTPOutcome in
-            let isScopeCurrent:()->Bool = {
+            let isScopeCurrent:@Sendable ()->Bool = {
                 guard !initial.epoch.isRetired,rawAdmissionCurrent?() ?? true else{return false}
                 let policy=initial.authority.accountPolicy()
                 let liveScope=initial.account.requestAccountScope(for:.playback,multiAccountEnabled:policy.multiAccountEnabled,
@@ -2587,51 +2692,10 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             let networkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
             let result:Result<PlayURLData,Error>
             do {
-                try Task.checkCancellation()
-                guard isScopeCurrent() else{throw CatalogError.changedScope}
-                let fence=await initial.risk.checkCooldownAndEpoch(for:initial.req)
-                try Task.checkCancellation()
-                guard isScopeCurrent() else{throw CatalogError.changedScope}
-                if fence.decision.isCoolingDown {
-                    throw BiliAPIError.api(code:fence.decision.reasonCode,message:"接口冷却中，请稍后重试。")
-                }
-                let cancellation=DesktopRequestCancellation()
-                let taskID=UUID()
-                defer{initial.epoch.remove(taskID)}
-                let (bytes,response):(Data,URLResponse)=try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { continuation in
-                        let resumed=OSAllocatedUnfairLock(initialState:false)
-                        let finish:@Sendable (Result<(Data,URLResponse),Error>)->Void = { outcome in
-                            guard resumed.withLock({done in guard !done else{return false};done=true;return true}) else{return}
-                            continuation.resume(with:outcome)
-                        }
-                        guard isScopeCurrent() else{finish(.failure(CatalogError.changedScope));return}
-                        let networkStartBox=OSAllocatedUnfairLock<Double?>(initialState:nil)
-                        let dataTask=initial.session.dataTask(with:initial.req){data,response,error in
-                            let networkEnd=CACurrentMediaTime()
-                            if let start=networkStartBox.withLock({$0}) {
-                                networkWindowBox.withLock{$0=(start,networkEnd)}
-                            }
-                            if let error{finish(.failure(error))}
-                            else if let data,let response{finish(.success((data,response)))}
-                            else{finish(.failure(CatalogError.unavailable))}
-                        }
-                        guard isScopeCurrent(),initial.epoch.addIfLive(dataTask,id:taskID) else{
-                            dataTask.cancel();finish(.failure(CatalogError.changedScope));return
-                        }
-                        networkStartBox.withLock{$0=CACurrentMediaTime()}
-                        cancellation.start(dataTask)
-                    }
-                } onCancel: { cancellation.cancel() }
-                try Task.checkCancellation()
-                guard isScopeCurrent() else{throw CatalogError.changedScope}
-                guard let http=response as? HTTPURLResponse else{throw CatalogError.unavailable}
-                await initial.risk.recordHTTPResponse(http,for:initial.req,expectedEpoch:fence.epoch)
-                try Task.checkCancellation()
-                guard isScopeCurrent() else{throw CatalogError.changedScope}
-                guard http.statusCode==200 else{throw BiliAPIError.api(code:http.statusCode,message:nil)}
-                let envelope=try JSONDecoder.bili.decode(BiliResponse<PlayURLData>.self,from:bytes)
-                result = .success(try envelope.unwrap())
+                let read=try await Self.readProtectedOffMain(PlayURLData.self,request:initial.req,
+                    session:initial.session,epoch:initial.epoch,risk:initial.risk,ownerCurrent:isScopeCurrent,
+                    onNetworkWindow:{start,end in networkWindowBox.withLock{$0=(start,end)}})
+                result = .success(read.payload)
             } catch {
                 result = .failure(error)
             }
@@ -3038,8 +3102,10 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         throw lastError ?? BiliAPIError.emptyPlayURL
     }
     func resolveSearchVideo(bvid: String?, aid: Int?, page: Int?, cid: Int?,
-        expectedAuth auth: BiliAccountCredentialSnapshot,permitsExplicitRawOverlap:Bool=true) async throws -> (Movie, Int?, ResolvedSearchDetailReceipt?) {
-        guard snapshot() == auth else { throw CatalogError.changedScope }
+        expectedAuth auth: BiliAccountCredentialSnapshot,permitsExplicitRawOverlap:Bool=true,
+        referenceOwner:SharedReferenceOwnerAuthority?=nil,referenceConfirmedAt:Double?=nil) async throws -> (Movie, Int?, ResolvedSearchDetailReceipt?) {
+        try Task.checkCancellation()
+        guard snapshot() == auth,referenceOwner?.isLive ?? true else { throw CatalogError.changedScope }
         // Ordinary BV opens already fetch detail through the playback pipeline.
         let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:aid,page:page,cid:cid)
         let query:[String:String]
@@ -3056,7 +3122,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         // /view confirms exact (bvid, cid), non-PGC, and unchanged scope.
         let viewNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
         let resolved=try await admission.resolve(begin:{ candidate -> BiliPlaybackLinkAdmission.Pending<SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>>? in
-            guard permitsExplicitRawOverlap,scope.network.isCurrent() else{return nil}
+            guard permitsExplicitRawOverlap,scope.network.isCurrent(),referenceOwner?.isLive ?? true else{return nil}
             let bvid=candidate.bvid, explicitCID=candidate.cid
             let provisionalKey=Self.buildStartupKey(bvid:bvid,auth:auth,authority:referenceAuthority)
             let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
@@ -3073,7 +3139,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
                     await Self.executeOffMainStartupPreflight(
                         routeOwner:routeOwner,hintKey:hintKey,canSuppressWBI:true,
                         networkClass:networkClass,initialRequest:prepared.request,rawOwnerID:rawOwnerID,
-                        rawAdmissionCurrent:{reservation.permitsProducer(ownerID:rawOwnerID)},
+                        rawAdmissionCurrent:{(referenceOwner?.isLive ?? true) && reservation.permitsProducer(ownerID:rawOwnerID)},
                         onHTTPTask:{ handle.attachHTTP($0) })
                 }
                 handle.attachPreflight(preflightTask)
@@ -3081,12 +3147,19 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             }
             return nil
         },fetch:{
-            let (item,_)=try await self.get(BiliContentEndpoint.detailPath,query,VideoItem.self,auth:auth,purpose:.playback,
-                onNetworkWindow:{start,end in viewNetworkWindowBox.withLock{$0=(start,end)}})
-            return (item:item,movie:Movie(item))
+            let read=try await self.resolveSearchDetailOffMain(query,auth:auth,expectedScope:scope,expectedQuality:quality,
+                referenceOwner:referenceOwner,onNetworkWindow:{start,end in viewNetworkWindowBox.withLock{$0=(start,end)}})
+            if let owner=referenceOwner,let confirmedAt=referenceConfirmedAt,
+               let window=viewNetworkWindowBox.withLock({$0}),window.start>=confirmedAt,window.end>=window.start,
+               read.decodedAt>=window.end,read.actorReturnedAt>=read.decodedAt {
+                func ms(_ value:Double)->String{String(format:"%.1f",(value-confirmedAt)*1000)}
+                SharedRelayMetrics.record(.manifestStage,metricsID:read.item.bvid,message:
+                    "referenceDetailTimingV1 owner=\(owner.id.uuidString) viewStartMs=\(ms(window.start)) viewEndMs=\(ms(window.end)) decodedMs=\(ms(read.decodedAt)) actorReturnedMs=\(ms(read.actorReturnedAt))")
+            }
+            return (item:read.item,movie:Movie(read.item))
         },verify:{ detail in
             let item=detail.item
-            guard self.snapshot()==auth else{throw CatalogError.changedScope}
+            guard self.snapshot()==auth,referenceOwner?.isLive ?? true else{throw CatalogError.changedScope}
             guard Self.watchPage(detail.movie) != nil else{throw CatalogError.rejected}
             do { return try admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages) }
             catch is BiliPlaybackLinkAdmission.IdentityMismatch { throw CatalogError.rejected }
@@ -3150,6 +3223,8 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let networkEpoch:UInt64
         let joinBudgetNanoseconds:UInt64
         let detailsWorkMs,playURLWorkMs:Double
+        let networkClock:MacStartupNetworkClock
+        let wbiWindowScope:MacStartupWBIWindowScope
         let readyAt:Double
     }
     func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil,
@@ -3375,7 +3450,8 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             coldStartupProof:referenceProof,producerOrder:responseOrder ?? demandOrder,cacheDisposition:warmUse,origin:value.responseOrigin,
             requestSource:value.requestSource,cid:value.cid,requestedQuality:quality,selectedQuality:plan.variant.quality,
             networkEpoch:key.scope.network.networkGeneration,joinBudgetNanoseconds:SharedStartupSeedCID.maximumSpeculativeJoinNanoseconds,
-            detailsWorkMs:value.detailWorkMs,playURLWorkMs:value.playURLWorkMs,readyAt:CACurrentMediaTime())
+            detailsWorkMs:value.detailWorkMs,playURLWorkMs:value.playURLWorkMs,networkClock:value.networkClock,
+            wbiWindowScope:value.wbiWindowScope,readyAt:CACurrentMediaTime())
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,
             message:"backend=macReferenceShared phase=apiReady owner=\(referenceTrace.ownerID?.uuidString ?? "unknown") producer=\(referenceTrace.producerOrder) cache=\(warmUse) origin=\(referenceTrace.origin.rawValue) cid=\(value.cid) q=\(quality) selectedQ=\(plan.variant.quality) networkEpoch=\(referenceTrace.networkEpoch) joinBudgetNs=\(referenceTrace.joinBudgetNanoseconds)")
         onReferenceReady?(referenceTrace)
