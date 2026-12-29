@@ -1,6 +1,9 @@
 import Foundation
 import QuartzCore
 import XCTest
+#if os(iOS) && !DEBUG
+import Security
+#endif
 #if os(iOS)
 import AVFoundation
 import CoreVideo
@@ -62,7 +65,35 @@ import os
         library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused && ordinaryMode != .manualBase && ordinaryMode != .avPlayerPaused)
         if ordinaryMode == .manualBase{library.setPlaybackCDNPreference(.baseURL)}
         if ordinaryMode == .guestRecommendation{library.setGuestModeEnabled(true)}
+        #if DEBUG
         let account=SessionStore(keychain:.inMemory(service:namespace))
+        #else
+        // Optimized fixtures use the existing production injection initializer,
+        // never a real keychain item or a DEBUG-only helper.
+        var items:[String:Data]=[:]
+        let operations=KeychainOperations(
+            update:{query,attributes in
+                guard let key=query[kSecAttrAccount as String] as? String,
+                      items[key] != nil else{return errSecItemNotFound}
+                items[key]=attributes[kSecValueData as String] as? Data
+                return errSecSuccess
+            },
+            add:{query in
+                guard let key=query[kSecAttrAccount as String] as? String else{return errSecParam}
+                items[key]=query[kSecValueData as String] as? Data
+                return errSecSuccess
+            },
+            read:{query in
+                guard let key=query[kSecAttrAccount as String] as? String,
+                      let data=items[key] else{return(errSecItemNotFound,nil)}
+                return(errSecSuccess,data)
+            },
+            delete:{query in
+                guard let key=query[kSecAttrAccount as String] as? String else{return errSecParam}
+                items[key]=nil;return errSecSuccess
+            })
+        let account=SessionStore(keychain:KeychainStore(service:namespace,defaults:defaults,operations:operations))
+        #endif
         if ordinaryMode != .guest {
             try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"])
         }
