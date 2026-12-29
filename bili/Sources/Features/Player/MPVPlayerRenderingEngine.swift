@@ -6003,13 +6003,32 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let directStartupAllowed = admittedVideoSeed?.foregroundGrant?.permits(bvid:source.metricsID,cid:admittedVideoSeed?.cid ?? 0) == true
                 && viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) && !$0.isStandbyPrewarm } == true
             let authorizedTapSignal = startupTapSignal != nil && source.startupTapIntent?.measurementOnly == false
-            if (!authorizedTapSignal && !directStartupAllowed) || source.resumeTime > 0.25 || !request.isVideoEnabled ||
+            // A real reference receipt, not a synthetic measurement, owns
+            // parked media through actual native enqueue. No old mobile seed
+            // is required. Restore raw fallback if this startup capability
+            // was retired independently of the current signed media owner.
+            let authorizedReferenceSignal:Bool = {
+                guard let referenceRound,let context,let relay=startedRelay,self.videoRangeRelay===relay,
+                      context.isCurrentScope(),context.securityOwner(),
+                      context.receipt.referenceColdStartupAuthorized,
+                      context.receipt.referenceStartupOwnerID==context.receipt.id,
+                      CACurrentMediaTime()-context.receipt.confirmedAt<=30,
+                      context.receipt.canAdoptRecoveredPlan(referenceRound.plan),
+                      MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,referenceRound.plan,
+                        compatibility:referenceRound.plan.usesAudioCompatibilityFallback),
+                      let local=URL(string:resolvedPrimaryURLString),let pin=relay.pinnedDeclaredVideoURL(for:local),
+                      referenceRound.plan.videoCandidates.contains(pin),viewModel.map({context.owns(ownerID:$0.referencePlaybackOwnerID)
+                          && ActivePlaybackCoordinator.shared.isActive($0) && !$0.isStandbyPrewarm})==true
+                else{return false}
+                return true
+            }()
+            if (!authorizedTapSignal && !directStartupAllowed && !authorizedReferenceSignal) || source.resumeTime > 0.25 || !request.isVideoEnabled ||
                 viewModel?.wantsAutoplay != true || viewModel?.isPictureInPictureActive != false ||
                 UIApplication.shared.applicationState != .active {
                 activeForegroundStartupGrant?.retire()
                 startedRelay?.discardVideoStartupHandoff()
             }
-            if authorizedTapSignal,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
+            if authorizedTapSignal || authorizedReferenceSignal,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
                UIApplication.shared.applicationState == .active,
                let relay=startedRelay,self.videoRangeRelay===relay,let localURL=URL(string:resolvedPrimaryURLString) {
                 relay.admitNativeBodyHealthSample(sessionID:"\(source.metricsID)-\(generation)",planScope:audioRecoveryScope,
