@@ -814,10 +814,11 @@ nonisolated private struct MPVAudioRecoveryReport: Sendable, Equatable {
     let nativeSeekEpoch:UInt64?
     let attemptReceipt:SharedAudioAttemptReceipt?
     let didUnpauseImmediately:Bool
+    let referenceRetainedAudioToken:UUID?
 
     init(_ event: MPVAudioRecoveryEvent, url: String? = nil, reason: String? = nil,
          nativeLoadToReadyMs:String?=nil,nativeFileToReadyMs:String?=nil,nativeSeekEpoch:UInt64?=nil,attemptReceipt:SharedAudioAttemptReceipt?=nil,
-         didUnpauseImmediately:Bool=false) {
+         didUnpauseImmediately:Bool=false,referenceRetainedAudioToken:UUID?=nil) {
         self.event = event
         self.host = url.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "unknown"
         self.audioHost = url.flatMap { raw in
@@ -829,6 +830,7 @@ nonisolated private struct MPVAudioRecoveryReport: Sendable, Equatable {
         self.nativeSeekEpoch=nativeSeekEpoch
         self.attemptReceipt=attemptReceipt
         self.didUnpauseImmediately=didUnpauseImmediately
+        self.referenceRetainedAudioToken=referenceRetainedAudioToken
     }
 }
 
@@ -1464,6 +1466,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
     let outerAudioBudgetSeconds: TimeInterval
     let audioRecoveryScope: PlaybackCDNRouteHealthScope
     let audioAttemptReceipt: SharedAudioAttemptReceipt?
+    let referenceRetainedAudioPlan:MacDeclaredPlaybackPlan?
     let recoveryHeaders: MPVHTTPHeaderConfiguration
     let headers: MPVHTTPHeaderConfiguration
     let resumeTime: TimeInterval
@@ -1588,6 +1591,19 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var audioPendingEventTiming:MPVAudioPendingEventTiming?
         private var audioRecoveryTimer: DispatchWorkItem?
         private var exhaustedAudioRecovery = false
+        private struct ReferenceRetainedAudioOffer {
+            let token:UUID
+            let generation:Int
+            let seekEpoch:UInt64
+            let incarnation:UInt64
+            let path:String
+            let oldPlan:MacDeclaredPlaybackPlan
+            let deadline:DispatchTime
+        }
+        private var referenceRetainedOffer:ReferenceRetainedAudioOffer?
+        private var referenceRetainedEligible=false
+        private var referenceRetainedSawRestart=false
+        private var referenceRetainedObservedAdvance=false
         private var recoveryHeaders: MPVHTTPHeaderConfiguration?
         private var backupProbeLease: MPVAudioStartupPrecheck.BackupProbeLease?
         private var mobileLocalAudio: MobileExperimentalAudioAttachment?
@@ -1987,6 +2003,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.startPacingIfEnabled(handle, rate: request.playbackRate)
                 self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                 self.activeLoadRequest = request
+                self.referenceRetainedEligible=request.referenceRetainedAudioPlan != nil
+                self.referenceRetainedSawRestart=false
+                self.referenceRetainedObservedAdvance=false
                 self.pendingLocalAudioSeek = nil
                 let hasDeferredPrimary = request.deferredInitialPrimary != nil
                 self.backupProbeLease = request.backupProbeLease
@@ -2371,6 +2390,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                       generation == self.currentGeneration,
                       let handle = self.mpv
                 else { return }
+                self.referenceRetainedOffer=nil;self.referenceRetainedEligible=false
                 let activeIncarnation = self.handleIncarnation
                 let activeAddress = UInt(bitPattern: handle)
                 guard self.handleIncarnationState.matches(
@@ -2484,6 +2504,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         private func cancelAudioRecovery(_ handle: OpaquePointer,preservesStartupTrace:Bool=false,discardAcceptedLocalAudio:Bool=false) {
+            referenceRetainedOffer=nil
+            referenceRetainedEligible=false
             if !preservesStartupTrace{audioStartupTrace=nil}
             audioPendingEventTiming=nil
             if let pendingAudioCommand=audioStartup.pendingCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
@@ -2707,6 +2729,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
         /// Emitted before `.fileLoaded` so resumed `time-pos` never triggers first-frame early.
         private func recordObservedPosition(_ position: Double, into batch: inout [MPVRuntimeEvent]) {
             let generation = currentGeneration
+            if referenceRetainedEligible,fileLoadedGeneration==generation,referenceRetainedSawRestart,
+               let request=activeLoadRequest,position.isFinite,position > request.resumeTime+0.05 {
+                referenceRetainedObservedAdvance=true
+            }
             let (legacyEpoch, tapSignal) = positionCacheLock.withLock { state -> (UInt64?, UUID?) in
                 guard state.generation == generation, state.requestedSeekTarget == nil,
                       position.isFinite, position >= 0 else { return (nil, nil) }
@@ -2791,6 +2817,95 @@ nonisolated private struct MPVLoadRequest: Sendable {
             MPVExternalAudioHostAvoidance.shared.clear(host: rawURL, scope: scope)
         }
 
+        private static func hasReferenceRetainedVideo(_ handle:OpaquePointer)->Bool {
+            stringProperty(handle,"current-tracks/video/selected")=="yes"
+                && (int64Property(handle,"video-params/w") ?? 0)>1
+                && (int64Property(handle,"video-params/h") ?? 0)>1
+                && flagProperty(handle,"eof-reached") != true
+        }
+        private static func hasNoReferenceDecodedAudio(_ handle:OpaquePointer)->Bool {
+            stringProperty(handle,"current-tracks/audio/selected") != "yes"
+                && !(doubleProperty(handle,"audio-params/samplerate").map{$0.isFinite && $0>0} ?? false)
+        }
+        private func makeReferenceRetainedOffer(_ handle:OpaquePointer,reason:String?,receiptIsCurrent:Bool)->ReferenceRetainedAudioOffer? {
+            let now=DispatchTime.now()
+            guard referenceRetainedEligible,referenceRetainedOffer==nil,receiptIsCurrent,
+                  let request=activeLoadRequest,let plan=request.referenceRetainedAudioPlan,
+                  request.generation==currentGeneration,request.isVideoEnabled,
+                  let receipt=audioStartup.attemptReceipt,receipt.isValid,receipt.admittedURLs==Set(plan.audioCandidates),
+                  let fence=audioReceiptFence,fence.seekEpoch==0,
+                  let path=audioStartup.mediaURL,path==request.primaryURL,
+                  reason != "endBeforeAudioReady",reason != "headerErr",reason != "localAudioInconclusive",
+                  audioRecoveryScope==plan.scope,plan.scope.isCurrent(),plan.networkSelection == .current(),
+                  plan.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true,
+                  mobileLocalAudio==nil,audioStartup.experimentalRelayCommandID==nil,
+                  audioStartup.acceptedExperimentalRelay==nil,
+                  let actualPosition=Self.doubleProperty(handle,"time-pos"),actualPosition.isFinite,
+                  actualPosition<=request.resumeTime+0.05,Self.hasNoReferenceDecodedAudio(handle),
+                  MacRetainedAudioCompatibilityPolicy.allows(ownerAllows:true,
+                    hardDeadline:audioStartup.deadline.map{now >= $0} ?? true,
+                    fileLoaded:fileLoadedGeneration==currentGeneration,restarted:referenceRetainedSawRestart,
+                    advanced:referenceRetainedObservedAdvance,pathMatches:Self.stringProperty(handle,"path")==path,
+                    healthyVideo:Self.hasReferenceRetainedVideo(handle),pendingCommand:audioStartup.pendingCommand != nil,
+                    receiptExhausted:receipt.hasExhaustedEligible),Self.setFlagProperty(handle,"pause",true)>=0 else{return nil}
+            return .init(token:UUID(),generation:currentGeneration,seekEpoch:fence.seekEpoch,incarnation:handleIncarnation,
+                path:path,oldPlan:plan,deadline:now + 2)
+        }
+        func retireReferenceRetainedAudio(generation:Int) {
+            queue.async{[weak self] in
+                guard let self,self.currentGeneration==generation else{return}
+                self.referenceRetainedEligible=false
+                if let parked=self.referenceRetainedOffer {
+                    self.referenceRetainedOffer=nil
+                    if let handle=self.mpv,Self.stringProperty(handle,"path")==parked.path {_=Self.runCommand(handle,["stop"])}
+                }
+            }
+        }
+        func reattachReferenceRetainedAudio(token:UUID,generation:Int,plan:MacDeclaredPlaybackPlan,ordered:[URL],
+            receipt:SharedAudioAttemptReceipt,lease:MPVAudioStartupPrecheck.BackupProbeLease?,
+            ownerCurrent:@escaping @Sendable ()->Bool,completion:@escaping @Sendable(Bool)->Void) {
+            queue.async{[weak self] in
+                guard let self,let offer=self.referenceRetainedOffer,offer.token==token else{lease?.dispose();completion(false);return}
+                // One opaque parked token belongs to one attempt. It cannot be
+                // replayed after rejection, timeout, a load, or a seek.
+                self.referenceRetainedOffer=nil
+                guard !self.isShutDown,ownerCurrent(),self.currentGeneration==generation,offer.generation==generation,
+                      self.handleIncarnation==offer.incarnation,DispatchTime.now()<offer.deadline,
+                      let handle=self.mpv,let request=self.activeLoadRequest,request.generation==generation,
+                      self.positionCacheLock.withLock({$0.generation==generation && $0.seekGeneration==offer.seekEpoch && $0.requestedSeekTarget==nil}),
+                      self.fileLoadedGeneration==generation,self.referenceRetainedSawRestart,!self.referenceRetainedObservedAdvance,
+                      self.audioStartup.pendingCommand==nil,Self.stringProperty(handle,"path")==offer.path,
+                      Self.flagProperty(handle,"pause")==true,Self.hasReferenceRetainedVideo(handle),Self.hasNoReferenceDecodedAudio(handle),
+                      let position=Self.doubleProperty(handle,"time-pos"),position.isFinite,position<=request.resumeTime+0.05,
+                      let oldManifest=offer.oldPlan.manualManifest,let manifest=plan.manualManifest,
+                      oldManifest.bvid==manifest.bvid,oldManifest.cid==manifest.cid,
+                      offer.oldPlan.scope==plan.scope,plan.scope.isCurrent(),
+                      offer.oldPlan.accountMID==plan.accountMID,offer.oldPlan.credentialVersion==plan.credentialVersion,
+                      offer.oldPlan.networkSelection==plan.networkSelection,plan.networkSelection == .current(),
+                      offer.oldPlan.streamSource==plan.streamSource,
+                      MacRetainedAudioCompatibilityPolicy.matchesSignedVideo(old:offer.oldPlan.variant.videoStream,new:plan.variant.videoStream,
+                        oldURL:offer.oldPlan.variant.videoURL,newURL:plan.variant.videoURL,oldCandidates:offer.oldPlan.videoCandidates,
+                        newCandidates:plan.videoCandidates,expiration:manifest.expiresAt),
+                      receipt.isValid,receipt.matchesDeclaredStream(plan.variant.audioStream),receipt.admittedURLs==Set(plan.audioCandidates),!ordered.isEmpty,
+                      ordered.allSatisfy({plan.audioCandidates.contains($0) && DASHAudioRecovery.accepts($0) && !receipt.exactFailedURLs.contains($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)})
+                else{lease?.dispose();completion(false);return}
+                // Same Mac rearm reducer, no loadfile, no new video listener,
+                // no forced unpause. Current audio-session authorization still owns playback.
+                self.exhaustedAudioRecovery=false;self.backupProbeLease=lease
+                self.audioRecoveryScope=plan.scope;self.recoveryHeaders=request.recoveryHeaders
+                self.audioReceiptFence = .init(generation:generation,seekEpoch:offer.seekEpoch)
+                self.audioStartup.begin(mediaURL:offer.path,primary:nil,deferred:nil,fallback:ordered.map(\.absoluteString),
+                    outerBudget:request.outerAudioBudgetSeconds,isPrimary:false,receipt:receipt)
+                let now=DispatchTime.now();self.audioStartup.loadStart=now
+                _=self.audioStartup.reduce(.fileLoaded(selected:false,now:now))
+                completion(true)
+                var batch:[MPVRuntimeEvent]=[]
+                self.checkExternalAudioRecoveryIfNeeded(handle,into:&batch)
+                if !batch.isEmpty {self.eventHandler(generation,batch)}
+                if self.mpv != nil,self.audioStartup.active{self.scheduleAudioRecoveryDeadlineCheck(epoch:self.audioRecoveryEpoch)}
+            }
+        }
+
         private func finishAudioRecovery(
             _ handle: OpaquePointer,
             status: MPVAudioRecoveryEvent,
@@ -2852,13 +2967,28 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 let message=fields.sorted(by:{$0.key<$1.key}).map{"\($0.key)=\($0.value)"}.joined(separator:" ")
                 batch.append(.audioStartupDiagnostic("phase=audioTerminalEvidenceV1 gen=\(currentGeneration) \(message)",seekEpoch))
             }
+            let retainedOffer=status == .exhausted ? makeReferenceRetainedOffer(handle,reason:reason,receiptIsCurrent:receiptIsCurrent):nil
             let report=MPVAudioRecoveryReport(status,url:targetURL,reason:reason,
                 nativeLoadToReadyMs:isReady ? trace.map{MPVAudioStartupTrace.milliseconds(from:$0.loadAt,to:now)}:nil,
                 nativeFileToReadyMs:isReady ? trace.map{MPVAudioStartupTrace.milliseconds(from:$0.fileLoadedAt,to:now)}:nil,
                 nativeSeekEpoch:isReady ? trace?.seekEpoch:receiptFence?.seekEpoch,
                 attemptReceipt:(receiptIsCurrent && reason != "localAudioInconclusive") ? audioStartup.attemptReceipt:nil,
-                didUnpauseImmediately:didUnpauseImmediately)
+                didUnpauseImmediately:didUnpauseImmediately,referenceRetainedAudioToken:retainedOffer?.token)
             cancelAudioRecovery(handle,preservesStartupTrace:isReady && !didUnpauseImmediately)
+            if let retainedOffer {
+                referenceRetainedOffer=retainedOffer
+                referenceRetainedEligible=false
+                queue.asyncAfter(deadline:retainedOffer.deadline){[weak self] in
+                    guard let self,self.currentGeneration==retainedOffer.generation,
+                          self.referenceRetainedOffer?.token==retainedOffer.token else{return}
+                    self.referenceRetainedOffer=nil
+                    // Only the bounded parked owner is retired. A newer load or
+                    // reattached owner has a different token and is untouched.
+                    if let handle=self.mpv,Self.stringProperty(handle,"path")==retainedOffer.path {
+                        _=Self.runCommand(handle,["stop"])
+                    }
+                }
+            }
             batch.append(.audioRecovery(report))
         }
 
@@ -3592,6 +3722,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         if let position { _ = state.observe(position, generation: currentGeneration) }
                         return state.seekGeneration
                     }) else { continue }
+                    if referenceRetainedEligible,fileLoadedGeneration==currentGeneration,epoch==0 {
+                        referenceRetainedSawRestart=true
+                        if let position,let request=activeLoadRequest,position > request.resumeTime+0.05 {
+                            referenceRetainedObservedAdvance=true
+                        }
+                    }
                     scheduleDemuxerCacheObservation(force: true)
                     self.startAutoBenchIfNeeded(handle)
                     batch.append(.playbackRestart(epoch))
@@ -3612,6 +3748,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     // Cache ownership is stricter than terminal delivery. The current open may
                     // fail before START_FILE or without a readable single-entry playlist.
                     if playlistLoadEpoch.handleEndFile(playlistEntryID: entryID) {
+                        referenceRetainedOffer=nil;referenceRetainedEligible=false
                         fileLoadedGeneration = nil
                         audioStartupTrace = nil
                         cacheObservationWorkItem?.cancel()
@@ -4071,6 +4208,64 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var referenceDASHCurrent:(()->Bool)?
     private var referencePlaybackContext:ReferencePlaybackContext?
     private var referenceBackendRequired=false
+    private(set) var referenceRetainedAudioToken:UUID?
+    private var referenceSubmittedVideoPath:URL?
+    var referenceNativeAttempt:MPVDirectVideoOpenReceipt.Attempt {.mobile(playbackGeneration)}
+    var referenceSubmittedDeclaredVideoURL:URL? {
+        guard let path=referenceSubmittedVideoPath else{return nil}
+        if let relay=videoRangeRelay {return relay.pinnedDeclaredVideoURL(for:path)}
+        return attemptedDirectVideoURL==path ? path:nil
+    }
+    private func retireReferenceRetainedAudio() {
+        guard referenceBackendRequired || referenceRetainedAudioToken != nil else{return}
+        referenceRetainedAudioToken=nil
+        #if canImport(Libmpv)
+        runtime?.retireReferenceRetainedAudio(generation:playbackGeneration)
+        #endif
+    }
+    func reattachReferenceRetainedAudio(token:UUID,plan:MacDeclaredPlaybackPlan,ordered:[URL],
+        receipt:SharedAudioAttemptReceipt,lease:MPVAudioStartupPrecheck.BackupProbeLease?,
+        ownerCurrent:@escaping @Sendable ()->Bool) async ->Bool {
+        #if canImport(Libmpv)
+        guard !Task.isCancelled,referenceRetainedAudioToken==token,let context=referencePlaybackContext,
+              context.isCurrentScope(),ownerCurrent(),let runtime,let oldSource=source,
+              let manifest=plan.manualManifest,manifest.bvid==oldSource.metricsID,
+              plan.scope.isCurrent(),receipt.matchesDeclaredStream(plan.variant.audioStream),
+              let video=plan.variant.videoURL,let audio=plan.variant.audioURL else{lease?.dispose();return false}
+        let generation=playbackGeneration,seek=currentSeekFenceGeneration
+        let oldError=lastErrorMessage,oldReason=lastPlaybackFailureReason
+        let oldFailed=hasFailedCurrentMedia
+        referenceRetainedAudioToken=nil
+        // Install the selected exact descriptor before queue readiness may
+        // return. This does not create a new media request or change the video.
+        source=PlayerStreamSource(metricsID:oldSource.metricsID,videoURL:video,audioURL:audio,
+            videoStream:plan.variant.videoStream,audioStream:plan.variant.audioStream,alternateVideoRenditions:[],
+            referer:oldSource.referer,httpHeaders:oldSource.httpHeaders,title:oldSource.title,durationHint:oldSource.durationHint,
+            isLiveStream:false,isLiveHLS:false,liveHLSFormat:nil,resumeTime:oldSource.resumeTime,
+            dynamicRange:plan.variant.dynamicRange,cdnPreference:plan.networkSelection.preference,
+            requestedCDNPreference:plan.networkSelection.preference,playbackContentMode:oldSource.playbackContentMode,
+            advertisedAudio:manifest.data.dash?.audio ?? [],prefersBackupAudioURL:manifest.backup)
+        let oldReceiptContext=audioReceiptContext
+        audioReceiptContext=(generation,plan.scope,liveAudioProbeContextTokenProvider?() ?? "",.init(generation:generation,seekEpoch:seek))
+        hasFailedCurrentMedia=false;lastErrorMessage=nil;lastPlaybackFailureReason=nil
+        isWaitingForExternalAudio=true;isWaitingForInitialExternalAudioOpen=false;externalAudioWaitDeadline=nil
+        activeBackupProbeLease=lease
+        syncImmediateUnpauseAllowed()
+        let accepted:Bool=await withCheckedContinuation { continuation in
+            runtime.reattachReferenceRetainedAudio(token:token,generation:generation,plan:plan,ordered:ordered,
+                receipt:receipt,lease:lease,ownerCurrent:ownerCurrent,completion:{continuation.resume(returning:$0)})
+        }
+        guard isCurrentGeneration(generation),currentSeekFenceGeneration==seek,self.runtime===runtime else{return false}
+        if !accepted {
+            source=oldSource;audioReceiptContext=oldReceiptContext;hasFailedCurrentMedia=oldFailed
+            lastErrorMessage=oldError;lastPlaybackFailureReason=oldReason;isWaitingForExternalAudio=false
+            activeBackupProbeLease=nil;syncImmediateUnpauseAllowed()
+        }
+        return accepted
+        #else
+        lease?.dispose();return false
+        #endif
+    }
     var usesReferenceDASHPreparation:Bool {referenceBackendRequired}
     func configureReferenceDASHPlan(_ plan:MacDeclaredPlaybackPlan?,isCurrent:(()->Bool)?=nil) {
         referenceDASHPlan=plan;referenceDASHCurrent=isCurrent
@@ -4817,6 +5012,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             : !manualRecoveryTracks.isEmpty
         finishAndEmitPresentationWindow(at: CACurrentMediaTime())
         clearTapDrawableMeasurement()
+        referenceRetainedAudioToken=nil;referenceSubmittedVideoPath=nil
         playbackGeneration &+= 1
         let generation = playbackGeneration
         #if !targetEnvironment(simulator)
@@ -5936,6 +6132,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 outerAudioBudgetSeconds: source.dynamicRange.isHDR ? 17.0 : 6.7,
                 audioRecoveryScope: audioRecoveryScope,
                 audioAttemptReceipt:audioAttemptReceipt,
+                referenceRetainedAudioPlan: {
+                    guard let context,let plan=capturedReferencePlan,referencePrepared != nil,
+                          MacRetainedAudioCompatibilityPolicy.allowsRecoveryRound(refreshAttempts:context.recoveryOwner.refreshAttempts,
+                            compatibilityAttempts:context.recoveryOwner.compatibilityHistory.attempts,automatic:plan.networkSelection.isAutomatic,
+                            usesCompatibility:plan.usesAudioCompatibilityFallback),
+                          source.resumeTime<=0.25,!isAudioOnly,!source.isLiveStream else{return nil}
+                    return plan
+                }(),
                 recoveryHeaders: Self.buildHTTPHeaderConfiguration(referer: "https://www.bilibili.com/",
                     httpHeaders: DASHAudioRecovery.mediaHeaders(referenceEffectiveSource.httpHeaders)),
                 headers: headers,
@@ -6050,6 +6254,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     playbackURL:localURL,usedRescue:resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue==true)
             }
             syncImmediateUnpauseAllowed()
+            if referenceRound != nil {referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)}
             bridge.loadMedia(request,startupTapSignal:startupTapSignal)
             onLoadingProgressChange?(0.55)
 
@@ -6173,6 +6378,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     func pauseForAppBackground() {
+        retireReferenceRetainedAudio()
         invalidateTapMeasurement(reason:"background")
         guard !isStopped else { return }
         pendingPresentationWindowTrigger = nil
@@ -6206,6 +6412,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     func stop(synchronousVideoSuspend: Bool) {
+        retireReferenceRetainedAudio();referenceSubmittedVideoPath=nil
         retireForegroundStartupGrant()
         videoRangeRelay?.discardVideoStartupHandoff()
         clearTapDrawableMeasurement()
@@ -6410,6 +6617,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     func seek(toTime time: TimeInterval) -> TimeInterval? {
         invalidateTapMeasurement(reason:"seek")
         guard hasMedia else { return nil }
+        retireReferenceRetainedAudio()
         cancelLiveScrubPreview()
         disposeActiveBackupProbeLease()
         let target = clampSeekTime(time, durationHint: nil)
@@ -6696,6 +6904,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 switch report.event {
                 case .trying: observedAudioURLHost = nil
                 case .primaryReady, .attached:
+                    referenceRetainedAudioToken=nil
                     guard !hasFailedCurrentMedia else { continue }
                     observedRouteGeneration = generation
                     observedAudioURLHost = report.audioHost
@@ -6767,6 +6976,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         publishPlaybackState(.ready)
                     }
                 case .exhausted:
+                    referenceRetainedAudioToken=nil
+                    if let context=referencePlaybackContext,context.isCurrentScope(),
+                       let receiptContext=audioReceiptContext,receiptContext.generation==generation,receiptContext.scope.isCurrent(),
+                       receiptContext.seekFence.matches(generation:generation,seekEpoch:currentSeekFenceGeneration),
+                       receiptContext.token==(liveAudioProbeContextTokenProvider?() ?? ""),
+                       let receipt=report.attemptReceipt,receipt.isValid,receipt.matchesDeclaredStream(source?.audioStream),
+                       let epoch=report.nativeSeekEpoch,acceptsPositionEvent(epoch) {
+                        referenceRetainedAudioToken=report.referenceRetainedAudioToken
+                    }
                     observedAudioURLHost = nil
                     recordTapAttemptFailure(reason: "audioExhausted")
                     isWaitingForExternalAudio = false
@@ -7596,6 +7814,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     private func pauseInternal(deactivatesAudioSession: Bool, notifiesStateChange: Bool) {
         guard !isStopped else { return }
+        retireReferenceRetainedAudio()
         if activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil {
             retireForegroundStartupGrant()
         }
