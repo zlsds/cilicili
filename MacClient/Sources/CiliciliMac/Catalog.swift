@@ -559,6 +559,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         fileprivate let key:StartupWarmKey
         fileprivate let data:StartupData
         fileprivate let ownerID:UUID
+        fileprivate let admissionOrder:UInt64
     }
     /// Detail belongs to one pending broker owner, not another global cache.
     /// A detached claim alone may consume the completed authoritative default
@@ -2958,6 +2959,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         var reclaimedDetail:(Details,Double)?
         var warmUse="miss"
         var reusedOwner:UUID?,predictionAtClaim=false
+        // Capture authority before any pending join or network suspension. A
+        // claimed warm response retains its earlier request order instead.
+        let demandOrder = SharedStartupCacheWriteOrder.next()
+        var responseOrder:UInt64?
         // Consume exactly this package; all other speculative owners become cancellable.
         trimReadyStartupPackages()
         let claimed: StartupBroker.Claim
@@ -2975,6 +2980,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         cancelPendingStartupWarmup()
         switch claimed {
         case .ready(let ready): prepared=ready.value;warmUse="ready";reusedOwner=ready.ownerID
+            responseOrder=ready.admissionOrder
             predictionAtClaim=ready.retentionClass == .unopenedPrediction
         case .pending(let entry):
             do{
@@ -2984,7 +2990,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 if finished {
                     try Task.checkCancellation()
                     let value=try await entry.task.value
-                    if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){prepared=value;warmUse="joined";reusedOwner=entry.ownerID;predictionAtClaim = !entry.demand}
+                    if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){
+                        prepared=value;warmUse="joined";reusedOwner=entry.ownerID
+                        responseOrder=entry.admissionOrder;predictionAtClaim = !entry.demand
+                    }
                 } else {
                     // Claim already detached this exact pending owner, so viewport
                     // cancellation cannot kill it. Retain only completed detail,
@@ -3057,11 +3066,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     onDetailRequestStarted:onDetailRequestStarted,
                     reusedDetailWorkMs:resolvedDetails == nil ? reclaimedDetail?.1 ?? 0:0,immediateAdmission:immediateAdmission,
                     demandDetailObserver:demandDetailObserver)
-                reusedOwner=nil;predictionAtClaim=false
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
                 guard let resolved=resolve(value) else{throw CatalogError.unsupported}
                 plan=resolved
+                reusedOwner=nil;responseOrder=demandOrder;predictionAtClaim=false
             }catch{
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key,
@@ -3078,8 +3087,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             (selectedCID==nil || selectedCID==value.details.cid)
         // Only the current WindowState owner may commit this capability after
         // native drain and exact plan assignment. A cancelled open never promotes.
-        let commit:StartupCacheCommit? = canCache && acceptable(value,plan) && Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL
-            ? .init(key:key,data:value,ownerID:reusedOwner ?? UUID()):nil
+        let commit:StartupCacheCommit?
+        if canCache, acceptable(value,plan), Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL,
+            let responseOrder {
+            commit = .init(key:key,data:value,ownerID:reusedOwner ?? UUID(),admissionOrder:responseOrder)
+        } else { commit = nil }
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
         let measuredCache:String
         if let intent=startupTapIntent,warmUse=="ready" || warmUse=="joined"{
@@ -3111,7 +3123,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         guard !Task.isCancelled,let commit,commit.data.cid==cid,startupSpeculationIdentity(movie)==commit.key else{return}
         let now = Date()
         guard startupBroker.commitOpened(.init(ownerID:commit.ownerID,value:commit.data,date:commit.data.completedDate,
-            expiresAt:commit.data.expiresAt),for:[commit.key],now:now) else{return}
+            expiresAt:commit.data.expiresAt,admissionOrder:commit.admissionOrder),for:[commit.key],now:now) else{return}
         logStartupCandidate(movie.bvid,event:"retained",reason:"committedOpen",retentionClass:.openedStartup)
         trimReadyStartupPackages()
     }

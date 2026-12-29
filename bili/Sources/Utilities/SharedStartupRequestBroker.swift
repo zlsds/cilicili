@@ -1,4 +1,12 @@
 import Foundation
+import os
+
+/// Per-process ordering of admitted cache writes. Wall timestamps are solely
+/// freshness/expiry evidence; completion order must not reorder requests.
+nonisolated enum SharedStartupCacheWriteOrder {
+    private static let counter = OSAllocatedUnfairLock(initialState: UInt64(0))
+    static func next() -> UInt64 { counter.withLock { value in value &+= 1; return value } }
+}
 
 /// Identity of a media request, never a display title, URL or serialized cache key.
 /// nil CID is reserved for a desktop package that still must resolve authoritative detail.
@@ -50,7 +58,7 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
         let ownerID: UUID
         let task: Task<Result, Failure>
         let beganAt: Date
-        fileprivate let order: UInt64
+        let admissionOrder: UInt64
         var demand: Bool
         var context: Context?
     }
@@ -61,17 +69,23 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
         let retentionClass:StartupReadyRetentionClass
         // Actual application recency is separate from immutable request freshness.
         let openedAt:Date?
+        let admissionOrder: UInt64?
 
-        init(ownerID: UUID = UUID(), value: Value, date: Date, expiresAt: Date, retentionClass:StartupReadyRetentionClass = .other,openedAt:Date?=nil) {
+        init(ownerID: UUID = UUID(), value: Value, date: Date, expiresAt: Date, retentionClass:StartupReadyRetentionClass = .other,openedAt:Date?=nil,
+            admissionOrder: UInt64? = nil) {
             self.ownerID = ownerID
             self.value = value
             self.date = date
             self.expiresAt = expiresAt
             self.retentionClass=retentionClass
             self.openedAt=retentionClass == .openedStartup ? openedAt ?? date:nil
+            self.admissionOrder = admissionOrder
+        }
+        func assigningOrder(_ order: UInt64) -> Self {
+            .init(ownerID:ownerID,value:value,date:date,expiresAt:expiresAt,retentionClass:retentionClass,openedAt:openedAt,admissionOrder:order)
         }
         func markingOpened(at now:Date)->Self{
-            .init(ownerID:ownerID,value:value,date:date,expiresAt:expiresAt,retentionClass:.openedStartup,openedAt:now)
+            .init(ownerID:ownerID,value:value,date:date,expiresAt:expiresAt,retentionClass:.openedStartup,openedAt:now,admissionOrder:admissionOrder)
         }
         func isReusable(now: Date) -> Bool {
             PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now)
@@ -94,7 +108,6 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
         var ready: Ready?
     }
     private var records: [Key: Record] = [:]
-    private var sequence: UInt64 = 0
 
     var pendingKeys: [Key] { records.compactMap { $0.value.pending == nil ? nil : $0.key } }
     var readyEntries: [(key: Key, value: Ready)] {
@@ -108,9 +121,9 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
 
     mutating func start(key: Key, owner: UUID, task: Task<Result, Failure>, demand: Bool, beganAt: Date = Date(), context: Context? = nil) {
         removePending(key, cancel: true)
-        sequence &+= 1
         var record = records[key] ?? Record()
-        record.pending = Pending(ownerID: owner, task: task, beganAt: beganAt, order: sequence, demand: demand, context: context)
+        record.pending = Pending(ownerID: owner, task: task, beganAt: beganAt,
+            admissionOrder: SharedStartupCacheWriteOrder.next(), demand: demand, context: context)
         records[key] = record
     }
     @discardableResult mutating func promote(_ key: Key) -> Bool {
@@ -147,7 +160,7 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
         let limit = max(1, capacity)
         while pendingKeys.count >= limit {
             guard let oldest = records.filter({ $0.value.pending?.demand == false }).min(by: {
-                ($0.value.pending?.order ?? 0) < ($1.value.pending?.order ?? 0)
+                ($0.value.pending?.admissionOrder ?? 0) < ($1.value.pending?.admissionOrder ?? 0)
             })?.key else { return false }
             cancel(oldest)
         }
@@ -158,34 +171,52 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
         record.ready = value
         records[key] = record
     }
-    /// An entire response is published under its original owner and timestamps.
-    /// Alias keys are caller-certified identities of that same immutable response.
-    /// Either all keys are installed or none: a late older response cannot replace
-    /// one alias while another still refers to a newer package. Reusing an owner
-    /// never renews its original date or signed-media expiry.
+    /// A response keeps its admission order, owner and timestamps. The primary
+    /// key must still be writable; a newer response may protect an optional alias
+    /// without preventing this response's disjoint exact-quality key from being
+    /// stored. The whole decision and mutation happen in one owner turn.
     @discardableResult mutating func storeFreshReady(_ value: Ready, for keys: [Key],
         now: Date, otherTTL: TimeInterval = .infinity) -> Bool {
-        guard !keys.isEmpty, value.freshnessFailure(now: now, otherTTL: otherTTL) == nil,
-              readyEntries.allSatisfy({ $0.value.ownerID != value.ownerID
-                  || ($0.value.date == value.date && $0.value.expiresAt == value.expiresAt) }),
-              keys.allSatisfy({ key in
-                  guard let existing = ready(for: key) else { return true }
-                  if existing.ownerID == value.ownerID {
-                      return existing.date == value.date && existing.expiresAt == value.expiresAt
-                  }
-                  return existing.date <= value.date
-              }) else { return false }
-        for key in Set(keys) { store(value, for: key) }
+        guard let primary = keys.first, value.freshnessFailure(now: now, otherTTL: otherTTL) == nil else { return false }
+        let sameOwner = readyEntries.filter { $0.value.ownerID == value.ownerID }
+        let knownOrder = sameOwner.compactMap { $0.value.admissionOrder }.first
+        guard sameOwner.allSatisfy({ $0.value.date == value.date && $0.value.expiresAt == value.expiresAt
+            && ($0.value.admissionOrder == nil || $0.value.admissionOrder == knownOrder) }),
+            knownOrder == nil || value.admissionOrder == nil || knownOrder == value.admissionOrder else { return false }
+        let order = value.admissionOrder ?? knownOrder ?? SharedStartupCacheWriteOrder.next()
+        guard !readyEntries.contains(where: { $0.value.ownerID != value.ownerID && $0.value.admissionOrder == order }) else { return false }
+        let ordered = value.assigningOrder(order)
+        func canWrite(_ key: Key) -> Bool {
+            guard let existing = ready(for: key) else { return true }
+            if existing.ownerID == ordered.ownerID { return true } // immutable identity proved above
+            if let current = existing.admissionOrder { return current < order }
+            // Only legacy raw stores have no order. Never use equality as evidence
+            // that an unordered different owner is older.
+            return existing.date < ordered.date
+        }
+        guard canWrite(primary) else { return false }
+        let writable = Set(keys.filter(canWrite))
+        for key in writable { store(ordered, for: key) }
         return true
     }
-    /// Pending completion publishes only for the owner that is still installed. Desktop
-    /// detaches a claim first, so completion cannot repopulate the speculative slot.
+    /// A pending completion must use the original admission order, irrespective
+    /// of which quality alias completed first or how long the network took.
     @discardableResult mutating func publish(_ value: Ready, for key: Key, owner: UUID, now: Date,
         aliases: [Key] = [], otherTTL: TimeInterval = .infinity) -> Bool {
-        guard owns(key, owner: owner), value.ownerID == owner else { return false }
-        let published = storeFreshReady(value, for: [key] + aliases, now: now, otherTTL: otherTTL)
+        guard let pending = pending(for: key), pending.ownerID == owner, value.ownerID == owner,
+            value.admissionOrder == nil || value.admissionOrder == pending.admissionOrder else { return false }
+        let published = storeFreshReady(value.assigningOrder(pending.admissionOrder),
+            for: [key] + aliases, now: now, otherTTL: otherTTL)
         finish(key, owner: owner)
         return published
+    }
+    /// A warm-only hit can preserve an already proved exact-quality alias, but
+    /// must never refresh or overwrite an existing/waiting owner for that key.
+    @discardableResult mutating func addReadyAlias(_ alias: Key, from receipt: SharedPlaybackCacheReceipt<Key>,
+        now: Date, otherTTL: TimeInterval = .infinity, matches: (Key, Key) -> Bool) -> Bool {
+        guard alias != receipt.key, pending(for: alias) == nil, ready(for: alias) == nil,
+            matches(receipt.key, alias), let source = reopenReady(receipt, now: now, otherTTL: otherTTL) else { return false }
+        return storeFreshReady(source, for: [alias], now: now, otherTTL: otherTTL)
     }
     func freshReady(for key: Key, now: Date, otherTTL: TimeInterval = .infinity) -> Ready? {
         guard let value = ready(for: key), value.freshnessFailure(now: now, otherTTL: otherTTL) == nil else { return nil }
@@ -246,11 +277,13 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
     /// owner (desktop) or an exact READY receipt (mobile). The opened lane uses
     /// the common startup TTL; committing never renews a response's freshness.
     @discardableResult mutating func commitOpened(_ value: Ready, for keys: [Key], now: Date) -> Bool {
-        // A detached commit may arrive after another response was published. An
-        // equal wall timestamp cannot establish that the detached owner is newer.
-        guard keys.allSatisfy({ key in
-            guard let existing = ready(for: key), existing.ownerID != value.ownerID else { return true }
-            return existing.date < value.date
+        // Claimed packages must carry their original order. Direct foreground
+        // commits supply their authority-issued ticket; this cannot be changed
+        // merely by reopening a cached response. An untagged legacy value
+        // may only mark an existing exact owner, never re-admit a detached one.
+        guard value.admissionOrder != nil || keys.allSatisfy({ key in
+            guard let current = ready(for: key) else { return false }
+            return current.ownerID == value.ownerID && current.date == value.date && current.expiresAt == value.expiresAt
         }) else { return false }
         return storeFreshReady(value.markingOpened(at: now), for: keys, now: now)
     }

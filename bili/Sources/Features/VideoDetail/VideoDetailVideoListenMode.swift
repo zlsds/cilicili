@@ -1096,24 +1096,31 @@ extension VideoDetailViewModel {
     private func preloadVideoListenPgcEpisode(_ video: VideoItem) async {
         guard let cid = video.cid else { return }
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
-        let scopeToken = await VideoPreloadCenter.shared.currentScopeToken(
-            accountScope: playbackAccountScope, cdnPreference: cdnPreference)
+        let accountScope = playbackAccountScope
+        let preferredQuality = adaptiveStartupPreferredQuality
+        let targetQuality = targetPlaybackPreferredQuality
+        let scopeToken = await VideoPreloadCenter.shared.foregroundScopeSnapshot(
+            accountScope: accountScope, cdnPreference: cdnPreference)
+        guard !Task.isCancelled, playbackAccountScope == accountScope,
+            scopeToken.accountScope == accountScope,scopeToken.cdnKey == cdnPreference.cacheKey else { return }
+        let admissionOrder = SharedStartupCacheWriteOrder.next()
         do {
             let data: PlayURLData
             do {
                 data = try await api.fetchPgcPlayURL(
                     bvid: video.bvid, cid: cid, seasonID: video.pgcSeasonID, epID: video.pgcEpisodeID,
-                    preferredQuality: adaptiveStartupPreferredQuality)
+                    preferredQuality: preferredQuality)
             } catch {
                 guard !Task.isCancelled else { throw error }
                 data = try await api.fetchPlayURL(
-                    bvid: video.bvid, cid: cid, page: nil, preferredQuality: adaptiveStartupPreferredQuality)
+                    bvid: video.bvid, cid: cid, page: nil, preferredQuality: preferredQuality)
             }
             guard !Task.isCancelled else { return }
             await VideoPreloadCenter.shared.store(
-                data, bvid: video.bvid, cid: cid, page: nil, preferredQuality: adaptiveStartupPreferredQuality,
-                targetPreferredQuality: targetPlaybackPreferredQuality,
-                cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: scopeToken)
+                data, bvid: video.bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
+                targetPreferredQuality: targetQuality,
+                cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: scopeToken,
+                admissionOrder:admissionOrder)
             PlayerMetricsLog.record(
                 .manifestStage, metricsID: detail.bvid, title: detail.title,
                 message: "listenNextAudioPreload ready target=ep\(video.pgcEpisodeID ?? 0)")

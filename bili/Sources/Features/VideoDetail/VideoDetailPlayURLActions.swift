@@ -977,12 +977,15 @@ extension VideoDetailViewModel {
                     requiresHardwareDecode:libraryStore.forceHardwareDecodeEnabled,prefersBackupAudioURL:libraryStore.prefersBackupAudioURL,selected:selected){return .openedStartup}
             return .other
         }()
+        // Verified actual application, not the later background actor turn,
+        // establishes this foreground cache write's authority order.
+        let admissionOrder = SharedStartupCacheWriteOrder.next()
         trackBackgroundTask(Task(priority: .utility) { [weak self] in
             guard let self,self.ownsCommittedPlayURL(owner) else{return}
             await VideoPreloadCenter.shared.store(payload.data, bvid: owner.bvid, cid: owner.cid, page: owner.page,
                 preferredQuality: owner.context.preferredQuality, targetPreferredQuality: owner.context.targetQuality,
                 cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: payload.scopeToken,
-                retentionClass:retention)
+                retentionClass:retention,admissionOrder:admissionOrder)
         })
     }
     private func applyNetworkPlayURLData(
