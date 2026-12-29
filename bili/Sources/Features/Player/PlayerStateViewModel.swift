@@ -878,13 +878,36 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return true
         }
         if reason.category != .externalAudioExhausted {
-            guard let retry=recovery.reserveVideoRetry(plan:initialPlan,reason:reason,currentAttempt:nativeAttempt,
+            if let retry=recovery.reserveVideoRetry(plan:initialPlan,reason:reason,currentAttempt:nativeAttempt,
                 actualDeclaredURL:declaredVideo,actualDirect:reason.directVideoOpenReceipt?.attempt==nativeAttempt &&
                     reason.directVideoOpenReceipt?.exactURL==declaredVideo,
-                existingExcluded:candidate.currentStartConfirmedFailedVideoURLs,hasPresented:hasPresentedPlayback,ownerCurrent:current()),
-                  context.commitRecoveredPlan(retry.plan,expected:initialPlan,ownerID:referencePlaybackOwnerID,base:base,
+                existingExcluded:candidate.currentStartConfirmedFailedVideoURLs,hasPresented:hasPresentedPlayback,ownerCurrent:current()) {
+                guard context.commitRecoveredPlan(retry.plan,expected:initialPlan,ownerID:referencePlaybackOwnerID,base:base,
                     apply:{self.commitReferenceRecoveredSource(expected:base,replacement:$0,fence:fence,engine:candidate)}) != nil else{return false}
-            finishReferenceNativeRebuild(candidate,context:context,preservedIntent:preservedIntent)
+                finishReferenceNativeRebuild(candidate,context:context,preservedIntent:preservedIntent)
+                return true
+            }
+            guard let ticket=recovery.reserveDeclaredRefresh(plan:initialPlan,trigger:.terminal(reason),
+                ownerCurrent:current(),actualNativeTerminal:true) else{return false}
+            let taskID=UUID();referenceNativeRecoveryTaskID=taskID
+            candidate.stop()
+            referenceNativeRecoveryTask=Task{@MainActor [weak self,weak candidate,weak context] in
+                guard let self,let candidate,let context else{return}
+                defer{if self.referenceNativeRecoveryTaskID==taskID {self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil}}
+                do{
+                    let result=try await recovery.resolveDeclaredRefresh(ticket,ownerCurrent:current)
+                    guard current(),!Task.isCancelled,
+                          context.commitRecoveredPlan(result.plan,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,base:base,
+                            apply:{self.commitReferenceRecoveredSource(expected:base,replacement:$0,fence:fence,engine:candidate)}) != nil else{throw CancellationError()}
+                    self.finishReferenceNativeRebuild(candidate,context:context,preservedIntent:preservedIntent)
+                }catch{
+                    guard current(),!Task.isCancelled else{return}
+                    recovery.retire();self.recordPlaybackFailure(message:error.localizedDescription,reason:reason)
+                    self.playbackPhase = .failed(self.errorMessage)
+                    self.onPlaybackFailureWithReason?(self.errorMessage,self.lastFailureReason)
+                    self.onPlaybackFailure?(self.errorMessage)
+                }
+            }
             return true
         }
         let receipt=reason.audioAttemptReceipt ?? SharedAudioAttemptReceipt(admitted:[])

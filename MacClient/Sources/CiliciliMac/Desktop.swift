@@ -1075,6 +1075,9 @@ nonisolated struct MacRelatedReturnStack {
             referencePreparation=SharedReferenceDASHPreparation(plan:plan,mediaID:mediaID,attempt:attempt,nativeAttempt:.desktop(attempt))
         }else{referencePreparation=nil}
         if let plan=activePlan,SharedReferenceDASHPreparation.isSingleProgressive(plan) {
+            if referenceRecovery==nil,let movie=current,let cid=currentCID {
+                referenceRecovery=SharedReferenceDASHRecoveryOwner(mediaID:mediaID,movie:movie,cid:cid,catalog:catalog)
+            }
             let reference=SharedReferenceDASHPreparation(plan:plan,mediaID:mediaID,attempt:attempt,nativeAttempt:.desktop(attempt))
             let exactOwner=generation==mediaID && nativeSession.ownsPreparation(attempt) && catalog.isCurrentSelection(plan)
                 && plan.manualManifest?.bvid==current?.bvid && plan.manualManifest?.cid==currentCID
@@ -1937,7 +1940,7 @@ nonisolated struct MacRelatedReturnStack {
     /// original startup policy's genuine exhaustion.
     private func beginEarlyAudioRefreshIfEligible(receipt:SharedAudioAttemptReceipt?,audioURL:URL?,mediaID:UUID,attempt:UUID){
         guard generation==mediaID,nativeGeneration==attempt,earlyAudioFreshTask==nil,audioRecoveryRefreshAttempts==0,
-              let receipt,let audioURL,receipt.unconfirmedProbeURLs==[audioURL],let plan=activePlan,
+              referenceRecovery?.declaredRefreshUsed != true,let receipt,let audioURL,receipt.unconfirmedProbeURLs==[audioURL],let plan=activePlan,
               let stream=plan.variant.audioStream,receipt.qualifiesEarlySameSpecRefresh(stream:stream),
               let movie=current,!movie.isPGC,let cid=currentCID,catalog.isCurrentSelection(plan),plan.networkSelection.isAutomatic,
               NetworkPathSnapshot.shared.networkUnavailable != true,
@@ -2283,6 +2286,50 @@ nonisolated struct MacRelatedReturnStack {
                 if retainedToken != nil{self.native.stop()}
                 self.recordTerminalStartupFailure("referenceNativeAudioRecoveryFailed")
                 self.ready=false;self.loadingPlayback=false;self.pendingNativeURL=nil;self.playbackIssue=DASHAudioRecovery.exhausted
+                self.stopRelay(next:.terminal)
+            }
+        }
+        return true
+    }
+
+    /// Actual submitted MPV terminal, after the shared route retry has failed.
+    /// Spend the common declaration-refresh slot, not an invented audio receipt.
+    private func beginReferenceDeclaredNativeRefresh(_ reference:SharedReferenceDASHRecoveryOwner,plan:MacDeclaredPlaybackPlan,
+        reason:HLSBridgeFailureReason,mediaID:UUID,attempt:UUID)->Bool {
+        guard generation==mediaID,nativeSession.submittedAttempt==attempt,audioRecoveryRefreshTask==nil,
+              !editingSeek,!manualSwitchPending,earlyAudioFreshTask==nil,
+              let ticket=reference.reserveDeclaredRefresh(plan:plan,trigger:.terminal(reason),
+                  ownerCurrent:catalog.isCurrentSelection(plan),actualNativeTerminal:true,
+                  allowFresh:!earlyAudioRefreshOwner.hasReservedExactRequest) else{return false}
+        guard let loadID=playURLLoadCoordinator.begin(entryIntent:.recovery) else{reference.retire();return false}
+        let previousPosition=position
+        pendingNativeURL=nil;native.stop();stopRelay()
+        ready=false;loadingPlayback=true;playbackIssue=nil;nativeStage="刷新同规格播放地址"
+        let current:@MainActor @Sendable()->Bool={[weak self,weak reference] in
+            guard let self,let reference,self.referenceRecovery===reference,self.generation==mediaID,
+                  self.current?.bvid==reference.movie.bvid,self.currentCID==reference.cid,self.activePlan?.variant==plan.variant,
+                  self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery),!self.editingSeek,!self.manualSwitchPending,
+                  self.catalog.isCurrentSelection(plan) else{return false}
+            return true
+        }
+        audioRecoveryRefreshTask=Task{@MainActor [weak self,weak reference] in
+            guard let self,let reference else{return}
+            do{
+                let result=try await reference.resolveDeclaredRefresh(ticket,ownerCurrent:current)
+                guard current(),!Task.isCancelled,let url=result.plan.videoCandidates.first else{throw CatalogError.changedScope}
+                self.audioRecoveryRefreshTask=nil
+                self.nativeResumeTime=self.position.isFinite && self.position>=0 ? self.position:previousPosition
+                self.nativeResumePaused=self.playbackPaused
+                self.manualRestoreControls=(rate:self.speed,volume:self.volume)
+                self.activePlan=result.plan;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                MacPlaybackDiagLogger.write(["event":"referenceDeclaredRefreshCommitted","backend":"macReferenceShared",
+                    "bvid":reference.movie.bvid,"cid":reference.cid,"mediaGeneration":mediaID.uuidString,
+                    "previousNativeAttemptID":attempt.uuidString,"failureCategory":reason.category.rawValue])
+                self.startNativeIfReady()
+            }catch{
+                guard self.referenceRecovery===reference,self.generation==mediaID,!Task.isCancelled else{return}
+                self.audioRecoveryRefreshTask=nil;reference.retire();self.recordTerminalStartupFailure("referenceDeclaredRefreshFailed")
+                self.ready=false;self.loadingPlayback=false;self.pendingNativeURL=nil;self.playbackIssue=error.localizedDescription
                 self.stopRelay(next:.terminal)
             }
         }
@@ -3218,6 +3265,7 @@ nonisolated struct MacRelatedReturnStack {
                             MacPlaybackDiagLogger.write(["event":retry.action,"backend":"macReferenceShared","bvid":reference.movie.bvid,"nativeAttemptID":resultID.uuidString])
                             self.startNativeIfReady();return
                         }
+                        if self.beginReferenceDeclaredNativeRefresh(reference,plan:plan,reason:reason,mediaID:mediaID,attempt:resultID){return}
                         reference.retire();self.recordTerminalStartupFailure("referenceNativeVideoFailure")
                         self.ready=false;self.loadingPlayback=false;self.pendingNativeURL=nil
                         self.playbackIssue="MPV 打开失败（代码 \(code)）";self.stopRelay(next:.terminal);return
