@@ -1219,6 +1219,7 @@ extension BiliAPIClient {
             cached.verifiedStartupFallback.map({
                 $0.matches(bvid:bvid,cid:cid,page:page,requestedQuality:requestedQuality,
                     networkGeneration:NetworkPathSnapshot.shared.networkGeneration)
+                && $0.excludeBiliMCDN == SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
             }) ?? true {
             PlayerMetricsLog.logger.info(
                 "playURLStartupMemoryCacheHit bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) qn=\(requestedQuality, privacy: .public)"
@@ -1232,6 +1233,7 @@ extension BiliAPIClient {
         let proofNetworkGeneration = NetworkPathSnapshot.shared.networkGeneration
         let proofRequiresHardwareDecode = PlaybackHardwareDecodePolicy.stored()
         let proofPrefersBackupAudioURL = PlaybackAudioURLPolicy.stored()
+        let proofExcludeBiliMCDN = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
         let data:PlayURLData
         do {
             data=try await fetchPlayURLWithPendingRequest(
@@ -1245,6 +1247,7 @@ extension BiliAPIClient {
                 proofNetworkGeneration: proofNetworkGeneration,
                 proofRequiresHardwareDecode: proofRequiresHardwareDecode,
                 proofPrefersBackupAudioURL: proofPrefersBackupAudioURL,
+                proofExcludeBiliMCDN: proofExcludeBiliMCDN,
                 allowsWebpageFallback: allowsWebpageFallback)
             }
         } catch let held as SharedFullPlayURLFallbackTransaction.ServiceDeniedWithCandidate {
@@ -1260,6 +1263,7 @@ extension BiliAPIClient {
         requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource,
         fallbackDeadlineExperimentEnabled: Bool, proofCachePlatform: String, proofNetworkGeneration: UInt64,
         proofRequiresHardwareDecode: Bool, proofPrefersBackupAudioURL: Bool,
+        proofExcludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         allowsWebpageFallback: Bool? = nil) async throws -> PlayURLData {
         let storedPreferredQuality = await requestSnapshot().effectivePreferredVideoQuality
         let requestedQuality =
@@ -1332,7 +1336,7 @@ extension BiliAPIClient {
                     racedQualityOverride: .some(racedQ), selectedQualityOverride: .some(racedQ))
                 return racedStartupData
             }
-            if racedStartupResult.isVerifiedUnavailablePreferredFallback {
+            if decision.isVerifiedUnavailablePreferredFallback {
                 recordPipeline(fullFallbackStart: nil, fullFallbackStatus: "notStarted",
                     selectedData: racedStartupData, outcome: "raceVerifiedFallback", racedData: racedStartupData,
                     racedQualityOverride: .some(racedQ), selectedQualityOverride: .some(racedQ))
@@ -1342,14 +1346,16 @@ extension BiliAPIClient {
                 if let fallback = decision.verifiedFallbackCandidate,
                    NetworkPathSnapshot.shared.networkGeneration == proofNetworkGeneration,
                    PlaybackHardwareDecodePolicy.stored() == proofRequiresHardwareDecode,
-                   PlaybackAudioURLPolicy.stored() == proofPrefersBackupAudioURL {
+                   PlaybackAudioURLPolicy.stored() == proofPrefersBackupAudioURL,
+                   SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() == proofExcludeBiliMCDN {
                     verified.verifiedStartupFallback = .init(bvid: bvid, cid: cid, page: page,
                         requestedQuality: requestedQuality, selectedQuality: fallback.selectedQuality,
                         networkGeneration: proofNetworkGeneration, cachePlatform: proofCachePlatform,
                         requiresHardwareDecode: proofRequiresHardwareDecode,
                         prefersBackupAudioURL: proofPrefersBackupAudioURL,
                         verifiedVideoStream: fallback.videoStream, verifiedAudioStream: fallback.audioStream,
-                        isCIDBound:racedStartupData.startupCIDBoundIdentity?.matches(bvid:bvid,cid:cid)==true)
+                        isCIDBound:racedStartupData.startupCIDBoundIdentity?.matches(bvid:bvid,cid:cid)==true,
+                        excludeBiliMCDN: proofExcludeBiliMCDN)
                 }
                 return verified
             }

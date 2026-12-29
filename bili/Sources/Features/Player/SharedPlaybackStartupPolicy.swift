@@ -578,7 +578,9 @@ nonisolated struct StartupPlayURLRaceResult: Sendable {
     nonisolated struct ResolvedDecision: Sendable {
         let hasRequestedMedia: Bool
         let candidateQuality: Int?
+        let isVerifiedUnavailablePreferredFallback: Bool
         let verifiedFallbackCandidate: PlayURLData.CanonicalVariantProjection.VerifiedFallbackCandidate?
+        let didReuseProjection: Bool
     }
 
     let data: PlayURLData
@@ -590,7 +592,8 @@ nonisolated struct StartupPlayURLRaceResult: Sendable {
     var verifiedFallbackCandidate: PlayURLData.CanonicalVariantProjection.VerifiedFallbackCandidate? = nil
 
     /// Reuses the race's single-pass projection result strictly when the policy scope
-    /// is unchanged; otherwise recomputes synchronously under `currentPolicy`.
+    /// is unchanged; otherwise recomputes synchronously under `currentPolicy` and
+    /// recomputes/invalidates `verifiedFallbackCandidate` cleanly.
     func resolveDecision(
         requestedQuality: Int,
         currentPolicy: PlayURLData.CanonicalVariantProjection.Policy = .currentDefault(),
@@ -600,15 +603,26 @@ nonisolated struct StartupPlayURLRaceResult: Sendable {
             return ResolvedDecision(
                 hasRequestedMedia: hasRequestedMedia,
                 candidateQuality: candidateQuality,
-                verifiedFallbackCandidate: isVerifiedUnavailablePreferredFallback ? verifiedFallbackCandidate : nil)
+                isVerifiedUnavailablePreferredFallback: isVerifiedUnavailablePreferredFallback,
+                verifiedFallbackCandidate: isVerifiedUnavailablePreferredFallback ? verifiedFallbackCandidate : nil,
+                didReuseProjection: true)
         }
         let projection = data.canonicalVariantProjection(policy: currentPolicy, buildVariants: buildVariants)
+        let recomputedHasRequested = projection.hasPlayableMediaQuality(requestedQuality)
+        let recomputedCandidateQuality = projection.startupCandidateQuality(requestedQuality: requestedQuality)
+        let recomputedIsVerifiedFallback = isVerifiedUnavailablePreferredFallback
+            && !recomputedHasRequested
+            && projection.canUseUnavailablePreferredStartupFallback(
+                requestedQuality: requestedQuality, isAuthoritativeSource: true)
+        let recomputedVerifiedFallback = recomputedIsVerifiedFallback
+            ? projection.verifiedUnavailableFallbackCandidate(requestedQuality: requestedQuality)
+            : nil
         return ResolvedDecision(
-            hasRequestedMedia: projection.hasPlayableMediaQuality(requestedQuality),
-            candidateQuality: projection.startupCandidateQuality(requestedQuality: requestedQuality),
-            verifiedFallbackCandidate: isVerifiedUnavailablePreferredFallback
-                ? projection.verifiedUnavailableFallbackCandidate(requestedQuality: requestedQuality)
-                : nil)
+            hasRequestedMedia: recomputedHasRequested,
+            candidateQuality: recomputedCandidateQuality,
+            isVerifiedUnavailablePreferredFallback: recomputedIsVerifiedFallback,
+            verifiedFallbackCandidate: recomputedVerifiedFallback,
+            didReuseProjection: false)
     }
 }
 

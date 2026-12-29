@@ -229,6 +229,38 @@ nonisolated struct VerifiedStartupFallbackProof: Sendable {
     let requiresHardwareDecode, prefersBackupAudioURL: Bool
     let verifiedVideoStream, verifiedAudioStream: DASHStream
     let isCIDBound:Bool
+    let excludeBiliMCDN: Bool
+
+    nonisolated init(
+        bvid: String,
+        cid: Int,
+        page: Int?,
+        requestedQuality: Int,
+        selectedQuality: Int,
+        networkGeneration: UInt64,
+        cachePlatform: String,
+        requiresHardwareDecode: Bool,
+        prefersBackupAudioURL: Bool,
+        verifiedVideoStream: DASHStream,
+        verifiedAudioStream: DASHStream,
+        isCIDBound: Bool,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
+    ) {
+        self.bvid = bvid
+        self.cid = cid
+        self.page = page
+        self.requestedQuality = requestedQuality
+        self.selectedQuality = selectedQuality
+        self.networkGeneration = networkGeneration
+        self.cachePlatform = cachePlatform
+        self.requiresHardwareDecode = requiresHardwareDecode
+        self.prefersBackupAudioURL = prefersBackupAudioURL
+        self.verifiedVideoStream = verifiedVideoStream
+        self.verifiedAudioStream = verifiedAudioStream
+        self.isCIDBound = isCIDBound
+        self.excludeBiliMCDN = excludeBiliMCDN
+    }
+
     func matches(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
         networkGeneration: UInt64) -> Bool {
         self.bvid == bvid && self.cid == cid && (self.page ?? 1) == (page ?? 1)
@@ -240,7 +272,11 @@ nonisolated struct VerifiedStartupFallbackProof: Sendable {
     func permitsCachedFallback(data: PlayURLData, bvid: String, cid: Int, page: Int?,
         requestedQuality: Int, networkGeneration: UInt64, cachePlatform: String,
         requiresHardwareDecode: Bool, prefersBackupAudioURL: Bool, selected: PlayVariant,
-        projection: PlayURLData.CanonicalVariantProjection? = nil) -> Bool {
+        projection: PlayURLData.CanonicalVariantProjection? = nil,
+        excludeBiliMCDN: Bool? = nil) -> Bool {
+        let effectiveExcludeBiliMCDN = excludeBiliMCDN
+            ?? projection?.policy.excludeBiliMCDN
+            ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
         let canUseFallback = projection?.canUseUnavailablePreferredStartupFallback(
             requestedQuality: requestedQuality, isAuthoritativeSource: true)
             ?? SharedPlayURLCodecPolicy.canUseUnavailablePreferredStartupFallback(data,
@@ -250,6 +286,7 @@ nonisolated struct VerifiedStartupFallbackProof: Sendable {
             && self.cachePlatform == cachePlatform
             && self.requiresHardwareDecode == requiresHardwareDecode
             && self.prefersBackupAudioURL == prefersBackupAudioURL
+            && self.excludeBiliMCDN == effectiveExcludeBiliMCDN
             && (projection?.hasExplicitlyUnavailableQuality(requestedQuality) ?? data.hasExplicitlyUnavailableQuality(requestedQuality))
             && canUseFallback
             && matchesRepresentation(selected)
@@ -1089,7 +1126,8 @@ nonisolated extension PlayURLData {
                     requiresHardwareDecode: policy.requiresHardwareDecode,
                     prefersBackupAudioURL: policy.prefersBackupAudioURL,
                     declaredNetwork: policy.declaredNetwork,
-                    isCellularNetwork: policy.isCellularNetwork)
+                    isCellularNetwork: policy.isCellularNetwork,
+                    excludeBiliMCDN: policy.excludeBiliMCDN)
             }
             let explicit = Set((data.acceptQuality ?? []) + (data.supportFormats ?? []).compactMap(\.quality))
             self.explicitlyAdvertisedQualities = explicit
@@ -1189,6 +1227,7 @@ nonisolated extension PlayURLData {
         prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.stored(),
         declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool? = nil,
         buildVariants: ((PlayURLData, CanonicalVariantProjection.Policy) -> [PlayVariant])? = nil
     ) -> CanonicalVariantProjection {
         CanonicalVariantProjection(
@@ -1199,7 +1238,8 @@ nonisolated extension PlayURLData {
                 requiresHardwareDecode: requiresHardwareDecode,
                 prefersBackupAudioURL: prefersBackupAudioURL,
                 declaredNetwork: declaredNetwork,
-                isCellularNetwork: isCellularNetwork),
+                isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: excludeBiliMCDN),
             buildVariants: buildVariants)
     }
     nonisolated var advertisedQualities: Set<Int> {
@@ -1259,25 +1299,47 @@ nonisolated extension PlayURLData {
         requiresHardwareDecode: Bool = PlaybackHardwareDecodePolicy.defaultValue,
         prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.stored(),
         declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil,
-        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork) -> [PlayVariant] {
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool? = nil) -> [PlayVariant] {
+        let effectiveExcludeBiliMCDN = excludeBiliMCDN
+            ?? declaredNetwork?.excludeBiliMCDN
+            ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
         // The shared variant builder supports a signed-only manual route resolver.
         // Existing callers retain legacy behavior until explicitly migrated.
         func videoURL(_ stream: DASHStream) -> URL? {
             if let declaredNetwork {
-                return declaredNetwork.declaredManualURL(primary: URL(string: stream.baseURL),
+                let candidate = declaredNetwork.declaredManualURL(primary: URL(string: stream.baseURL),
                     backups: stream.backupPlayURLs, isCellularNetwork: isCellularNetwork)
+                return candidate.flatMap {
+                    SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(
+                        $0, excludeBiliMCDN: effectiveExcludeBiliMCDN) ? $0 : nil
+                }
             }
-            return stream.playURL(cdnPreference: cdnPreference)
+            return cdnPreference.preferredURLs(
+                primary: URL(string: stream.baseURL),
+                backups: stream.backupPlayURLs,
+                isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: effectiveExcludeBiliMCDN
+            ).primary
         }
         func audioURL(_ stream: DASHStream) -> URL? {
             if let declaredNetwork {
-                return declaredNetwork.declaredManualURL(primary: URL(string: stream.baseURL),
+                let candidate = declaredNetwork.declaredManualURL(primary: URL(string: stream.baseURL),
                     backups: stream.backupPlayURLs, prefersBackup: prefersBackupAudioURL,
                     isCellularNetwork: isCellularNetwork)
+                return candidate.flatMap {
+                    SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(
+                        $0, excludeBiliMCDN: effectiveExcludeBiliMCDN) ? $0 : nil
+                }
             }
-            return stream.playURL(cdnPreference: cdnPreference, prefersBackup: prefersBackupAudioURL)
+            let audioPreference: PlaybackCDNPreference = prefersBackupAudioURL ? .backupURL : cdnPreference
+            return audioPreference.preferredURLs(
+                primary: URL(string: stream.baseURL),
+                backups: stream.backupPlayURLs,
+                isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: effectiveExcludeBiliMCDN
+            ).primary
         }
-        let excludeBiliMCDN=declaredNetwork?.excludeBiliMCDN ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
         let bestAudio = DASHInfo.firstRoutableAudio(
             in: dash?.rankedAudioStreams ?? [],
             fallbackAllowed: { url in
@@ -1299,10 +1361,10 @@ nonisolated extension PlayURLData {
         for q in orderedQualities {
             let support = supportByQuality[q]
             let candidates = (videosByQuality[q] ?? []).filter { stream in
-                stream.isHardwareDecodingCompatibleVideo && (!excludeBiliMCDN || videoURL(stream).map { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) } == true)
+                stream.isHardwareDecodingCompatibleVideo && (!effectiveExcludeBiliMCDN || videoURL(stream).map { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:effectiveExcludeBiliMCDN) } == true)
             }
             guard let stream = DashStreamDispatcher.selectBestStream(
-                from: candidates, preference: codecPreference, canPromoteHighFrameRate: { candidate in
+                from: candidates, preference: codecPreference, resolveURL: videoURL, canPromoteHighFrameRate: { candidate in
                     guard let url = videoURL(candidate),
                           url.scheme?.lowercased() == "https",
                           BiliDeclaredMediaPolicy.isUsableDeclaredURL(url) else { return false }
@@ -1327,10 +1389,21 @@ nonisolated extension PlayURLData {
             for item in durl {
                 let selectedURL: URL?
                 if let declaredNetwork {
-                    selectedURL = declaredNetwork.declaredManualURL(primary: URL(string: item.url),
+                    let candidate = declaredNetwork.declaredManualURL(primary: URL(string: item.url),
                         backups: item.backupURL?.compactMap(URL.init(string:)) ?? [],
                         isCellularNetwork: isCellularNetwork)
-                } else { selectedURL = item.playURL(cdnPreference: cdnPreference) }
+                    selectedURL = candidate.flatMap {
+                        SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(
+                            $0, excludeBiliMCDN: effectiveExcludeBiliMCDN) ? $0 : nil
+                    }
+                } else {
+                    selectedURL = cdnPreference.preferredURLs(
+                        primary: URL(string: item.url),
+                        backups: item.backupURL?.compactMap(URL.init(string:)) ?? [],
+                        isCellularNetwork: isCellularNetwork,
+                        excludeBiliMCDN: effectiveExcludeBiliMCDN
+                    ).primary
+                }
                 guard let streamURL = selectedURL,
                     !variants.contains(where: { $0.videoURL == streamURL })
                 else { continue }
@@ -1724,10 +1797,12 @@ enum VideoCodecFamily: Int, CaseIterable, Codable, Identifiable, Sendable {
 nonisolated enum DashStreamDispatcher {
     static func selectBestStream(from streams: [DashStream], preference: VideoCodecPreference,
         supportsAV1HardwareDecode: Bool = PlaybackCodecPolicy.canDecodeAV1,
+        resolveURL: ((DashStream) -> URL?)? = nil,
         canPromoteHighFrameRate: (DashStream) -> Bool = { _ in true }) -> DashStream? {
         let enabledFamilies = Set(preference.codecOrder)
+        let resolvedURL: (DashStream) -> URL? = { resolveURL?($0) ?? $0.url }
         let playableStreams = streams.enumerated().filter { _, stream in
-            stream.url != nil && (stream.videoCodecFamily != .av1 || supportsAV1HardwareDecode)
+            resolvedURL(stream) != nil && (stream.videoCodecFamily != .av1 || supportsAV1HardwareDecode)
                 && enabledFamilies.contains(stream.videoCodecFamily)
         }
         let codecOrder = preference.codecOrder
@@ -1739,7 +1814,7 @@ nonisolated enum DashStreamDispatcher {
             guard [116, 74].contains(quality), playableStreams.allSatisfy({ $0.element.id == quality }) else { return nil }
             return playableStreams.filter { _, stream in
                 guard let fps = DASHStream.numericFrameRate(from: stream.frameRate), fps.isFinite, fps >= 50,
-                      let url = stream.url, url.scheme?.lowercased() == "https" else { return false }
+                      let url = resolvedURL(stream), url.scheme?.lowercased() == "https" else { return false }
                 return BiliDeclaredMediaPolicy.isUsableDeclaredURL(url) && canPromoteHighFrameRate(stream)
             }
         } ?? []
