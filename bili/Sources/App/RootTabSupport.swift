@@ -369,6 +369,8 @@ enum StartupMeasuredVideoPayload: Hashable {
     case video(VideoItem)
     case portraitFeed(PortraitFeedRoute)
     case portraitDetail(PortraitFeedDetailRoute)
+    case referencePortraitFeed(PortraitFeedRoute,MobileMacReferencePending)
+    case referencePortraitDetail(PortraitFeedDetailRoute,MobileMacReferencePending)
     case comment(VideoCommentRoute)
     case part(PlaybackLinkVideoPartRoute)
     case referenceCard(VideoItem,MobileMacReferencePending,VideoCommentAnchor?)
@@ -376,6 +378,8 @@ enum StartupMeasuredVideoPayload: Hashable {
     var explicitCID:Int? {
         if case .part(let route)=self {return route.selectedCID}
         if case .referenceCard(_,let pending,_)=self {return pending.requestedCID}
+        if case .referencePortraitFeed(_,let pending)=self {return pending.requestedCID}
+        if case .referencePortraitDetail(_,let pending)=self {return pending.requestedCID}
         return nil
     }
 }
@@ -401,6 +405,16 @@ extension View {
                 case .portraitFeed(let route):
                     VideoDetailView(seedVideo:route.startVideo,portraitFeed:route.session,
                         startupRouteMeasurement:admitted.measurement)
+                case .referencePortraitFeed(let route,let pending):
+                    VideoDetailView(seedVideo:route.startVideo,
+                        playbackOptions:VideoDetailPlaybackOptions(recordsPlaybackHistory:false,
+                            resumesPlaybackHistory:false,usesStartupCaches:false,macReferencePending:pending),
+                        portraitFeed:route.session,startupRouteMeasurement:admitted.measurement)
+                case .referencePortraitDetail(let route,let pending):
+                    VideoDetailView(seedVideo:route.video,
+                        playbackOptions:VideoDetailPlaybackOptions(recordsPlaybackHistory:false,
+                            resumesPlaybackHistory:false,usesStartupCaches:false,macReferencePending:pending),
+                        returnsToPortraitSwipeFeedOnPop:true,startupRouteMeasurement:admitted.measurement)
                 case .portraitDetail(let route):
                     VideoDetailView(seedVideo:route.video,returnsToPortraitSwipeFeedOnPop:true,
                         initialPortraitDetailResumeTime:route.initialResumeTime,startupRouteMeasurement:admitted.measurement)
