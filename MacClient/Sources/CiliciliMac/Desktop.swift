@@ -66,19 +66,6 @@ nonisolated enum MacStartupExperimentFlagSnapshot {
     }
 }
 
-/// Small owner gate for automatic detail sidecars, not a new task scheduler.
-/// Manual panel/refresh actions are never blocked; stale releases do nothing.
-nonisolated struct MacStartupSidecarGate {
-    private(set) var owner:UUID?
-    mutating func begin(_ mediaID:UUID){owner=mediaID}
-    mutating func cancel(){owner=nil}
-    func permits(_ mediaID:UUID,explicit:Bool)->Bool{explicit || owner != mediaID}
-    @discardableResult mutating func release(_ mediaID:UUID)->Bool{
-        guard owner==mediaID else{return false}
-        owner=nil;return true
-    }
-}
-
 @MainActor final class Shortcuts: ObservableObject {
     @Published var map = KeyMap(data: UserDefaults.standard.data(forKey:"mac.bindings.v1"))
     func save() { UserDefaults.standard.set(map.data, forKey:"mac.bindings.v1") }
@@ -323,7 +310,7 @@ nonisolated struct MacRelatedReturnStack {
         startupSidecarGate.begin(mediaID)
         startupSidecarDeadlineTask=Task(priority:.utility){@MainActor [weak self] in
             // Bound automatic sidebar starvation even if native admission stalls.
-            do{try await Task.sleep(for:.milliseconds(1200))}catch{return}
+            do{try await Task.sleep(nanoseconds:MacStartupSidecarGate.deadlineNanoseconds)}catch{return}
             guard let self,!Task.isCancelled else{return}
             self.releaseStartupSidecars(mediaID:mediaID,reason:"deadline")
         }

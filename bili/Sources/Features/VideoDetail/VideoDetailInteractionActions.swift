@@ -666,7 +666,7 @@ extension VideoDetailViewModel {
     ) -> Bool {
         autoplayEnabled && shouldPreferConservativePlayback
     }
-    func scheduleUploaderAndInteractionLoadIfNeeded() {
+    func scheduleUploaderAndInteractionLoadIfNeeded(referenceGateReleased:Bool=false) {
         guard !detail.isPGCEpisode, !isPlaybackInvalidatedForNavigation, uploaderInteractionTask == nil,
             let identity = currentUploaderInteractionIdentity, uploaderInteractionLoadIdentity != identity,
             uploaderProfile == nil || interactionState == VideoInteractionState()
@@ -689,7 +689,7 @@ extension VideoDetailViewModel {
                     && self.currentUploaderInteractionIdentity == identity
                     && self.uploaderInteractionLoadGeneration == generation
             }
-            let waitsForFirstFrame = Self.shouldWaitForFirstFrameForUploaderAndInteraction(
+            let waitsForFirstFrame = !referenceGateReleased && Self.shouldWaitForFirstFrameForUploaderAndInteraction(
                 autoplayEnabled: self.libraryStore.videoDetailAutoplayEnabled,
                 shouldPreferConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
             if waitsForFirstFrame {

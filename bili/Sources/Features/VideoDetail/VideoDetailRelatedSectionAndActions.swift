@@ -923,13 +923,13 @@ extension VideoDetailViewModel {
         shouldPreferConservativePlayback ? 150_000_000 : 0
     }
     func scheduleRelatedLoadIfNeeded() { scheduleRelatedLoadAfterPlaybackStartIfNeeded() }
-    func scheduleRelatedLoadAfterPlaybackStartIfNeeded() {
+    func scheduleRelatedLoadAfterPlaybackStartIfNeeded(referenceGateReleased:Bool=false) {
         scheduleDanmakuLoadIfNeeded()
         guard !detail.usesPGCPlaceholderPresentation else { return }
         guard related.isEmpty, !relatedState.isLoading, relatedLoadingTask == nil else { return }
         let loadGeneration = advanceRelatedLoadingGeneration()
         let shouldPreferConservativePlayback = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        let waitsForFirstFrame = Self.shouldWaitForFirstFrameForRelated(
+        let waitsForFirstFrame = !referenceGateReleased && Self.shouldWaitForFirstFrameForRelated(
             autoplayEnabled: libraryStore.videoDetailAutoplayEnabled,
             shouldPreferConservativePlayback: shouldPreferConservativePlayback)
         let hasReachedFirstFrame =

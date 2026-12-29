@@ -314,9 +314,9 @@ extension VideoDetailViewModel {
             return
         }
         if isMacReferenceRoute {
-            // No silent fallback to the independent old mobile coordinator:
-            // manual/resume/recovery are explicitly outside this cold reference.
-            resetPlayURLStateForFailure("Mac 参考后端尚未迁移此播放动作")
+            // Real manual/part/return/retry and native recovery use the shared
+            // backend entry directly. A stale legacy callback has no authority to
+            // replace, mark failed, or restart that current exact owner.
             return
         }
         let entryIntent = requestedEntry ?? (hasEvictedNavigationPage ? .evictedReturn

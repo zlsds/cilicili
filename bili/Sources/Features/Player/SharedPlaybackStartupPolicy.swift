@@ -163,6 +163,20 @@ nonisolated struct SharedPlaybackEntryDecision:Equatable,Sendable {
     }
 }
 
+/// Small owner gate for automatic detail sidecars, not a new task scheduler.
+/// Manual panel/refresh actions are never blocked; stale releases do nothing.
+nonisolated struct MacStartupSidecarGate {
+    static let deadlineNanoseconds:UInt64=1_200_000_000
+    private(set) var owner:UUID?
+    mutating func begin(_ mediaID:UUID){owner=mediaID}
+    mutating func cancel(){owner=nil}
+    func permits(_ mediaID:UUID,explicit:Bool)->Bool{explicit || owner != mediaID}
+    @discardableResult mutating func release(_ mediaID:UUID)->Bool{
+        guard owner==mediaID else{return false}
+        owner=nil;return true
+    }
+}
+
 nonisolated enum PlayURLRestartReason: UInt8, Sendable {
     case pageHydration = 1, scopeChange = 2
 }

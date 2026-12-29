@@ -916,6 +916,7 @@ extension UIApplication {
     var activeMacReferencePending:MobileMacReferencePending?
     private var failedMacReferencePending:MobileMacReferencePending?
     private var referenceFailureRequiresReopen=false
+    private var referenceStartupSidecarGate=MacStartupSidecarGate()
     var referenceRetryAllowed:Bool {!isMacReferenceRoute || !referenceFailureRequiresReopen}
     var referenceContentSwitchTask:Task<Void,Never>?
     private var didEnterMacReferenceRoute=false
@@ -1418,6 +1419,28 @@ extension UIApplication {
         updateStablePlayerViewModelIfNeeded(resumeTimeOverride:resume,shouldResumePlayback:wantsPlayback,
             playbackRateOverride:rate)
         scheduleMacReferenceRenditionOptions(plan,receipt:reference)
+        scheduleReferenceDetailSidecars(reference,wantsPlayback:wantsPlayback)
+    }
+    /// The shared startup owner already supplied authoritative detail and signed
+    /// plan. Only platform UI metadata is released here; no separate /view,
+    /// PlayURL, speculative media or legacy playback owner is created.
+    private func scheduleReferenceDetailSidecars(_ reference:MobileMacReferencePlaybackReceipt,wantsPlayback:Bool) {
+        referenceStartupSidecarGate.begin(reference.id)
+        trackBackgroundTask(Task(priority:.utility){[weak self,weak reference] in
+            guard let self,let reference else{return}
+            if wantsPlayback {
+                // Native first-frame/failure is the platform's presentation
+                // release; share Mac's bounded starvation deadline.
+                _=await self.waitForPlaybackStartupReleaseBounded(acceptsFailure:true,
+                    timeoutNanoseconds:MacStartupSidecarGate.deadlineNanoseconds)
+            }
+            guard !Task.isCancelled,!self.isPlaybackInvalidatedForNavigation,
+                  self.macReferenceReceipt===reference,reference.isCurrentScope(),
+                  self.referenceStartupSidecarGate.release(reference.id) else{return}
+            self.scheduleRelatedLoadAfterPlaybackStartIfNeeded(referenceGateReleased:true)
+            self.scheduleUploaderAndInteractionLoadIfNeeded(referenceGateReleased:true)
+            self.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart:false)
+        })
     }
     /// User-selected part/episode and automatic/related advance share the
     /// same Catalog entry as Mac. UI resets and native teardown are adapters;
