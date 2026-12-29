@@ -1071,6 +1071,15 @@ extension VideoDetailViewModel {
         fromInAppMiniPlayer: Bool = false
     ) {
         let playerViewModel = session.playerViewModel
+        let retainedContext=session.currentReferenceContext
+        if playerViewModel.referencePlaybackContext != nil || MacReferencePlaybackMode.isEnabled {
+            guard let retainedContext else {
+                playerViewModel.stop(reason:.navigation)
+                state = .failed("小窗播放上下文已失效")
+                return
+            }
+            adoptCurrentReferenceRetainedContext(retainedContext)
+        }
         hasSwitchedCIDFromInitialLaunch = true
         legacySessionBoundCID = nil
         if let intent = startupTapIntent {
@@ -1079,13 +1088,21 @@ extension VideoDetailViewModel {
         clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: true)
         detail = session.video
         selectedCID = session.selectedCID
-        playVariants = session.playVariants
-        selectedPlayVariant = session.selectedPlayVariant
-        currentPlayURLData = session.currentPlayURLData
-        if let data = session.currentPlayURLData { applyVideoListenAudioVariants(from: data) }
+        if let retainedContext {
+            let plan=retainedContext.currentPlan
+            playVariants=[plan.variant]
+            selectedPlayVariant=plan.variant
+            currentPlayURLData=plan.manualManifest?.data
+            currentPlayURLContextScope=currentPlaybackSourceContextScope()
+        }else{
+            playVariants = session.playVariants
+            selectedPlayVariant = session.selectedPlayVariant
+            currentPlayURLData = session.currentPlayURLData
+            if let data = session.currentPlayURLData { applyVideoListenAudioVariants(from: data) }
+        }
         isDanmakuEnabled = session.isDanmakuEnabled
         hasResolvedDetailMetadata = session.hasResolvedDetailMetadata
-        stablePlayerIdentity = session.stablePlayerIdentity
+        stablePlayerIdentity = retainedContext.map { playerIdentity(for:$0.currentPlan.variant) } ?? session.stablePlayerIdentity
         isAwaitingInitialManualPlayback = false
         isAwaitingRelatedVideoReturnPlayback = false
         state = .loaded
@@ -1097,9 +1114,23 @@ extension VideoDetailViewModel {
         playerViewModel.beginSurfaceMigrationHold()
         let wasAlreadyStablePlayer = (stablePlayerViewModel === playerViewModel)
         stablePlayerViewModel = playerViewModel
+        if let retainedContext {
+            retainedContext.onPlanCommitted={[weak self,weak playerViewModel,weak retainedContext] plan in
+                guard let self,let playerViewModel,let retainedContext,self.stablePlayerViewModel===playerViewModel,
+                      retainedContext.owns(ownerID:playerViewModel.referencePlaybackOwnerID),
+                      self.macReferenceReceipt?.id==retainedContext.receipt.id else{return}
+                self.activeMacReferencePlan=plan
+                self.currentPlayURLData=plan.manualManifest?.data
+                self.selectedPlayVariant=plan.variant
+                self.playVariants=[plan.variant]
+                self.stablePlayerIdentity=self.playerIdentity(for:plan.variant)
+                self.syncPlayerIdentityRenderStore();self.syncPlaybackRenderStore()
+            }
+            if let plan=activeMacReferencePlan { scheduleMacReferenceRenditionOptions(plan,receipt:retainedContext.receipt) }
+        }
         syncCommentsRenderStore()
         syncPlayerIdentityRenderStore()
-        if let variant = session.selectedPlayVariant { observePlaybackErrors(playerViewModel, variant: variant) }
+        if let variant = selectedPlayVariant { observePlaybackErrors(playerViewModel, variant: variant) }
         applySponsorBlockSegmentsToPlayer()
         scheduleSponsorBlockSegmentsAfterFirstFrame()
         if fromInAppMiniPlayer, wasAlreadyStablePlayer, playerViewModel.isCurrentPlaybackSurfaceReadyForDisplay {
@@ -1463,6 +1494,11 @@ extension VideoDetailViewModel {
             playerViewModel.isPlaying || playerViewModel.hasPresentedPlayback
         else { return false }
 
+        if let context=playerViewModel.referencePlaybackContext {
+            guard context.owns(ownerID:playerViewModel.referencePlaybackOwnerID),
+                  context.currentPlan.manualManifest?.bvid==detail.bvid,
+                  context.currentPlan.manualManifest?.cid==selectedCID else{return false}
+        }
         let outgoingSnapshot = playerViewModel.makeCachedPlaybackTransitionSnapshot()
         let session = SystemMiniPlayerCoordinator.RetainedSession(
             video: detail, selectedCID: selectedCID, playVariants: playVariants,
@@ -1521,7 +1557,8 @@ extension VideoDetailViewModel {
         if SystemMiniPlayerCoordinator.shared.canStartMiniPlayer(for: playerViewModel) {
             handoffPlayerViewModel = playerViewModel
             didCreateHybridPlayer = false
-        } else if playerViewModel.isEligibleForHybridMiniPlayerHandoff,
+        } else if playerViewModel.referencePlaybackContext == nil,
+            playerViewModel.isEligibleForHybridMiniPlayerHandoff,
             SystemMiniPlayerCoordinator.shared.supportsPictureInPicture(),
             let variant = selectedPlayVariant, variant.isPlayable
         {

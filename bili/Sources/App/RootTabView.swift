@@ -1282,12 +1282,13 @@ struct RootTabView: View {
                 // Already resolved by the common Catalog; do not resolve twice.
             }else if case .referenceCard=route {
                 // A single pending Catalog owner travels with the destination.
+            }else if case .part(let part)=route,
+                      SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:part.video,explicitCID:part.selectedCID) {
+                // Exact retained native player; holder claims the same context.
+            }else if case .video(let seed)=route,
+                      SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:seed) {
+                // No fresh Catalog owner is minted for a retained player.
             }else if case .video(let seed)=route {
-                guard !InAppMiniPlayerCoordinator.shared.hasRetainedSession(for:seed),
-                      !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for:seed) else{
-                    playbackLinkIssue="Mac 参考后端要求新的冷播放窗口"
-                    return
-                }
                 cancelPlaybackLinkResolution()
                 recentPlaybackPreloadGate.cancelAdmission()
                 do {
