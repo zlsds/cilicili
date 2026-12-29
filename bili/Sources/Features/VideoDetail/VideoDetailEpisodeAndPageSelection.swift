@@ -1332,6 +1332,7 @@ struct VideoDetailPgcResolutionPlaceholder: View {
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
     @ObservedObject var store: VideoDetailPlayerPlaceholderRenderStore
     let episodeID: Int
+    var allowsRetry=true
     let retry: () async -> Void
     @State private var retryRevision = 0
     @State private var isRetrying = false
@@ -1371,7 +1372,7 @@ struct VideoDetailPgcResolutionPlaceholder: View {
                         }
                         .buttonStyle(.plain)
                         .opacity(isBusy ? 0.65 : 1)
-                        .disabled(isBusy)
+                        .disabled(isBusy || !allowsRetry)
                         .accessibilityIdentifier("pgc.detail.retry")
                         if let url = URL(string: "https://www.bilibili.com/bangumi/play/ep\(episodeID)") {
                             AppLinkButton(url: url) {

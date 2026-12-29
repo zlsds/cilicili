@@ -383,7 +383,7 @@ extension VideoDetailViewModel {
             clearPortraitFeedStandby()
             // A retry is a fresh explicit admission, never a second take of a
             // spent pending receipt or the independent legacy fetch chain.
-            switchMacReferenceContent(to: detail, preferredCID: selectedCID)
+            await reloadMacReferencePlayback()
             return
         }
         let bvid = detail.bvid

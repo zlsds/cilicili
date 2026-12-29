@@ -152,6 +152,7 @@ nonisolated enum MacReferencePlaybackMode {
     fileprivate weak var coordinator:MobileMacReferenceCoordinator?
     private nonisolated let claimState=ClaimState()
     private nonisolated let retireUnclaimed:@Sendable ()->Void
+    private let readmitBody:@MainActor (SharedPlaybackEntryDecision,Double?)->Result<MobileMacReferencePending,Error>
     private nonisolated final class ClaimState:@unchecked Sendable {
         private let lock=NSLock()
         private var unclaimed=true
@@ -159,7 +160,9 @@ nonisolated enum MacReferencePlaybackMode {
     }
     fileprivate init(id:UUID,bvid:String?,requestedCID:Int?,requestedPGCEpisodeID:Int?,requestedPGCSeasonID:Int?,
         confirmedAt:Double,initialWantsPlayback:Bool,task:Task<MobileMacReferencePlaybackReceipt,Error>,
-        ownerAuthority:SharedReferenceOwnerAuthority,coordinator:MobileMacReferenceCoordinator) {
+        ownerAuthority:SharedReferenceOwnerAuthority,coordinator:MobileMacReferenceCoordinator,
+        readmit:@escaping @MainActor (SharedPlaybackEntryDecision,Double?)->Result<MobileMacReferencePending,Error>) {
+        self.readmitBody=readmit
         self.id=id;self.bvid=bvid;self.requestedCID=requestedCID;self.confirmedAt=confirmedAt;self.initialWantsPlayback=initialWantsPlayback;self.task=task;self.coordinator=coordinator
         self.requestedPGCEpisodeID=requestedPGCEpisodeID;self.requestedPGCSeasonID=requestedPGCSeasonID
         self.ownerAuthority=ownerAuthority
@@ -188,6 +191,13 @@ nonisolated enum MacReferencePlaybackMode {
         guard let coordinator,coordinator.owns(id),claimState.take() else{throw CatalogError.changedScope}
         return try await coordinator.finish(self)
     }
+    /// Only a new explicit retry may readmit the exact original route. Never
+    /// attempt a second take of a one-shot receipt or retire a foreign owner.
+    func readmitAfterFailure(decision:SharedPlaybackEntryDecision,target:Double?) throws->MobileMacReferencePending {
+        guard let coordinator,coordinator.canReadmitFailedOwner(id) else{throw CatalogError.changedScope}
+        try Task.checkCancellation()
+        return try readmitBody(decision,target).get()
+    }
     func retire(){coordinator?.retire(id)}
 }
 
@@ -209,6 +219,7 @@ nonisolated enum MacReferencePlaybackMode {
             referenceAuthority:authority,risk:api.riskControl)
     }
     func owns(_ owner:UUID)->Bool {activeOwner==owner && activeAuthority?.id==owner && activeAuthority?.isLive==true}
+    fileprivate func canReadmitFailedOwner(_ owner:UUID)->Bool {activeOwner==nil || activeOwner==owner}
     func stillSupportsReference(_ owner:UUID)->Bool {
         owns(owner) && api.libraryStore.playbackEnginePreference == .mpv &&
             SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(api.libraryStore.playbackCDNPreference)
@@ -269,6 +280,22 @@ nonisolated enum MacReferencePlaybackMode {
             return try beginOwned(bvid:nil,aid:nil,page:nil,cid:cid,seed:nil,pgcRoute:route,requestedEntry:.manualPage,entryDecision:entryDecision)
         }
         return try beginOwned(bvid:video.bvid,aid:video.aid,page:nil,cid:cid,seed:Movie(video),requestedEntry:.manualPage,entryDecision:entryDecision)
+    }
+    func beginReload(video:VideoItem,cid:Int?,decision:SharedPlaybackEntryDecision,target:Double?) throws->MobileMacReferencePending {
+        guard decision.entry == .recovery || decision.entry == .evictedReturn,
+              cid==nil || cid==video.cid || video.pages?.contains(where:{$0.cid==cid})==true else{throw CatalogError.rejected}
+        if video.isPGCEpisode,let ep=video.pgcEpisodeID,ep>0 {
+            let route=PgcSeasonRoute(episodeID:ep,seasonID:video.pgcSeasonID,title:video.title,cover:video.pic)
+            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:cid,seed:nil,pgcRoute:route,
+                requestedEntry:decision.entry,requestedResume:target,entryDecision:decision)
+        }
+        if video.prefersPGCPlaceholder,let season=video.pgcSeasonID,season>0 {
+            let route=PgcSeasonRoute(seasonID:season,title:video.title,cover:video.pic)
+            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:cid,seed:nil,pgcRoute:route,
+                requestedEntry:decision.entry,requestedResume:target,entryDecision:decision)
+        }
+        return try beginOwned(bvid:video.bvid,aid:video.aid,page:nil,cid:cid,seed:Movie(video),
+            requestedEntry:decision.entry,requestedResume:target,entryDecision:decision)
     }
     func beginHistory(video:VideoItem,cid:Int,target:Double,sourceRequest:CloudHistoryReadRequest) throws->MobileMacReferencePending {
         guard cid>0,target.isFinite,target>0.25,video.historyCID==cid || video.cid==cid,
@@ -342,7 +369,7 @@ nonisolated enum MacReferencePlaybackMode {
             }else{
                 (movie,selected,searchReceipt)=try await catalog.resolveSearchVideo(
                     bvid:bvid,aid:aid,page:page,cid:cid,expectedAuth:auth,
-                    permitsExplicitRawOverlap:requestedEntry != .historyContinuation)
+                    permitsExplicitRawOverlap:requestedEntry == nil || requestedEntry == .newOpen || requestedEntry == .manualPage)
             }
             try Task.checkCancellation()
             guard confirmed.ownerIsCurrent(),catalog.snapshot()==auth else{throw CatalogError.changedScope}
@@ -372,7 +399,8 @@ nonisolated enum MacReferencePlaybackMode {
                     SharedReferenceDASHPreparation.isSingleProgressive(plan) else{throw CatalogError.unsupported}
             let explicitTime=SharedReferenceHistoryCoordinator.explicitResumeTime(entryIntent:entry,
                 readsHistory:decision.readsHistory,preferredCID:selected ?? actualCID,actualCID:actualCID,
-                accountResume:requestedResume,savedCID:nil,savedElapsed:nil,recoverySeconds:nil) ?? 0
+                accountResume:requestedResume,savedCID:nil,savedElapsed:nil,
+                recoverySeconds:entry == .recovery ? requestedResume:nil) ?? 0
             let video=VideoItem(bvid:movie.bvid,aid:details.aid ?? movie.aid,title:details.title ?? movie.title,
                 pic:movie.pic,desc:details.desc,duration:movie.duration,pubdate:movie.pubdate,owner:details.owner,
                 stat:details.stat,cid:actualCID,pages:details.pages,dimension:details.dimension,
@@ -386,7 +414,14 @@ nonisolated enum MacReferencePlaybackMode {
         activeTask=task
         return MobileMacReferencePending(id:owner,bvid:bvid,requestedCID:cid,requestedPGCEpisodeID:pgcRoute?.episodeID,
             requestedPGCSeasonID:pgcRoute?.seasonID,confirmedAt:confirmedAt,initialWantsPlayback:wantsPlayback,task:task,
-            ownerAuthority:ownerAuthority,coordinator:self)
+            ownerAuthority:ownerAuthority,coordinator:self,readmit:{[weak self] decision,target in
+                Result {
+                    guard let self else{throw CatalogError.changedScope}
+                    return try self.beginOwned(bvid:bvid,aid:aid,page:page,cid:cid,seed:seed,pgcRoute:pgcRoute,
+                        requestedEntry:decision.entry,requestedResume:target,sourceHistoryRequest:sourceHistoryRequest,
+                        catalogHistoryRequest:catalogHistoryRequest,isCardDemand:false,entryDecision:decision)
+                }
+            })
     }
     fileprivate func finish(_ pending:MobileMacReferencePending) async throws->MobileMacReferencePlaybackReceipt {
         let owner=pending.id,task=pending.task
