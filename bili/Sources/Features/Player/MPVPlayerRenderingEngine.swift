@@ -935,6 +935,27 @@ nonisolated final class MPVNativeUnpauseAuthorization: Sendable {
     }
 }
 
+/// Monotonic handle lifetime fence protecting `queue`-thread operations against
+/// pointer ABA when a destroyed libmpv handle address is immediately reused.
+nonisolated struct MPVHandleIncarnationState: Equatable, Sendable {
+    private(set) var incarnation: UInt64 = 0
+    private(set) var activeAddress: UInt = 0
+
+    mutating func markCreated(address: UInt) {
+        incarnation &+= 1
+        activeAddress = address
+    }
+
+    mutating func markDestroyed() {
+        incarnation &+= 1
+        activeAddress = 0
+    }
+
+    func matches(incarnation expectedIncarnation: UInt64, address expectedAddress: UInt) -> Bool {
+        activeAddress != 0 && incarnation == expectedIncarnation && activeAddress == expectedAddress
+    }
+}
+
 /// Correlates libmpv `MPV_EVENT_START_FILE` / `MPV_EVENT_END_FILE` `playlist_entry_id`
 /// with the exact single-entry `playlist/0/id` queued by `loadfile ... replace`,
 /// failing closed on cache observations whenever exact entry identity cannot be proven.
@@ -945,6 +966,7 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
     private(set) var currentGeneration: Int = 0
     private(set) var expectedMediaPath: String?
     private(set) var expectedEntryID: Int64?
+    private(set) var requiresStrictEntryFence: Bool = false
     private(set) var awaitingStartFile: Bool = false
     private(set) var activeEntryID: Int64?
     private(set) var loadedEntryID: Int64?
@@ -953,7 +975,8 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
     mutating func beginLoad(
         generation: Int,
         expectedPath: String,
-        priorEntryIDHint: Int64? = nil
+        priorEntryIDHint: Int64? = nil,
+        requiresStrictEntryFence: Bool = false
     ) {
         highestPriorEntryID = max(
             highestPriorEntryID,
@@ -965,6 +988,7 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
         currentGeneration = generation
         expectedMediaPath = expectedPath.isEmpty ? nil : expectedPath
         expectedEntryID = nil
+        self.requiresStrictEntryFence = requiresStrictEntryFence
         awaitingStartFile = true
         activeEntryID = nil
         loadedEntryID = nil
@@ -1031,6 +1055,24 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
             return false
         }
         return true
+    }
+
+    /// Returns whether `MPV_EVENT_FILE_LOADED` should be delivered to playback/audio startup.
+    /// Baseline launches (`requiresStrictEntryFence == false`) preserve 1153 delivery semantics;
+    /// physically replaced attempts (`requiresStrictEntryFence == true`) fail closed unless
+    /// `matchesCurrentEntry(...)` proves exact entry identity.
+    func shouldDeliverFileLoaded(
+        generation: Int,
+        observedPath: String?,
+        playlistCount: Int64?,
+        playingEntryID: Int64?
+    ) -> Bool {
+        guard requiresStrictEntryFence else { return true }
+        return matchesCurrentEntry(
+            generation: generation,
+            observedPath: observedPath,
+            playlistCount: playlistCount,
+            playingEntryID: playingEntryID)
     }
 
     mutating func handleFileLoaded(
@@ -1522,6 +1564,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let displayFPSOverride: String
         }
         private var mpv: OpaquePointer?
+        private var handleIncarnationState = MPVHandleIncarnationState()
+        private var handleIncarnation: UInt64 { handleIncarnationState.incarnation }
         private var wakeupToken: UnsafeMutableRawPointer?
         private var retainedLayerBox: RetainedMPVLayerBox?
         private var handleConfig: HandleConfiguration?
@@ -1751,6 +1795,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
 
             self.mpv = handle
+            self.handleIncarnationState.markCreated(address: UInt(bitPattern: handle))
             for property in MPVObservedProperty.allCases {
                 mpv_observe_property(handle, property.rawValue, property.name, property.format)
             }
@@ -1775,6 +1820,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if mpv == handle {
                 mpv = nil
             }
+            handleIncarnationState.markDestroyed()
             mpv_terminate_destroy(handle)
             if let token = wakeupToken {
                 wakeupToken = nil
@@ -2316,10 +2362,21 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let targetString = String(format: "%.3f", max(target, 0))
             queue.async { [weak self] in
                 defer { completion?() }
-                guard let self, !self.isShutDown, let handle = self.mpv else { return }
-                // libmpv seek/restart events have no command ID. Drain prior events while
-                // the new request is fenced, then arm only this submitted command.
+                guard let self, !self.isShutDown else { return }
+                // libmpv seek/restart events have no command ID. Drain prior events BEFORE
+                // capturing `self.mpv` because draining may retire and recreate the handle
+                // (possibly at the same heap address).
                 self.drainEventsOnQueue()
+                guard !self.isShutDown,
+                      generation == self.currentGeneration,
+                      let handle = self.mpv
+                else { return }
+                let activeIncarnation = self.handleIncarnation
+                let activeAddress = UInt(bitPattern: handle)
+                guard self.handleIncarnationState.matches(
+                    incarnation: activeIncarnation,
+                    address: activeAddress)
+                else { return }
                 guard self.positionCacheLock.withLock({ state in
                     state.generation == generation && generation == self.currentGeneration && state.seekGeneration == epoch
                         && state.requestedSeekTarget == target
@@ -2403,6 +2460,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setPropertyString(handle, "vid", "no")
                     mpv_set_wakeup_callback(handle, nil, nil)
                     self.mpv = nil
+                    self.handleIncarnationState.markDestroyed()
                     mpv_terminate_destroy(handle)
                 }
                 if let token = self.wakeupToken {
@@ -2892,13 +2950,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 $0.authorization() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
             } ?? true
             let deferredSeek = pendingLocalAudioSeek
-            let appliedReloadSeek = positionCacheLock.withLock { state in
-                state.selectReloadSeekTarget(currentGeneration: currentGeneration, deferredSeek: deferredSeek)
-            }
-            let targetTime: TimeInterval = appliedReloadSeek?.target
-                ?? Self.doubleProperty(handle, MPVObservedProperty.timePos.name)
-                ?? baseRequest?.resumeTime
-                ?? 0
+            let preDestroyObservedPos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name)
             let fallbackAudioURL = local?.raw.absoluteString ?? audioStartup.expectedURL
             if let pendingCmd = audioStartup.pendingCommand {
                 mpv_abort_async_command(handle, pendingCmd)
@@ -2971,12 +3023,62 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 return
             }
 
+            let postInitNow = DispatchTime.now()
+            let postInitLocalAuthorized = local.map {
+                $0.authorization() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
+            } ?? true
+            guard !isShutDown,
+                  currentGeneration == retirementGen,
+                  retainedLayerBox != nil,
+                  postInitLocalAuthorized,
+                  postInitNow < fallbackPlan.deadline,
+                  URL(string: baseRequest.primaryURL).map({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) == true
+            else {
+                playlistLoadEpoch = MPVPlaylistLoadEpochState()
+                fileLoadedGeneration = nil
+                cacheObservationWorkItem?.cancel()
+                cacheObservationWorkItem = nil
+                positionCacheLock.withLock { state in
+                    guard state.generation == currentGeneration else { return }
+                    state.markFileEnded(generation: currentGeneration)
+                }
+                backupProbeLease = preservedLease
+                recoveryHeaders = preservedHeaders
+                audioRecoveryScope = baseRequest.audioRecoveryScope
+                if isShutDown {
+                    backupProbeLease?.dispose()
+                    backupProbeLease = nil
+                    audioStartup.reset()
+                    return
+                }
+                finishAudioRecovery(newHandle, status: .exhausted, audioURL: fallbackPlan.primaryRawURL, reason: "localAudioInconclusive", into: &batch)
+                return
+            }
+
+            let appliedReloadSeek = positionCacheLock.withLock { state in
+                state.selectReloadSeekTarget(currentGeneration: currentGeneration, deferredSeek: deferredSeek)
+            }
+            let targetTime: TimeInterval = appliedReloadSeek?.target
+                ?? preDestroyObservedPos
+                ?? baseRequest.resumeTime
+
             guard audioStartup.beginConstrainedExperimentalRawFallback(
                 mediaURL: baseRequest.primaryURL,
                 plan: fallbackPlan,
                 retiredPriorHandle: true,
-                now: now)
+                now: postInitNow)
             else {
+                playlistLoadEpoch = MPVPlaylistLoadEpochState()
+                fileLoadedGeneration = nil
+                cacheObservationWorkItem?.cancel()
+                cacheObservationWorkItem = nil
+                positionCacheLock.withLock { state in
+                    guard state.generation == currentGeneration else { return }
+                    state.markFileEnded(generation: currentGeneration)
+                }
+                backupProbeLease = preservedLease
+                recoveryHeaders = preservedHeaders
+                audioRecoveryScope = baseRequest.audioRecoveryScope
                 finishAudioRecovery(newHandle, status: .exhausted, audioURL: fallbackPlan.primaryRawURL, reason: "localAudioInconclusive", into: &batch)
                 return
             }
@@ -2987,7 +3089,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             playlistLoadEpoch.beginLoad(
                 generation: currentGeneration,
                 expectedPath: baseRequest.primaryURL,
-                priorEntryIDHint: nil)
+                priorEntryIDHint: nil,
+                requiresStrictEntryFence: true)
             fileLoadedGeneration = nil
             cacheObservationWorkItem?.cancel()
             cacheObservationWorkItem = nil
@@ -3031,7 +3134,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     appliedEpoch: appliedReloadSeek?.seekEpoch,
                     appliedTarget: appliedReloadSeek?.target)
             }
-            publishAudioDeadline(fallbackPlan.deadline, now: now, into: &batch)
+            publishAudioDeadline(fallbackPlan.deadline, now: postInitNow, into: &batch)
             let deadlineWork = DispatchWorkItem { [weak self] in
                 guard let self, !self.isShutDown,
                       self.audioRecoveryEpoch == retirementEpoch,
@@ -3234,11 +3337,19 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private func drainEventsOnQueue() {
             drainStateLock.withLock { $0 = false }
             guard !isShutDown, let handle = mpv else { return }
+            let drainHandleIncarnation = handleIncarnation
+            let drainHandleAddress = UInt(bitPattern: handle)
 
             var batch: [MPVRuntimeEvent] = []
             batch.reserveCapacity(16)
 
-            while !isShutDown, self.mpv == handle, let eventPtr = mpv_wait_event(handle, 0) {
+            while !isShutDown,
+                  self.handleIncarnationState.matches(
+                      incarnation: drainHandleIncarnation,
+                      address: drainHandleAddress),
+                  self.mpv == handle,
+                  let eventPtr = mpv_wait_event(handle, 0)
+            {
                 let event = eventPtr.pointee
                 if audioPendingEventTiming != nil,fileLoadedGeneration==currentGeneration,
                    let id=audioStartup.pendingCommand,audioStartup.awaitingInitial(id),
@@ -3273,35 +3384,55 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 case MPV_EVENT_FILE_LOADED:
                     let observedPath = Self.stringProperty(handle, "path")
                     let liveState = Self.singleEntryPlayingState(handle)
-                    guard playlistLoadEpoch.matchesCurrentEntry(
-                        generation: currentGeneration,
-                        observedPath: observedPath,
-                        playlistCount: liveState.count,
-                        playingEntryID: liveState.playingID),
-                        playlistLoadEpoch.handleFileLoaded(
+                    if playlistLoadEpoch.requiresStrictEntryFence {
+                        guard playlistLoadEpoch.shouldDeliverFileLoaded(
+                            generation: currentGeneration,
+                            observedPath: observedPath,
+                            playlistCount: liveState.count,
+                            playingEntryID: liveState.playingID),
+                            playlistLoadEpoch.handleFileLoaded(
+                                observedPath: observedPath,
+                                playlistCount: liveState.count,
+                                playingEntryID: liveState.playingID)
+                        else {
+                            // Reject stale/mismatched FILE_LOADED on physically replaced attempts
+                            // before emitting `.fileLoaded` or consuming `audioStartup.reduce(.fileLoaded)`.
+                            if playlistLoadEpoch.loadedGeneration == nil {
+                                fileLoadedGeneration = nil
+                                cacheObservationWorkItem?.cancel()
+                                cacheObservationWorkItem = nil
+                                positionCacheLock.withLock { $0.markFileEnded(generation: currentGeneration) }
+                            }
+                            continue
+                        }
+                        directVideoOnlyOpenCandidate = nil
+                        fileLoadedGeneration = currentGeneration
+                        positionCacheLock.withLock { $0.markFileLoaded(generation: currentGeneration) }
+                    } else {
+                        directVideoOnlyOpenCandidate = nil
+                        // Baseline 1153 launch: native identity gate applies strictly to cache mapping;
+                        // never suppress normal playback `.fileLoaded`, property seeding, or audio recovery.
+                        if playlistLoadEpoch.handleFileLoaded(
                             observedPath: observedPath,
                             playlistCount: liveState.count,
                             playingEntryID: liveState.playingID)
-                    else {
-                        // Reject stale/mismatched FILE_LOADED (wrong playlist_entry_id,
-                        // superseded entry before START_FILE, or mismatched path/generation)
-                        // before emitting `.fileLoaded` or consuming `audioStartup.reduce(.fileLoaded)`.
-                        if playlistLoadEpoch.loadedGeneration == nil {
+                        {
+                            fileLoadedGeneration = currentGeneration
+                            positionCacheLock.withLock { $0.markFileLoaded(generation: currentGeneration) }
+                        } else {
                             fileLoadedGeneration = nil
                             cacheObservationWorkItem?.cancel()
                             cacheObservationWorkItem = nil
                             positionCacheLock.withLock { $0.markFileEnded(generation: currentGeneration) }
                         }
-                        continue
                     }
-                    directVideoOnlyOpenCandidate = nil
-                    fileLoadedGeneration = currentGeneration
-                    positionCacheLock.withLock { $0.markFileLoaded(generation: currentGeneration) }
                     seedCoreProperties(from: handle, into: &batch)
-                    let host = observedPath.flatMap { URL(string: $0)?.host?.lowercased() }
-                    batch.append(.openedVideoURLHost(host))
+                    if fileLoadedGeneration == currentGeneration {
+                        let host = observedPath.flatMap { URL(string: $0)?.host?.lowercased() }
+                        batch.append(.openedVideoURLHost(host))
+                    }
                     batch.append(.fileLoaded)
-                    if audioStartup.active,activeAudioStartupTrace() != nil,
+                    if audioStartup.active, fileLoadedGeneration == currentGeneration, activeAudioStartupTrace() != nil,
                        audioStartupTrace?.fileLoaded(at:CACurrentMediaTime()) == true{
                         logAudioStartup("fileLoaded",fields:Self.audioStartupReadinessFields(handle,expected:audioStartup.expectedURL),into:&batch)
                     }
@@ -3328,7 +3459,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                                 let localEffect=audioStartup.reduceExperimentalRelay(.submit(status:rc),id:id,now:.now(),
                                     current:local.owner,mediaMatches:Self.stringProperty(handle,"path")==audioStartup.mediaURL)
                                 applyMobileLocalAudioEffect(localEffect,handle:handle,local:local,into:&batch)
-                                guard self.mpv == handle else { break }
+                                guard self.handleIncarnationState.matches(
+                                    incarnation: drainHandleIncarnation,
+                                    address: drainHandleAddress),
+                                    self.mpv == handle
+                                else { break }
                                 if rc>=0 {
                                     let epoch=audioRecoveryEpoch,gen=currentGeneration
                                     queue.asyncAfter(deadline:.now() + .milliseconds(450)){[weak self] in
@@ -3367,10 +3502,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             let effect=audioStartup.reduceExperimentalRelay(.commandReply(status:event.error),id:id,
                                 now:.now(),current:local.owner,mediaMatches:Self.stringProperty(handle,"path")==audioStartup.mediaURL)
                             applyMobileLocalAudioEffect(effect,handle:handle,local:local,into:&batch)
-                            guard self.mpv == handle else { break }
+                            guard self.handleIncarnationState.matches(
+                                incarnation: drainHandleIncarnation,
+                                address: drainHandleAddress),
+                                self.mpv == handle
+                            else { break }
                             if audioStartup.shouldInspectExperimentalRelayAfterReply(id:id,effect:effect) {
                                 checkExternalAudioRecoveryIfNeeded(handle,into:&batch)
-                                guard self.mpv == handle else { break }
+                                guard self.handleIncarnationState.matches(
+                                    incarnation: drainHandleIncarnation,
+                                    address: drainHandleAddress),
+                                    self.mpv == handle
+                                else { break }
                             }
                             continue
                         }
@@ -3528,7 +3671,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if !batch.isEmpty {
                 eventHandler(currentGeneration, batch)
             }
-            if !isShutDown, let activeHandle = self.mpv, activeHandle != handle {
+            if !isShutDown,
+               self.mpv != nil,
+               !self.handleIncarnationState.matches(
+                   incarnation: drainHandleIncarnation,
+                   address: drainHandleAddress)
+            {
                 scheduleEventDrain()
             }
         }
@@ -6206,7 +6354,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     }
                 case .exhausted:
                     observedAudioURLHost = nil
-                    invalidateTapMeasurement(reason: "audioExhausted")
+                    recordTapLaunchFailure(reason: "audioExhausted")
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
                     externalAudioWaitDeadline = nil
@@ -6308,7 +6456,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
             case let .loadCommandResult(code, message, submittedAt):
                 if code < 0 {
-                    invalidateTapMeasurement(reason: "loadCommandFailed")
+                    let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
+                    recordTapLaunchFailure(reason: redactedMessage.isEmpty ? "loadCommandFailed(\(code))" : redactedMessage)
                     hasFailedCurrentMedia = true
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
@@ -6316,7 +6465,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     disposeActiveBackupProbeLease()
                     wantsPlayback = false
                     cancelPresentationWindow()
-                    let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
                     let classified = Self.classifyEndFileError(
                         code: code,
                         message: redactedMessage,
@@ -6351,7 +6499,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
 
             case let .endFileError(code, message, videoReceipt):
-                invalidateTapMeasurement(reason: "endFileError")
+                let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
+                recordTapLaunchFailure(reason: redactedMessage.isEmpty ? "endFileError(\(code))" : redactedMessage)
                 hasFailedCurrentMedia = true
                 isWaitingForExternalAudio = false
                 isWaitingForInitialExternalAudioOpen = false
@@ -6359,7 +6508,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 disposeActiveBackupProbeLease()
                 wantsPlayback = false
                 cancelPresentationWindow()
-                let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
                 var classifiedReason = Self.classifyEndFileError(
                     code: code,
                     message: redactedMessage,
@@ -6749,6 +6897,31 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         clearTapDrawableMeasurement()
     }
+    private func recordTapLaunchFailure(reason:String){
+        videoRangeRelay?.cancelNativeBodyHealthSample()
+        videoRangeRelay?.discardVideoStartupHandoff()
+        videoStartupAuthorizationSeed=nil
+        if let intent=source?.startupTapIntent,let attempt=tapAttempt{
+            let redacted=PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(reason)
+            let trimmed=redacted.trimmingCharacters(in:.whitespacesAndNewlines)
+            let boundedReason=trimmed.isEmpty ? "playbackFailed" : String(trimmed.prefix(120))
+            StartupTapMeasurementLedger.shared.evidence(intent,attempt:attempt,values:["qualificationGate":tapLastGate])
+            StartupTapMeasurementLedger.shared.recordLaunchFailure(intent,attempt:attempt,reason:boundedReason)
+        }
+        clearTapDrawableMeasurement()
+    }
+    #if DEBUG
+    func debugRecordTapLaunchFailureForTest(
+        source: PlayerStreamSource,
+        attempt: UUID,
+        reason: String
+    ) {
+        self.source = source
+        self.tapAttempt = attempt
+        recordTapLaunchFailure(reason: reason)
+    }
+    var debugHasActiveTapAttemptForTest: Bool { tapAttempt != nil }
+    #endif
     private func isTapSurfaceEligible()->Bool{
         guard let viewModel, !viewModel.isTerminated,!viewModel.isStandbyPrewarm,!viewModel.isPictureInPictureActive,
             ActivePlaybackCoordinator.shared.isActive(viewModel),

@@ -4033,9 +4033,11 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                 }
                 return data
             } catch {
-                if Task.isCancelled
-                    || !(await VideoRangeCache.shared.isAdmissionCurrent(admission, for: url))
-                {
+                if Task.isCancelled {
+                    throw error is CancellationError ? error : CancellationError()
+                }
+                let admissionCurrent = await VideoRangeCache.shared.isAdmissionCurrent(admission, for: url)
+                if !admissionCurrent {
                     throw error is CancellationError ? error : CancellationError()
                 }
                 await HLSSourcePreferenceCache.shared.recordFailure(url: url, for: sourceURLs,
@@ -4114,11 +4116,13 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                     return Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource), Error>.success(payload)
                 case .failure(let error):
                     lastError = error
-                    if error is CancellationError,
-                        !(await VideoRangeCache.shared.isAdmissionCurrent(admission, for: primaryURL))
-                    {
-                        group.cancelAll()
-                        return .failure(error)
+                    if error is CancellationError {
+                        let admissionCurrent = await VideoRangeCache.shared.isAdmissionCurrent(
+                            admission, for: primaryURL)
+                        if !admissionCurrent {
+                            group.cancelAll()
+                            return .failure(error)
+                        }
                     }
                 }
             }
@@ -5378,11 +5382,13 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
     enum State: String, Sendable { case hit, pending, miss }
     private struct PendingBuild {
         let id = UUID()
+        let epoch: UInt64
         let task: Task<Bridge, Error>
     }
     private var memory = HLSTimedCache<Bridge>(ttl: 90, maxCount: 6)
     private var pendingBuilds: [String: PendingBuild] = [:]
     private var claimedPendingIDs: Set<UUID> = []
+    private var invalidationEpoch: UInt64 = 0
     nonisolated static func configureOwnerIfNeeded(
         ownsLiveBridge: Bool,
         storesForReuse: Bool,
@@ -5437,22 +5443,46 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
             let bridge = try await builder()
             return (bridge, .miss, true)
         }
-        let pendingBuild = PendingBuild(task: Task.detached(priority: .userInitiated) { try await builder() })
+        let pendingBuild = PendingBuild(
+            epoch: invalidationEpoch,
+            task: Task.detached(priority: .userInitiated) { try await builder() })
         pendingBuilds[key] = pendingBuild
         do {
             let bridge = try await pendingBuild.task.value
-            if pendingBuilds[key]?.id == pendingBuild.id {
+            if pendingBuilds[key]?.id == pendingBuild.id && self.invalidationEpoch == pendingBuild.epoch {
                 pendingBuilds[key] = nil
                 if bridge.isServerAlive {
                     memory.insert(bridge, for: key) { $0.stop() }
                     return (bridge, .miss, false)
                 }
                 bridge.stop()
-                let rebuilt = try await builder()
-                if rebuilt.isServerAlive, pendingBuilds[key] == nil, memory.value(for: key) == nil {
-                    memory.insert(rebuilt, for: key) { $0.stop() }
+                let retryBuild = PendingBuild(
+                    epoch: self.invalidationEpoch,
+                    task: Task.detached(priority: .userInitiated) { try await builder() })
+                pendingBuilds[key] = retryBuild
+                do {
+                    let rebuilt = try await retryBuild.task.value
+                    if pendingBuilds[key]?.id == retryBuild.id && self.invalidationEpoch == retryBuild.epoch {
+                        pendingBuilds[key] = nil
+                        if rebuilt.isServerAlive, memory.value(for: key) == nil {
+                            memory.insert(rebuilt, for: key) { $0.stop() }
+                        } else {
+                            rebuilt.stop()
+                        }
+                        return (rebuilt, .miss, false)
+                    }
+                    if claimedPendingIDs.remove(retryBuild.id) != nil {
+                        // Claimed by a foreground consumer; do not re-insert into memory or stop it.
+                        return (rebuilt, .miss, false)
+                    }
+                    // Retry prebuild was invalidated/superseded while in flight and unclaimed; stop orphan server.
+                    rebuilt.stop()
+                    return (rebuilt, .miss, false)
+                } catch {
+                    if pendingBuilds[key]?.id == retryBuild.id { pendingBuilds[key] = nil }
+                    claimedPendingIDs.remove(retryBuild.id)
+                    throw error
                 }
-                return (rebuilt, .miss, false)
             }
             if claimedPendingIDs.remove(pendingBuild.id) != nil {
                 // Claimed by a foreground consumer; do not re-insert into memory or stop it.
@@ -5468,12 +5498,14 @@ actor HLSBridgeInstanceCache<Bridge: HLSBridgeCacheValue> {
         }
     }
     func removeAll() {
+        invalidationEpoch &+= 1
         pendingBuilds.values.forEach { $0.task.cancel() }
         pendingBuilds.removeAll()
         memory.removeAll { $0.stop() }
     }
     func removeAll(containingAny mediaURLs: Set<String>) {
         guard !mediaURLs.isEmpty else { return }
+        invalidationEpoch &+= 1
         for key in Set(memory.entries.keys).union(pendingBuilds.keys)
         where HLSTimedCache<Bridge>.keyMatches(key, mediaURLs: mediaURLs) {
             pendingBuilds.removeValue(forKey: key)?.task.cancel()
@@ -6921,9 +6953,12 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                         traceSource: "joined", includesTraceElapsed: false)
                     return } catch {
                     lastError = error
-                    if Task.isCancelled
-                        || !(await VideoRangeCache.shared.isAdmissionCurrent(batchAdmission, for: url))
-                    {
+                    if Task.isCancelled {
+                        throw error is CancellationError ? error : CancellationError()
+                    }
+                    let admissionCurrent = await VideoRangeCache.shared.isAdmissionCurrent(
+                        batchAdmission, for: url)
+                    if !admissionCurrent {
                         throw error is CancellationError ? error : CancellationError()
                     }
                     if index < sourceURLs.count - 1 {
