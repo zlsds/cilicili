@@ -1626,7 +1626,7 @@ nonisolated struct MacRelatedReturnStack {
                             nativeVideoLegToFirstObservedBodyMilliseconds: nil)
                     }
                 }
-                let candidate=(!scope.isAutomaticSelection && evidence[preferred]?.disposition == .confirmedUnplayable) ? nil : MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
+                let candidate=(!scope.isAutomaticSelection && evidence[preferred]?.disposition.blocksDirectFallbackThisAttempt == true) ? nil : MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
                     approvedURLs:scope.approvedURLs,evidence:evidence,excludedURLs:self.confirmedUnplayableVideoURLs,isAutomaticSelection:scope.isAutomaticSelection)
                 relay.stop();self.nativeRelay=nil
                 // Same exact trap policy as mobile. Never speculatively switch for a
@@ -1671,7 +1671,8 @@ nonisolated struct MacRelatedReturnStack {
                 guard let candidate else{
                     // Before declaring preflight exhaustion, allow automatic mode to try
                     // a clean same-quality alternate codec (bounded to maxAlternates = 2).
-                    if !self.ready, self.catalog.isCurrentSelection(plan), plan.networkSelection.isAutomatic {
+                    if !self.ready, self.catalog.isCurrentSelection(plan), plan.networkSelection.isAutomatic,
+                       !evidence.values.contains(where: { $0.disposition == .transientUnavailable }) {
                         for failedURL in scope.approvedURLs where evidence[failedURL]?.disposition == .confirmedUnplayable {
                             self.confirmedUnplayableVideoURLs.insert(failedURL)
                         }
@@ -1716,7 +1717,9 @@ nonisolated struct MacRelatedReturnStack {
                     MacPlaybackDiagLogger.write(fields)
                     self.recordTerminalStartupFailure("videoPreflightRejected: \(rejected?.reason ?? "noEligibleDeclaredRoute")")
                     self.pendingNativeURL=nil;self.stopRelay(next:.terminal)
-                    self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
+                    let hasTransientRoute=scope.approvedURLs.contains{evidence[$0]?.disposition == .transientUnavailable}
+                    self.relayStage=hasTransientRoute ? "节点暂不可用":"确认节点不可用"
+                    self.playbackIssue=hasTransientRoute ? "当前线路暂不可用，请重试":"已确认不可播放的线路，未盲目重连。"
                     self.ready=false;self.loadingPlayback=false;return
                 }
                 self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
@@ -1972,10 +1975,10 @@ nonisolated struct MacRelatedReturnStack {
                 let deferredPrimary=result.outcome.deferredInitialPrimary.flatMap(URL.init(string:))
                 let audio=result.outcome.audioFiles.first.flatMap(URL.init(string:))
                 let fallback=(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))
-                guard !result.outcome.allConfirmedUnavailable,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
+                guard !result.outcome.noUsableAudioThisAttempt,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
                     emitAudioPrecheckDiags()
                     result.outcome.backupProbeLease?.dispose()
-                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"precheck",receipt:audioReceipt,
+                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:result.outcome.transientUnavailableURLs.isEmpty ? "precheck":"precheckTransientUnavailable",receipt:audioReceipt,
                         hedgePreparation:result.compatiblePrepared)
                     return
                 }

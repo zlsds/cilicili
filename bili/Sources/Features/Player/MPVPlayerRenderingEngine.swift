@@ -5244,7 +5244,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                         gotRelay = (url, elapsedMs)
                                     case let .audio(outcome):
                                         gotAudio = outcome
-                                        if gotRelay == nil && outcome.allConfirmedUnavailable {
+                                        if gotRelay == nil && outcome.noUsableAudioThisAttempt {
                                             shortCircuited = true
                                             relayTask.cancel()
                                             relay.stop()
@@ -5314,7 +5314,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
                         if relay.scope.isAutomaticSelection,
                            scopeIsCurrent,
-                           evidence[primaryURL]?.disposition == .confirmedUnplayable
+                           evidence[primaryURL]?.disposition.blocksDirectFallbackThisAttempt == true
                         {
                             if let alternateURL = Self.selectDirectFallbackURL(
                                 primaryURL: primaryURL,
@@ -5374,7 +5374,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 let failureCategory: HLSBridgeRemoteFailureCategory = failureInfo?.statusCode.map {
                                     HLSBridgeRemoteFailure.httpStatus($0, url: primaryURL, range: nil).reason.category
                                 } ?? .network
-                                let message = "首选播放节点不可用（\(failureInfo?.reason ?? "networkError")），已跳过盲重连"
+                                let hasTransientRoute = approvedOrder.contains { evidence[$0]?.disposition == .transientUnavailable }
+                                let message = hasTransientRoute ? "当前线路暂不可用，请重试" :
+                                    "首选播放节点不可用（\(failureInfo?.reason ?? "networkError")），已跳过盲重连"
                                 hasFailedCurrentMedia = true
                                 lastErrorMessage = message
                                 lastPlaybackFailureReason = HLSBridgeFailureReason(
@@ -5465,10 +5467,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         }
                     }
                 }
-                if outcome.allConfirmedUnavailable {
+                if outcome.noUsableAudioThisAttempt {
                     if let plan=audioCandidatePlan {
                         PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
-                            message:"audioPrecheckExhausted gen=\(generation) audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1) routes=\(audioRouteAudit.snapshot(runnable:plan.runnableURLs,knownFailed:plan.knownFailedURLs))")
+                            message:"audioPrecheckExhausted gen=\(generation) transientCount=\(outcome.transientUnavailableURLs.count) audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1) routes=\(audioRouteAudit.snapshot(runnable:plan.runnableURLs,knownFailed:plan.knownFailedURLs))")
                     }
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
@@ -5501,7 +5503,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         statusCode: outcome.lastFailedStatusCode,
                         urlHost: outcome.lastFailedAudioHost,
                         rangeDescription: nil,
-                        underlyingDescription: outcome.probedCount>0 ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioExhausted",
+                        underlyingDescription: !outcome.transientUnavailableURLs.isEmpty ? "externalAudioPrecheckTransientUnavailable" :
+                            (outcome.probedCount>0 ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioExhausted"),
                         audioAttemptReceipt:audioAttemptReceipt)
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
                     throw NSError(

@@ -23,6 +23,7 @@ nonisolated enum PlaybackCDNProbeMode: String, Codable, Equatable, Sendable {
 nonisolated enum PlaybackCDNProbeFailureKind: String, Codable, Equatable, Sendable {
     case none
     case transportHostFailure
+    case transportTransientFailure
     case httpServerOrTimeout
     case httpObjectOrPolicy
     case cancelled
@@ -1140,7 +1141,9 @@ nonisolated enum PlaybackCDNProbeService {
         switch urlError.code {
         case .cancelled:
             return .cancelled
-        case .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted,
+        case .cannotConnectToHost:
+            return .transportTransientFailure
+        case .secureConnectionFailed, .serverCertificateUntrusted,
              .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot:
             return .transportHostFailure
         case .timedOut, .networkConnectionLost:

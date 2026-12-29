@@ -1,5 +1,22 @@
 import Foundation
 
+/// Current-attempt reachability failures are not proof that the declared
+/// representation/host is permanently unplayable. Do not classify rate
+/// limits, authentication, certificate, local policy or deterministic range
+/// identity rejection as temporary evidence.
+nonisolated enum PlaybackTransientRouteEvidence {
+    static func isTemporaryHTTPStatus(_ status: Int) -> Bool {
+        [408, 500, 502, 503, 504].contains(status)
+    }
+    static func isTemporaryConnectionError(_ code: URLError.Code) -> Bool {
+        switch code {
+        case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost,
+             .networkConnectionLost, .notConnectedToInternet: true
+        default: false
+        }
+    }
+}
+
 nonisolated enum HLSBridgeRemoteFailureCategory: String, Sendable {
     case authDenied, urlExpired, rangeUnsupported, rateLimited, serverUnavailable, timeout, network
     case invalidResponse, codecUnsupported, hardwareDecodeRejected, decoderFailed, terminalStall, cancelled

@@ -198,7 +198,9 @@ nonisolated enum MPVAudioStartupPrecheck {
         func observe(_ url: URL, disposition: ProbeDisposition, at: ContinuousClock.Instant = ContinuousClock.now) {
             lock.withLock {
                 switch disposition {
-                case .transportFailure, .httpFailure:
+                case .transportFailure, .httpFailure, .transientUnavailable:
+                    // Exclude for this prefix race only; a transient failure is
+                    // not persisted as confirmed exact or host evidence.
                     unavailable.insert(url); first.removeValue(forKey: url); complete.removeValue(forKey: url)
                     if retainedPrefix?.source==url{retainedPrefix=nil}
                 case .playable:
@@ -369,6 +371,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         case playable
         case transportFailure(host: String, reason: String)
         case httpFailure(host: String, statusCode: Int)
+        case transientUnavailable(host: String, reason: String, statusCode: Int?)
         case unconfirmed
     }
 
@@ -383,6 +386,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             case .playable: "playable"
             case .transportFailure: "transportFailure"
             case .httpFailure: "httpFailure"
+            case .transientUnavailable: "transientUnavailable"
             case .unconfirmed: "unconfirmed"
             }
         }
@@ -424,7 +428,7 @@ nonisolated enum MPVAudioStartupPrecheck {
     struct Outcome: @unchecked Sendable {
         let audioFiles: [String]
         let fallbackAudio: [String]?
-        let allConfirmedUnavailable: Bool
+        var allConfirmedUnavailable: Bool
         let lastFailedAudioHost: String?
         let lastFailedStatusCode: Int?
         let lastFailureReason: String?
@@ -440,6 +444,14 @@ nonisolated enum MPVAudioStartupPrecheck {
         let backupProbeLease: BackupProbeLease?
         // Exact attempt-local observations frozen before returning to the owner.
         var confirmedFailedURLs: Set<URL> = []
+        var transientUnavailableURLs: Set<URL> = []
+        /// Choose the existing attempt-terminal path, not a new native raw
+        /// attempt, if no audio remained. Transient candidates must not be
+        /// represented as confirmed failure/compatibility evidence.
+        var noUsableAudioThisAttempt: Bool {
+            allConfirmedUnavailable || (!transientUnavailableURLs.isEmpty
+                && audioFiles.isEmpty && (fallbackAudio?.isEmpty ?? true) && deferredInitialPrimary == nil)
+        }
         var confirmedRedirectFailures: Set<URL> = []
         var unconfirmedProbeURLs: Set<URL> = []
         var verifiedWinner:HLSVerifiedStartupPrefix.MacWinnerLease? = nil
@@ -493,6 +505,10 @@ nonisolated enum MPVAudioStartupPrecheck {
         } else if count > 0, (200...299).contains(statusCode) {
             return .playable
         }
+        if PlaybackTransientRouteEvidence.isTemporaryHTTPStatus(statusCode) {
+            return .transientUnavailable(host: host?.lowercased() ?? "unknown",
+                reason: "http=\(statusCode)", statusCode: statusCode)
+        }
         if (400...599).contains(statusCode) || statusCode == 959 {
             return .httpFailure(host: host?.lowercased() ?? "unknown", statusCode: statusCode)
         }
@@ -510,7 +526,11 @@ nonisolated enum MPVAudioStartupPrecheck {
             return .httpFailure(host:host?.lowercased() ?? "unknown",statusCode:status)
         }
         switch urlError.code {
-        case .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted,
+        case .cannotConnectToHost:
+            let failingHost = urlError.failingURL?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+            return .transientUnavailable(host: failingHost ?? host?.lowercased() ?? "unknown",
+                reason: "urle=\(urlError.code.rawValue)", statusCode: nil)
+        case .secureConnectionFailed, .serverCertificateUntrusted,
              .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot:
             let failingHost = urlError.failingURL?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
             let label = failingHost ?? host?.lowercased() ?? "unknown"
@@ -553,6 +573,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         var inFlightURLs: [Int: URL] = [:]
         var inFlightSameTrackIndices = Set<Int>()
         var deadIndices = Set<Int>()
+        var transientDeadIndices = Set<Int>()
         var deniedRedirectIndices = Set<Int>()
         var unconfirmedIndices = Set<Int>()
         var unconfirmedCount = 0
@@ -725,7 +746,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         private func canLaunchCompatibleLocked()->Bool {
             compatibleHedge != nil && !compatibleStarted && !winnerFrozen && !probesCompleted && !deadlineExpired
                 && nextIndex==runnableURLs.count && deferredMCDNIndices.isEmpty && inFlight>0 && inFlight<limit
-                && (runnableURLs.count<maxConcurrency || !deadIndices.isEmpty)
+                && (runnableURLs.count<maxConcurrency || !deadIndices.subtracting(transientDeadIndices).isEmpty)
         }
         private func launchCompatibleIfSpare(){
             lock.withLock{
@@ -939,6 +960,14 @@ nonisolated enum MPVAudioStartupPrecheck {
                     lastReason = reason
                     transportFailureToEmit = (host, reason)
 
+                case let .transientUnavailable(host, reason, statusCode):
+                    deadIndices.insert(index)
+                    transientDeadIndices.insert(index)
+                    lastFailedHost = host
+                    lastFailedStatus = statusCode
+                    lastReason = reason
+                    // No onTransportFailure host penalty and no confirmed
+                    // exact failure in the resulting receipt.
                 case let .httpFailure(host, statusCode):
                     deadIndices.insert(index)
                     if [301,302,303,307,308].contains(statusCode){deniedRedirectIndices.insert(index)}
@@ -1164,10 +1193,12 @@ nonisolated enum MPVAudioStartupPrecheck {
             state.handleCallerCancelled()
         }
         if !Task.isCancelled {
-            let evidence=state.lock.withLock { (state.deadIndices,state.deniedRedirectIndices,state.unconfirmedIndices) }
-            outcome.confirmedFailedURLs=Set(evidence.0.map{runnableURLs[$0]})
+            let evidence=state.lock.withLock { (state.deadIndices,state.deniedRedirectIndices,state.unconfirmedIndices,state.transientDeadIndices) }
+            outcome.confirmedFailedURLs=Set(evidence.0.subtracting(evidence.3).map{runnableURLs[$0]})
             outcome.confirmedRedirectFailures=Set(evidence.1.map{runnableURLs[$0]})
             outcome.unconfirmedProbeURLs=Set(evidence.2.map{runnableURLs[$0]})
+            outcome.transientUnavailableURLs=Set(evidence.3.map{runnableURLs[$0]})
+            if !outcome.transientUnavailableURLs.isEmpty { outcome.allConfirmedUnavailable=false }
             let speculative=state.lock.withLock{(state.compatibleStarted,state.compatibleProof)}
             outcome.compatibleHedgeStarted=speculative.0
             // Ready-only. Never wait for the lower probe, even on actual

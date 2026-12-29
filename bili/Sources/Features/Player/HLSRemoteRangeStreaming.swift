@@ -11,6 +11,9 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
     let statusCode: Int?
     let urlHost, rangeDescription, underlyingDescription: String?
     var isPolicyExclusion:Bool = false
+    // Preserve typed temporary transport evidence when URLSession errors are
+    // wrapped; generic .network must not make certificate failures retryable.
+    var isTransientTransportFailure: Bool = false
     var reason: HLSBridgeFailureReason {
         HLSBridgeFailureReason(layer: isPolicyExclusion ? .local : .remoteRange, category: category, statusCode: statusCode, urlHost: urlHost,
             rangeDescription: rangeDescription, underlyingDescription: underlyingDescription)
@@ -28,7 +31,8 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
     static func urlSession(_ error: URLError, url: URL?, range: HTTPByteRange?) -> HLSBridgeRemoteFailure {
         HLSBridgeRemoteFailure(
             category: category(forURLErrorCode: error.code), statusCode: nil, urlHost: normalizedHost(url),
-            rangeDescription: range.map(rangeDescription(for:)), underlyingDescription: error.localizedDescription)
+            rangeDescription: range.map(rangeDescription(for:)), underlyingDescription: error.localizedDescription,
+            isTransientTransportFailure: PlaybackTransientRouteEvidence.isTemporaryConnectionError(error.code))
     }
     static func invalidRangeResponse(statusCode: Int, url: URL?, range: HTTPByteRange) -> HLSBridgeRemoteFailure {
         HLSBridgeRemoteFailure(category: .rangeUnsupported, statusCode: statusCode, urlHost: normalizedHost(url),
@@ -54,7 +58,8 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
         HLSBridgeRemoteFailure(
             category: .network, statusCode: nil, urlHost: normalizedHost(url),
             rangeDescription: rangeDescription(for: range),
-            underlyingDescription: "Truncated range response (\(receivedBytes)/\(range.length)B)")
+            underlyingDescription: "Truncated range response (\(receivedBytes)/\(range.length)B)",
+            isTransientTransportFailure: receivedBytes > 0)
     }
     static func playbackMessage(forHTTPStatus statusCode: Int) -> String? {
         reason(forHTTPStatus: statusCode)?.playbackMessage
