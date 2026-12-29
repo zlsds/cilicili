@@ -794,7 +794,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         neighborPreloadTask=Task(priority:.utility){[weak self,weak owner] in
             guard let self,let owner,owner.canPreloadPortraitNeighbors(for:current.bvid),
                   await owner.waitForFirstFrameOrFailure() else{return}
-            func currentOwner()->Bool {
+            @MainActor func currentOwner()->Bool {
                 !Task.isCancelled && self.isPresentationActive && self.currentVideo?.bvid==current.bvid
                     && owner.canPreloadPortraitNeighbors(for:current.bvid)
                     && owner.stablePlayerViewModel?.hasPresentedPlayback==true
