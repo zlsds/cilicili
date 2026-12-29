@@ -5671,7 +5671,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         },onRelay:{relay in
                             startedRelay=relay;self.videoRangeRelay=relay
                         },onVideoFailures:{failed in
-                            confirmedFailedDirectVideoURLs.formUnion(failed)
+                            self.confirmedFailedDirectVideoURLs.formUnion(failed)
                         })
                     guard ownerCurrent(prepared.owner.plan),!Task.isCancelled else{prepared.owner.retire();return}
                     referencePrepared=prepared;referenceRound=prepared.owner
