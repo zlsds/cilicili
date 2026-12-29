@@ -1,0 +1,107 @@
+import Foundation
+
+/// iOS-only OS/native adapter. The coordinator decides history; this object
+/// owns the same exact read lease, current owner witness and shared Catalog
+/// writer, without adopting global (unscoped) LibraryStore progress.
+@MainActor final class MobileReferenceHistoryBinding {
+    let coordinator: SharedReferenceHistoryCoordinator
+    let catalog: DesktopCatalog
+    let movie: Movie
+    let cid: Int
+    let mediaID: UUID
+    let diagnosticsOwnerID: UUID?
+    private let ownerCurrent: @MainActor () -> Bool
+    private let writeOwner: SharedPlaybackHistoryWriteOwner?
+    private let local: MacLocalHistory
+    private let lane = SharedPlaybackHistoryProgressLane()
+    private var recorded = false
+    private var submittedInitial = false
+    private let explicitResumeAuthorization: (@Sendable () -> Bool)?
+    private(set) var nativeInitialAuthorization: (@Sendable () -> Bool)?
+
+    init(coordinator: SharedReferenceHistoryCoordinator, catalog: DesktopCatalog,
+         movie: Movie, cid: Int, mediaID: UUID, diagnosticsOwnerID: UUID?,
+         explicitResumeAuthorization: (@Sendable () -> Bool)? = nil,
+         ownerCurrent: @escaping @MainActor () -> Bool) {
+        self.coordinator = coordinator
+        self.catalog = catalog
+        self.movie = movie
+        self.cid = cid
+        self.mediaID = mediaID
+        self.diagnosticsOwnerID = diagnosticsOwnerID
+        self.ownerCurrent = ownerCurrent
+        self.explicitResumeAuthorization = explicitResumeAuthorization
+        writeOwner = catalog.historyWriteOwner()
+        local = MacLocalHistory(catalog: catalog)
+    }
+
+    var isCurrent: Bool { ownerCurrent() }
+
+    func validateInitial(_ proposed: Double) -> Double {
+        guard !submittedInitial else { return proposed }
+        submittedInitial = true
+        guard isCurrent else {
+            if coordinator.invalidate() { return 0 }
+            return proposed
+        }
+        switch coordinator.takeInitialAdmission(catalog: catalog) {
+        case .denied: return 0
+        case .authorized(let authorization):
+            nativeInitialAuthorization = authorization
+            return proposed
+        case .none:
+            nativeInitialAuthorization = explicitResumeAuthorization
+            return explicitResumeAuthorization?() == false ? 0 : proposed
+        }
+    }
+
+    func takeNativeInitialAuthorization() -> (@Sendable () -> Bool)? {
+        defer { nativeInitialAuthorization = nil }
+        return nativeInitialAuthorization
+    }
+
+    func retirePendingResume() -> Bool { coordinator.invalidate() }
+
+    func takeLate(ready: Bool, editingSeek: Bool, paused: Bool,
+                  position: Double, duration: Double) -> SharedReferenceHistoryCoordinator.LateSeek? {
+        guard isCurrent else { coordinator.invalidate(); return nil }
+        let seek = coordinator.takeLate(catalog: catalog, mediaID: mediaID, currentCID: cid,
+                                       ready: ready, editingSeek: editingSeek, manualSwitchPending: false,
+                                       playbackPaused: paused, position: position, duration: duration)
+        if seek == nil, coordinator.hasPending, position >= Double(catalog.historySyncThreshold) {
+            coordinator.invalidate()
+        }
+        return seek
+    }
+
+    /// Same scoped local storage and one cloud progress lane as Mac. Called
+    /// only for an actual presented stable player. Scope/owner revocation
+    /// must never fall through to the old iOS publishing path.
+    func recordPresented() {
+        guard !recorded, isCurrent, let owner = writeOwner,
+              catalog.historyWriteOwner() == owner else { return }
+        recorded = local.record(movie: movie, cid: cid, playbackID: mediaID, scope: owner.scope)
+    }
+
+    func saveProgress(_ time: Double, duration: Double?) {
+        guard recorded, isCurrent, let owner = writeOwner,
+              catalog.historyWriteOwner() == owner,
+              !coordinator.hasLate,
+              BiliSharedHistoryPolicy.isEligible(progress: time,
+                threshold: catalog.historySyncThreshold, incognito: false) else { return }
+        if let duration, duration.isFinite, duration > 0 {
+            _ = local.saveProgress(bvid: movie.bvid, cid: cid, playbackID: mediaID,
+                                   elapsed: time, duration: duration, scope: owner.scope)
+        }
+        let report = SharedPlaybackHistoryReport(aid: movie.aid, cid: cid, progress: time,
+            duration: duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }, bvid: movie.bvid,
+            pgcSeasonID: movie.pgcSeasonID, pgcEpisodeID: movie.pgcEpisodeID)
+        let catalog = self.catalog
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            self?.isCurrent == true && catalog.historyWriteOwner() == owner
+        }
+        lane.submit(report, owner: owner, threshold: catalog.historySyncThreshold, force: true) { report, owner in
+            try? await catalog.reportVideoHistory(report, owner: owner, playbackIsCurrent: current)
+        }
+    }
+}

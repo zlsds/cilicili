@@ -850,7 +850,68 @@ enum PlayerScrubInteractionSource: String, Sendable {
 
     var surfaceHostWindowScene: UIWindowScene? { surfaceView?.window?.windowScene }
     private let durationHint: TimeInterval?
-    private let resumeTime: TimeInterval
+    private var resumeTime: TimeInterval
+    @ObservationIgnored private var referenceHistoryBinding: MobileReferenceHistoryBinding?
+    var hasReferenceHistoryBinding: Bool { referenceHistoryBinding != nil }
+    func configureReferenceHistory(_ coordinator: SharedReferenceHistoryCoordinator,
+        catalog: DesktopCatalog, movie: Movie, cid: Int, mediaID: UUID, diagnosticsOwnerID: UUID? = nil,
+        explicitResumeAuthorization: (@Sendable () -> Bool)? = nil,
+        ownerCurrent: @escaping @MainActor () -> Bool) {
+        if let existing = referenceHistoryBinding, existing.coordinator === coordinator { return }
+        _ = referenceHistoryBinding?.retirePendingResume()
+        referenceHistoryBinding = .init(coordinator: coordinator, catalog: catalog, movie: movie, cid: cid,
+            mediaID: mediaID, diagnosticsOwnerID: diagnosticsOwnerID,
+            explicitResumeAuthorization: explicitResumeAuthorization, ownerCurrent: { [weak self] in
+                guard let self, !self.isTerminated,
+                      self.referencePlaybackContext?.owns(ownerID: self.referencePlaybackOwnerID) == true else { return false }
+                return ownerCurrent()
+            })
+    }
+    /// The actual engine submission boundary, never an earlier UI claim.
+    func validatedReferenceHistoryResumeTime(_ proposed: Double) -> Double {
+        guard let binding = referenceHistoryBinding else { return proposed }
+        let validated = binding.validateInitial(proposed)
+        if validated != proposed { clearRejectedReferenceResume(proposed: proposed, validated: validated) }
+        return validated
+    }
+    func takeReferenceNativeInitialAuthorization() -> (@Sendable () -> Bool)? {
+        referenceHistoryBinding?.takeNativeInitialAuthorization()
+    }
+    func rejectReferenceNativeInitialTarget(_ target: Double) {
+        guard referenceHistoryBinding != nil, resumeTime == target else { return }
+        clearRejectedReferenceResume(proposed: target, validated: 0)
+    }
+    private func clearRejectedReferenceResume(proposed: Double, validated: Double) {
+        resumeTime = validated
+        referenceSourceOverride = streamSource.withResumeTime(validated, preservingInitialDiagnostic: true)
+        if pendingStartupResume?.time == proposed { pendingStartupResume = nil }
+        if validated <= 0.25 { didApplyResumeTime = true }
+    }
+    @discardableResult func saveReferenceHistoryProgress(_ time: Double, duration: Double?) -> Bool {
+        // The shared reference route can never fall through to the old writer
+        // even if its history binding was not yet configured.
+        guard let binding = referenceHistoryBinding else { return referencePlaybackContext != nil }
+        if hasPresentedPlayback { binding.recordPresented() }
+        binding.saveProgress(time, duration: duration)
+        return true
+    }
+    private func invalidateReferenceHistoryResume() {
+        if referenceHistoryBinding?.retirePendingResume() == true {
+            clearRejectedReferenceResume(proposed: resumeTime, validated: 0)
+        }
+    }
+    private func applyReferenceLateHistoryIfNeeded(snapshot: PlayerPlaybackSnapshot) -> Bool {
+        guard let binding = referenceHistoryBinding, let pos = snapshot.currentTime, pos.isFinite,
+              let duration = snapshot.duration ?? self.duration, duration.isFinite else { return false }
+        if hasPresentedPlayback { binding.recordPresented() }
+        guard let mpv = engine as? MPVPlayerRenderingEngine,
+              let seek = binding.takeLate(ready: hasPresentedPlayback && engine.hasMedia,
+                editingSeek: isUserSeeking, paused: !wantsAutoplay || !snapshot.isPlaying,
+                position: pos, duration: duration) else { return false }
+        guard let target = mpv.applyReferenceLateHistorySeek(seek, diagnosticsOwnerID: binding.diagnosticsOwnerID) else { return false }
+        updatePlaybackTime(target, force: true, countsAsNaturalPlayback: false, isExplicitSeek: false)
+        return true
+    }
     private let startupResumePolicy: PlayerStartupResumePolicy
     @ObservationIgnored private var engine: PlayerRenderingEngine
     @ObservationIgnored private var engineCallbackGeneration = 0
@@ -3966,6 +4027,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         )
     }
     func pause() {
+        invalidateReferenceHistoryResume()
         if !isTerminated, hasPresentedPlayback, engine.hasMedia, !isUserSeeking, wantsAutoplay || isPlaying {
             let pausedAt = CACurrentMediaTime()
             let baselineFrameTime = engine.currentRenderedVideoTime()
@@ -4209,6 +4271,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isTerminated = true
         // A deliberate handoff moves the presentation lease before old-player
         // stop. Only the VM still owning that exact lease can retire it.
+        if referencePlaybackContext?.owns(ownerID: referencePlaybackOwnerID) == true {
+            invalidateReferenceHistoryResume()
+        }
         referencePlaybackContext?.retire(ownerID: referencePlaybackOwnerID)
         isHybridMiniPlayerHandoffTarget = false
         isCustomPictureInPictureStarting = false
@@ -5872,6 +5937,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             syncRemotePlaybackControls()
             return }
         let snapshot = engine.snapshot(durationHint: durationHint)
+        if applyReferenceLateHistoryIfNeeded(snapshot: snapshot) { return }
         if isSwappedToAVPlayerForMPVBackgroundPiP, standbyPiPPendingResumeTime != nil,
             engine.hasMedia, snapshot.isPlaying, let snapshotTime = snapshot.currentTime, snapshotTime > 0.25
         {
@@ -6582,6 +6648,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         scrubExternalAudioEpoch = nil
     }
     private func markUserSeekIntent() {
+        invalidateReferenceHistoryResume()
         pendingPausedSeekRecoveryMetric = nil
         manualResumeRecoveryTiming = nil
         lastUserSeekAt = Date()
