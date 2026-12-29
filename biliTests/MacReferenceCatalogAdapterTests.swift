@@ -19,7 +19,8 @@ import XCTest
         var authority:SharedReferenceOwnerAuthority?=nil
     }
 
-    private func run(knownCID:Bool) async throws {
+    private enum PendingCase {case dropUnclaimed,supersedeHeld}
+    private func run(knownCID:Bool,pendingCase:PendingCase?=nil) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -72,6 +73,50 @@ import XCTest
             accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
             userDefaults:defaults)
 
+        #if os(iOS)
+        if let pendingCase {
+            // Unknown seed CID guarantees /view authority must arrive before
+            // WBI. Hold actual URLProtocol /view, not a synthetic Task timer.
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
+            let seed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:nil,
+                pubdate:nil,owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil)
+            var old:MobileMacReferencePending?=try coordinator.beginCard(video:seed)
+            let oldID=try XCTUnwrap(old?.id),authority=try XCTUnwrap(old?.ownerAuthority)
+            try await waitForFixtureEvent("viewStart")
+            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0)
+            switch pendingCase {
+            case .dropUnclaimed:
+                weak var weakOld=old
+                old=nil
+                XCTAssertNil(weakOld)
+                XCTAssertFalse(authority.isLive)
+                try await waitForFixtureEvent("viewStopped")
+                XCTAssertFalse(coordinator.owns(oldID))
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0)
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="viewBody"}.count,0)
+            case .supersedeHeld:
+                let latest=try coordinator.beginCard(video:seed)
+                XCTAssertNotEqual(latest.id,oldID)
+                XCTAssertFalse(authority.isLive)
+                do{
+                    _=try await XCTUnwrap(old).resolve()
+                    XCTFail("held superseded owner unexpectedly resolved")
+                }catch CatalogError.changedScope{}
+                let current=try await latest.resolve()
+                try await waitForFixtureEvent("viewStopped")
+                XCTAssertEqual(current.id,latest.id)
+                XCTAssertNotNil(current.take(bvid:Self.bvid,cid:Self.cid))
+                XCTAssertTrue(current.referenceColdStartupAuthorized)
+                XCTAssertEqual(current.trace.coldStartupProof?.ownerID,latest.id)
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="viewStart"}.count,2)
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="viewBody"}.count,1)
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,1)
+            }
+            XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+            return
+        }
+        #endif
+
         func openLink(explicit:Bool) async throws -> Outcome {
             #if os(macOS)
             let owner=UUID()
@@ -79,7 +124,7 @@ import XCTest
                 networkGeneration:NetworkPathSnapshot.shared.networkGeneration,configured:.stored(in:defaults),requestedQuality:80)
             let demand=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:Self.bvid,aid:nil,page:nil,
                 cid:explicit ? Self.cid:nil,confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
-                scope:scope,ownerIsCurrent:{true})
+                scope:scope,startupScope:catalog.referenceStartupScopeIdentity().scope,ownerIsCurrent:{true})
             let (movie,cid,receipt)=try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:nil,
                 cid:explicit ? Self.cid:nil,expectedAuth:auth)
             let box=TraceBox()
@@ -112,7 +157,7 @@ import XCTest
         XCTAssertEqual(result.trace.cacheDisposition,"miss")
         XCTAssertNotNil(result.trace.ownerID)
         let cold=try XCTUnwrap(result.trace.coldStartupProof)
-        XCTAssertEqual(cold.ownerID,result.trace.ownerID)
+        XCTAssertEqual(Optional(cold.ownerID),result.trace.ownerID)
         XCTAssertEqual(cold.bvid,Self.bvid)
         XCTAssertEqual(cold.cid,Self.cid)
         XCTAssertEqual(result.plan.manualManifest?.cid,Self.cid)
@@ -184,6 +229,22 @@ import XCTest
     func testUnknownPartUsesAuthoritativeViewBeforeActualWBIThenReadyClaim() async throws {
         try await run(knownCID:false)
     }
+    #if os(iOS)
+    func testDropUnclaimedPendingCancelsActualHeldViewWithoutWBI() async throws {
+        try await run(knownCID:false,pendingCase:.dropUnclaimed)
+    }
+    func testSupersedeActualHeldViewCannotPublishOldOwnerOrStartOldWBI() async throws {
+        try await run(knownCID:false,pendingCase:.supersedeHeld)
+    }
+    private func waitForFixtureEvent(_ event:String) async throws {
+        for _ in 0..<300 {
+            if MacReferenceHTTPFixture.events().contains(event){return}
+            try await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTFail("missing actual URLProtocol event: \(event)")
+        throw URLError(.timedOut)
+    }
+    #endif
     private final class TraceBox {var trace:DesktopCatalog.ReferenceTrace?}
 }
 
@@ -191,24 +252,36 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     private static let lock=NSLock()
     nonisolated(unsafe) private static var eventLog:[String]=[]
     nonisolated(unsafe) private static var hold=false
+    nonisolated(unsafe) private static var holdFirstManually=false
     nonisolated(unsafe) private static var fence=DispatchSemaphore(value:0)
-    static func reset(holdsViewForWBI:Bool) {
+    private let cancellationLock=NSLock()
+    private var stopped=false
+    private var manualHeldView=false
+    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false) {
         lock.lock();defer{lock.unlock()}
-        eventLog=[];hold=holdsViewForWBI;fence=DispatchSemaphore(value:0)
+        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;fence=DispatchSemaphore(value:0)
     }
     static func events()->[String]{lock.lock();defer{lock.unlock()};return eventLog}
     private static func record(_ event:String){lock.lock();defer{lock.unlock()};eventLog.append(event)}
-    private static func viewWait()->DispatchSemaphore?{lock.lock();defer{lock.unlock()};return hold ? fence:nil}
-    private static func signalWBI(){lock.lock();defer{lock.unlock()};fence.signal()}
+    private static func viewWait()->(gate:DispatchSemaphore,manual:Bool)?{
+        lock.lock();defer{lock.unlock()}
+        if holdFirstManually{holdFirstManually=false;return (fence,true)}
+        return hold ? (fence,false):nil
+    }
+    private static func signalWBI(){lock.lock();defer{lock.unlock()};if hold{fence.signal()}}
+    private static func releaseCanceledView(){lock.lock();defer{lock.unlock()};fence.signal()}
+    private var isStopped:Bool{cancellationLock.withLock{stopped}}
     override class func canInit(with request:URLRequest)->Bool{true}
     override class func canonicalRequest(for request:URLRequest)->URLRequest{request}
     override func startLoading(){
         let path=request.url?.path ?? ""
         if path=="/x/web-interface/view" {
-            Self.record("viewStart")
             let wait=Self.viewWait()
+            cancellationLock.withLock{manualHeldView=wait?.manual==true}
+            Self.record("viewStart")
             DispatchQueue.global().async{[self] in
-                if let wait{_ = wait.wait(timeout:.now()+3)}
+                if let wait{_ = wait.gate.wait(timeout:.now()+3)}
+                guard !isStopped else{return}
                 Self.record("viewBody")
                 respond(#"{"code":0,"data":{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":10}]}}"#)
             }
@@ -227,7 +300,17 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
         client?.urlProtocol(self,didLoad:Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
-    override func stopLoading(){}
+    override func stopLoading(){
+        let wasManual=cancellationLock.withLock {
+            let manual=manualHeldView && !stopped
+            stopped=true
+            return manual
+        }
+        if wasManual {
+            Self.record("viewStopped")
+            Self.releaseCanceledView()
+        }
+    }
 }
 
 #if os(iOS)
