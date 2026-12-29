@@ -2,6 +2,11 @@
 
 更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 共用取流 race 的重复观察器等待（隔离未发布）
+
+- WBI 不可接受导致真实网页回退已经接管同一个 hedge 时，网页成功结果的重复观察器不会被采用。现在在原 220 ms promotion grace 前后各核验一次已接管状态；仅提前返回已有 cancelled 占位，不取消共享 hedge 或实际回退。未接管时仍完整等待原 grace，终止性错误仍经原 catch/真实路由处理。取流次数、目标画质、编码、风险/凭证、CDN 与 fallback deadline 均不变。
+- 已增加四个确定性并发顺序及原始胜出/拒绝语义用例共享给 Mac/iOS。独立 Swift 6 XCTest 使用实际 race/queue、模拟媒体模型：修复前 7/8（仅新用例检测到重复 220 ms grace），修复后 8/8；两端共用源码及测试 Swift 语法通过。待应用完整门禁及实播；未安装、未推送，尚无新实测首帧改善结论。
+
 ## 权威详情后的共用前台需求所有者（隔离未发布）
 
 - 仅在普通初始无 seed、真实详情 BVID 与 canonical 默认 CID 一致时，建立单次有效的前台 owner；Mac `Catalog.fetchStartupData` 实际 `fetchStartupRaw` 和 iOS `VideoDetailViewModel.loadFullDetailAndMetadata→loadPlayURL→requestScopedPlayURL` 的 network miss 均调用同一个 `SharedAuthoritativeDemandOwner.request`。它不创建 Task、缓存、队列、传输或预加载；只核验权威身份、调用前作用域、一次性消费、20s admission 有效期和调用后播放作用域。

@@ -911,6 +911,7 @@ nonisolated enum SharedStartupPlayURLRace {
     static func run(routingPlan:StartupPlayURLRoutingPlan,requestedQuality:Int,
         startupGrace:UInt64,webpageHedge:PiliPlusWebpageHedge?,
         hedgePromotionGraceNanoseconds:UInt64=webpageHedgePromotionGraceNanoseconds,
+        waitForHedgePromotionGrace:@escaping @Sendable (UInt64) async throws->Void={try await Task.sleep(nanoseconds:$0)},
         staggeredDelayNanoseconds:UInt64=PlaybackStartupRequestSchedulingPolicy.staggeredFallbackDelayNanoseconds,
         projectionPolicy:PlayURLData.CanonicalVariantProjection.Policy?=nil,
         buildVariants:(@Sendable (PlayURLData,PlayURLData.CanonicalVariantProjection.Policy)->[PlayVariant])?=nil,
@@ -942,7 +943,11 @@ nonisolated enum SharedStartupPlayURLRace {
                         do{
                             let data=try await hedge.task.value
                             let elapsed=max(Int(((CACurrentMediaTime()-hedge.scheduledAt)*1000).rounded()),1)
-                            if hedgePromotionGraceNanoseconds>0{try await Task.sleep(nanoseconds:hedgePromotionGraceNanoseconds)}
+                            // The real deferred route already owns this same hedge once the
+                            // flag is set. The duplicate observer cannot promote its result;
+                            // do not keep the race alive merely to wait out its grace timer.
+                            guard !Task.isCancelled,!startedDeferred.withLock({$0}) else{return cancelled}
+                            if hedgePromotionGraceNanoseconds>0{try await waitForHedgePromotionGrace(hedgePromotionGraceNanoseconds)}
                             guard !Task.isCancelled,!startedDeferred.withLock({$0}) else{return cancelled}
                             return StartupPlayURLAttempt(stage:"startupWebpageHedge",route:.webpage,elapsedMilliseconds:elapsed,
                                 data:data,error:nil,isAuthoritativePlayURLSource:true)
