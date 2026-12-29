@@ -590,6 +590,13 @@ extension VideoDetailViewModel {
                       MacRenditionKey(next.variant)==requested,
                       let nextManifest=next.manualManifest else{throw CatalogError.changedScope}
                 let position=self.currentPlaybackResumeTime()
+                if receipt.enginePreference == .avPlayer,
+                   !player.canPrepareReferenceManualAVPlan(next,position:position) {
+                    // The actual old native item remains valid and owned.
+                    // An incompatible explicit AV rendition is not authority
+                    // to silently downgrade or choose a different engine.
+                    throw PlayerEngineError.unsupportedMedia
+                }
                 let intent=self.currentPlaybackIntent()
                 let rate=player.playbackRate
                 guard context.adoptManualPlan(next,ownerID:owner) else{throw CatalogError.changedScope}
