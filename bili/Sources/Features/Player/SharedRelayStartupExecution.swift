@@ -227,6 +227,7 @@ nonisolated enum SharedRelayStartupExecution {
         let rejection: MPVStableVideoRangeRelay.RelayStartCandidateEvidence?
         let hasCurrentTransient: Bool
         let confirmedFailures: Set<URL>
+        let hasCurrentConfirmedCoverage:Bool
         let reason: String
     }
     enum VideoRouteAdmission<Alternate> {
@@ -262,23 +263,37 @@ nonisolated enum SharedRelayStartupExecution {
         let confirmed = Set(currentEvidence.values.filter { $0.disposition == .confirmedUnplayable }.map(\.url))
         let excluded = excludedURLs.union(confirmed)
         let primary = approvedURLs.first
-        let transient = approvedURLs.contains { currentEvidence[$0]?.disposition == .transientUnavailable }
+        let eligibleDeclarations=approvedURLs.filter(allowed)
+        let transient = eligibleDeclarations.contains { currentEvidence[$0]?.disposition == .transientUnavailable }
+        let confirmedCoverage = !eligibleDeclarations.isEmpty && eligibleDeclarations.allSatisfy{confirmed.contains($0)}
         func terminal(_ reason: String) -> VideoRouteAdmission<Alternate> {
             .terminal(.init(primary:primary,rejection:primary.flatMap { currentEvidence[$0] },
-                hasCurrentTransient:transient,confirmedFailures:confirmed,reason:reason))
+                hasCurrentTransient:transient,confirmedFailures:confirmed,
+                hasCurrentConfirmedCoverage:confirmedCoverage,reason:reason))
         }
         guard let primary, allowed(primary) else { return terminal("noEligibleDeclaredRoute") }
         if let localURL {
-            guard let pinnedAnchor, declarations.contains(pinnedAnchor.absoluteString), allowed(pinnedAnchor),
-                  currentEvidence[pinnedAnchor]?.disposition.blocksDirectFallbackThisAttempt != true
-            else { return terminal("localRelayAnchorUnverified") }
-            return .ready(localURL)
+            if let pinnedAnchor,declarations.contains(pinnedAnchor.absoluteString),allowed(pinnedAnchor),
+               currentEvidence[pinnedAnchor]?.disposition.blocksDirectFallbackThisAttempt != true {
+                return .ready(localURL)
+            }
+            // Invalid local proof is not CDN failure. Close that listener in the
+            // adapter, but if current exact primary remains allowed/unblocked,
+            // permit ordinary raw admission without manufacturing a negative.
+            guard !excluded.contains(primary),
+                  currentEvidence[primary]?.disposition.blocksDirectFallbackThisAttempt != true
+            else{return terminal("localRelayAnchorUnverified")}
+            return .direct(primary)
         }
         let direct = MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:primary,
             approvedURLs:approvedURLs,evidence:currentEvidence,excludedURLs:excluded,
             isAutomaticSelection:isAutomaticSelection,excludeBiliMCDN:excludeBiliMCDN)
         let proof: VideoAlternateProof? = {
-            guard isAutomaticSelection else { return nil }
+            // A current auth/expiry/rate rejection vetoes BOTH codec
+            // shortcuts even when the primary is independently a denied302.
+            guard isAutomaticSelection,!currentEvidence.values.contains(where:{
+                [401,403,410,429,451].contains($0.statusCode ?? 0)
+            }) else{return nil}
             if MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(primaryURL:primary,directURL:direct,
                 approvedURLs:approvedURLs,evidence:currentEvidence,excludedURLs:excluded,
                 isAutomaticSelection:true,hasSameQualityCleanAlternative:true,excludeBiliMCDN:excludeBiliMCDN) {
@@ -288,8 +303,7 @@ nonisolated enum SharedRelayStartupExecution {
             // Do not turn transport temporaries or auth/expiry/rate decisions
             // into a speculative codec change. Existing upper recovery owns these.
             guard direct == nil,!transient,!confirmed.isEmpty,
-                  approvedURLs.filter(allowed).allSatisfy({excluded.contains($0)}),
-                  !currentEvidence.values.contains(where:{[401,403,410,429,451].contains($0.statusCode ?? 0)})
+                  eligibleDeclarations.allSatisfy({excluded.contains($0)})
             else { return nil }
             return .confirmedDeclaredExhaustion
         }()

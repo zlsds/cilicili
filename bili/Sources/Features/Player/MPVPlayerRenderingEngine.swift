@@ -4943,6 +4943,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 ? (resolvedAutoPlan?.approvedRescueURLs ?? [])
                 : []
             var admittedVideoSeed:MPVMobileVideoStartupAuthorizationSeed?
+            var constructorDeclaredDirectFallback:URL?
             func validateAdmittedVideoSource(_ url:URL?) throws {
                 guard let seed=admittedVideoSeed else{return}
                 guard let url,seed.securityPermits(url,chain:failedVideoChainKey) else{
@@ -5029,10 +5030,32 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     relayStartTask = SharedRelayStartupExecution.launch(
                         start: { try await relay.start() }, stop: { relay.stop() })
                 } else {
+                    // The initializer failed locally, not at an upstream route.
+                    // The already validated relay scope is still declaration
+                    // authority; never fall back to a pre-restoration rewrite.
+                    let directAdmission:SharedRelayStartupExecution.VideoRouteAdmission<Void>=SharedRelayStartupExecution.resolveVideo(
+                        localURL:nil,pinnedAnchor:nil,approvedURLs:relayScope.approvedURLs,evidence:[:],
+                        excludedURLs:confirmedFailedDirectVideoURLs,isAutomaticSelection:relayScope.isAutomaticSelection,
+                        excludeBiliMCDN:SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+                        ownerCurrent:audioRecoveryScope.isCurrent()
+                            && (liveAudioProbeContextTokenProvider?() ?? "") == capturedAudioProbeContextToken
+                            && !Task.isCancelled && isCurrentGeneration(generation),
+                        cleanAlternate:{nil})
+                    guard case .direct(let declared)=directAdmission else {
+                        let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
+                            rangeDescription:nil,underlyingDescription:"startupDeclaredOwnerUnavailable")
+                        lastPlaybackFailureReason=reason;hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
+                        throw CancellationError()
+                    }
+                    // Ordinary raw fallback still checks exact signed owner on
+                    // final submission if an active authorization was selected.
+                    if videoAuthorization != nil{admittedVideoSeed=authorizedVideoSeed}
+                    try validateAdmittedVideoSource(declared)
+                    constructorDeclaredDirectFallback=declared
                     let routeFields = resolvedAutoPlan.map { " \($0.routeLogFields)" } ?? " origin=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host))"
                     PlayerMetricsLog.record(
                         .manifestStage, metricsID: source.metricsID,
-                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
+                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: declared.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
                 }
             case .failure(let reason):
                 let routeFields = resolvedAutoPlan.map { " \($0.routeLogFields)" } ?? " origin=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host))"
@@ -5241,7 +5264,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
 
-            var resolvedPrimaryURLString = primaryURL.absoluteString
+            var resolvedPrimaryURLString = (constructorDeclaredDirectFallback ?? primaryURL).absoluteString
             var prepareRelayPreflightMs: Double?
             var relayDirectSkipLabel: String?
             var preloadedAudioOutcome: MPVAudioStartupPrecheck.Outcome?
@@ -5275,6 +5298,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     try validateAdmittedVideoSource(relayOutcome.url.flatMap{relay.pinnedDeclaredVideoURL(for:$0)} ?? primaryURL)
                     let preflightEvidence = relay.startCandidateEvidenceSnapshot()
                     let preflightScopeCurrent = audioRecoveryScope.isCurrent()
+                        && (liveAudioProbeContextTokenProvider?() ?? "") == capturedAudioProbeContextToken
                     if relay.scope.isAutomaticSelection && preflightScopeCurrent && !audioRecoveryScope.isUnknown,
                        NetworkPathSnapshot.shared.networkUnavailable != true {
                         for entry in preflightEvidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
@@ -5337,7 +5361,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             HLSBridgeRemoteFailure.httpStatus($0,url:rejectedPrimary,range:nil).reason.category
                         } ?? .network
                         let message=terminal.hasCurrentTransient ? "当前线路暂不可用，请重试" :
-                            "首选播放节点不可用（\(terminal.reason)），已跳过盲重连"
+                            (terminal.hasCurrentConfirmedCoverage ? "当前播放节点不可用（\(terminal.reason)），已跳过盲重连" :
+                                "没有通过当前线路校验的可用地址（\(terminal.reason)）")
                         hasFailedCurrentMedia=true;lastErrorMessage=message
                         lastPlaybackFailureReason=HLSBridgeFailureReason(layer:.remoteRange,category:failureCategory,
                             statusCode:failureInfo?.statusCode,urlHost:rejectedPrimary.host,rangeDescription:nil,
@@ -5357,7 +5382,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     }
                 }
             } else {
-                attemptedDirectVideoURL = primaryURL
+                attemptedDirectVideoURL = constructorDeclaredDirectFallback ?? primaryURL
             }
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
