@@ -326,8 +326,8 @@ import XCTest
             seedRoom: LiveRoom(
                 roomID: 2, title: "离线房间", uname: "离线主播", uid: 2, face: nil, cover: nil, keyframe: nil, online: nil,
                 areaName: nil, parentAreaName: nil, liveStatus: 0), api: offlineAPI, libraryStore: offlineLibraryStore)
-        XCTAssertFalse(offlineViewModel.isConfirmedOffline, "Initial loading seed state should not preemptively show offline screen")
-        offlineViewModel.state = .failed("这个直播间当前未开播")
+        XCTAssertTrue(offlineViewModel.isConfirmedOffline, "Explicit seed live_status=0 is offline before taking a stream")
+        offlineViewModel.state = .failed("transport failure")
         XCTAssertTrue(offlineViewModel.isConfirmedOffline)
     }
     func testSendLiveDanmakuPostsFormEnforcesCooldownHandlesSoftRejectAndEchoesOffline() async throws {
@@ -491,6 +491,243 @@ import XCTest
         XCTAssertEqual(
             MinePlaybackQualityNetworkKind.cellular.accessibilityLabel(for: "直播默认画质"),
             "直播默认画质（蜂窝网络）")
+    }
+    func testRoomAvailabilitySeparatesUnknownFailureAndOfflineCooldown() {
+        XCTAssertEqual(LiveRoomStartupAvailability.from(nil), .unknown)
+        XCTAssertEqual(LiveRoomStartupAvailability.from(99), .unknown)
+        XCTAssertEqual(LiveRoomStartupAvailability.from(2), .offline)
+        XCTAssertEqual(LiveRoomStartupAvailability.resolve(nil,1,0), .live)
+        XCTAssertFalse(LiveRoomStartupAvailability.unknown.allowsSpeculativeStreamRequest)
+        XCTAssertTrue(LiveRoomStartupAvailability.unknown.allowsDemandStreamRequest)
+        XCTAssertFalse(LiveRoomStartupAvailability.offline.allowsDemandStreamRequest)
+        let start=Date(timeIntervalSince1970:100)
+        XCTAssertFalse(LiveRoomStartupAvailability.offline.allowsAutomaticStart(terminalFailure:false,lastStatusCheck:start,now:start.addingTimeInterval(29)))
+        XCTAssertTrue(LiveRoomStartupAvailability.offline.allowsAutomaticStart(terminalFailure:false,lastStatusCheck:start,now:start.addingTimeInterval(30)))
+        XCTAssertFalse(LiveRoomStartupAvailability.unknown.allowsAutomaticStart(terminalFailure:true,lastStatusCheck:nil,now:start))
+        XCTAssertFalse(LiveRoomStartupAvailability.live.allowsAutomaticStart(terminalFailure:true,lastStatusCheck:nil,now:start))
+    }
+    func testOfflineRepeatedAppearanceUnknownAuthorityAndManualLiveTransitionDoNotTakeDuplicateStreams() async throws {
+        let name="LiveOfflineAdmission.\(UUID().uuidString)"
+        let defaults=UserDefaults(suiteName:name)!
+        defer { defaults.removePersistentDomain(forName:name) }
+        let roomID=Int.random(in:10_000_000...90_000_000)
+        let otherRoomID=roomID+1
+        let lock=NSLock()
+        var status=0
+        var requests:[String]=[]
+        LiveRoomListenModeStubURLProtocol.requestHandler={ request in
+            let url=try XCTUnwrap(request.url)
+            let query=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
+            let platform=query.first(where:{$0.name=="platform"})?.value ?? ""
+            lock.lock()
+            requests.append(url.path+"|"+platform)
+            let responseStatus=status
+            lock.unlock()
+            let data:Data
+            if url.path=="/room/v1/Room/get_info" {
+                let id=Int(query.first(where:{$0.name=="room_id"})?.value ?? "") ?? roomID
+                data=try JSONSerialization.data(withJSONObject:["code":0,"data":["room_id":id,"title":"test","live_status":responseStatus]])
+            } else { data=Data(#"{"code":0,"data":{}}"#.utf8) }
+            return (HTTPURLResponse(url:url,statusCode:200,httpVersion:nil,headerFields:["Content-Type":"application/json"])!,data)
+        }
+        defer { LiveRoomListenModeStubURLProtocol.requestHandler=nil }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[LiveRoomListenModeStubURLProtocol.self]
+        let store=LibraryStore(userDefaults:defaults)
+        let api=BiliAPIClient(session:URLSession(configuration:config),sessionStore:SessionStore(
+            keychain:KeychainStore.inMemory(service:name)),libraryStore:store,homeRecommendDiagnosticsStore:.shared)
+        func model(_ id:Int,_ value:Int?)->LiveRoomViewModel {
+            LiveRoomViewModel(seedRoom:LiveRoom(roomID:id,title:"test",uname:"test",uid:nil,face:nil,cover:nil,keyframe:nil,
+                online:nil,areaName:nil,parentAreaName:nil,liveStatus:value),api:api,libraryStore:store)
+        }
+        func count(_ contains:String)->Int { lock.withLock { requests.filter{$0.contains(contains)}.count } }
+        func waitForState(_ vm:LiveRoomViewModel,_ check:(LoadingState)->Bool) async {
+            for _ in 0..<200 {
+                if check(vm.state) { return }
+                try? await Task.sleep(for:.milliseconds(20))
+            }
+            XCTFail("Timed out waiting for room startup state")
+        }
+        let off=model(roomID,0)
+        defer { off.stopPlaybackForNavigation() }
+        for _ in 0..<8 { off.resumePlaybackAfterCoveredNavigationIfNeeded() }
+        await waitForState(off) { $0 == .loaded }
+        XCTAssertTrue(off.isConfirmedOffline)
+        XCTAssertNil(off.playerViewModel)
+        for _ in 0..<8 { off.resumePlaybackAfterCoveredNavigationIfNeeded() }
+        try await Task.sleep(for:.milliseconds(80))
+        XCTAssertEqual(count("/room/v1/Room/get_info|"),1)
+        XCTAssertEqual(count("getRoomPlayInfo"),0)
+        XCTAssertEqual(count("/room/v1/Room/playUrl|"),0)
+
+        let unknown=model(otherRoomID,nil)
+        defer { unknown.stopPlaybackForNavigation() }
+        XCTAssertFalse(unknown.isConfirmedOffline)
+        unknown.startLoading()
+        await waitForState(unknown) { $0 == .loaded }
+        XCTAssertTrue(unknown.isConfirmedOffline)
+        XCTAssertEqual(count("/room/v1/Room/get_info|"),2)
+        XCTAssertEqual(count("getRoomPlayInfo"),0)
+
+        lock.withLock { status=1 }
+        off.reload()
+        for _ in 0..<8 { off.resumePlaybackAfterCoveredNavigationIfNeeded() }
+        await waitForState(off) { if case .failed = $0 { return true }; return false }
+        let initialWebRequests=count("getRoomPlayInfo|web")
+        XCTAssertEqual(initialWebRequests,1)
+        XCTAssertEqual(count("getRoomPlayInfo|android"),1)
+        XCTAssertEqual(count("/room/v1/Room/playUrl|"),1)
+        XCTAssertFalse(off.isConfirmedOffline,"A live transport error is not an offline room")
+        for _ in 0..<8 { off.resumePlaybackAfterCoveredNavigationIfNeeded() }
+        try await Task.sleep(for:.milliseconds(100))
+        XCTAssertEqual(count("getRoomPlayInfo|web"),initialWebRequests,"terminal failure must not start a second demand")
+        XCTAssertEqual(count("/room/v1/Room/get_info|"),3,"sidecar must reuse the same-generation fresh status")
+    }
+
+    func testSameScopedLiveOwnersCoalesceAndOfflineInvalidationStopsFallback() async throws {
+        let name="LiveClaimFlight.\(UUID().uuidString)"
+        let defaults=UserDefaults(suiteName:name)!
+        defer { defaults.removePersistentDomain(forName:name) }
+        let lock=NSLock()
+        var requests:[String]=[]
+        let roomID=Int.random(in:10_000_000...90_000_000)
+        let cancelRoom=roomID+1
+        LiveRoomListenModeStubURLProtocol.requestHandler={ req in
+            let url=try XCTUnwrap(req.url)
+            let query=URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems ?? []
+            let platform=query.first(where:{$0.name=="platform"})?.value ?? ""
+            let id=query.first(where:{$0.name=="room_id" || $0.name=="cid"})?.value ?? "-"
+            lock.withLock { requests.append(url.path+"|"+platform+"|"+id) }
+            if url.path.contains("getRoomPlayInfo") && platform=="web" { Thread.sleep(forTimeInterval:0.16) }
+            let data:Data
+            if url.path=="/room/v1/Room/get_info" {
+                data=try JSONSerialization.data(withJSONObject:["code":0,"data":["room_id":Int(id) ?? roomID,"title":"test","live_status":1]])
+            } else { data=Data(#"{"code":0,"data":{}}"#.utf8) }
+            return (HTTPURLResponse(url:url,statusCode:200,httpVersion:nil,headerFields:["Content-Type":"application/json"])!,data)
+        }
+        defer { LiveRoomListenModeStubURLProtocol.requestHandler=nil }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[LiveRoomListenModeStubURLProtocol.self]
+        let store=LibraryStore(userDefaults:defaults)
+        store.setDanmakuEnabled(false)
+        let api=BiliAPIClient(session:URLSession(configuration:config),sessionStore:SessionStore(
+            keychain:KeychainStore.inMemory(service:name)),libraryStore:store,homeRecommendDiagnosticsStore:.shared)
+        func model(_ id:Int,_ status:Int)->LiveRoomViewModel {
+            LiveRoomViewModel(seedRoom:LiveRoom(roomID:id,title:"test",uname:"test",uid:nil,face:nil,cover:nil,keyframe:nil,
+                online:nil,areaName:nil,parentAreaName:nil,liveStatus:status),api:api,libraryStore:store)
+        }
+        func count(_ contains:String)->Int { lock.withLock { requests.filter{$0.contains(contains)}.count } }
+        func failed(_ vm:LiveRoomViewModel)->Bool { if case .failed = vm.state { return true }; return false }
+        let first=model(roomID,1),second=model(roomID,1)
+        defer { first.stopPlaybackForNavigation();second.stopPlaybackForNavigation() }
+        first.startLoading();second.startLoading()
+        for _ in 0..<200 {
+            if failed(first) && failed(second) { break }
+            try await Task.sleep(for:.milliseconds(20))
+        }
+        XCTAssertTrue(failed(first));XCTAssertTrue(failed(second))
+        XCTAssertEqual(count("getRoomPlayInfo|web|\(roomID)"),1)
+        XCTAssertEqual(count("getRoomPlayInfo|android|\(roomID)"),1)
+        XCTAssertEqual(count("/room/v1/Room/playUrl|h5|\(roomID)"),1)
+        first.startLoading();second.startLoading()
+        try await Task.sleep(for:.milliseconds(60))
+        XCTAssertEqual(count("getRoomPlayInfo|web|\(roomID)"),1)
+
+        let center=LiveRoomPreloadCenter()
+        let pending=Task { try await center.claimOrFetch(roomID:cancelRoom,quality:400,api:api) }
+        for _ in 0..<60 {
+            if count("getRoomPlayInfo|web|\(cancelRoom)")>0 { break }
+            try await Task.sleep(for:.milliseconds(5))
+        }
+        XCTAssertEqual(count("getRoomPlayInfo|web|\(cancelRoom)"),1)
+        center.observeAvailability(.offline,roomID:cancelRoom)
+        do { _=try await pending.value; XCTFail("offline must fence a late claimed result") } catch {}
+        XCTAssertEqual(count("getRoomPlayInfo|android|\(cancelRoom)"),0)
+        XCTAssertEqual(count("/room/v1/Room/playUrl|h5|\(cancelRoom)"),0)
+
+        let retainedRoom=cancelRoom+1
+        LiveRoomPreloadCenter.shared.observeAvailability(.offline,roomID:retainedRoom)
+        let retained=model(retainedRoom,0)
+        let player=PlayerStateViewModel(videoURL:nil,audioURL:nil,title:"retained live",referer:"https://live.bilibili.com/",
+            isLiveStream:true)
+        defer { retained.stopPlaybackForNavigation() }
+        retained.adoptRetainedPlayerViewModel(player,isRestoringUserInterface:true)
+        XCTAssertFalse(retained.isConfirmedOffline,"cached offline must not hide the actual retained player")
+        for _ in 0..<200 {
+            if count("/room/v1/Room/playUrl|h5|\(retainedRoom)")>0 { break }
+            try await Task.sleep(for:.milliseconds(20))
+        }
+        XCTAssertTrue(retained.playerViewModel === player)
+        XCTAssertFalse(retained.isConfirmedOffline)
+        XCTAssertEqual(count("/room/v1/Room/get_info||\(retainedRoom)"),1)
+        XCTAssertEqual(count("getRoomPlayInfo|web|\(retainedRoom)"),1)
+    }
+    func testGuestToggleDoesNotJoinOrDeliverOldAuthenticatedLiveFlight() async throws {
+        let name="GuestLiveFlight.\(UUID().uuidString)"
+        let defaults=UserDefaults(suiteName:name)!
+        defer { defaults.removePersistentDomain(forName:name) }
+        let lock=NSLock()
+        var requestScopes:[Bool]=[]
+        let roomID=Int.random(in:10_000_000...90_000_000)
+        LiveRoomListenModeStubURLProtocol.requestHandler={ req in
+            let url=try XCTUnwrap(req.url)
+            let isAuthenticated=req.value(forHTTPHeaderField:"Cookie")?.contains("SESSDATA=fixture-session") == true
+            if url.path.contains("getRoomPlayInfo") {
+                let ordinal=lock.withLock { requestScopes.append(isAuthenticated);return requestScopes.count }
+                if isAuthenticated || ordinal==3 { Thread.sleep(forTimeInterval:0.18) }
+            }
+            let extra=isAuthenticated ? "?scope=old" : "?scope=guest"
+            let codec:[String:Any]=["codec_name":"avc","current_qn":400,"accept_qn":[400],
+                "base_url":"/fixture.mp4","url_info":[["host":"https://example.com","extra":extra]]]
+            let fmt:[String:Any]=["format_name":"mp4","codec":[codec]]
+            let stream:[String:Any]=["protocol_name":"http_stream","format":[fmt]]
+            let data=try JSONSerialization.data(withJSONObject:
+                ["code":0,"data":["playurl_info":["playurl":["stream":[stream]]]]])
+            return (HTTPURLResponse(url:url,statusCode:200,httpVersion:nil,headerFields:["Content-Type":"application/json"])!,data)
+        }
+        defer { LiveRoomListenModeStubURLProtocol.requestHandler=nil }
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[LiveRoomListenModeStubURLProtocol.self]
+        let store=LibraryStore(userDefaults:defaults)
+        let sessionStore=SessionStore(keychain:KeychainStore.inMemory(service:name))
+        try sessionStore.saveLoginCookies(["SESSDATA":"fixture-session","DedeUserID":"12345","bili_jct":"fixture-csrf"],credentialKind:.web)
+        let api=BiliAPIClient(session:URLSession(configuration:config), sessionStore:sessionStore,
+            libraryStore:store,homeRecommendDiagnosticsStore:.shared)
+        let accountVersion=sessionStore.accountConfigurationVersion
+        let center=LiveRoomPreloadCenter()
+        defer { center.reset() }
+        let old=Task { try await center.claimOrFetch(roomID:roomID,quality:400,api:api) }
+        for _ in 0..<100 {
+            if lock.withLock({requestScopes.count})>0 { break }
+            try await Task.sleep(for:.milliseconds(5))
+        }
+        XCTAssertEqual(lock.withLock{requestScopes},[true])
+        store.setGuestModeEnabled(true)
+        XCTAssertTrue(api.requestSnapshot().guestModeEnabled)
+        XCTAssertEqual(sessionStore.accountConfigurationVersion,accountVersion,"guest toggle intentionally independent of config version")
+        let fresh=try await center.claimOrFetch(roomID:roomID,quality:400,api:api)
+        do { _=try await old.value; XCTFail("Old authenticated flight must not deliver its URL/headers to guest scope") } catch {}
+        XCTAssertEqual(lock.withLock{requestScopes},[true,false])
+        XCTAssertTrue(fresh.candidates.first?.url.absoluteString.contains("scope=guest")==true)
+        XCTAssertFalse(fresh.headers["Cookie"]?.contains("fixture-session")==true)
+        // A guest→authenticated→guest ABA has identical Boolean/MID/credential
+        // values at final admission, but a different privacy epoch.
+        let aba=Task { try await center.claimOrFetch(roomID:roomID,quality:400,api:api) }
+        for _ in 0..<100 {
+            if lock.withLock({requestScopes.count})>2 { break }
+            try await Task.sleep(for:.milliseconds(5))
+        }
+        XCTAssertEqual(lock.withLock{requestScopes},[true,false,false])
+        let privacyBefore=store.threadSafeRequestSettings().cloudHistoryPrivacyGeneration
+        store.setGuestModeEnabled(false)
+        store.setGuestModeEnabled(true)
+        XCTAssertTrue(api.requestSnapshot().guestModeEnabled)
+        XCTAssertEqual(store.threadSafeRequestSettings().cloudHistoryPrivacyGeneration,privacyBefore+2)
+        XCTAssertEqual(sessionStore.accountConfigurationVersion,accountVersion)
+        do { _=try await aba.value;XCTFail("Guest ABA must retire the old flight even with no intervening new demand") } catch {}
+        let postABA=try await center.claimOrFetch(roomID:roomID,quality:400,api:api)
+        XCTAssertEqual(lock.withLock{requestScopes},[true,false,false,false])
+        XCTAssertTrue(postABA.candidates.first?.url.absoluteString.contains("scope=guest")==true)
     }
     private func makeViewModel(defaults: UserDefaults, keychainService: String) -> LiveRoomViewModel {
         let libraryStore = LibraryStore(userDefaults: defaults)
