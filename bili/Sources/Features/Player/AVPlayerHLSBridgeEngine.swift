@@ -88,10 +88,14 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         let receipt:SharedSpeculativePlaybackPlanReceipt
         var ownerCurrent:(@MainActor @Sendable ()->Bool)?
         let securityOwner:@Sendable()->Bool
+        let declaredSource:PlayerStreamSource
+        var progressiveLease:SharedSpeculativeProgressiveRelayLease?
+        var progressiveNativeReady=false
         var promoted=false
         var reserved=false
     }
     private var referenceStandbyNativePreparation:ReferenceStandbyNativePreparation?
+    private var activeReferenceProgressiveRelay:SharedSpeculativeProgressiveRelayLease?
     #if DEBUG
     var debugEnableStandbyRangeFenceForTest=false
     func debugReserveStandbyRangeFenceForTest()->Bool {
@@ -104,20 +108,48 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
 
     private func referenceStandbyPreparationIsCurrent(_ id:UUID)->Bool {
         guard let preparation=referenceStandbyNativePreparation,preparation.id==id,!isStopped else{return false}
+        if preparation.progressiveLease?.isAlive==false{return false}
         if preparation.promoted{return currentReferenceNativeItem != nil}
         return !preparation.reserved && isStandbyPrewarmMode && viewModel?.isStandbyPrewarm==true && !wantsPlayback
             && PlayURLMediaExpiration.isReusable(expirationDate:preparation.receipt.expiresAt)
             && preparation.ownerCurrent?()==true && preparation.securityOwner()
     }
     func prepareReferenceStandbySource(_ source:PlayerStreamSource,receipt:SharedSpeculativePlaybackPlanReceipt,
-        ownerCurrent:@escaping @MainActor @Sendable ()->Bool,securityOwner:@escaping @Sendable()->Bool) async throws {
+        ownerCurrent:@escaping @MainActor @Sendable ()->Bool,securityOwner:@escaping @Sendable()->Bool,
+        catalog:DesktopCatalog?,viewportOwnerID:UUID) async throws {
         guard isStandbyPrewarmMode,viewModel?.isStandbyPrewarm==true,viewModel?.referencePlaybackContext==nil,
               !wantsPlayback,referenceStandbyNativePreparation==nil,ownerCurrent(),securityOwner(),
               PlayURLMediaExpiration.isReusable(expirationDate:receipt.expiresAt),
               let projected=ReferencePlaybackContext.speculativeAVSource(plan:receipt.plan,base:source),
               ReferencePlaybackContext.matchesSpeculativeAVSource(projected,source) else{throw CatalogError.changedScope}
-        referenceStandbyNativePreparation = .init(id:UUID(),receipt:receipt,ownerCurrent:ownerCurrent,securityOwner:securityOwner)
-        try await prepare(source:source,preservesCurrentItemUntilReplacement:false)
+        let id=UUID()
+        referenceStandbyNativePreparation = .init(id:id,receipt:receipt,ownerCurrent:ownerCurrent,
+            securityOwner:securityOwner,declaredSource:source)
+        if SharedReferenceDASHPreparation.isSingleProgressive(receipt.plan) {
+            guard let catalog else{throw CatalogError.changedScope}
+            let lease=try await catalog.prepareSpeculativeProgressiveRelay(receipt,viewportOwnerID:viewportOwnerID,
+                ownerIsCurrent:ownerCurrent,previewSecurityOwner:securityOwner)
+            guard var preparation=referenceStandbyNativePreparation,preparation.id==id,
+                  ownerCurrent(),securityOwner(),lease.isAlive,lease.receipt.matchesExactSpeculativeReceipt(receipt),
+                  lease.signedURL==source.videoURL,let localURL=lease.localURL,
+                  localURL.scheme=="http",localURL.host=="127.0.0.1",localURL.pathExtension=="mp4" else{
+                lease.retire();throw CatalogError.changedScope
+            }
+            preparation.progressiveLease=lease;referenceStandbyNativePreparation=preparation
+            // Actual native AV item can see only the bounded shared loopback
+            // lease, never the remote declared signed URL during speculation.
+            let local=PlayerStreamSource(metricsID:source.metricsID,videoURL:localURL,audioURL:nil,
+                videoStream:nil,audioStream:nil,alternateVideoRenditions:[],referer:source.referer,httpHeaders:[:],
+                title:source.title,durationHint:source.durationHint,isLiveStream:false,isLiveHLS:false,liveHLSFormat:nil,
+                resumeTime:0,dynamicRange:source.dynamicRange,cdnPreference:source.cdnPreference,
+                requestedCDNPreference:source.requestedCDNPreference,playbackContentMode:.video,
+                prefersBackupAudioURL:source.prefersBackupAudioURL)
+            do {
+                try await prepare(source:local,preservesCurrentItemUntilReplacement:false)
+                guard referenceStandbyNativePreparation?.id==id,activeReferenceProgressiveRelay===lease,
+                      ownerCurrent(),securityOwner(),lease.isAlive else{throw CatalogError.changedScope}
+            } catch {lease.retire();throw error}
+        }else{try await prepare(source:source,preservesCurrentItemUntilReplacement:false)}
     }
     /// Before consuming the actual READY cache, isolate its completed paused
     /// native item from speculative new requests. Only idle exclusive bridge
@@ -127,10 +159,16 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
               referenceStandbyPreparationIsCurrent(preparation.id),let item=playerItem,
               isCurrentPlayerItem(item),item.status == .readyToPlay,player.rate==0,!wantsPlayback,
               player.currentTime().seconds.isFinite,abs(player.currentTime().seconds)<=0.25,
-              item.errorLog()?.events.isEmpty != false,
-              let bridge=hlsBridge,bridge.isServerAlive,bridge.recentRemoteFailureReason()==nil else{return false}
+              item.errorLog()?.events.isEmpty != false else{return false}
         player.cancelPendingPrerolls()
-        guard bridge.reserveSpeculativeTransfer() else{return false}
+        if let lease=preparation.progressiveLease {
+            guard preparation.progressiveNativeReady,activeReferenceProgressiveRelay===lease,lease.isAlive,
+                  (item.asset as? AVURLAsset)?.url==lease.localURL,lease.reserveForConfirmedTransfer() else{return false}
+            preparation.reserved=true;referenceStandbyNativePreparation=preparation
+            return item.errorLog()?.events.isEmpty != false
+        }
+        guard let bridge=hlsBridge,bridge.isServerAlive,bridge.recentRemoteFailureReason()==nil,
+              bridge.reserveSpeculativeTransfer() else{return false}
         preparation.reserved=true;referenceStandbyNativePreparation=preparation
         // A previous admitted range may have completed between the optimistic
         // initial health check and locked reservation. Keep held on failure;
@@ -142,29 +180,46 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     /// speculative closure must not be used as foreground authority.
     func bindReferenceStandbyNativeItem(context:ReferencePlaybackContext,receipt:SharedSpeculativePlaybackPlanReceipt,
         expectedSource:PlayerStreamSource,ownerID:UUID)->Bool {
-        guard var preparation=referenceStandbyNativePreparation,!preparation.promoted,preparation.reserved,
-              let bridge=hlsBridge,bridge.isServerAlive,
+        guard let preparation=referenceStandbyNativePreparation,!preparation.promoted,preparation.reserved,
               preparation.receipt.matchesExactSpeculativeReceipt(receipt),
               PlayURLMediaExpiration.isReusable(expirationDate:receipt.expiresAt),
               isStandbyPrewarmMode,viewModel?.isStandbyPrewarm==true,
               viewModel?.referencePlaybackContext===context,viewModel?.referencePlaybackOwnerID==ownerID,
               context.owns(ownerID:ownerID),let current=source,
               let projected=context.sourceForAVTransition(base:expectedSource,position:0,mode:.video),
-              ReferencePlaybackContext.matchesSpeculativeAVSource(current,projected),
+              ReferencePlaybackContext.matchesSpeculativeAVSource(preparation.declaredSource,projected),
               ReferencePlaybackContext.matchesSpeculativeAVSource(expectedSource,projected),
               let item=playerItem,isCurrentPlayerItem(item),item.status == .readyToPlay,
-              item.errorLog()?.events.isEmpty != false,bridge.recentRemoteFailureReason()==nil,
+              item.errorLog()?.events.isEmpty != false,
               player.rate==0,!wantsPlayback,player.currentTime().seconds.isFinite,
               abs(player.currentTime().seconds)<=0.25 else{return false}
+        let progressive=preparation.progressiveLease
+        if let lease=progressive {
+            guard preparation.progressiveNativeReady,activeReferenceProgressiveRelay===lease,lease.isAlive,
+                  lease.signedURL==projected.videoURL,current.videoURL==lease.localURL,
+                  (item.asset as? AVURLAsset)?.url==lease.localURL else{return false}
+        } else {
+            guard let bridge=hlsBridge,bridge.isServerAlive,bridge.recentRemoteFailureReason()==nil,
+                  ReferencePlaybackContext.matchesSpeculativeAVSource(current,projected) else{return false}
+        }
         guard let foregroundSecurity=context.issueStandbyRangeSecurityOwner(ownerID:ownerID) else{return false}
         var promoted=preparation;promoted.promoted=true;promoted.ownerCurrent=nil
         referenceStandbyNativePreparation=promoted
         referenceNativeItem = .init(ownerID:ownerID,planGeneration:context.planGeneration,
             playbackGeneration:playbackGeneration,itemID:ObjectIdentifier(item))
         referenceTerminalItem=nil
-        guard bridge.releaseSpeculativeTransfer(authorization:foregroundSecurity) else{
+        let accepted:Bool
+        if let lease=progressive {
+            accepted=context.receipt.catalogIfCurrent?.promoteSpeculativeProgressiveRelay(lease,plan:context.currentPlan,
+                trace:context.receipt.trace,ownerID:context.receipt.id,securityOwner:foregroundSecurity)==true
+                && lease.isPromoted
+        }else{accepted=hlsBridge?.releaseSpeculativeTransfer(authorization:foregroundSecurity)==true}
+        guard accepted else{
             referenceNativeItem=nil;referenceStandbyNativePreparation=preparation;return false
         }
+        // Preserve actual loopback item, expose canonical signed declaration to
+        // its foreground owner's ordinary diagnostics and recovery.
+        if progressive != nil{self.source=projected}
         // Never promote an earlier offscreen readiness/first-frame witness.
         didReportFirstFrame=false
         return true
@@ -465,6 +520,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         guard let item = player.currentItem else { return false }
         if item.status == .failed { return true }
         if let hlsBridge, !hlsBridge.isServerAlive { return true }
+        if activeReferenceProgressiveRelay?.isAlive==false{return true}
         return false
     }
     var playbackErrorMessage: String? { player.currentItem?.error?.localizedDescription }
@@ -577,6 +633,8 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         observePlayerState()
     }
     isolated deinit {
+        referenceStandbyNativePreparation?.progressiveLease?.retire()
+        activeReferenceProgressiveRelay?.retire()
         pipCurrentBufferObservers.forEach { NotificationCenter.default.removeObserver($0) }
         #if DEBUG
             debugRecoveryFrameTask?.cancel()
@@ -949,10 +1007,12 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         if let controller, controller.player === player { controller.player = nil }
     }
     func prepare(source: PlayerStreamSource) async throws {
+        if let preparation=referenceStandbyNativePreparation,!preparation.promoted{preparation.progressiveLease?.retire()}
         referenceStandbyNativePreparation=nil
         try await prepare(source: source, preservesCurrentItemUntilReplacement: false)
     }
     func preparePreservingCurrentItemUntilReplacement(source: PlayerStreamSource) async throws {
+        if let preparation=referenceStandbyNativePreparation,!preparation.promoted{preparation.progressiveLease?.retire()}
         referenceStandbyNativePreparation=nil
         try await prepare(
             source: source,
@@ -969,6 +1029,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             if let standbyPreparationID {
                 guard let self,let preparation=self.referenceStandbyNativePreparation,
                       preparation.id==standbyPreparationID else{return false}
+                if preparation.progressiveLease?.isAlive==false{return false}
                 if preparation.promoted{return self.currentReferenceNativeItem != nil}
                 return !preparation.reserved && self.isStandbyPrewarmMode && self.viewModel?.isStandbyPrewarm==true && !self.wantsPlayback
                     && preparation.ownerCurrent?()==true && preparation.securityOwner()
@@ -1091,9 +1152,9 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             return }
         let enablesStandbyRangeFence:Bool
         #if DEBUG
-        enablesStandbyRangeFence=standbyPreparationID != nil || debugEnableStandbyRangeFenceForTest
+        enablesStandbyRangeFence=(standbyPreparationID != nil && referenceStandbyNativePreparation?.progressiveLease==nil) || debugEnableStandbyRangeFenceForTest
         #else
-        enablesStandbyRangeFence=standbyPreparationID != nil
+        enablesStandbyRangeFence=standbyPreparationID != nil && referenceStandbyNativePreparation?.progressiveLease==nil
         #endif
         if enablesStandbyRangeFence {
             let security:@Sendable ()->Bool=referenceStandbyNativePreparation?.securityOwner ?? {true}
@@ -1108,6 +1169,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         )
         let oldItem = preservesCurrentItemUntilReplacement ? (player.currentItem ?? playerItem) : nil
         let oldBridge = preservesCurrentItemUntilReplacement ? hlsBridge : nil
+        let oldProgressiveRelay=preservesCurrentItemUntilReplacement ? activeReferenceProgressiveRelay:nil
         let oldVideoOutput = preservesCurrentItemUntilReplacement ? videoOutput : nil
         let preservesAdoptedItem = preservesExistingPlayerItemUntilReplacement
         if preservesCurrentItemUntilReplacement {
@@ -1181,7 +1243,10 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         }
         // A live Listen stream can still carry muxed video; use the requested presentation mode, not its tracks.
         player.preventsDisplaySleepDuringVideoPlayback = source.playbackContentMode == .video
-        player.replaceCurrentItem(with: item)
+        // Install the exact lease before synchronous native item callbacks.
+        // It is already scoped and actual AV has never seen the remote URL.
+        activeReferenceProgressiveRelay=referenceStandbyNativePreparation?.progressiveLease
+        player.replaceCurrentItem(with:item)
         referenceTerminalItem=nil;referenceNativeItem=nil;clearReferenceCastItem()
         if let referenceContext,let referenceOwner,referenceContext.owns(ownerID:referenceOwner),
            referenceContext.planGeneration==referencePlanGeneration,player.currentItem===item {
@@ -1194,6 +1259,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
                 oldItem?.asset.cancelLoading()
             }
             oldBridge?.stop()
+            if let oldProgressiveRelay,activeReferenceProgressiveRelay !== oldProgressiveRelay{oldProgressiveRelay.retire()}
         }
         recordPrepareStage(source: source, stage: "installed", startedAt: prepareStart, extra:
                 "buffer=\(String(format: "%.2f", item.preferredForwardBufferDuration))s peak=\(Int(item.preferredPeakBitRate.rounded())) fastStart=\(isStartupFastStartActive)"
@@ -1351,6 +1417,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         publishPlaybackState(.paused)
     }
     func stop() {
+        referenceStandbyNativePreparation?.progressiveLease?.retire()
         referenceStandbyNativePreparation=nil
         referenceNativeItem=nil;referenceTerminalItem=nil;clearReferenceCastItem();isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil;stagedReferenceCastOwnerCurrent=nil
         setCurrentPiPForwardBufferActive(false)
@@ -1822,6 +1889,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         if !preservesAdoptedItem, oldItem != nil { player.replaceCurrentItem(with: nil) }
         oldBridge?.stop()
         oldLiveProxy?.stop()
+        activeReferenceProgressiveRelay?.retire();activeReferenceProgressiveRelay=nil
         playerItem = nil
         hlsBridge = nil
         liveHLSProxy = nil
@@ -2038,6 +2106,15 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         if let preparation=referenceStandbyNativePreparation,!preparation.promoted {
             if preparation.reserved{return}
             if !referenceStandbyPreparationIsCurrent(preparation.id){stop();return}
+            if let lease=preparation.progressiveLease {
+                guard activeReferenceProgressiveRelay===lease,let localURL=lease.localURL,
+                      (item.asset as? AVURLAsset)?.url==localURL else{stop();return}
+                if !preparation.progressiveNativeReady {
+                    guard lease.markNativeReady(localURL:localURL) else{stop();return}
+                    var ready=preparation;ready.progressiveNativeReady=true
+                    referenceStandbyNativePreparation=ready
+                }
+            }
         }
         // A real presented frame may precede AVPlayerItem's ready KVO.
         // Reapply the live preference only after current readiness is proved.

@@ -1584,17 +1584,21 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var referenceStandbyReceipt:SharedSpeculativePlaybackPlanReceipt?
     @ObservationIgnored private var referenceStandbyOwnerCurrent:(@MainActor @Sendable ()->Bool)?
     @ObservationIgnored private var referenceStandbySecurityOwner:(@Sendable()->Bool)?
+    @ObservationIgnored private weak var referenceStandbyCatalog:DesktopCatalog?
     @ObservationIgnored private var referenceStandbyBound=false
     /// Actual shared READY receipt only. No foreground owner or audio focus
     /// is acquired in speculation; keep legacy planner entirely out.
     @discardableResult func prepareForReferenceStandbyPrewarm(receipt:SharedSpeculativePlaybackPlanReceipt,
-        ownerCurrent:@escaping @MainActor @Sendable ()->Bool,securityOwner:@escaping @Sendable()->Bool)->Bool {
+        ownerCurrent:@escaping @MainActor @Sendable ()->Bool,securityOwner:@escaping @Sendable()->Bool,
+        catalog:DesktopCatalog?=nil)->Bool {
         guard !isTerminated,referencePlaybackContext==nil,referenceStandbyReceipt==nil,
               engine is AVPlayerHLSBridgeEngine,!engine.hasMedia,mediaPreparationTask==nil,ownerCurrent(),securityOwner(),
               let source=ReferencePlaybackContext.speculativeAVSource(plan:receipt.plan,base:streamSource),
               ReferencePlaybackContext.matchesSpeculativeAVSource(source,streamSource),
-              PlayURLMediaExpiration.isReusable(expirationDate:receipt.expiresAt) else{return false}
+              PlayURLMediaExpiration.isReusable(expirationDate:receipt.expiresAt),
+              !SharedReferenceDASHPreparation.isSingleProgressive(receipt.plan) || catalog != nil else{return false}
         referenceStandbyReceipt=receipt;referenceStandbyOwnerCurrent=ownerCurrent;referenceStandbySecurityOwner=securityOwner
+        referenceStandbyCatalog=catalog
         referenceSourceOverride=source
         prepareForStandbyPrewarm()
         return isStandbyPrewarm && !didFailStandbyPrewarm
@@ -1623,7 +1627,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard av.bindReferenceStandbyNativeItem(context:context,receipt:receipt,expectedSource:expectedSource,ownerID:ownerID)
         else{referencePlaybackContext=nil;return false}
         referenceStandbyBound=true
-        referenceStandbyOwnerCurrent=nil;referenceStandbySecurityOwner=nil
+        referenceStandbyOwnerCurrent=nil;referenceStandbySecurityOwner=nil;referenceStandbyCatalog=nil
         return true
     }
     /// Clear speculation only after exact native/foreground admission. No play,
@@ -1633,7 +1637,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard !isTerminated,isStandbyPrewarm,referenceStandbyReceipt != nil,referenceStandbyBound,
               let context=referencePlaybackContext,context.owns(ownerID:referencePlaybackOwnerID),
               let av=engine as? AVPlayerHLSBridgeEngine,av.currentReferenceNativeItem != nil else{return false}
-        referenceStandbyReceipt=nil;referenceStandbyOwnerCurrent=nil;referenceStandbySecurityOwner=nil;referenceStandbyBound=false
+        referenceStandbyReceipt=nil;referenceStandbyOwnerCurrent=nil;referenceStandbySecurityOwner=nil;referenceStandbyCatalog=nil;referenceStandbyBound=false
         isStandbyPrewarm=false;isStandbyReady=false;pendingEngineFirstFrameTime=nil
         engine.setStandbyPrewarmMode(false);engine.setTemporaryAudioSuppressed(true)
         setPlaybackRate(playbackRate);setPlaybackIntent(shouldAutoplay)
@@ -5190,7 +5194,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         surfaceReadinessResetTask?.cancel()
         surfaceReadinessResetTask = nil
         ActivePlaybackCoordinator.shared.unregister(self)
-        referenceStandbyReceipt=nil;referenceStandbyOwnerCurrent=nil;referenceStandbySecurityOwner=nil;referenceStandbyBound=false
+        referenceStandbyReceipt=nil;referenceStandbyOwnerCurrent=nil;referenceStandbySecurityOwner=nil;referenceStandbyCatalog=nil;referenceStandbyBound=false
         isStandbyPrewarm = false
         isStandbyReady = false
         isPlaying = false
@@ -6432,7 +6436,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
                   let ownerCurrent=referenceStandbyOwnerCurrent,ownerCurrent(),
                   let securityOwner=referenceStandbySecurityOwner,securityOwner(),engine===candidate,
                   mediaPreparationGeneration==generation else{throw ReferencePlatformPreparationRetired()}
-            try await av.prepareReferenceStandbySource(source,receipt:receipt,ownerCurrent:ownerCurrent,securityOwner:securityOwner)
+            try await av.prepareReferenceStandbySource(source,receipt:receipt,ownerCurrent:ownerCurrent,securityOwner:securityOwner,
+                catalog:referenceStandbyCatalog,viewportOwnerID:referencePlaybackOwnerID)
             return
         }
         guard let context = referencePlaybackContext else {

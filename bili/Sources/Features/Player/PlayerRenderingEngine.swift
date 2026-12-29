@@ -251,7 +251,8 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
     static func speculativeAVSource(plan:MacDeclaredPlaybackPlan,base:PlayerStreamSource)->PlayerStreamSource? {
         guard let manifest=plan.manualManifest,PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
               base.metricsID==manifest.bvid,base.resumeTime<=0.25,!base.isLiveStream,base.playbackContentMode == .video,
-              plan.variant.videoStream != nil,plan.variant.audioStream != nil,
+              ((plan.variant.videoStream != nil && plan.variant.audioStream != nil)
+                || SharedReferenceDASHPreparation.isSingleProgressive(plan)),
               var source=Self.source(plan:plan,base:base,position:0,mode:.video,forAV:true),
               AVPlayerHLSBridgeEngine.canPrepareStreamSource(source) else{return nil}
         source.startupTapIntent=nil;source.resumeMeasurement=nil
