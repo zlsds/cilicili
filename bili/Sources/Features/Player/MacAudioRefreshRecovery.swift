@@ -562,6 +562,9 @@ nonisolated enum MacMPVRecoveryPolicy {
         let token=UUID();outstanding=token
         return .init(id:token,plan:plan,trigger:trigger)
     }
+    func abandonDeclaredRefresh(_ ticket:DeclaredRefreshTicket) {
+        if outstanding==ticket.id {outstanding=nil}
+    }
     func resolveDeclaredRefresh(_ ticket:DeclaredRefreshTicket,ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> Resolution {
         // A cancellation before the consumer enters can still leave the
         // exact reserved ticket outstanding. Retire only that token; its
