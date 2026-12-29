@@ -554,6 +554,15 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             taken?.preloadedWBI?.cancel()
             return taken?.details
         }
+        /// Historical resume is not an ordinary cold preflight. Transfer
+        /// only the already verified metadata, never a provisional raw WBI.
+        func takeMetadataOnly(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?)
+            ->(details:Details,viewNetworkWindow:(start:Double,end:Double)?)? {
+            preflightReservation?.retire();preflightReservation=nil
+            guard let taken=takeWithPreloadedWBI(expectedKey:expectedKey,account:account,selectedCID:selectedCID)
+            else{return nil}
+            return (taken.details,taken.viewNetworkWindow)
+        }
         func takeWithPreloadedWBI(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,
                   selectedCID:Int?,now:Date=Date())->(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)? {
             // Invalid consumers cannot retain or replay this receipt.
@@ -2972,7 +2981,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         throw lastError ?? BiliAPIError.emptyPlayURL
     }
     func resolveSearchVideo(bvid: String?, aid: Int?, page: Int?, cid: Int?,
-        expectedAuth auth: BiliAccountCredentialSnapshot) async throws -> (Movie, Int?, ResolvedSearchDetailReceipt?) {
+        expectedAuth auth: BiliAccountCredentialSnapshot,permitsExplicitRawOverlap:Bool=true) async throws -> (Movie, Int?, ResolvedSearchDetailReceipt?) {
         guard snapshot() == auth else { throw CatalogError.changedScope }
         // Ordinary BV opens already fetch detail through the playback pipeline.
         let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:aid,page:page,cid:cid)
@@ -2990,7 +2999,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         // /view confirms exact (bvid, cid), non-PGC, and unchanged scope.
         let viewNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
         let resolved=try await admission.resolve(begin:{ candidate -> BiliPlaybackLinkAdmission.Pending<SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>>? in
-            guard scope.network.isCurrent() else{return nil}
+            guard permitsExplicitRawOverlap,scope.network.isCurrent() else{return nil}
             let bvid=candidate.bvid, explicitCID=candidate.cid
             let provisionalKey=Self.buildStartupKey(bvid:bvid,auth:auth,authority:referenceAuthority)
             let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
@@ -3166,6 +3175,12 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let takenSearchReceipt:(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)?
         if entryIntent == .newOpen || entryIntent == .manualPage {
             takenSearchReceipt=resolvedSearchReceipt?.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:selectedCID)
+        }else if entryIntent == .historyContinuation {
+            // Explicit-time link already proved its exact part. Do not throw
+            // away /view and issue another detail request on the same intent.
+            if let metadata=resolvedSearchReceipt?.takeMetadataOnly(expectedKey:key,account:auth,selectedCID:selectedCID){
+                takenSearchReceipt=(metadata.details,nil,metadata.viewNetworkWindow)
+            }else{takenSearchReceipt=nil}
         }else{
             _ = resolvedSearchReceipt?.take(expectedKey:key,account:auth,selectedCID:selectedCID)
             takenSearchReceipt=nil
