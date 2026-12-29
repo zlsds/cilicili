@@ -286,6 +286,63 @@ final class OfflineVideoCacheTests: XCTestCase {
         XCTAssertEqual(store.entry(id:second.id)?.lastPlaybackPosition,42.5)
     }
 
+    @MainActor
+    func testExplicitOfflineMiniClaimsOnlyExactCurrentLocalPlayerAndNeverGenericOpening() throws {
+        let store=OfflineVideoCacheStore(rootDirectory:tempRoot)
+        let entry=makeSampleEntry(bvid:"BV1offlineMini",cid:8111)
+        let sibling=makeSampleEntry(bvid:entry.bvid,cid:8112)
+        try writeMediaFiles(for:entry,in:store);try writeMediaFiles(for:sibling,in:store)
+        store.upsertEntry(entry,persist:false);store.upsertEntry(sibling,persist:false)
+        let (_,variant)=try XCTUnwrap(store.verifiedExplicitLocalPlayback(bvid:entry.bvid,cid:entry.cid))
+        let (_,otherVariant)=try XCTUnwrap(store.verifiedExplicitLocalPlayback(bvid:sibling.bvid,cid:sibling.cid))
+        let video=entry.toVideoItem()
+        let suite="cc.bili.tests.offlineMini.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:suite))
+        let library=LibraryStore(userDefaults:defaults)
+        let account=SessionStore(keychain:.inMemory(service:suite))
+        let api=BiliAPIClient(session:URLSession(configuration:.ephemeral),sessionStore:account,
+            libraryStore:library,homeRecommendDiagnosticsStore:.shared)
+        let coordinator=InAppMiniPlayerCoordinator(userDefaults:defaults)
+        let player=PlayerStateViewModel(videoURL:variant.videoURL,audioURL:variant.audioURL,
+            videoStream:variant.videoStream,audioStream:variant.audioStream,title:video.title,
+            referer:"https://www.bilibili.com/",metricsID:video.bvid,engine:PlayerLifecycleEngineSpy(isPlaying:false))
+        let impostor=PlayerStateViewModel(videoURL:otherVariant.videoURL,audioURL:otherVariant.audioURL,
+            videoStream:otherVariant.videoStream,audioStream:otherVariant.audioStream,title:video.title,
+            referer:"https://www.bilibili.com/",metricsID:video.bvid,engine:PlayerLifecycleEngineSpy(isPlaying:false))
+        defer { coordinator.close(flushHistory:false);player.stop(reason:.navigation);impostor.stop(reason:.navigation)
+            defaults.removePersistentDomain(forName:suite) }
+        player.explicitOfflineProgressEntryID=entry.id
+        impostor.explicitOfflineProgressEntryID=entry.id // marker alone cannot prove the actual local file
+        func session(_ player:PlayerStateViewModel)->SystemMiniPlayerCoordinator.RetainedSession {
+            .init(video:video,selectedCID:entry.cid,playVariants:[variant],selectedPlayVariant:variant,
+                currentPlayURLData:nil,isDanmakuEnabled:true,hasResolvedDetailMetadata:true,
+                stablePlayerIdentity:video.bvid,playerViewModel:player,recordsPlaybackHistory:false,
+                api:api,libraryStore:library)
+        }
+        let retained=session(player)
+        let route=try XCTUnwrap(retained.verifiedExplicitOfflineRoute(in:store))
+        XCTAssertTrue(SystemMiniPlayerCoordinator.matchesExplicitOffline(session:retained,route:route,store:store))
+        XCTAssertFalse(SystemMiniPlayerCoordinator.matches(session:retained,targetVideo:video,explicitCID:entry.cid))
+        XCTAssertNil(session(impostor).verifiedExplicitOfflineRoute(in:store))
+        XCTAssertTrue(coordinator.begin(with:retained))
+        let wrongOwner=ExplicitOfflineRetainedRoute(video:video,cid:entry.cid,entryID:entry.id,playerOwnerID:UUID())
+        let wrongCID=ExplicitOfflineRetainedRoute(video:video,cid:sibling.cid,entryID:entry.id,playerOwnerID:route.playerOwnerID)
+        let wrongEntry=ExplicitOfflineRetainedRoute(video:video,cid:entry.cid,entryID:sibling.id,playerOwnerID:route.playerOwnerID)
+        for stale in [wrongOwner,wrongCID,wrongEntry] {
+            XCTAssertNil(coordinator.claimExplicitOfflineSession(stale,store:store))
+            XCTAssertTrue(coordinator.activeSession?.playerViewModel===player)
+        }
+        let audio=try XCTUnwrap(variant.audioURL),moved=tempRoot.appendingPathComponent("moved.m4a")
+        try FileManager.default.moveItem(at:audio,to:moved)
+        XCTAssertNil(coordinator.claimExplicitOfflineSession(route,store:store))
+        XCTAssertTrue(coordinator.activeSession?.playerViewModel===player)
+        try FileManager.default.moveItem(at:moved,to:audio)
+        let claimed=try XCTUnwrap(coordinator.claimExplicitOfflineSession(route,store:store))
+        XCTAssertTrue(claimed.playerViewModel===player)
+        XCTAssertNil(coordinator.activeSession)
+        XCTAssertNil(coordinator.claimExplicitOfflineSession(route,store:store))
+    }
+
     // MARK: - 8. Concurrency queue cap (maxConcurrentDownloads = 2)
 
     @MainActor
