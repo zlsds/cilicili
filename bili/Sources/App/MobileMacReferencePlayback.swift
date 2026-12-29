@@ -94,18 +94,30 @@ nonisolated enum MacReferencePlaybackMode {
     nonisolated let id:UUID
     let bvid:String?
     let confirmedAt:Double
-    fileprivate let task:Task<MobileMacReferencePlaybackReceipt,Error>
+    fileprivate nonisolated let task:Task<MobileMacReferencePlaybackReceipt,Error>
+    nonisolated let ownerAuthority:SharedReferenceOwnerAuthority
     fileprivate weak var coordinator:MobileMacReferenceCoordinator?
-    private var claimed=false
+    private nonisolated let claimState=ClaimState()
+    private nonisolated final class ClaimState:@unchecked Sendable {
+        private let lock=NSLock()
+        private var unclaimed=true
+        func take()->Bool{lock.withLock{guard unclaimed else{return false};unclaimed=false;return true}}
+    }
     fileprivate init(id:UUID,bvid:String?,confirmedAt:Double,task:Task<MobileMacReferencePlaybackReceipt,Error>,
-        coordinator:MobileMacReferenceCoordinator) {
+        ownerAuthority:SharedReferenceOwnerAuthority,coordinator:MobileMacReferenceCoordinator) {
         self.id=id;self.bvid=bvid;self.confirmedAt=confirmedAt;self.task=task;self.coordinator=coordinator
+        self.ownerAuthority=ownerAuthority
+    }
+    deinit {
+        // SwiftUI may drop a route before mounting the VM. That unclaimed
+        // task must end, even if no navigation callback has ever existed.
+        // A claimed current receipt is not affected by dropping this wrapper.
+        if claimState.take(){ownerAuthority.retire();task.cancel()}
     }
     nonisolated static func ==(lhs:MobileMacReferencePending,rhs:MobileMacReferencePending)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
     func resolve() async throws->MobileMacReferencePlaybackReceipt {
-        guard !claimed,let coordinator,coordinator.owns(id) else{throw CatalogError.changedScope}
-        claimed=true
+        guard let coordinator,coordinator.owns(id),claimState.take() else{throw CatalogError.changedScope}
         return try await coordinator.finish(self)
     }
     func retire(){coordinator?.retire(id)}
@@ -130,10 +142,12 @@ nonisolated enum MacReferencePlaybackMode {
     func owns(_ owner:UUID)->Bool {activeOwner==owner && activeAuthority?.id==owner && activeAuthority?.isLive==true}
     func stillSupportsReference(_ owner:UUID,expectedScope:SharedForegroundLinkScope)->Bool {
         owns(owner) && api.libraryStore.videoDetailAutoplayEnabled &&
-            api.libraryStore.playbackEnginePreference == .mpv && api.foregroundLinkScope()==expectedScope
+            api.libraryStore.playbackEnginePreference == .mpv &&
+            api.libraryStore.playbackCDNPreference == .automatic &&
+            api.foregroundLinkScope()==expectedScope
     }
     func retire(_ owner:UUID) {
-        guard activeOwner==owner else{return}
+        guard activeOwner==owner,activeAuthority?.id==owner else{return}
         activeAuthority?.retire();activeAuthority=nil
         activeOwner=nil;activeTask?.cancel();activeTask=nil
     }
@@ -151,18 +165,29 @@ nonisolated enum MacReferencePlaybackMode {
         guard let foregroundScope=api.foregroundLinkScope(),
               api.libraryStore.videoDetailAutoplayEnabled,
               api.libraryStore.playbackEnginePreference == .mpv,
-              SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(api.libraryStore.playbackCDNPreference),
+              api.libraryStore.playbackCDNPreference == .automatic,
               (sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime ?? 0)<=0.25 else {
             throw CatalogError.unsupported
         }
         activeAuthority?.retire();activeTask?.cancel()
         let owner=UUID(),confirmedAt=CACurrentMediaTime(),issuedAt=DispatchTime.now().uptimeNanoseconds
         let ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
+        let admittedScope=catalog.referenceStartupScopeIdentity()
         activeOwner=owner;activeAuthority=ownerAuthority
         let confirmed=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:bvid,aid:aid,page:page,cid:cid,
-            confirmedAt:confirmedAt,issuedAt:issuedAt,scope:foregroundScope,
-            ownerIsCurrent:{[weak self] in self?.stillSupportsReference(owner,expectedScope:foregroundScope)==true})
+            confirmedAt:confirmedAt,issuedAt:issuedAt,scope:foregroundScope,startupScope:admittedScope.scope,
+            ownerIsCurrent:{[weak self] in
+                guard let self,self.stillSupportsReference(owner,expectedScope:foregroundScope) else{return false}
+                return self.catalog.referenceStartupScopeIdentity()==admittedScope
+            })
         let task=Task<MobileMacReferencePlaybackReceipt,Error>(priority:.userInitiated){[self] in
+            defer{
+                // Only clean up the same dropped/canceled pending owner;
+                // never remove a newer route or a still-authorized receipt.
+                if !ownerAuthority.isLive,activeOwner==owner {retire(owner)}
+            }
+            try Task.checkCancellation()
+            guard confirmed.ownerIsCurrent() else{throw CatalogError.changedScope}
             let auth=catalog.snapshot()
             // Actual shared Mac resolveSearchVideo: explicit CID starts its
             // private raw overlap, default unknown CID defers to actual /view.
@@ -203,7 +228,8 @@ nonisolated enum MacReferencePlaybackMode {
                 plan:plan,trace:trace,confirmedAt:confirmedAt,key:key,auth:auth,foregroundScope:foregroundScope,commit:cacheCommit,coordinator:self,isCardDemand:seed != nil)
         }
         activeTask=task
-        return MobileMacReferencePending(id:owner,bvid:bvid,confirmedAt:confirmedAt,task:task,coordinator:self)
+        return MobileMacReferencePending(id:owner,bvid:bvid,confirmedAt:confirmedAt,task:task,
+            ownerAuthority:ownerAuthority,coordinator:self)
     }
     fileprivate func finish(_ pending:MobileMacReferencePending) async throws->MobileMacReferencePlaybackReceipt {
         let owner=pending.id,task=pending.task

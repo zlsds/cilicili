@@ -1940,6 +1940,11 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     func startupSpeculationIdentity(_ movie:Movie)->StartupWarmKey{
         startupKey(movie,auth:snapshot())
     }
+    /// Settings/credential scope only; empty BVID never authorizes or
+    /// issues media work. The actual /view result still binds the real key.
+    func referenceStartupScopeIdentity()->StartupWarmKey {
+        Self.buildStartupKey(bvid:"",auth:snapshot(),authority:referenceAuthority)
+    }
     func visibleStartupCoverage(now:Date=Date())->(ready:Set<String>,predictions:Set<String>){
         trimReadyStartupPackages(now:now)
         let entries=startupBroker.readyEntries
@@ -3040,6 +3045,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let confirmedAt:Double
         let issuedAt:UInt64
         let scope:SharedForegroundLinkScope
+        let startupScope:StartupWarmScope
         let ownerIsCurrent:@MainActor @Sendable ()->Bool
     }
     nonisolated struct ReferenceColdStartupProof:Sendable {
@@ -3254,6 +3260,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         }
         var referenceProof:ReferenceColdStartupProof?
         if let demand=referenceDemand,referenceOwnerID==demand.ownerID,demand.ownerIsCurrent(),
+           demand.startupScope==key.scope,
            let actualOrigin=value.raw.audioRecoveryLaneOrigin,
            value.details.bvid==movie.bvid,
            actualOrigin.requestStartedAt>=demand.issuedAt,
