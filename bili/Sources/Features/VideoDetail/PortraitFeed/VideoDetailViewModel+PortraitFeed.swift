@@ -52,7 +52,7 @@ extension VideoDetailViewModel {
     var isPortraitFeedPresentationActive: Bool { portraitFeed?.isPresentationActive == true }
     /// Late pagination can outlive the visible page. Never let it take focus from a newly opened player.
     func canPreloadPortraitNeighbors(for bvid: String) -> Bool {
-        !isMacReferenceRoute && isPortraitFeedPresentationActive && !isExitingVideoDetailRoute && !isPlaybackTerminatedForNavigation
+        isPortraitFeedPresentationActive && !isExitingVideoDetailRoute && !isPlaybackTerminatedForNavigation
             && !isPlaybackStopPending && isCurrentVideoContext(bvid: bvid)
     }
     var allowsPortraitFeedPaging: Bool {
@@ -126,9 +126,9 @@ extension VideoDetailViewModel {
     }
     func preparePortraitFeedCommit(to video: VideoItem) {
         guard allowsPortraitFeedPaging, video.bvid != detail.bvid else { return }
-        // The reference backend accepts only the actual confirmed content switch.
-        // Do not start a second legacy speculative PlayURL/media owner during the swipe.
-        if isMacReferenceRoute { clearPortraitFeedStandby(); return }
+        // Reference swipes may promote shared metadata only. Native AV standby
+        // and the independent legacy media warmup are never launched here.
+        if isMacReferenceRoute {clearPortraitFeedStandby();portraitFeed?.prepareReferencePortraitCommit(to:video);return}
         let api = self.api
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
