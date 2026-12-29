@@ -5148,6 +5148,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: declared.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
                 }
             case .failure(let reason):
+                if referenceRound != nil {
+                    let message="视频线路未通过中继身份校验"
+                    hasFailedCurrentMedia=true;lastErrorMessage=message
+                    lastPlaybackFailureReason=HLSBridgeFailureReason(layer:.remoteRange,category:.openFailureUnknownTrack,
+                        statusCode:nil,urlHost:nil,rangeDescription:nil,underlyingDescription:reason.rawValue)
+                    publishPlaybackState(.failed(message));throw PlayerEngineError.unsupportedMedia
+                }
                 let routeFields = resolvedAutoPlan.map { " \($0.routeLogFields)" } ?? " origin=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host))"
                 let fallbackMode = (resolvedAutoPlan?.mode == .directDeclared) ? "directDeclared" : "directFallback"
                 PlayerMetricsLog.record(
@@ -5434,7 +5441,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 do{
                     let prepared=try await initial.execute(recovery:context.recoveryOwner,
-                        initialDirectURL:startedRelay==nil ? (constructorDeclaredDirectFallback ?? primaryURL):nil,
+                        initialDirectURL:startedRelay==nil ? constructorDeclaredDirectFallback:nil,
                         initialExcludedVideo:confirmedFailedDirectVideoURLs,relaySessionID:"\(source.metricsID)-\(generation)",metricsID:source.metricsID,
                         deadline:tapPrepareStartedAt+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000,
                         ownerCurrent:ownerCurrent,foregroundProof:{
