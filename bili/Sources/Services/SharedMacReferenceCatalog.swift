@@ -3291,6 +3291,21 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             guard permitsExplicitRawOverlap,scope.network.isCurrent(),referenceOwner?.isLive ?? true else{return nil}
             let bvid=candidate.bvid, explicitCID=candidate.cid
             let provisionalKey=Self.buildStartupKey(bvid:bvid,auth:auth,authority:referenceAuthority)
+            // Exact immutable committed READY already carries a current
+            // signed PlayURL. The actual /view still validates link part and
+            // presentation metadata, but do not issue redundant speculative
+            // WBI. If READY expires/evicts in the meantime, the ordinary
+            // authoritative stream claim starts one foreground fallback.
+            if let ready=startupBroker.freshReady(for:provisionalKey,now:Date()),
+               ready.retentionClass == .openedStartup,ready.value.cid==explicitCID,
+               ready.value.details.bvid==bvid,
+               let verified=try? admission.verifiedPart(actualBVID:bvid,actualAID:ready.value.details.aid,
+                   defaultCID:ready.value.details.cid,pages:ready.value.details.pages),
+               verified==candidate,
+               ready.value.raw.canonicalVariantProjection(policy:Self.startupProjectionPolicy(for:provisionalKey))
+                   .hasPlayableMediaQuality(quality) {
+                return nil
+            }
             let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
             if let prepared=buildOffMainStartupWBIRequest(bvid:bvid,cid:explicitCID,queryQuality:initialQueryQuality,auth:auth,key:provisionalKey),
                let reservation=SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>(part:candidate,scope:provisionalKey) {
