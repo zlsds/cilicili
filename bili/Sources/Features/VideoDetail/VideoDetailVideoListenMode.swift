@@ -389,21 +389,36 @@ extension VideoDetailViewModel {
     var isVideoListenModeEnabled: Bool { playbackContentMode == .audioOnly }
     var canUseVideoListenMode: Bool { resolvedVideoListenAudioVariant != nil }
     var automaticVideoListenAudioVariant: VideoListenAudioVariant? {
+        if isMacReferenceRoute{return currentReferenceListenChoice}
         guard let automaticVideoListenAudioVariantID else { return videoListenAudioVariants.first }
         return videoListenAudioVariants.first { $0.id == automaticVideoListenAudioVariantID }
             ?? videoListenAudioVariants.first
     }
     var selectedVideoListenAudioVariant: VideoListenAudioVariant? {
-        selectedVideoListenAudioPreferenceKey.flatMap { key in
+        if isMacReferenceRoute{return nil}
+        return selectedVideoListenAudioPreferenceKey.flatMap { key in
             videoListenAudioVariants.first { $0.preferenceKey == key }
         }
     }
     var resolvedVideoListenAudioVariant: VideoListenAudioVariant? {
+        if isMacReferenceRoute{return currentReferenceListenChoice}
         if let explicit = selectedVideoListenAudioVariant ?? automaticVideoListenAudioVariant { return explicit }
         if let audioStream = selectedPlayVariant?.audioStream, let audioURL = selectedPlayVariant?.audioURL {
             return VideoListenAudioVariant(stream: audioStream, url: audioURL)
         }
         return nil
+    }
+    private var currentReferenceListenChoice:VideoListenAudioVariant? {
+        guard let plan=activeMacReferencePlan,let receipt=macReferenceReceipt,receipt.isCurrentScope(),
+              plan.manualManifest?.bvid==detail.bvid,plan.manualManifest?.cid==selectedCID else{return nil}
+        return ReferencePlaybackContext.exactAVAudioProjection(plan:plan)
+    }
+    func synchronizeReferenceListenChoice() {
+        guard isMacReferenceRoute else{return}
+        let choice=currentReferenceListenChoice
+        videoListenAudioVariants=choice.map{[$0]} ?? []
+        automaticVideoListenAudioVariantID=choice?.id;selectedVideoListenAudioPreferenceKey=nil
+        failedVideoListenAudioVariantIDs.removeAll()
     }
     var videoListenAudioAccessoryTitle: String {
         if selectedVideoListenAudioPreferenceKey == nil {
@@ -438,6 +453,11 @@ extension VideoDetailViewModel {
         failedVideoListenAudioVariantIDs.removeAll()
     }
     func selectVideoListenAudioVariant(_ variant: VideoListenAudioVariant?) {
+        if isMacReferenceRoute {
+            // This version exposes the exact admitted audio, not a second
+            // independent audio rendition selector.
+            synchronizeReferenceListenChoice();return
+        }
         guard playbackContentMode == .audioOnly, !isPlaybackInvalidatedForNavigation, !isSwitchingVideoListenMode else {
             return
         }
@@ -460,10 +480,7 @@ extension VideoDetailViewModel {
         recreatePlayerPreservingPlaybackState(seamlessHandoff: true)
     }
     func setVideoListenModeEnabled(_ isEnabled: Bool) {
-        guard !isMacReferenceRoute else{
-            if isEnabled {transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移听视频模式")}
-            return
-        }
+        if isMacReferenceRoute {setReferenceListenModeEnabled(isEnabled);return}
         guard !isPlaybackInvalidatedForNavigation, !isSwitchingPlayQuality, !isSwitchingVideoListenMode,
             let variant = selectedPlayVariant
         else { return }
@@ -482,6 +499,38 @@ extension VideoDetailViewModel {
             clearSavedVideoListenSession()
         }
         recreatePlayerPreservingPlaybackState(seamlessHandoff: true)
+    }
+    private func setReferenceListenModeEnabled(_ enabled:Bool) {
+        let target:PlayerPlaybackContentMode=enabled ? .audioOnly:.video
+        guard target != playbackContentMode,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation,
+              !isSwitchingPlayQuality,!isSwitchingVideoListenMode,let previous=stablePlayerViewModel,
+              let context=previous.referencePlaybackContext,context.owns(ownerID:previous.referencePlaybackOwnerID),
+              !previous.isPictureInPictureActive,!previous.isExternalPlaybackActive,
+              selectedPlayVariant?.videoURL != nil else{return}
+        if enabled && currentReferenceListenChoice==nil {
+            transientFeedbackToast=VideoDetailTransientToast(message:"当前声明没有可用的独立音轨");return
+        }
+        let priorMode=playbackContentMode,priorIdentity=stablePlayerIdentity
+        let position=currentPlaybackResumeTime(),wants=currentPlaybackIntent(),rate=previous.playbackRate
+        let controls=PlaybackRecoveryLoad.AudioControls(previous)
+        synchronizeReferenceListenChoice();cancelHLSRenditionPrebuildTask()
+        playbackContentMode=target;isSwitchingVideoListenMode=true;playbackFallbackMessage=nil
+        // Keep the prior owner alive until the replacement is bound to that
+        // exact context; pause its native output rather than play two engines.
+        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:position,shouldResumePlayback:wants,
+            playbackRateOverride:rate,preservesPreviousPlayerUntilFirstFrame:true,
+            usesSeamlessPlaybackHandoff:false,audioControlsOverride:controls)
+        guard let replacement=stablePlayerViewModel,replacement !== previous,
+              replacement.referencePlaybackContext===context,context.owns(ownerID:replacement.referencePlaybackOwnerID) else {
+            playbackContentMode=priorMode;stablePlayerIdentity=priorIdentity;isSwitchingVideoListenMode=false
+            clearPlaybackTransitionPlayer()
+            if stablePlayerViewModel===previous,context.owns(ownerID:previous.referencePlaybackOwnerID),wants{previous.play()}
+            return
+        }
+        if enabled {
+            persistVideoListenPlaybackSession(wantsPlayback:wants);scheduleVideoListenQueuePreparation()
+        }else{cancelVideoListenQueueTasks(resetSession:false);clearSavedVideoListenSession()}
+        if !wants {isSwitchingVideoListenMode=false}
     }
     private func clearSavedVideoListenSession() {
         videoListenPlaybackSessionStore.removeState(for: detail)
@@ -912,6 +961,14 @@ extension VideoDetailViewModel {
         _ video: VideoItem, direction: VideoListenAdvanceDirection, shouldAutoplay: Bool
     ) {
         guard !VideoListenQueueBuilder.representsSameVideo(video, detail) else { return }
+        if isMacReferenceRoute {
+            let pages=video.pages ?? []
+            let cid=(direction == .previous ? pages.last?.cid:pages.first?.cid) ?? video.cid
+            pendingAutomaticPlaybackIntent=shouldAutoplay;pendingVideoListenPlaybackIntent=shouldAutoplay
+            videoListenQueueSession.replaceVideo(with:video)
+            switchMacReferenceContent(to:video,preferredCID:cid)
+            return
+        }
         if video.isPGCEpisode {
             selectPgcEpisode(video)
             return
@@ -1029,7 +1086,7 @@ extension VideoDetailViewModel {
         player.setTrackNavigationAvailability(hasPrevious: hasPrev, hasNext: hasNext)
     }
     func scheduleVideoListenContinuationPreload() {
-        guard playbackContentMode == .audioOnly, !isPlaybackInvalidatedForNavigation else { return }
+        guard !isMacReferenceRoute,playbackContentMode == .audioOnly, !isPlaybackInvalidatedForNavigation else { return }
         let preferredQuality = adaptiveStartupPreferredQuality
         let targetQuality = targetPlaybackPreferredQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference

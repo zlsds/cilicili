@@ -373,6 +373,11 @@ extension VideoDetailViewModel {
             variant: variant, alternateVideoRenditions: [], resumeTime: resumeTime,
             foregroundGrant: shouldAutoplay && previousPlayer == nil ? foregroundGrant : nil)
         let playerViewModel = createdPlayer.playerViewModel
+        if isMacReferenceRoute,playerViewModel.referencePlaybackContext==nil {
+            playerViewModel.stop(reason:.replacedByAnotherPlayer)
+            playURLState = .failed("参考后端播放器所有权已失效")
+            return
+        }
         guard !isPlaybackInvalidatedForNavigation else {
             playerViewModel.stop(reason: .navigation)
             return
@@ -442,6 +447,7 @@ extension VideoDetailViewModel {
         startupPlayerGeneration &+= 1
         let capturedPlayerGeneration = startupPlayerGeneration
         let isAudioOnly = playbackContentMode == .audioOnly
+        if isAudioOnly && isMacReferenceRoute {synchronizeReferenceListenChoice()}
         let listenAudioVariant = isAudioOnly ? resolvedVideoListenAudioVariant : nil
         let isOffline = variant.videoURL?.isFileURL == true
             || variant.audioURL?.isFileURL == true
@@ -523,7 +529,8 @@ extension VideoDetailViewModel {
         let referenceMode=isMacReferenceRoute
         let referencePlan:MacDeclaredPlaybackPlan? = {
             guard let plan=activeMacReferencePlan,
-                  !isAudioOnly,!isOffline,plan.variant==variant,plan.manualManifest?.bvid==detail.bvid,
+                  !isOffline,(!isAudioOnly || ReferencePlaybackContext.exactAVAudioProjection(plan:plan) != nil),
+                  plan.variant==variant,plan.manualManifest?.bvid==detail.bvid,
                   plan.manualManifest?.cid==selectedCID,plan.scope.isCurrent(),
                   macReferenceReceipt?.isCurrentScope()==true else{return nil}
             return plan
@@ -539,7 +546,11 @@ extension VideoDetailViewModel {
             let securityOwner=receipt.makeNativeSecurityOwner(api:api)
             return ReferencePlaybackContext(receipt:receipt,plan:plan,securityOwner:securityOwner)
         }
-        if referenceMode,!(resolvedEngine is MPVPlayerRenderingEngine),resolvedEngine != nil {
+        if referenceMode,isAudioOnly {
+            // The listen presentation is AV audio-only on the same reference
+            // context; MPV reference admission remains video-only.
+            resolvedEngine=AVPlayerHLSBridgeEngine()
+        }else if referenceMode,!(resolvedEngine is MPVPlayerRenderingEngine),resolvedEngine != nil {
             // This initial-reference path cannot silently use an older engine
             // backend. Explicit mode transitions will lend the verified context.
             resolvedEngine=MPVPlayerRenderingEngine()
@@ -611,8 +622,8 @@ extension VideoDetailViewModel {
                     preferredHostMissing:false,declaredCount:urls.count,eligibleCount:urls.count,
                     mode:urls.count>1 ? .relayMulti:.relaySingleNoBackup,hintHost:nil,hintAgeSeconds:nil,
                     scopeSummary:MPVDeclaredAutoRoutePlan.scopeSummary(for:plan.scope))
-                resolvedVideoURL=plan.variant.videoURL
-                resolvedAudioURL=plan.variant.audioURL
+                resolvedVideoURL=isAudioOnly ? nil:plan.variant.videoURL
+                resolvedAudioURL=isAudioOnly ? listenAudioVariant?.url:plan.variant.audioURL
             }else if !referenceMode,!isAudioOnly, let videoStream = variant.videoStream {
                 let rawBasePlan = MPVDeclaredAutoRoutePlan.resolve(
                     primary: URL(string: videoStream.baseURL),
@@ -645,7 +656,7 @@ extension VideoDetailViewModel {
                         message: "routeRescue state=uposAllDeclaredFailedRescue media=video \(finalPlan.routeLogFields)")
                 }
             }
-            if isAudioOnly, let audioStream = listenAudioVariant?.stream ?? variant.audioStream {
+            if !referenceMode,isAudioOnly, let audioStream = listenAudioVariant?.stream ?? variant.audioStream {
                 resolvedAudioURL = MPVDeclaredAutoVariantBuilder.resolveAudioURL(
                     for: audioStream,
                     hint: hint,
@@ -754,7 +765,8 @@ extension VideoDetailViewModel {
                     isAudioOnly: isAudioOnly,
                     engine: engineMarker)
             }()
-            if let context=referenceContext,let engine=resolvedEngine as? MPVPlayerRenderingEngine,
+            if let context=referenceContext,
+               (resolvedEngine is MPVPlayerRenderingEngine || (isAudioOnly && resolvedEngine is AVPlayerHLSBridgeEngine)),
                ((previousReferencePlayer?.referencePlaybackContext===context &&
                     previousReferencePlayer.map{context.transfer(from:$0.referencePlaybackOwnerID,to:playerViewModel.referencePlaybackOwnerID)}==true)
                     || context.bind(ownerID:playerViewModel.referencePlaybackOwnerID)) {
@@ -772,11 +784,13 @@ extension VideoDetailViewModel {
                             ownerCurrent:currentHistoryOwner)
                     }
                 }
-                context.configureReferenceMPV(engine,ownerCurrent:{[weak playerViewModel,weak context] in
-                    guard let playerViewModel,let context else{return false}
-                    return !playerViewModel.isTerminated && context.owns(ownerID:playerViewModel.referencePlaybackOwnerID)
-                        && ActivePlaybackCoordinator.shared.isActive(playerViewModel)
-                })
+                if let engine=resolvedEngine as? MPVPlayerRenderingEngine {
+                    context.configureReferenceMPV(engine,ownerCurrent:{[weak playerViewModel,weak context] in
+                        guard let playerViewModel,let context else{return false}
+                        return !playerViewModel.isTerminated && context.owns(ownerID:playerViewModel.referencePlaybackOwnerID)
+                            && ActivePlaybackCoordinator.shared.isActive(playerViewModel)
+                    })
+                }
                 context.onPlanCommitted={[weak self,weak playerViewModel,weak context] plan in
                     guard let self,let playerViewModel,let context,self.stablePlayerViewModel===playerViewModel,
                           self.macReferenceReceipt?.id==context.receipt.id else{return}
@@ -784,6 +798,7 @@ extension VideoDetailViewModel {
                     self.currentPlayURLData=plan.manualManifest?.data
                     self.selectedPlayVariant=plan.variant
                     self.playVariants=[plan.variant]
+                    if self.playbackContentMode == .audioOnly{self.synchronizeReferenceListenChoice()}
                     self.stablePlayerIdentity=self.playerIdentity(for:plan.variant)
                     self.syncPlayerIdentityRenderStore();self.syncPlaybackRenderStore()
                 }
