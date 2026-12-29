@@ -377,6 +377,71 @@ nonisolated final class LiveHLSProxyLifetime: @unchecked Sendable {
     }
 }
 
+/// Bounded, redacted observations owned by one actual loopback proxy.
+nonisolated final class LiveHLSPlaybackTelemetry: @unchecked Sendable {
+    let ownerID = UUID().uuidString
+    private let room: String
+    private let lock = NSLock()
+    private var sequence = 0
+    private static let maximumEvents = 600
+
+    init(metricsID: String) { room = Self.safeMetricsID(metricsID) }
+    static func safeMetricsID(_ metricsID: String) -> String {
+        let suffix = metricsID.dropFirst(5)
+        return metricsID.hasPrefix("live-") && !suffix.isEmpty && suffix.allSatisfy(\.isNumber)
+            ? metricsID : "unknown"
+    }
+    static func hostClass(_ url: URL) -> String {
+        let host = (url.host ?? "").lowercased()
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" { return "loopback" }
+        if host.hasSuffix(".bilivideo.com") || host == "bilivideo.com" {
+            if host.hasPrefix("cn-") { return "biliRegional" }
+            if host.hasPrefix("upos-") { return "biliUPOS" }
+            if host.contains("gotcha") { return "biliLiveEdge" }
+            return "biliVideo"
+        }
+        if host.hasSuffix(".bilivideo.cn") || host == "bilivideo.cn" { return "biliVideoCN" }
+        return host.isEmpty ? "unknown" : "other"
+    }
+    static func failureClass(_ error: Error) -> String {
+        if error is CancellationError { return "cancelled" }
+        if let urlError = error as? URLError { return "urlError:\(urlError.code.rawValue)" }
+        return "unknown"
+    }
+    private func emit(_ event: String, _ fields: String) {
+        let ordinal = lock.withLock { () -> Int in
+            guard sequence <= Self.maximumEvents else { return 0 }
+            sequence += 1
+            return sequence
+        }
+        guard ordinal > 0 else { return }
+        let message = ordinal <= Self.maximumEvents ? "\(event) \(fields)" : "liveProxyTelemetryLimit limit=\(Self.maximumEvents)"
+        PlayerMetricsLog.diagnostic("\(message) proxyOwner=\(ownerID) metricsID=\(room) ordinal=\(ordinal) monoMs=\(Int(CACurrentMediaTime()*1000))")
+    }
+    enum RequestKind: String, Sendable { case playlist, initialization, media }
+    enum RequestOrigin: String, Sendable { case playlist, prefetch, onDemand }
+    func fetch(_ fetcher: any LiveHLSUpstreamFetcher, url: URL, headers: [String:String],
+        timeout: TimeInterval, kind: RequestKind, origin: RequestOrigin, lifetime: LiveHLSProxyLifetime) async throws -> LiveHLSUpstreamResponse {
+        let started = CACurrentMediaTime()
+        do {
+            let result = try await fetcher.fetch(url: url, headers: headers, timeout: timeout)
+            emit("liveUpstreamV1", "kind=\(kind.rawValue) origin=\(origin.rawValue) hostClass=\(Self.hostClass(url)) finalHostClass=\(Self.hostClass(result.finalURL)) ttfbMs=unknown elapsedMs=\(Int((CACurrentMediaTime()-started)*1000)) bytes=\(result.data.count) status=\(result.statusCode) retired=\(lifetime.isClosed)")
+            return result
+        } catch {
+            emit("liveUpstreamV1", "kind=\(kind.rawValue) origin=\(origin.rawValue) hostClass=\(Self.hostClass(url)) finalHostClass=unknown ttfbMs=unknown elapsedMs=\(Int((CACurrentMediaTime()-started)*1000)) bytes=unknown status=unknown failure=\(Self.failureClass(error)) retired=\(lifetime.isClosed)")
+            throw error
+        }
+    }
+    func warmPlaylist(ageMilliseconds: Int) {
+        emit("livePlaylistCacheV1", "result=warmHit ageMs=\(ageMilliseconds) upstreamObservation=unavailable")
+    }
+    func cache(_ result: String, isInit: Bool, startedAt: CFTimeInterval, storedAt: CFTimeInterval?) {
+        let now = CACurrentMediaTime()
+        let age = storedAt.map { String(Int(max(0, now-$0)*1000)) } ?? "unknown"
+        emit("liveSegmentCacheV1", "kind=\(isInit ? "initialization":"media") result=\(result) waitMs=\(Int(max(0,now-startedAt)*1000)) ageMs=\(age)")
+    }
+}
+
 /// Bounded in-memory segment prefetch store with in-flight deduplication (`fetchOrJoin`).
 /// Guarantees zero duplicate upstream downloads when `AVPlayer` requests a segment that
 /// is already being prefetched or has just landed in memory.
@@ -451,6 +516,7 @@ actor LiveHLSSegmentPrefetchStore {
 
     func fetchOrJoin(
         url: URL, isInit: Bool, lifetime: LiveHLSProxyLifetime? = nil,
+        telemetry: LiveHLSPlaybackTelemetry? = nil,
         fetcher: @escaping @Sendable () async throws -> (data: Data, contentType: String)
     ) async throws -> CachedSegment {
         try lifetime?.check()
@@ -458,6 +524,7 @@ actor LiveHLSSegmentPrefetchStore {
         trimExpired(now: now)
         if let hit = entries[url] {
             cacheHits += 1
+            telemetry?.cache("hit", isInit: isInit, startedAt: now, storedAt: hit.storedAt)
             return hit
         }
         let admittedGeneration = generation
@@ -469,9 +536,11 @@ actor LiveHLSSegmentPrefetchStore {
                 // A normal owner may already have published; never restore a
                 // completed segment over a new owner after eviction/replacement.
                 if pending[url] == existingTask { store(segment, for: url) }
+                telemetry?.cache("joined", isInit: isInit, startedAt: now, storedAt: segment.storedAt)
                 return segment
             } catch {
                 guard admittedGeneration == generation, lifetime?.isClosed != true else { throw CancellationError() }
+                telemetry?.cache("joinFailed", isInit: isInit, startedAt: now, storedAt: nil)
                 throw error
             }
         }
@@ -491,11 +560,13 @@ actor LiveHLSSegmentPrefetchStore {
             }
             pending[url] = nil
             store(segment, for: url)
+            telemetry?.cache("miss", isInit: isInit, startedAt: now, storedAt: segment.storedAt)
             return segment
         } catch {
             guard admittedGeneration == generation else { throw CancellationError() }
             if pending[url] == task { pending[url] = nil }
             try lifetime?.check()
+            telemetry?.cache("missFailed", isInit: isInit, startedAt: now, storedAt: nil)
             throw error
         }
     }
@@ -591,6 +662,8 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
     private let queue: DispatchQueue
     private let headers: [String: String]
     private let metricsID: String
+    private let telemetry: LiveHLSPlaybackTelemetry
+    var diagnosticOwnerID: String { telemetry.ownerID }
     private let healthTracker: LiveHLSNodeHealthTracker
     private let prefetchStore: LiveHLSSegmentPrefetchStore
     private let fetcher: any LiveHLSUpstreamFetcher
@@ -615,6 +688,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         self.queue = DispatchQueue(label: "cc.bili.local-live-hls", qos: .userInitiated)
         self.headers = headers
         self.metricsID = metricsID
+        self.telemetry = LiveHLSPlaybackTelemetry(metricsID: metricsID)
         self.healthTracker = LiveHLSNodeHealthTracker(candidates: [primaryURL] + fallbackURLs)
         self.prefetchStore = warmStartup?.prefetchStore ?? LiveHLSSegmentPrefetchStore()
         self.fetcher = fetcher
@@ -784,7 +858,8 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
     // a response arriving after stop is never admitted for rewrite/prefetch.
     func fetchPlaylistCandidate(_ url: URL) async throws -> LiveHLSUpstreamResponse {
         try lifetime.check()
-        let response = try await fetcher.fetch(url: url, headers: headers, timeout: 4.0)
+        let response = try await telemetry.fetch(fetcher, url: url, headers: headers,
+            timeout: 4.0, kind: .playlist, origin: .playlist, lifetime: lifetime)
         try lifetime.check()
         return response
     }
@@ -827,8 +902,10 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                     let isInit = target.isInit
                     let fetcher = self.fetcher
                     let headers = self.headers
+                    let telemetry = self.telemetry, lifetime = self.lifetime
                     await prefetchStore.schedulePrefetch(url: targetURL, isInit: isInit, lifetime: lifetime) {
-                        let res = try await fetcher.fetch(url: targetURL, headers: headers, timeout: 5.0)
+                        let res = try await telemetry.fetch(fetcher, url: targetURL, headers: headers, timeout: 5.0,
+                            kind: isInit ? .initialization : .media, origin: .prefetch, lifetime: lifetime)
                         guard (200...299).contains(res.statusCode), !res.data.isEmpty else {
                             throw URLError(.badServerResponse)
                         }
@@ -837,6 +914,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                 }
             }
             let ageMs = max(0, Int(((CACurrentMediaTime() - warm.fetchedAt) * 1_000).rounded()))
+            telemetry.warmPlaylist(ageMilliseconds: ageMs)
             PlayerMetricsLog.logger.info(
                 "[LiveHLSProxy] warmPlaylistHit id=\(self.metricsID, privacy: .public) ageMs=\(ageMs, privacy: .public)"
             )
@@ -884,8 +962,10 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                         let isInit = target.isInit
                         let fetcher = self.fetcher
                         let headers = self.headers
+                        let telemetry = self.telemetry, lifetime = self.lifetime
                         await prefetchStore.schedulePrefetch(url: targetURL, isInit: isInit, lifetime: lifetime) {
-                            let res = try await fetcher.fetch(url: targetURL, headers: headers, timeout: 5.0)
+                            let res = try await telemetry.fetch(fetcher, url: targetURL, headers: headers, timeout: 5.0,
+                                kind: isInit ? .initialization : .media, origin: .prefetch, lifetime: lifetime)
                             guard (200...299).contains(res.statusCode), !res.data.isEmpty else {
                                 throw URLError(.badServerResponse)
                             }
@@ -912,12 +992,14 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         let isInit = route.isInit
         let fetcher = self.fetcher
         let headers = self.headers
+        let telemetry = self.telemetry, lifetime = self.lifetime
 
         for attempt in 0..<2 {
             guard !isClosed, !Task.isCancelled else { connection.cancel(); return }
             do {
-                let segment = try await prefetchStore.fetchOrJoin(url: remoteURL, isInit: isInit, lifetime: lifetime) {
-                    let res = try await fetcher.fetch(url: remoteURL, headers: headers, timeout: 6.0)
+                let segment = try await prefetchStore.fetchOrJoin(url: remoteURL, isInit: isInit, lifetime: lifetime, telemetry: telemetry) {
+                    let res = try await telemetry.fetch(fetcher, url: remoteURL, headers: headers, timeout: 6.0,
+                        kind: isInit ? .initialization : .media, origin: .onDemand, lifetime: lifetime)
                     guard (200...299).contains(res.statusCode), !res.data.isEmpty else {
                         throw URLError(.badServerResponse)
                     }

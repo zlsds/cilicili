@@ -7,6 +7,40 @@ import OSLog
 import SwiftUI
 import UIKit
 
+nonisolated enum LivePlaybackWindowDiagnosticPolicy {
+    static func counterDelta(_ current: Int, previous: Int?, sameEvent: Bool) -> Int? {
+        guard sameEvent, let previous, previous >= 0, current >= previous else { return nil }
+        return current - previous
+    }
+    static func mediaAdvance(current: Double, previous: Double?, sameSeek: Bool, active: Bool,
+        elapsedSeconds: Double) -> Double? {
+        guard active, sameSeek, elapsedSeconds > 0, elapsedSeconds <= 12,
+            current.isFinite, let previous, previous.isFinite else { return nil }
+        let delta = current-previous
+        return delta >= 0 && delta <= elapsedSeconds*4+1 ? delta : nil
+    }
+    static func edgeDistance(current: Double, latestSeekableEnd: Double?) -> Double? {
+        guard current.isFinite, let end=latestSeekableEnd, end.isFinite, end >= current else { return nil }
+        return end-current
+    }
+    static func declaredProtocol(_ value: String?) -> String {
+        switch value?.lowercased() {
+        case "http_hls": "http_hls"
+        case "http_stream": "http_stream"
+        default: "unknown"
+        }
+    }
+    static func declaredFormat(_ value: String?) -> String {
+        switch value?.lowercased() {
+        case "fmp4": "fmp4"
+        case "ts": "ts"
+        case "flv": "flv"
+        case "mp4": "mp4"
+        default: "unknown"
+        }
+    }
+}
+
 @MainActor final class AVPlayerHLSBridgeEngine: PlayerRenderingEngine {
     private static let interactiveSeekTolerance = CMTime(seconds: 0.35, preferredTimescale: 600)
     private static let nativeInteractiveSeekTolerance = CMTime(seconds: 2.0, preferredTimescale: 600)
@@ -82,6 +116,23 @@ import UIKit
     nonisolated static let standbyForwardBufferDuration: TimeInterval = 2.0
     private var manualPreferredPeakBitRate: Double?
     private var lastRecordedAccessLogStallCount = 0
+    private struct LiveWindowObservation {
+        let item: ObjectIdentifier
+        let generation: Int
+        let owner = UUID().uuidString
+        let startedAt: CFTimeInterval
+        var lastAt: CFTimeInterval?
+        var lastMediaTime: Double?
+        var lastSeekGeneration: Int?
+        var priorState = "unknown"
+        var priorReason = "unknown"
+        var priorActive = false
+        var lastAccessCount: Int?
+        var lastStalls: Int?
+        var lastDrops: Int?
+        var count = 0
+    }
+    private var liveWindowObservation: LiveWindowObservation?
     private var lastPlaybackFailureReason: HLSBridgeFailureReason?
     private var playbackGeneration = 0
     private var prepareRequestGeneration = 0
@@ -1257,7 +1308,11 @@ import UIKit
                 bufferedRanges: [],
                 bufferObservationAvailable: false)
         }
-        let currentSeconds = displayTime(fromPlayerTime: player.currentTime().seconds)
+        let rawCurrentSeconds = player.currentTime().seconds
+        let currentSeconds = displayTime(fromPlayerTime: rawCurrentSeconds)
+        if source?.isLiveStream == true {
+            recordLivePlaybackWindow(item: item, currentSeconds: rawCurrentSeconds, trigger: "snapshot")
+        }
         let durationSeconds = resolvedDuration(durationHint: durationHint)
         let status = item.status
         let isActivelySeeking = isPerformingSeek || viewModel?.isUserSeeking == true
@@ -1437,6 +1492,7 @@ import UIKit
         playerItem = nil
         hlsBridge = nil
         liveHLSProxy = nil
+        liveWindowObservation = nil
         currentItemCreatedAt = nil
         didLogCurrentItemReady = false
         mediaTimeOffset = 0
@@ -2452,13 +2508,101 @@ import UIKit
         [source.metricsID, source.videoURL?.absoluteString ?? "-", source.audioURL?.absoluteString ?? "-"].joined(
             separator: "|")
     }
+    private func recordLivePlaybackWindow(item: AVPlayerItem, currentSeconds: Double, trigger: String) {
+        guard !isStopped, didReportFirstFrame, isCurrentPlayerItem(item), let source, source.isLiveStream else { return }
+        let now = CACurrentMediaTime()
+        let itemID = ObjectIdentifier(item)
+        if liveWindowObservation?.item != itemID || liveWindowObservation?.generation != playbackGeneration {
+            liveWindowObservation = LiveWindowObservation(item: itemID, generation: playbackGeneration, startedAt: now)
+        }
+        guard var sample = liveWindowObservation, sample.count <= 180 else { return }
+        let active = wantsPlayback && !isPerformingSeek && viewModel?.isUserSeeking != true
+            && !isAwaitingAudioSessionActivation && !isStandbyPrewarmMode && !player.isExternalPlaybackActive
+        let state: String
+        switch player.timeControlStatus {
+        case .playing: state = "playing"
+        case .waitingToPlayAtSpecifiedRate: state = "waiting"
+        case .paused: state = "paused"
+        @unknown default: state = "unknown"
+        }
+        let waitReason: String
+        switch player.reasonForWaitingToPlay {
+        case .toMinimizeStalls: waitReason = "minimizeStalls"
+        case .evaluatingBufferingRate: waitReason = "evaluatingBuffer"
+        case .noItemToPlay: waitReason = "noItem"
+        case nil: waitReason = "none"
+        default: waitReason = "unknown"
+        }
+        let elapsed = sample.lastAt.map { now-$0 }
+        let minimumInterval: Double = now-sample.startedAt < 30 ? 2 : 5
+        let changed = sample.priorState != state || sample.priorReason != waitReason || sample.priorActive != active
+        guard elapsed == nil || changed || elapsed! >= minimumInterval else { return }
+        sample.count += 1
+        let proxyOwner = liveHLSProxy?.diagnosticOwnerID ?? "none"
+        let mode = liveHLSProxy != nil ? "localhost" : "directLive"
+        let safeMetricsID = LiveHLSPlaybackTelemetry.safeMetricsID(source.metricsID)
+        if sample.count > 180 {
+            liveWindowObservation = sample
+            PlayerMetricsLog.diagnostic("liveAVWindowLimit metricsID=\(safeMetricsID) owner=\(sample.owner) proxyOwner=\(proxyOwner) limit=180")
+            return
+        }
+        let mediaDelta = LivePlaybackWindowDiagnosticPolicy.mediaAdvance(current: currentSeconds,
+            previous: sample.lastMediaTime, sameSeek: sample.lastSeekGeneration == seekGeneration,
+            active: active && sample.priorActive, elapsedSeconds: elapsed ?? 0)
+        let seekableEnd = item.seekableTimeRanges.map(\.timeRangeValue).compactMap { range -> Double? in
+            let start = range.start.seconds, end = range.end.seconds
+            return start.isFinite && end.isFinite && end > start ? end : nil
+        }.max()
+        let edgeDistance = LivePlaybackWindowDiagnosticPolicy.edgeDistance(current: currentSeconds, latestSeekableEnd: seekableEnd)
+        let accessEvents = item.accessLog()?.events
+        let event = accessEvents?.last
+        let sameEvent = sample.lastAccessCount != nil && sample.lastAccessCount == accessEvents?.count
+        let stalls = event.flatMap { $0.numberOfStalls >= 0 ? $0.numberOfStalls : nil }
+        let drops = event.flatMap { $0.numberOfDroppedVideoFrames >= 0 ? $0.numberOfDroppedVideoFrames : nil }
+        let stallDelta = stalls.flatMap { LivePlaybackWindowDiagnosticPolicy.counterDelta($0, previous: sample.lastStalls, sameEvent: sameEvent) }
+        let dropDelta = drops.flatMap { LivePlaybackWindowDiagnosticPolicy.counterDelta($0, previous: sample.lastDrops, sameEvent: sameEvent) }
+        func number(_ value: Double?) -> String {
+            guard let value, value.isFinite else { return "unknown" }
+            return String(format: "%.3f", value)
+        }
+        let sourceMatchesCurrentItem = liveHLSProxy != nil || (item.asset as? AVURLAsset).map {
+            $0.url == source.videoURL || $0.url == source.audioURL
+        } == true
+        let declaredQ = sourceMatchesCurrentItem
+            ? (source.liveDiagnosticQuality.flatMap { $0 > 0 ? String($0) : nil } ?? "unknown") : "unknown"
+        let fields = [
+            "metricsID=\(safeMetricsID)", "owner=\(sample.owner)", "proxyOwner=\(proxyOwner)",
+            "itemGeneration=\(playbackGeneration)", "window=\(sample.count)", "trigger=\(trigger)",
+            "monoMs=\(Int(now*1000))",
+            "declaredProtocol=\(LivePlaybackWindowDiagnosticPolicy.declaredProtocol(sourceMatchesCurrentItem ? source.liveDiagnosticProtocol : nil))",
+            "declaredFormat=\(LivePlaybackWindowDiagnosticPolicy.declaredFormat(sourceMatchesCurrentItem ? source.liveHLSFormat : nil))", "declaredQ=\(declaredQ)",
+            "route=\(mode)", "contentMode=\(source.playbackContentMode == .audioOnly ? "audioOnly":"video")",
+            "externalRoute=\(player.isExternalPlaybackActive)", "surfaceSuspended=\(isVideoSurfaceSuspendedForBackgroundPlayback)", "state=\(state)", "priorState=\(sample.priorState)", "waitReason=\(waitReason)",
+            "active=\(active)", "priorActive=\(sample.priorActive)", "seekEpoch=\(seekGeneration)",
+            "windowS=\(number(elapsed))", "mediaDeltaS=\(number(mediaDelta))",
+            "contiguousBufferS=\(currentSeconds.isFinite && currentSeconds >= 0 ? number(bufferAhead(for:item)) : "unknown")",
+            "preferredBufferS=\(number(item.preferredForwardBufferDuration))",
+            "seekableEdgeEstimateS=\(number(edgeDistance))", "accessAttribution=\(mode)", "accessEventCount=\(accessEvents?.count ?? 0)",
+            "accessStalls=\(stalls.map(String.init) ?? "unknown")", "accessDrops=\(drops.map(String.init) ?? "unknown")",
+            "accessStallDelta=\(stallDelta.map(String.init) ?? "unknown")", "accessDropDelta=\(dropDelta.map(String.init) ?? "unknown")",
+            "presentationEvidence=unobserved"
+        ]
+        sample.lastAt = now
+        sample.lastMediaTime = currentSeconds.isFinite ? currentSeconds : nil
+        sample.lastSeekGeneration = seekGeneration
+        sample.priorState = state; sample.priorReason = waitReason; sample.priorActive = active
+        sample.lastAccessCount = accessEvents?.count; sample.lastStalls = stalls; sample.lastDrops = drops
+        liveWindowObservation = sample
+        PlayerMetricsLog.diagnostic("liveAVWindowV1 " + fields.joined(separator:" "))
+    }
+
     private func recordAccessLogEntry(for item: AVPlayerItem) {
         guard let source, let event = item.accessLog()?.events.last else { return }
         let observedKbps = Int((event.observedBitrate / 1_000).rounded())
         let indicatedKbps = Int((event.indicatedBitrate / 1_000).rounded())
         let transferMilliseconds = Int((event.transferDuration * 1_000).rounded())
         let startupMilliseconds = Int((event.startupTime * 1_000).rounded())
-        let server = event.serverAddress ?? "-"
+        let server = source.isLiveStream ? (liveHLSProxy != nil ? "loopback" : "direct") : (event.serverAddress ?? "-")
         let stallDelta = max(event.numberOfStalls - lastRecordedAccessLogStallCount, 0)
         lastRecordedAccessLogStallCount = max(lastRecordedAccessLogStallCount, event.numberOfStalls)
         // AVPlayer reports an item-level access event, not a track or an observed upstream host.
@@ -2466,7 +2610,9 @@ import UIKit
         let message = ["observedKbps=\(max(observedKbps, 0))", "indicatedKbps=\(max(indicatedKbps, 0))",
             "stalls=\(event.numberOfStalls)", "stallDelta=\(stallDelta)", "transfer=\(max(transferMilliseconds, 0))ms",
             "startup=\(max(startupMilliseconds, 0))ms", "bytes=\(event.numberOfBytesTransferred)",
-            "requests=\(event.numberOfMediaRequests)", "attribution=session", "server=\(server)",
+            "requests=\(event.numberOfMediaRequests)",
+            source.isLiveStream ? "attribution=\(liveHLSProxy != nil ? "localhost":"directLive")" : "attribution=session",
+            "server=\(server)",
         ].joined(separator: " ")
         PlayerMetricsLog.record(.accessLog, metricsID: source.metricsID, title: source.title, message: message)
     }
@@ -2785,6 +2931,9 @@ import UIKit
         @unknown default: break
         }
         refreshCurrentPiPForwardBuffer()
+        if source?.isLiveStream == true, let item = player.currentItem {
+            recordLivePlaybackWindow(item: item, currentSeconds: player.currentTime().seconds, trigger: "control")
+        }
     }
     private func handlePausedTimeControlStatus(itemStatus: AVPlayerItem.Status?) {
         if Self.shouldTreatExternalPauseAsPausedIntent(
