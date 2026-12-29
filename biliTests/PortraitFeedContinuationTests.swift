@@ -991,6 +991,26 @@ final class PortraitFeedContinuationTests: XCTestCase {
         XCTAssertEqual(revealedBVIDs, ["BV1NEWVIDEO"])
     }
 
+    @MainActor func testReferenceVisualStandbyWaitKeepsOnlyPausedPreviewUntilActualPromotionOrDeadline() {
+        typealias Policy=ReferencePortraitStandbyVisualHandoffPolicy
+        let views=PortraitFeedSurfacePagingViews(),candidate=video("BV1B"),preview=AVPlayer()
+        views.bindStandbyPreview(for:candidate,player:preview)
+        views.beginLiveStandbyHandoff(for:candidate)
+        XCTAssertEqual(Policy.decide(promoted:false,exactPending:true,deadlineElapsed:false),.holdPreview)
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+        XCTAssertTrue(views.neighborImageView.previewPlayer===preview)
+        XCTAssertEqual(preview.rate,0)
+        XCTAssertEqual(Policy.decide(promoted:false,exactPending:false,deadlineElapsed:false),.cover)
+        XCTAssertEqual(Policy.decide(promoted:true,exactPending:false,deadlineElapsed:false),.promoted)
+        XCTAssertEqual(Policy.decide(promoted:true,exactPending:false,deadlineElapsed:true),.promoted)
+        XCTAssertEqual(Policy.deadlineNanoseconds,350_000_000)
+        XCTAssertEqual(Policy.decide(promoted:false,exactPending:true,deadlineElapsed:true),.cover)
+        views.rollbackLiveStandbyHandoff(showingPlaceholderFor:candidate)
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertEqual(preview.rate,0,"Visual-only pending/timeout must never start speculative playback")
+    }
+
     @MainActor func testLiveStandbyHandoffPreservesSameNeighborLayerAndDefersQueuedNextStandby() {
         let views = PortraitFeedSurfacePagingViews()
         let videoB = VideoItem(

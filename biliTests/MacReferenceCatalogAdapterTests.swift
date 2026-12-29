@@ -141,8 +141,22 @@ import XCTest
             let receipt=try await confirmed.resolve()
             XCTAssertEqual(receipt.trace.cacheDisposition,"ready")
             XCTAssertNil(receipt.trace.coldStartupProof)
+            XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"Unconsumed route cannot take a native preview")
             let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
             let trace=receipt.trace,owner=receipt.id
+            XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"Actual initial history decision must commit before any native preview promotion")
+            if ordinaryMode == .avPlayerPaused {
+                receipt.commitAssignedPlan()
+                receipt.historyCoordinator.prepare(movie:receipt.movie,cid:receipt.cid,details:receipt.details,
+                    plan:plan,catalog:catalog,mediaID:receipt.id,localElapsed:{nil},
+                    ownerCurrent:{receipt.isCurrentScope()},nativeSubmitted:{receipt.initialHistorySourceCommitted},
+                    applyInitial:{receipt.setAutomaticInitialResumeTarget($0)})
+                XCTAssertEqual(receipt.commitInitialResumeTarget(),0)
+                XCTAssertTrue(receipt.matchesSpeculativeStandby(speculative),"Actual captured AV engine may use same READY producer after zero resume commit")
+            }else{
+                _=receipt.commitInitialResumeTarget()
+                XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"MPV must not adopt speculative AV item")
+            }
             // This is a genuine confirmed owner. A delayed old related row
             // presenting an obsolete media identity must not inherit its
             // focused-preload permission, even with the same account/scope.
@@ -174,6 +188,7 @@ import XCTest
             XCTAssertFalse(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:mismatched,trace:trace,ownerID:owner),"Same representation with different signed manifest cannot transfer native item")
             #if os(iOS)
             library.setPreferredVideoQuality(64)
+            XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"Real quality/owner scope change invalidates native preview")
             #else
             defaults.set(64,forKey:SharedPlaybackQualityPreference.preferredKey)
             #endif
@@ -1000,6 +1015,11 @@ import XCTest
     func testActualSharedSpeculationProducerServesConfirmedWithoutSecondHTTP() async throws {
         try await run(knownCID:false,verifySpeculativeAdapter:true)
     }
+    #if os(iOS)
+    func testActualAVStandbyOwnershipRequiresForegroundTakeAndCommittedZeroResume() async throws {
+        try await run(knownCID:false,ordinaryMode:.avPlayerPaused,verifySpeculativeAdapter:true)
+    }
+    #endif
     func testRetiredActualExplicitViewOwnerCannotPublishOrOpenWBI() async throws {
         try await run(knownCID:false,retireExplicitView:true)
     }
