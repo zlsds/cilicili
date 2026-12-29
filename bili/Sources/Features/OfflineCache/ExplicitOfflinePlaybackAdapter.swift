@@ -15,6 +15,15 @@ extension EnvironmentValues {
               entry.audioTrack==nil || variant.audioURL?.isFileURL==true else{return nil}
         return(entry,variant)
     }
+    /// Called by the actual presented local player; a changed/missing file,
+    /// a mismatched media owner, or an unrelated CID cannot write progress.
+    @discardableResult func saveExplicitLocalProgress(entryID:String,bvid:String,videoURL:URL?,audioURL:URL?,time:Double)->Bool {
+        guard time.isFinite,time>=0,let entry=entry(id:entryID),entry.bvid==bvid,
+              let (_,variant)=verifiedExplicitLocalPlayback(bvid:bvid,cid:entry.cid),
+              variant.videoURL==videoURL,variant.audioURL==audioURL else{return false}
+        updatePlaybackPosition(id:entryID,seconds:time)
+        return true
+    }
 }
 
 @MainActor extension VideoDetailViewModel {
@@ -41,6 +50,10 @@ extension EnvironmentValues {
         recordDetailLoadedIfNeeded(source:"offline")
         state = .loaded;playURLState = .loaded
         applyPlayerForLoadedPlayURL(resumeTime:entry.lastPlaybackPosition>0.25 ? entry.lastPlaybackPosition:nil)
+        if let player=stablePlayerViewModel,player.metricsID==entry.bvid,
+           player.videoStreamURL==variant.videoURL,player.audioStreamURL==variant.audioURL {
+            player.explicitOfflineProgressEntryID=entry.id
+        }
         scheduleDanmakuLoadIfNeeded()
     }
 }

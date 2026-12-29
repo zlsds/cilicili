@@ -813,6 +813,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var referenceSourceOverride:PlayerStreamSource?
     private var streamSource:PlayerStreamSource {referenceSourceOverride ?? originalStreamSource}
     @ObservationIgnored var referencePlaybackContext:ReferencePlaybackContext?
+    // Set only by a verified explicit completed-download route. Never infer
+    // a write target from UI presentation metadata or an unrelated file.
+    @ObservationIgnored var explicitOfflineProgressEntryID:String?
     let referencePlaybackOwnerID=UUID()
     struct ReferenceOwnerFence:Equatable {
         let ownerID:UUID
