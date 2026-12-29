@@ -546,14 +546,18 @@ extension VideoDetailViewModel {
             let securityOwner=receipt.makeNativeSecurityOwner(api:api)
             return ReferencePlaybackContext(receipt:receipt,plan:plan,securityOwner:securityOwner)
         }
-        if referenceMode,isAudioOnly {
-            // The listen presentation is AV audio-only on the same reference
-            // context; MPV reference admission remains video-only.
-            resolvedEngine=AVPlayerHLSBridgeEngine()
-        }else if referenceMode,!(resolvedEngine is MPVPlayerRenderingEngine),resolvedEngine != nil {
-            // This initial-reference path cannot silently use an older engine
-            // backend. Explicit mode transitions will lend the verified context.
-            resolvedEngine=MPVPlayerRenderingEngine()
+        if referenceMode {
+            // Decoder choice is an OS adapter, not a second playback backend.
+            // The actual receipt captures the user setting before the request.
+            // Do not automatically switch incompatible AV media to MPV: the
+            // AV adapter's existing exact source/capability validation owns
+            // that failure, retaining the same declaration and quality.
+            let preference=referenceContext?.receipt.enginePreference ?? libraryStore.playbackEnginePreference
+            if isAudioOnly || preference == .avPlayer {
+                if !(resolvedEngine is AVPlayerHLSBridgeEngine){resolvedEngine=AVPlayerHLSBridgeEngine()}
+            }else if !(resolvedEngine is MPVPlayerRenderingEngine),resolvedEngine != nil {
+                resolvedEngine=MPVPlayerRenderingEngine()
+            }
         }
         if referenceMode,let engine=resolvedEngine as? MPVPlayerRenderingEngine {engine.requireReferenceBackend()}
         func configureReferenceOwner(_ engine:MPVPlayerRenderingEngine) {
@@ -766,7 +770,7 @@ extension VideoDetailViewModel {
                     engine: engineMarker)
             }()
             if let context=referenceContext,
-               (resolvedEngine is MPVPlayerRenderingEngine || (isAudioOnly && resolvedEngine is AVPlayerHLSBridgeEngine)),
+               (resolvedEngine is MPVPlayerRenderingEngine || resolvedEngine is AVPlayerHLSBridgeEngine),
                ((previousReferencePlayer?.referencePlaybackContext===context &&
                     previousReferencePlayer.map{context.transfer(from:$0.referencePlaybackOwnerID,to:playerViewModel.referencePlaybackOwnerID)}==true)
                     || context.bind(ownerID:playerViewModel.referencePlaybackOwnerID)) {
