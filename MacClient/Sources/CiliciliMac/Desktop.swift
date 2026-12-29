@@ -433,6 +433,16 @@ nonisolated struct MacRelatedReturnStack {
 
     private var preNativeAudioRound=1
     private var preNativeRetainedRound:SharedAudioRecoveryVideoRetention.Receipt?
+    private struct DesktopDeferredReconnect {
+        var ticket:SharedReferenceDASHRecoveryOwner.DeferredReconnect
+        let reference:SharedReferenceDASHRecoveryOwner
+        let mediaID:UUID
+        let terminalAttempt:UUID
+        var requiresExplicitRetry=false
+    }
+    private var deferredReferenceReconnect:DesktopDeferredReconnect?
+    private var referenceReconnectReopenPosition:Double?
+    private var reconnectConnectivityObserver:AnyCancellable?
     private var audioRecoveryRefreshTask: Task<Void,Never>?
     private var retainedAudioRecoveryTaskID:UUID?
     private var earlyAudioFreshTask:Task<MacEarlyAudioFreshResult,Error>?
@@ -2337,6 +2347,88 @@ nonisolated struct MacRelatedReturnStack {
         return true
     }
 
+    private func deferReferenceTerminalReconnect(_ reference:SharedReferenceDASHRecoveryOwner,plan:MacDeclaredPlaybackPlan,
+        reason:HLSBridgeFailureReason,mediaID:UUID,attempt:UUID)->Bool {
+        guard referenceRecovery===reference,generation==mediaID,nativeSession.submittedAttempt==attempt,
+              audioRecoveryRefreshTask==nil,earlyAudioFreshTask==nil,!editingSeek,!manualSwitchPending,
+              !earlyAudioRefreshOwner.hasReservedExactRequest else{return false}
+        let saved=position.isFinite && position>=0 ? position:nativeResumeTime
+        guard let ticket=reference.deferTerminalReconnect(plan:plan,reason:reason,position:saved,
+            wantsPlayback:!playbackPaused,ownerCurrent:true,actualNativeTerminal:true) else{return false}
+        deferredReferenceReconnect = .init(ticket:ticket,reference:reference,mediaID:mediaID,terminalAttempt:attempt)
+        invalidateStartupTap("referenceReconnectDeferred")
+        cancelPlaybackCompletion();invalidateCloudResume()
+        pendingNativeURL=nil;native.stop();stopRelay(next:.terminal)
+        ready=false;loadingPlayback=false;playbackIssue="网络断开，等待恢复";nativeStage="等待网络恢复"
+        MacPlaybackDiagLogger.write(["event":"referenceReconnectDeferred","backend":"macReferenceShared",
+            "mediaGeneration":mediaID.uuidString,"nativeAttemptID":attempt.uuidString,"failureCategory":reason.category.rawValue])
+        return true
+    }
+    private func cancelDeferredReferenceReconnect() {
+        guard let pending=deferredReferenceReconnect else{return}
+        pending.reference.cancelDeferredReconnect(pending.ticket.id);deferredReferenceReconnect=nil
+        audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil
+    }
+    @discardableResult private func resumeDeferredReferenceReconnect(explicitUserRetry:Bool=false)->Bool {
+        guard var pending=deferredReferenceReconnect else{return false}
+        let reference=pending.reference
+        guard referenceRecovery===reference,generation==pending.mediaID,current?.bvid==reference.movie.bvid,currentCID==reference.cid,
+              let active=activePlan,MacEarlyAudioRefreshOwnership.matchesPlanIdentity(active,pending.ticket.plan,
+                compatibility:pending.ticket.plan.usesAudioCompatibilityFallback),!manualSwitchPending,
+              reference.ownsReconnectPresentation(plan:pending.ticket.plan,ownerCurrent:true) else{
+            cancelDeferredReferenceReconnect();return false
+        }
+        if editingSeek{pending.requiresExplicitRetry=true;deferredReferenceReconnect=pending;return true}
+        if explicitUserRetry,audioRecoveryRefreshTask==nil {
+            guard let updated=reference.retargetDeferredReconnect(pending.ticket,position:pending.ticket.position,
+                wantsPlayback:true,ownerCurrent:true) else{return false}
+            pending.ticket=updated;pending.requiresExplicitRetry=false;deferredReferenceReconnect=pending;playbackPaused=false
+        }
+        guard !pending.requiresExplicitRetry,audioRecoveryRefreshTask==nil,NetworkPathSnapshot.shared.networkUnavailable==false else{return true}
+        let ticket=pending.ticket,exact=pending
+        let current:@MainActor @Sendable ()->Bool={[weak self,weak reference] in
+            guard let self,let reference,let parked=self.deferredReferenceReconnect,parked.reference===reference,
+                  parked.ticket.id==ticket.id,self.referenceRecovery===reference,self.generation==exact.mediaID,
+                  self.current?.bvid==reference.movie.bvid,self.currentCID==reference.cid,
+                  self.nativeGeneration==nil,!self.editingSeek,!self.manualSwitchPending,!parked.requiresExplicitRetry,
+                  self.activePlan.map({MacEarlyAudioRefreshOwnership.matchesPlanIdentity($0,ticket.plan,compatibility:ticket.plan.usesAudioCompatibilityFallback)})==true,
+                  reference.ownsReconnectPresentation(plan:ticket.plan,ownerCurrent:true) else{return false}
+            return true
+        }
+        guard reference.takeDeferredReconnect(ticket,ownerCurrent:current()) else{return true}
+        guard let loadID=playURLLoadCoordinator.begin(entryIntent:.recovery) else{cancelDeferredReferenceReconnect();return false}
+        loadingPlayback=true;playbackIssue=nil;nativeStage="恢复网络播放"
+        audioRecoveryRefreshTask=Task{@MainActor [weak self,weak reference] in
+            defer{reference?.cancelDeferredReconnect(ticket.id)}
+            guard let self,let reference else{return}
+            defer{if self.deferredReferenceReconnect?.ticket.id==ticket.id {
+                self.deferredReferenceReconnect=nil;self.audioRecoveryRefreshTask=nil
+            }}
+            let ownsLoad:@MainActor @Sendable ()->Bool={current() && self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery)}
+            do {
+                let result=try await reference.resolveDeferredReconnect(ticket,ownerCurrent:ownsLoad)
+                guard ownsLoad(),!Task.isCancelled,let url=result.plan.videoCandidates.first,
+                      reference.consumeReconnectResult(ticket,plan:result.plan,ownerCurrent:true) else{throw CatalogError.changedScope}
+                self.deferredReferenceReconnect=nil;self.audioRecoveryRefreshTask=nil
+                self.nativeResumeTime=ticket.position;self.nativeResumePaused = !ticket.wantsPlayback
+                self.playbackPaused = !ticket.wantsPlayback
+                self.manualRestoreControls=(rate:self.speed,volume:self.volume)
+                self.activePlan=result.plan;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                // Old network route health/continuity leases cannot carry over.
+                self.compatibleAudioReceipt=nil;self.audioRecoveryCDNConfiguration=nil
+                self.confirmedUnplayableVideoURLs.removeAll();self.nativeSession.reset(to:.idle)
+                MacPlaybackDiagLogger.write(["event":"referenceReconnectCommitted","backend":"macReferenceShared",
+                    "mediaGeneration":exact.mediaID.uuidString,"previousNativeAttemptID":exact.terminalAttempt.uuidString])
+                self.startNativeIfReady()
+            }catch{
+                guard ownsLoad(),!Task.isCancelled else{return}
+                self.referenceReconnectReopenPosition=ticket.position
+                self.ready=false;self.loadingPlayback=false;self.playbackIssue=error.localizedDescription
+                self.nativeStage="网络恢复失败";self.stopRelay(next:.terminal)
+            }
+        }
+        return true
+    }
     /// Actual submitted MPV terminal, after the shared route retry has failed.
     /// Spend the common declaration-refresh slot, not an invented audio receipt.
     private func beginReferenceDeclaredNativeRefresh(_ reference:SharedReferenceDASHRecoveryOwner,plan:MacDeclaredPlaybackPlan,
@@ -3299,6 +3391,7 @@ nonisolated struct MacRelatedReturnStack {
                     self.handleExternalAudioExhaustion(plan:exhaustedPlan,mediaID:mediaID,attempt:resultID,source:"native",receipt:receipt,retainedToken:retainedToken)
                 case .failed(let code,let reason):
                     if let reference=self.referenceRecovery,reference.mediaID==mediaID,let plan=self.activePlan {
+                        if self.deferReferenceTerminalReconnect(reference,plan:plan,reason:reason,mediaID:mediaID,attempt:resultID){return}
                         if let retry=reference.reserveVideoRetry(plan:plan,reason:reason,currentAttempt:.desktop(resultID),
                             actualDeclaredURL:relay==nil ? url:self.pendingNativeURL,actualDirect:relay==nil,
                             existingExcluded:self.confirmedUnplayableVideoURLs,hasPresented:self.ready,
@@ -3767,6 +3860,13 @@ nonisolated struct MacRelatedReturnStack {
     init(){
         accountScopes=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
         reloadHistory()
+#if canImport(Libmpv)
+        reconnectConnectivityObserver=NotificationCenter.default.publisher(for:.biliPlaybackConnectivityDidChange)
+            .receive(on:RunLoop.main).sink{[weak self] _ in Task{@MainActor in
+                guard NetworkPathSnapshot.shared.networkUnavailable==false else{return}
+                _=self?.resumeDeferredReferenceReconnect()
+            }}
+#endif
         #if DEBUG
         if MacDynamicRailFixture.enabled { section = .dynamic }
         #endif
@@ -4552,7 +4652,7 @@ nonisolated struct MacRelatedReturnStack {
 #if canImport(Libmpv)
         invalidateCloudResume()
         cancelPlaybackCompletion()
-        referenceRecovery?.retire();referenceRecovery=nil
+        cancelDeferredReferenceReconnect();referenceReconnectReopenPosition=nil;referenceRecovery?.retire();referenceRecovery=nil
         audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil;retainedAudioRecoveryTaskID=nil;cancelEarlyAudioRefresh();earlyAudioRefreshOwner.reset();audioRecoveryFailedURLs.removeAll();audioRecoveryRefreshAttempts=0;audioRecoveryCompatibilityHistory = .init();audioRefreshHadGenuineExhaustion=false;compatibilityPrecheckSpent=false;audioRecoveryCDNConfiguration=nil;compatibleAudioReceipt=nil
         manualSwitchTask?.cancel();manualSwitchTask=nil;manualRenditionTrace=nil;manualSwitchPending=false;manualRestoreControls=nil;manualVariantIssue=nil
         let closingID=generation
@@ -4641,6 +4741,19 @@ nonisolated struct MacRelatedReturnStack {
         if s == .history{reloadHistory()}
     }
     func retryPlayback() {
+#if canImport(Libmpv)
+        if deferredReferenceReconnect != nil,resumeDeferredReferenceReconnect(explicitUserRetry:true){return}
+        if let target=referenceReconnectReopenPosition,target.isFinite,target>=0 {
+            if let movie=current,let cid=currentCID,let reference=referenceRecovery,let plan=activePlan,
+               reference.mediaID==generation,reference.movie.bvid==movie.bvid,reference.cid==cid,
+               reference.ownsReconnectPresentation(plan:plan,ownerCurrent:true) {
+                let muted=nativeMuted,rate=speed
+                open(movie,preferredCID:cid,entryIntent:.recovery,playbackIntentOverride:true,rateOverride:rate,
+                    experimentalRecoveryResume:(seconds:target,muted:muted));return
+            }
+            referenceReconnectReopenPosition=nil // never carry old account position into a new route
+        }
+#endif
         guard let movie=current else { return }
         // Even a request that failed before currentCID was published still
         // owns the explicitly selected part, not the feed's default CID.
@@ -5052,6 +5165,17 @@ nonisolated struct MacRelatedReturnStack {
 #endif
     func togglePlayback(){
         invalidateStartupTap("manualPlaybackToggle")
+#if canImport(Libmpv)
+        if var pending=deferredReferenceReconnect {
+            if !playbackPaused && !pending.requiresExplicitRetry {
+                playbackPaused=true;nativeResumePaused=true
+                if audioRecoveryRefreshTask != nil{referenceReconnectReopenPosition=pending.ticket.position;cancelDeferredReferenceReconnect();loadingPlayback=false;playbackIssue="播放已暂停"}
+                else{pending.requiresExplicitRetry=true;deferredReferenceReconnect=pending}
+            }else{_ = resumeDeferredReferenceReconnect(explicitUserRetry:true)}
+            return
+        }
+        if referenceReconnectReopenPosition != nil {retryPlayback();return}
+#endif
         guard ready else{return}
 #if canImport(Libmpv)
         invalidateCloudResume()
@@ -5066,6 +5190,17 @@ nonisolated struct MacRelatedReturnStack {
 #if canImport(Libmpv)
         invalidateCloudResume()
         cancelPlaybackCompletion();disposeActiveBackupProbeLease()
+        if var pending=deferredReferenceReconnect,delta.isFinite {
+            let target=min(max(0,pending.ticket.position+max(-120,min(120,delta))),duration>0 ? duration:Double.greatestFiniteMagnitude)
+            if audioRecoveryRefreshTask==nil,let updated=pending.reference.retargetDeferredReconnect(pending.ticket,position:target,
+                wantsPlayback:pending.ticket.wantsPlayback,ownerCurrent:true){pending.ticket=updated;pending.requiresExplicitRetry=true;deferredReferenceReconnect=pending;position=target}
+            else{referenceReconnectReopenPosition=target;cancelDeferredReferenceReconnect();loadingPlayback=false;playbackIssue="播放位置已更改";position=target}
+            return
+        }
+        if let old=referenceReconnectReopenPosition,delta.isFinite {
+            let target=max(0,min(old+max(-120,min(120,delta)),duration>0 ? duration:Double.greatestFiniteMagnitude))
+            referenceReconnectReopenPosition=target;position=target;return
+        }
         guard ready, delta.isFinite else{return}
         native.command(["seek",String(max(-120,min(120,delta))),"relative+exact"])
 #else
@@ -5185,6 +5320,16 @@ nonisolated struct MacRelatedReturnStack {
 #if canImport(Libmpv)
         invalidateCloudResume()
         cancelPlaybackCompletion();disposeActiveBackupProbeLease()
+        if var pending=deferredReferenceReconnect,seconds.isFinite,duration>0 {
+            let target=max(0,min(seconds,duration))
+            if audioRecoveryRefreshTask==nil,let updated=pending.reference.retargetDeferredReconnect(pending.ticket,position:target,
+                wantsPlayback:pending.ticket.wantsPlayback,ownerCurrent:true){pending.ticket=updated;pending.requiresExplicitRetry=true;deferredReferenceReconnect=pending;position=target}
+            else{referenceReconnectReopenPosition=target;cancelDeferredReferenceReconnect();loadingPlayback=false;playbackIssue="播放位置已更改";position=target}
+            return
+        }
+        if referenceReconnectReopenPosition != nil,seconds.isFinite,duration>0 {
+            let target=max(0,min(seconds,duration));referenceReconnectReopenPosition=target;position=target;return
+        }
         guard ready,seconds.isFinite,duration>0 else{return};native.command(["seek",String(max(0,min(seconds,duration))),"absolute+exact"])
 #endif
     }

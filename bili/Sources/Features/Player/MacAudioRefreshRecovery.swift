@@ -437,11 +437,25 @@ nonisolated enum MacMPVRecoveryPolicy {
     private(set) var videoRecoveryAttempts=0
     private var outstanding:UUID?
     private var retired=false
-
-    init(mediaID:UUID,movie:Movie,cid:Int,catalog:DesktopCatalog){
-        self.mediaID=mediaID;self.movie=movie;self.cid=cid;self.catalog=catalog
+    private let reconnectIdentity:DesktopCatalog.ReferenceReconnectIdentity
+    private let reconnectNetworkUnavailable:@Sendable ()->Bool?
+    struct DeferredReconnect {
+        let id:UUID
+        let plan:MacDeclaredPlaybackPlan
+        let position:Double
+        let wantsPlayback:Bool
+        let reason:HLSBridgeFailureReason
     }
-    func retire(){retired=true;outstanding=nil}
+    private(set) var deferredReconnect:DeferredReconnect?
+    private var consumedReconnect:UUID?
+    private var completedReconnect:(id:UUID,plan:MacDeclaredPlaybackPlan)?
+
+    init(mediaID:UUID,movie:Movie,cid:Int,catalog:DesktopCatalog,
+        reconnectNetworkUnavailable:@escaping @Sendable ()->Bool?={NetworkPathSnapshot.shared.networkUnavailable}){
+        self.mediaID=mediaID;self.movie=movie;self.cid=cid;self.catalog=catalog
+        reconnectIdentity=catalog.referenceReconnectIdentity();self.reconnectNetworkUnavailable=reconnectNetworkUnavailable
+    }
+    func retire(){retired=true;outstanding=nil;deferredReconnect=nil;consumedReconnect=nil;completedReconnect=nil}
     func isCurrent(plan:MacDeclaredPlaybackPlan,ownerCurrent:Bool)->Bool {
         !retired && ownerCurrent && plan.manualManifest?.bvid==movie.bvid &&
             plan.manualManifest?.cid==cid && catalog.isCurrentSelection(plan)
@@ -471,7 +485,7 @@ nonisolated enum MacMPVRecoveryPolicy {
     /// callback cannot consume or refund a pending owner's budget.
     func reserve(plan:MacDeclaredPlaybackPlan,receipt:SharedAudioAttemptReceipt,source:String,
                  preferredVideoHost:String?,ownerCurrent:Bool,editingSeek:Bool,allowFresh:Bool=true)->Ticket? {
-        guard isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,!editingSeek else{return nil}
+        guard isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,deferredReconnect==nil,!editingSeek else{return nil}
         let hasCurrentReceipt=receipt.isValid && receipt.matchesDeclaredStream(plan.variant.audioStream)
         let confirmed=hasCurrentReceipt && receipt.authorizesCompatibleAudio(for:plan.variant.audioStream)
         let secondProbeOnly=hasCurrentReceipt && receipt.authorizesSecondCompatibleAudio(for:plan.variant.audioStream)
@@ -528,6 +542,80 @@ nonisolated enum MacMPVRecoveryPolicy {
         return .init(id:token,plan:plan,receipt:receipt,action:action,source:source,cdn:cdn,videoHost:preferredVideoHost)
     }
 
+    /// A confirmed system offline path plus an actual native terminal
+    /// transient failure can park precisely one owner. No URL request or
+    /// refresh-budget spend until known online. Unknown/HTTP auth/risk/codecs
+    /// never enter this path.
+    nonisolated static func permitsDeferredReconnect(reason:HLSBridgeFailureReason,offline:Bool,actualNativeTerminal:Bool)->Bool {
+        guard offline,actualNativeTerminal,reason.statusCode==nil else{return false}
+        switch reason.category {
+        case .network,.timeout,.terminalStall:return true
+        default:return false
+        }
+    }
+    func ownsReconnectPresentation(plan:MacDeclaredPlaybackPlan,ownerCurrent:Bool)->Bool {
+        !retired && ownerCurrent && plan.manualManifest?.bvid==movie.bvid && plan.manualManifest?.cid==cid
+            && catalog.permitsReconnect(plan,identity:reconnectIdentity)
+    }
+    func deferTerminalReconnect(plan:MacDeclaredPlaybackPlan,reason:HLSBridgeFailureReason,position:Double,
+        wantsPlayback:Bool,ownerCurrent:Bool,actualNativeTerminal:Bool)->DeferredReconnect? {
+        guard Self.permitsDeferredReconnect(reason:reason,offline:reconnectNetworkUnavailable()==true,
+            actualNativeTerminal:actualNativeTerminal),position.isFinite,position>=0,
+            ownsReconnectPresentation(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,!declaredRefreshUsed,refreshAttempts==0,
+            MacRenditionKey(plan.variant) != nil || SharedReferenceDASHPreparation.isSingleProgressive(plan) else{return nil}
+        if let stored=deferredReconnect {
+            return MacEarlyAudioRefreshOwnership.matchesPlanIdentity(stored.plan,plan,compatibility:plan.usesAudioCompatibilityFallback) ? stored:nil
+        }
+        let ticket=DeferredReconnect(id:UUID(),plan:plan,position:position,wantsPlayback:wantsPlayback,reason:reason)
+        deferredReconnect=ticket;return ticket
+    }
+    func cancelDeferredReconnect(_ id:UUID) {
+        if deferredReconnect?.id==id {deferredReconnect=nil}
+        if consumedReconnect==id {consumedReconnect=nil;if outstanding==id{outstanding=nil}}
+        if completedReconnect?.id==id{completedReconnect=nil}
+    }
+    func retargetDeferredReconnect(_ ticket:DeferredReconnect,position:Double,wantsPlayback:Bool,ownerCurrent:Bool)->DeferredReconnect? {
+        guard deferredReconnect?.id==ticket.id,position.isFinite,position>=0,
+              ownsReconnectPresentation(plan:ticket.plan,ownerCurrent:ownerCurrent) else{return nil}
+        let updated=DeferredReconnect(id:ticket.id,plan:ticket.plan,position:position,wantsPlayback:wantsPlayback,reason:ticket.reason)
+        deferredReconnect=updated;return updated
+    }
+    func takeDeferredReconnect(_ ticket:DeferredReconnect,ownerCurrent:Bool)->Bool {
+        guard deferredReconnect?.id==ticket.id,reconnectNetworkUnavailable()==false,
+              ownsReconnectPresentation(plan:ticket.plan,ownerCurrent:ownerCurrent),!declaredRefreshUsed,refreshAttempts==0,outstanding==nil else{return false}
+        deferredReconnect=nil;consumedReconnect=ticket.id;declaredRefreshUsed=true;outstanding=ticket.id
+        return true
+    }
+    func resolveDeferredReconnect(_ ticket:DeferredReconnect,ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> Resolution {
+        defer{if consumedReconnect==ticket.id{consumedReconnect=nil;if outstanding==ticket.id{outstanding=nil}}}
+        guard consumedReconnect==ticket.id,outstanding==ticket.id,reconnectNetworkUnavailable()==false,
+              ownsReconnectPresentation(plan:ticket.plan,ownerCurrent:ownerCurrent()) else{throw CatalogError.changedScope}
+        // Cancelled exact ticket must fence every real WBI/UGC fallback, not
+        // merely the final returned result. An external UI owner may remain
+        // current after this particular reconnect attempt was cancelled.
+        let requestCurrent:@MainActor @Sendable ()->Bool={[self] in
+            consumedReconnect==ticket.id && outstanding==ticket.id && !retired && reconnectNetworkUnavailable()==false
+                && ownerCurrent() && ownsReconnectPresentation(plan:ticket.plan,ownerCurrent:true)
+        }
+        let next=try await catalog.freshDeclaredRecoveryPlan(movie:movie,cid:cid,original:ticket.plan,
+            reconnectIdentity:reconnectIdentity,ownerIsCurrent:requestCurrent)
+        try Task.checkCancellation()
+        guard consumedReconnect==ticket.id,outstanding==ticket.id,reconnectNetworkUnavailable()==false,
+              ownsReconnectPresentation(plan:ticket.plan,ownerCurrent:ownerCurrent()),catalog.isCurrentSelection(next),
+              next.manualManifest?.bvid==movie.bvid,next.manualManifest?.cid==cid else{throw CatalogError.changedScope}
+        completedReconnect=(ticket.id,next)
+        return .init(plan:next,retainedVideo:nil,action:"deferredTerminalReconnect")
+    }
+    func consumeReconnectResult(_ ticket:DeferredReconnect,plan:MacDeclaredPlaybackPlan,ownerCurrent:Bool)->Bool {
+        guard let completed=completedReconnect,completed.id==ticket.id,reconnectNetworkUnavailable()==false,
+              ownsReconnectPresentation(plan:ticket.plan,ownerCurrent:ownerCurrent),catalog.isCurrentSelection(plan),
+              MacEarlyAudioRefreshOwnership.matchesPlanIdentity(completed.plan,plan,compatibility:plan.usesAudioCompatibilityFallback),
+              completed.plan.manualManifest?.expiresAt==plan.manualManifest?.expiresAt,
+              plan.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true else{return false}
+        completedReconnect=nil;return true
+    }
+
+
     enum DeclaredRefreshTrigger {
         case expiredSignedManifest
         case terminal(HLSBridgeFailureReason)
@@ -543,7 +631,7 @@ nonisolated enum MacMPVRecoveryPolicy {
     /// candidate-failure memory is fabricated by this path.
     func reserveDeclaredRefresh(plan:MacDeclaredPlaybackPlan,trigger:DeclaredRefreshTrigger,
         ownerCurrent:Bool,actualNativeTerminal:Bool,allowFresh:Bool=true)->DeclaredRefreshTicket? {
-        guard allowFresh,isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,!declaredRefreshUsed,
+        guard allowFresh,isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,deferredReconnect==nil,!declaredRefreshUsed,
               refreshAttempts==0,NetworkPathSnapshot.shared.networkUnavailable != true,
               let manifest=plan.manualManifest,
               MacRenditionKey(plan.variant) != nil || SharedReferenceDASHPreparation.isSingleProgressive(plan) else{return nil}

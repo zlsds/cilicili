@@ -518,6 +518,33 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         var privacyGeneration:Int=0
     }
     typealias StartupWarmKey = PlaybackRequestIdentity<StartupWarmScope>
+    /// Network epoch/class are intentionally absent. Every account, privacy,
+    /// stream, codec and persisted route policy (both network lanes) remains
+    /// exact across a real offline→online terminal reconnect.
+    nonisolated struct ReferenceReconnectIdentity:Equatable,Sendable {
+        let auth:BiliAccountCredentialSnapshot
+        let privacyGeneration:Int
+        let incognitoModeEnabled:Bool
+        let codec:VideoCodecPreference
+        let backupAudio:Bool,requiresHardwareDecode:Bool,fallbackDeadlineEnabled:Bool
+        let wifiSelection:SharedDeclaredPlaybackNetworkSelection,cellularSelection:SharedDeclaredPlaybackNetworkSelection
+        let streamSource:PlaybackStreamSourcePreference
+        let preferredQuality:Int?,cellularQuality:Int?
+    }
+    func referenceReconnectIdentity()->ReferenceReconnectIdentity {
+        let auth=snapshot(),scope=referenceStartupScopeIdentity().scope,defaults=referenceAuthority.defaults
+        return .init(auth:auth,privacyGeneration:scope.privacyGeneration,incognitoModeEnabled:referenceAuthority.accountPolicy().incognitoModeEnabled,codec:scope.codec,
+            backupAudio:scope.backupAudio,requiresHardwareDecode:scope.requiresHardwareDecode,fallbackDeadlineEnabled:scope.fallbackDeadlineEnabled,
+            wifiSelection:.current(defaults:defaults,isCellularNetwork:false),cellularSelection:.current(defaults:defaults,isCellularNetwork:true),
+            streamSource:scope.streamSource,preferredQuality:SharedPlaybackQualityPreference.read(SharedPlaybackQualityPreference.preferredKey,
+                default:SharedPlaybackQualityPreference.defaultPreferred,in:defaults),cellularQuality:SharedPlaybackQualityPreference.read(
+                    SharedPlaybackQualityPreference.cellularKey,default:SharedPlaybackQualityPreference.defaultCellular,in:defaults))
+    }
+    func permitsReconnect(_ plan:MacDeclaredPlaybackPlan,identity:ReferenceReconnectIdentity)->Bool {
+        referenceReconnectIdentity()==identity && plan.credentialVersion==identity.auth.version && plan.accountMID==identity.auth.accountMID
+            && plan.requiresHardwareDecode==identity.requiresHardwareDecode && plan.streamSource==identity.streamSource
+            && (plan.networkSelection==identity.wifiSelection || plan.networkSelection==identity.cellularSelection)
+    }
     nonisolated final class PreloadedSearchWBI: @unchecked Sendable {
         typealias OffMainWBIHTTPOutcome = (result:Result<PlayURLData,Error>,requestStartedAt:UInt64,networkWindow:(start:Double,end:Double)?)
         typealias OffMainWBIFlight = SharedPlaybackTransportFlight<OffMainWBIHTTPOutcome,Never>
@@ -1199,21 +1226,26 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
     /// audio downgrade. This method does not reserve a budget; its shared owner
     /// must already have reserved the one exact fresh request.
     func freshDeclaredRecoveryPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
+        reconnectIdentity:ReferenceReconnectIdentity?=nil,
         ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> MacDeclaredPlaybackPlan {
         try Task.checkCancellation()
+        let priorScopeAuthorized:@MainActor @Sendable ()->Bool = {[self] in
+            if let reconnectIdentity{return permitsReconnect(original,identity:reconnectIdentity)}
+            return isCurrentSelection(original)
+        }
         let requested=MacRenditionKey(original.variant)
         let progressive=SharedReferenceDASHPreparation.isSingleProgressive(original)
-        guard ownerIsCurrent(),isCurrentSelection(original),NetworkPathSnapshot.shared.networkUnavailable != true,
+        guard ownerIsCurrent(),priorScopeAuthorized(),NetworkPathSnapshot.shared.networkUnavailable != true,
               original.manualManifest?.bvid==movie.bvid,original.manualManifest?.cid==cid,
               requested != nil || progressive else{throw CatalogError.changedScope}
         let auth=snapshot(),key=startupKey(movie,auth:auth)
         let codec=requested.map{VideoCodecPreference(codecOrder:[$0.codec])} ?? .auto
         let source=try await freshExactDeclaredManifest(movie:movie,cid:cid,auth:auth,key:key,
             quality:original.variant.quality,codec:codec,ownerIsCurrent:{[self] in
-                ownerIsCurrent() && isCurrentSelection(original) && NetworkPathSnapshot.shared.networkUnavailable != true
+                ownerIsCurrent() && priorScopeAuthorized() && startupKey(movie,auth:snapshot())==key && NetworkPathSnapshot.shared.networkUnavailable != true
             })
         try Task.checkCancellation()
-        guard ownerIsCurrent(),isCurrentSelection(original),startupKey(movie,auth:auth)==key,
+        guard ownerIsCurrent(),priorScopeAuthorized(),startupKey(movie,auth:snapshot())==key,
               PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) else{throw CatalogError.changedScope}
         let data:PlayURLData
         if let requested,let oldVideo=original.variant.videoStream,let oldAudio=original.variant.audioStream,
@@ -1239,11 +1271,11 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             if original.usesAudioCompatibilityFallback {
                 let candidates=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:next.audioCandidates,knownFailedURLs:next.knownFailedAudioCandidates)
                 guard let retained=next.replacingRecoveryAudio(stream:freshAudio,candidates:candidates,excluded:[],
-                    compatibility:true,continuity:original.audioContinuitySettings) else{throw CatalogError.unsupported}
+                    compatibility:true,continuity:reconnectIdentity==nil ? original.audioContinuitySettings:nil) else{throw CatalogError.unsupported}
                 next=retained
             }
         }else{guard SharedReferenceDASHPreparation.isSingleProgressive(next) else{throw CatalogError.unsupported}}
-        guard ownerIsCurrent(),isCurrentSelection(next),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
+        guard ownerIsCurrent(),priorScopeAuthorized(),isCurrentSelection(next),startupKey(movie,auth:snapshot())==key else{throw CatalogError.changedScope}
         return next
     }
 
