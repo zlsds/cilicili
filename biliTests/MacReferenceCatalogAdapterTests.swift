@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import XCTest
 #if os(macOS)
 @testable import CiliciliMac
@@ -15,6 +16,7 @@ import XCTest
         let plan:MacDeclaredPlaybackPlan
         let trace:DesktopCatalog.ReferenceTrace
         let commit:()->Void
+        var authority:SharedReferenceOwnerAuthority?=nil
     }
 
     private func run(knownCID:Bool) async throws {
@@ -72,12 +74,18 @@ import XCTest
 
         func openLink(explicit:Bool) async throws -> Outcome {
             #if os(macOS)
+            let owner=UUID()
+            let scope=SharedForegroundLinkScope(accountMID:try XCTUnwrap(auth.accountMID),credentialVersion:auth.version,
+                networkGeneration:NetworkPathSnapshot.shared.networkGeneration,configured:.stored(in:defaults),requestedQuality:80)
+            let demand=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:Self.bvid,aid:nil,page:nil,
+                cid:explicit ? Self.cid:nil,confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
+                scope:scope,ownerIsCurrent:{true})
             let (movie,cid,receipt)=try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:nil,
                 cid:explicit ? Self.cid:nil,expectedAuth:auth)
             let box=TraceBox()
             let (plan,_,actualCID,commit)=try await catalog.stream(movie,selectedCID:cid,
                 entryIntent:cid == nil ? .newOpen:.manualPage,expectedAuth:auth,resolvedSearchReceipt:receipt,
-                referenceOwnerID:UUID(),onReferenceReady:{box.trace=$0})
+                referenceOwnerID:owner,referenceDemand:demand,onReferenceReady:{box.trace=$0})
             XCTAssertEqual(actualCID,Self.cid)
             return .init(plan:plan,trace:try XCTUnwrap(box.trace),commit:{catalog.commitOpenedStartup(commit,movie:movie,cid:actualCID)})
             #else
@@ -91,7 +99,9 @@ import XCTest
             XCTAssertEqual(route.selectedCID,Self.cid)
             let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
             XCTAssertNil(receipt.take(bvid:Self.bvid,cid:Self.cid),"receipt must be one-shot")
-            return .init(plan:plan,trace:receipt.trace,commit:{receipt.commitAssignedPlan()})
+            XCTAssertTrue(receipt.referenceColdStartupAuthorized)
+            XCTAssertEqual(receipt.referenceStartupOwnerID,receipt.id)
+            return .init(plan:plan,trace:receipt.trace,commit:{receipt.commitAssignedPlan()},authority:receipt.referenceOwnerAuthority)
             #endif
         }
         let result=try await openLink(explicit:knownCID)
@@ -101,6 +111,10 @@ import XCTest
         XCTAssertEqual(result.trace.origin,.wbi)
         XCTAssertEqual(result.trace.cacheDisposition,"miss")
         XCTAssertNotNil(result.trace.ownerID)
+        let cold=try XCTUnwrap(result.trace.coldStartupProof)
+        XCTAssertEqual(cold.ownerID,result.trace.ownerID)
+        XCTAssertEqual(cold.bvid,Self.bvid)
+        XCTAssertEqual(cold.cid,Self.cid)
         XCTAssertEqual(result.plan.manualManifest?.cid,Self.cid)
         XCTAssertNotNil(result.plan.variant.videoStream)
         XCTAssertNotNil(result.plan.variant.audioStream)
@@ -133,11 +147,29 @@ import XCTest
         let retained=try await openLink(explicit:false)
         #else
         let seed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:nil,pubdate:nil,owner:nil,stat:nil,cid:Self.cid,pages:nil,dimension:nil)
-        let received=try await coordinator.openCard(video:seed)
+        // Actual ordinary card adapter mints a pending owner synchronously
+        // and window navigation can begin before it is awaited. Superseding
+        // it before VM consumption cannot publish or consume the ready cache.
+        let oldPending=try coordinator.beginCard(video:seed)
+        XCTAssertFalse(try XCTUnwrap(result.authority).isLive)
+        let currentPending=try coordinator.beginCard(video:seed)
+        XCTAssertNotEqual(oldPending.id,currentPending.id)
+        do{
+            _=try await oldPending.resolve()
+            XCTFail("superseded pending owner unexpectedly resolved")
+        }catch CatalogError.changedScope{}
+        let received=try await currentPending.resolve()
+        XCTAssertEqual(received.id,currentPending.id)
+        do{
+            _=try await currentPending.resolve()
+            XCTFail("a pending route may have only one consumer")
+        }catch CatalogError.changedScope{}
         let retained=Outcome(plan:try XCTUnwrap(received.take(bvid:Self.bvid,cid:Self.cid)),
-            trace:received.trace,commit:{received.commitAssignedPlan()})
+            trace:received.trace,commit:{received.commitAssignedPlan()},authority:received.referenceOwnerAuthority)
+        XCTAssertFalse(received.referenceColdStartupAuthorized,"warm result cannot receive cold authority")
         #endif
         XCTAssertEqual(retained.trace.cacheDisposition,"ready")
+        XCTAssertNil(retained.trace.coldStartupProof)
         XCTAssertEqual(retained.trace.producerOrder,result.trace.producerOrder)
         XCTAssertEqual(retained.plan.variant.quality,result.plan.variant.quality)
         XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"ready claim must issue no new HTTP")
