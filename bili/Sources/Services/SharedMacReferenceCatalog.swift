@@ -1087,12 +1087,14 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     func freshAudioRecoveryPlan(movie: Movie, cid: Int, original: MacDeclaredPlaybackPlan,
         excludedAudioURLs: Set<URL>, cdnConfiguration: MacAudioRecoveryCDNConfiguration,
         entryIntent: PlaybackLoadEntryIntent, audioHasConfirmedExhaustion:Bool,
-        prefetched:MacEarlyAudioFreshResult?=nil,preferredAudioVideoHost:String?=nil) async throws -> MacDeclaredPlaybackPlan {
+        prefetched:MacEarlyAudioFreshResult?=nil,preferredAudioVideoHost:String?=nil,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool={true}) async throws -> MacDeclaredPlaybackPlan {
         // Recovery uses an authoritative fresh signed PlayURL for this exact representation.
-        guard entryIntent == .recovery, !entryIntent.allowsStartupCache, isCurrentSelection(original), let stored = original.manualManifest,
+        try Task.checkCancellation()
+        guard ownerIsCurrent(),entryIntent == .recovery, !entryIntent.allowsStartupCache, isCurrentSelection(original), let stored = original.manualManifest,
               stored.bvid == movie.bvid, stored.cid == cid,
               let requested = MacRenditionKey(original.variant),
-              cdnConfiguration.permits(.current()) else { throw CatalogError.changedScope }
+              cdnConfiguration.permits(.current(defaults:referenceAuthority.defaults)) else { throw CatalogError.changedScope }
         let auth = snapshot(), key = startupKey(movie, auth: auth)
         let source:MacRenditionManifest
         if let prefetched {
@@ -1110,12 +1112,12 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             if movie.isPGC{
                 raw=try await fetchPGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:requested.quality,
                     codec:VideoCodecPreference(codecOrder:[requested.codec]),exactRendition:true,extraFence:{
-                        self.isCurrentSelection(original) && cdnConfiguration.permits(.current())
+                        ownerIsCurrent() && self.isCurrentSelection(original) && cdnConfiguration.permits(.current(defaults:self.referenceAuthority.defaults))
                     })
             }else{
                 raw=try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,
                     quality:requested.quality,extraFence:{
-                        self.isCurrentSelection(original) && cdnConfiguration.permits(.current())
+                        ownerIsCurrent() && self.isCurrentSelection(original) && cdnConfiguration.permits(.current(defaults:self.referenceAuthority.defaults))
                     })
             }
             let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
@@ -1123,7 +1125,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
                 backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
         }
         try Task.checkCancellation()
-        guard isCurrentSelection(original),startupKey(movie,auth:auth)==key,cdnConfiguration.permits(.current()) else{throw CatalogError.changedScope}
+        guard ownerIsCurrent(),isCurrentSelection(original),startupKey(movie,auth:auth)==key,cdnConfiguration.permits(.current(defaults:referenceAuthority.defaults)) else{throw CatalogError.changedScope}
         func scopedExactVideo(_ candidate:PlayURLData?) -> PlayURLData? {
             guard let candidate else{return nil}
             guard prefetched != nil else{return candidate}

@@ -39,16 +39,20 @@ nonisolated enum MacReferencePlaybackMode {
     }
     nonisolated static func ==(lhs:MobileMacReferencePlaybackReceipt,rhs:MobileMacReferencePlaybackReceipt)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
-    func isCurrent()->Bool {
+    func isCurrentScope()->Bool {
         guard let coordinator,coordinator.owns(id) else{return false}
         let catalog=coordinator.catalog
         return !Task.isCancelled && catalog.snapshot()==capturedAuth &&
             catalog.startupSpeculationIdentity(movie)==key && catalog.isCurrentSelection(plan) &&
-            plan.manualManifest.map{$0.bvid==movie.bvid && $0.cid==cid &&
-                PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true
+            plan.manualManifest.map{$0.bvid==movie.bvid && $0.cid==cid}==true
+    }
+    func isCurrent()->Bool {
+        isCurrentScope() && plan.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true
     }
     var catalogIfCurrent:DesktopCatalog? {
-        guard isCurrent() else{return nil}
+        // An expired original signed URL is a valid reason to refresh an
+        // otherwise still-owned stream. Only the candidate needs fresh URLs.
+        guard isCurrentScope() else{return nil}
         return coordinator?.catalog
     }
     func canAdoptRecoveredPlan(_ candidate:MacDeclaredPlaybackPlan)->Bool {
