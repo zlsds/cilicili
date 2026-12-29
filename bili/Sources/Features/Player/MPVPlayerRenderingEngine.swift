@@ -4966,7 +4966,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                   reference.variant.videoStream==source.videoStream,reference.variant.audioStream==source.audioStream,
                   reference.variant.videoURL==source.videoURL,reference.variant.audioURL==source.audioURL,
                   (reference.expectsExternalAudio || referenceProgressive),!isAudioOnly,!source.isLiveStream,(context != nil || source.resumeTime<=0.25),
-                  (referenceProgressive ? source.usesAutomaticCDNSelection==reference.networkSelection.isAutomatic : source.usesAutomaticCDNSelection)
+                  SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(reference.networkSelection.preference),
+                  source.usesAutomaticCDNSelection==reference.networkSelection.isAutomatic
             else{throw CancellationError()}
         }
         // Only run automatic remote precheck for eligible HTTPS bilivideo DASH audio, or
@@ -5288,7 +5289,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 // No relay or audio probe for an integrated single DURL.
                 relayScopeResult = .failure(.disabled)
             }else if let plan=capturedReferencePlan {
-                guard MPVStableVideoRangeRelayPolicy.stored() else{throw PlayerEngineError.unsupportedMedia}
                 relayScopeResult=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:primaryURL,
                     sessionID:"\(source.metricsID)-\(generation)",excluded:confirmedFailedDirectVideoURLs)
             }else{
@@ -5331,7 +5331,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 let createdRelay:MPVStableVideoRangeRelay?
                 if referenceRound != nil {
-                    createdRelay=try? SharedReferenceDASHPreparation.makeRelay(scope:relayScope,metricsID:source.metricsID,authorization:videoAuthorization)
+                    createdRelay=MPVStableVideoRangeRelayPolicy.stored() ? (try? SharedReferenceDASHPreparation.makeRelay(scope:relayScope,metricsID:source.metricsID,authorization:videoAuthorization)) : nil
                 }else{
                     createdRelay=try? MPVStableVideoRangeRelay(scope:relayScope,httpHeaders:source.httpHeaders,metricsID:source.metricsID,
                         experimentalVideoAuthorization:videoAuthorization)
@@ -5578,6 +5578,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
             }
 
+            // Mac ordinary audio probe runs for manual declared CDN as well;
+            // only the actual automatic foreground proof can reserve single-open.
+            if !referenceProgressive,let referenceRound,referenceAudioTask==nil {
+                referenceAudioTask=referenceRound.beginAudio()
+                guard referenceAudioTask != nil else{try failRetiredPreparationOwner()}
+            }
             if let referenceRound,let relay=startedRelay {
                 guard let task=referenceRound.beginVideo(relay) else{try failRetiredPreparationOwner()}
                 relayStartTask=task

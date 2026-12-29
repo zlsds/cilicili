@@ -472,10 +472,18 @@ nonisolated enum MacPlaybackDiagLogger{
         guard let stream=plan.variant.videoStream else{return .failure(.disabled)}
         let eligible=orderedVideoCandidates(preferred:preferred,plan:plan,excluded:excluded)
         guard let selected=eligible.first else{return .failure(.disabled)}
-        return MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:selected,sessionID:sessionID,
+        let resolved=MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:selected,sessionID:sessionID,
             accountScope:(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
             cdnPreference:plan.networkSelection.preference,usesAutomaticSelection:plan.networkSelection.isAutomatic,
             approvedDeclaredOrder:eligible,excludedFailedURLs:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
+        // Literal Mac route-scope filter. A manual selected route does not
+        // acquire the other advertised hosts as speculative automatic fallback.
+        return resolved.map { raw in
+            MPVStableVideoRangeRelayScope(sessionID:raw.sessionID,accountScope:raw.accountScope,
+                representationID:raw.representationID,approvedURLs:raw.approvedURLs.filter{
+                    !excluded.contains($0) && (plan.networkSelection.isAutomatic || $0==selected)},
+                isAutomaticSelection:raw.isAutomaticSelection,routeSummary:raw.routeSummary)
+        }
     }
 
     func beginAudio(round requestedRound:Int?=nil,verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
