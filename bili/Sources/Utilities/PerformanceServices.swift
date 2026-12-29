@@ -45,6 +45,9 @@ nonisolated enum StartupMediaWarmupGatePolicy {
 nonisolated struct StartupPlayURLCacheReceipt: Hashable, Sendable {
     fileprivate let stamp: SharedPlaybackCacheReceipt<PlaybackRequestIdentity<VideoPreloadCenter.ScopeToken>>
     var scope: VideoPreloadCenter.ScopeToken { stamp.key.scope }
+    func isReusable(at now: Date) -> Bool {
+        PlayURLMediaExpiration.isReusable(expirationDate: stamp.expiresAt, now: now)
+    }
     let exactVerifiedFallback: Bool
     let entryIdentity, lookupIdentity: StartupPlayURLLookupIdentity
 }
