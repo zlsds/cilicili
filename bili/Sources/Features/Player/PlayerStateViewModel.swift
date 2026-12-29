@@ -3489,9 +3489,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
             message = "播放地址打开超时"
             category = .timeout
         case .initialExternalAudioOpen:
-            // P1-2: Emit typed audio exhaustion so VM never triggers video codec recovery / failedPlayVariantIDs.
-            message = DASHAudioRecovery.exhausted
-            category = .externalAudioExhausted
+            if referencePlaybackContext != nil {
+                // This is a VM wait timeout, not a current native terminal
+                // receipt; never authorize a compatibility downgrade or fake
+                // audio exhaustion for the shared reference owner.
+                message="独立音轨初始打开超时";category = .timeout
+            }else{
+                message=DASHAudioRecovery.exhausted;category = .externalAudioExhausted
+            }
         case .externalAudio:
             message = "音轨加载超时"
             category = .timeout
@@ -3717,10 +3722,35 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard generation == mediaPreparationGeneration else { return }
         mediaPreparationTask = nil
     }
-    private func rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: Bool = false) {
+    private func rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: Bool = false,explicitReferenceRetry:Bool=false) {
+        guard !isTerminated else{return}
+        if let context=referencePlaybackContext,!explicitReferenceRetry,engine.needsMediaRecovery {
+            // MPV needsMediaRecovery means an actual failed native media owner.
+            // AV also reports a dead local HLS listener; that is an OS/bridge
+            // lifecycle rebuild, not a remote/native terminal failure. Never
+            // duplicate the common owner transaction for an actual failed item.
+            let actualTerminal=engine is MPVPlayerRenderingEngine || (engine as? AVPlayerHLSBridgeEngine)?.hasCurrentReferenceFailedNativeItem==true
+            if actualTerminal {
+                if referenceNativeRecoveryTask != nil || recoverReferencePlaybackFailure(reason:engine.lastFailureReason,preservedIntent:wantsAutoplay || isPlaying){return}
+                // A native terminal callback can be queued behind this UI
+                // observation. Only an already issued exact native owner may
+                // publish terminal here; otherwise leave the prior intent for
+                // the real callback to consume, not an invented paused intent.
+                let hasTerminalWitness:Bool
+                if let mpv=engine as? MPVPlayerRenderingEngine {
+                    hasTerminalWitness=context.ownsNativeSubmission(ownerID:referencePlaybackOwnerID,attempt:mpv.referenceNativeAttempt)
+                }else{hasTerminalWitness=(engine as? AVPlayerHLSBridgeEngine)?.currentReferenceTerminalItem != nil}
+                if hasTerminalWitness,ActivePlaybackCoordinator.shared.isActive(self),let reason=engine.lastFailureReason,errorMessage==nil {
+                    recordPlaybackFailure(message:reason.playbackMessage,reason:reason)
+                    wantsAutoplay=false;isPlaying=false;isPreparing=false;isBuffering=false
+                    playbackPhase = .failed(errorMessage)
+                }
+                return // pending exact callback retains its original playback intent
+            }
+        }
         // Terminal exact-track exhaustion is owned by the bounded PlayURL recovery,
         // not surface/background rebuild. Explicit Retry clears the reason first.
-        guard !isTerminated,lastFailureReason?.category != .externalAudioExhausted else { return }
+        guard lastFailureReason?.category != .externalAudioExhausted else { return }
         guard mediaPreparationTask == nil else { return }
         cancelAppBackgroundResumeRecovery()
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
@@ -4741,7 +4771,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             isBuffering = hasPresentedPlayback
             isPreparing = !hasPresentedPlayback
             playbackPhase = hasPresentedPlayback ? .recovering : .preparing
-            rebuildMediaAfterPlaybackInterruption()
+            rebuildMediaAfterPlaybackInterruption(explicitReferenceRetry:referencePlaybackContext != nil)
         } else {
             playFromUserInteraction()
         }
