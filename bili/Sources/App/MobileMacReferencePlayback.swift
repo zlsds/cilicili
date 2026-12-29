@@ -217,27 +217,27 @@ nonisolated enum MacReferencePlaybackMode {
     func openCard(video:VideoItem) async throws->MobileMacReferencePlaybackReceipt {
         try await beginCard(video:video).resolve()
     }
-    func beginCard(video:VideoItem) throws->MobileMacReferencePending {
+    func beginCard(video:VideoItem,entryDecision:SharedPlaybackEntryDecision?=nil) throws->MobileMacReferencePending {
         // A generic seed's old local history isn't account authority. Scoped
         // history row adapter and explicit user links use the dedicated entry.
         guard (video.historyResumeTime ?? 0)<=0.25 else{throw CatalogError.unsupported}
         if video.isPGCEpisode,let ep=video.pgcEpisodeID,ep>0 {
             let route=PgcSeasonRoute(episodeID:ep,seasonID:video.pgcSeasonID,title:video.title,cover:video.pic)
-            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:video.cid,seed:nil,pgcRoute:route,requestedEntry:.manualPage,isCardDemand:true)
+            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:video.cid,seed:nil,pgcRoute:route,requestedEntry:.manualPage,isCardDemand:true,entryDecision:entryDecision)
         }
         if video.prefersPGCPlaceholder,let season=video.pgcSeasonID,season>0{
             let route=PgcSeasonRoute(seasonID:season,title:video.title,cover:video.pic)
-            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:nil,seed:nil,pgcRoute:route,requestedEntry:.manualPage,isCardDemand:true)
+            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:nil,seed:nil,pgcRoute:route,requestedEntry:.manualPage,isCardDemand:true,entryDecision:entryDecision)
         }
-        return try beginOwned(bvid:video.bvid,aid:video.aid,page:nil,cid:nil,seed:Movie(video),isCardDemand:true)
+        return try beginOwned(bvid:video.bvid,aid:video.aid,page:nil,cid:nil,seed:Movie(video),isCardDemand:true,entryDecision:entryDecision)
     }
-    func beginPart(video:VideoItem,cid:Int) throws->MobileMacReferencePending {
+    func beginPart(video:VideoItem,cid:Int,entryDecision:SharedPlaybackEntryDecision?=nil) throws->MobileMacReferencePending {
         guard cid>0,video.cid==cid || video.pages?.contains(where:{$0.cid==cid})==true else{throw CatalogError.rejected}
         if video.isPGCEpisode,let ep=video.pgcEpisodeID,ep>0 {
             let route=PgcSeasonRoute(episodeID:ep,seasonID:video.pgcSeasonID,title:video.title,cover:video.pic)
-            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:cid,seed:nil,pgcRoute:route,requestedEntry:.manualPage)
+            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:cid,seed:nil,pgcRoute:route,requestedEntry:.manualPage,entryDecision:entryDecision)
         }
-        return try beginOwned(bvid:video.bvid,aid:video.aid,page:nil,cid:cid,seed:Movie(video),requestedEntry:.manualPage)
+        return try beginOwned(bvid:video.bvid,aid:video.aid,page:nil,cid:cid,seed:Movie(video),requestedEntry:.manualPage,entryDecision:entryDecision)
     }
     func beginHistory(video:VideoItem,cid:Int,target:Double,sourceRequest:CloudHistoryReadRequest) throws->MobileMacReferencePending {
         guard cid>0,target.isFinite,target>0.25,video.historyCID==cid || video.cid==cid,
@@ -258,7 +258,7 @@ nonisolated enum MacReferencePlaybackMode {
     private func beginOwned(bvid:String?,aid:Int?,page:Int?,cid:Int?,seed:Movie?,
         pgcRoute:PgcSeasonRoute?=nil,requestedEntry:PlaybackLoadEntryIntent?=nil,requestedResume:Double?=nil,
         sourceHistoryRequest:CloudHistoryReadRequest?=nil,catalogHistoryRequest:CloudHistoryReadRequest?=nil,
-        isCardDemand:Bool=false) throws->MobileMacReferencePending {
+        isCardDemand:Bool=false,entryDecision:SharedPlaybackEntryDecision?=nil) throws->MobileMacReferencePending {
         guard api.libraryStore.playbackEnginePreference == .mpv,
               api.libraryStore.playbackCDNPreference == .automatic else {
             throw CatalogError.unsupported
@@ -268,7 +268,7 @@ nonisolated enum MacReferencePlaybackMode {
         // playback account is eligibility for the optional strict cold grant,
         // never permission to fetch ordinary playback.
         let foregroundScope=api.foregroundLinkScope()
-        let wantsPlayback=api.libraryStore.videoDetailAutoplayEnabled
+        let wantsPlayback=entryDecision?.wantsPlayback ?? api.libraryStore.videoDetailAutoplayEnabled
         activeAuthority?.retire();activeHistory?.invalidate();activeTask?.cancel()
         let owner=UUID(),confirmedAt=CACurrentMediaTime(),issuedAt=DispatchTime.now().uptimeNanoseconds
         let ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
@@ -314,7 +314,10 @@ nonisolated enum MacReferencePlaybackMode {
             }
             try Task.checkCancellation()
             guard confirmed.ownerIsCurrent(),catalog.snapshot()==auth else{throw CatalogError.changedScope}
-            let entry=requestedEntry ?? (selected==nil ? .newOpen:.manualPage)
+            let decision=entryDecision ?? SharedPlaybackEntryDecision.resolve(requestedEntry:requestedEntry,
+                explicitResume:requestedResume != nil,preferredCID:selected,previousBVID:nil,nextBVID:movie.bvid,
+                previousWantsPlayback:false,autoplay:wantsPlayback,playbackIntentOverride:nil)
+            let entry=decision.entry
             history.begin(movie:movie,entryIntent:entry,selectedCID:selected,catalog:catalog)
             let key=catalog.startupSpeculationIdentity(movie)
             let traceBox=ReferenceTraceBox()
@@ -336,7 +339,7 @@ nonisolated enum MacReferencePlaybackMode {
             guard (plan.variant.videoStream != nil && plan.variant.audioStream != nil) ||
                     SharedReferenceDASHPreparation.isSingleProgressive(plan) else{throw CatalogError.unsupported}
             let explicitTime=SharedReferenceHistoryCoordinator.explicitResumeTime(entryIntent:entry,
-                readsHistory:requestedResume != nil,preferredCID:selected ?? actualCID,actualCID:actualCID,
+                readsHistory:decision.readsHistory,preferredCID:selected ?? actualCID,actualCID:actualCID,
                 accountResume:requestedResume,savedCID:nil,savedElapsed:nil,recoverySeconds:nil) ?? 0
             let video=VideoItem(bvid:movie.bvid,aid:details.aid ?? movie.aid,title:details.title ?? movie.title,
                 pic:movie.pic,desc:details.desc,duration:movie.duration,pubdate:movie.pubdate,owner:details.owner,

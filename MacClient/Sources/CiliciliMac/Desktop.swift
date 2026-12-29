@@ -4560,12 +4560,12 @@ nonisolated struct MacRelatedReturnStack {
               resolvedSearchReceipt:DesktopCatalog.ResolvedSearchDetailReceipt?=nil,
               experimentalRecoveryResume:(seconds:Double,muted:Bool?)?=nil) {
         let tapAt=CACurrentMediaTime()
-        let entryIntent=requestedEntry ?? ((resume || accountResume != nil) ? .historyContinuation
-            : preferredCID != nil ? .manualPage : .newOpen)
-        let readsHistory=entryIntent == .historyContinuation && (resume || accountResume != nil)
-        let keepsPlaybackIntent=entryIntent == .recovery || (entryIntent == .manualPage && current?.bvid==movie.bvid)
-        let nextWantsPlayback=playbackIntentOverride ?? (keepsPlaybackIntent ? !playbackPaused : VideoPlaybackPreferenceStorage.autoplayEnabled())
-        let nextRate = rateOverride ?? (entryIntent == .recovery || playbackIntentOverride != nil ? speed : CiliPlaybackPreferenceStorage.readDefaultRate())
+        let decision=SharedPlaybackEntryDecision.resolve(requestedEntry:requestedEntry,
+            explicitResume:resume || accountResume != nil,preferredCID:preferredCID,previousBVID:current?.bvid,
+            nextBVID:movie.bvid,previousWantsPlayback:!playbackPaused,autoplay:VideoPlaybackPreferenceStorage.autoplayEnabled(),
+            playbackIntentOverride:playbackIntentOverride)
+        let entryIntent=decision.entry,readsHistory=decision.readsHistory,nextWantsPlayback=decision.wantsPlayback
+        let nextRate=rateOverride ?? (decision.retainsRate ? speed:CiliPlaybackPreferenceStorage.readDefaultRate())
         let overlapClose=MacPlaybackOpenOrdering.permitsOverlap(entry:entryIntent,previousBVID:current?.bvid,nextBVID:movie.bvid,
             selectedCID:preferredCID,isPGC:movie.isPGC,explicitPlaybackIntent:playbackIntentOverride != nil)
         var measurement:StartupTapIntent?

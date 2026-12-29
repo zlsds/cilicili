@@ -144,6 +144,25 @@ nonisolated enum PlaybackLoadEntryIntent: Equatable, Sendable {
     var startMessage: String { self == .recovery ? "start recovery" : "start" }
 }
 
+/// Original Mac open policy; one physical source compiled by both targets.
+/// UI and native controls remain adapters; intent/history/rate decisions do not.
+nonisolated struct SharedPlaybackEntryDecision:Equatable,Sendable {
+    let entry:PlaybackLoadEntryIntent
+    let readsHistory:Bool
+    let wantsPlayback:Bool
+    let retainsRate:Bool
+    static func resolve(requestedEntry:PlaybackLoadEntryIntent?,explicitResume:Bool,
+        preferredCID:Int?,previousBVID:String?,nextBVID:String,previousWantsPlayback:Bool,
+        autoplay:Bool,playbackIntentOverride:Bool?)->Self {
+        let entry=requestedEntry ?? (explicitResume ? .historyContinuation : preferredCID != nil ? .manualPage:.newOpen)
+        let readsHistory=entry == .historyContinuation && explicitResume
+        let keepsIntent=entry == .recovery || (entry == .manualPage && previousBVID==nextBVID)
+        return .init(entry:entry,readsHistory:readsHistory,
+            wantsPlayback:playbackIntentOverride ?? (keepsIntent ? previousWantsPlayback:autoplay),
+            retainsRate:entry == .recovery || playbackIntentOverride != nil)
+    }
+}
+
 nonisolated enum PlayURLRestartReason: UInt8, Sendable {
     case pageHydration = 1, scopeChange = 2
 }
