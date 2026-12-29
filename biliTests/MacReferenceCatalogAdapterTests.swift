@@ -74,7 +74,14 @@ import os
         let coordinator=MobileMacReferenceCoordinator(api:api,transportConfiguration:configuration)
         api.macReferenceCoordinator=coordinator
         let previousFlag=UserDefaults.standard.object(forKey:MacReferencePlaybackMode.enabledKey)
+        #if DEBUG
         UserDefaults.standard.set(true,forKey:MacReferencePlaybackMode.enabledKey)
+        #else
+        // A normal optimized build must admit the real reference owner even
+        // with the former opt-in flag explicitly false.
+        UserDefaults.standard.set(false,forKey:MacReferencePlaybackMode.enabledKey)
+        #endif
+        XCTAssertTrue(MacReferencePlaybackMode.isEnabled)
         defer{
             if let previousFlag{UserDefaults.standard.set(previousFlag,forKey:MacReferencePlaybackMode.enabledKey)}
             else{UserDefaults.standard.removeObject(forKey:MacReferencePlaybackMode.enabledKey)}
