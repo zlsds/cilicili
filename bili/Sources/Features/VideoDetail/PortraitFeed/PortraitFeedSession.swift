@@ -276,6 +276,7 @@ nonisolated enum PortraitFeedPagingPolicy {
     /// The video an automatic advance is paging to; it starts playing once switched.
     private var autoAdvanceTargetBVID: String?
     private var neighborPreloadTask: Task<Void, Never>?
+    private let referenceSpeculationOwner=UUID()
     private var deferredPostCommitTask: Task<Void, Never>?
     private var isPagingGestureActive = false
     private var isPagingAnimationInFlight = false
@@ -451,6 +452,9 @@ nonisolated enum PortraitFeedPagingPolicy {
         cancelLoad()
         neighborPreloadTask?.cancel()
         neighborPreloadTask = nil
+        if let owner,owner.isMacReferenceRoute {
+            owner.api.macReferenceCoordinator.cancelSpeculative(ownedBy:referenceSpeculationOwner)
+        }
         deferredPostCommitTask?.cancel()
         deferredPostCommitTask = nil
     }
@@ -760,6 +764,48 @@ nonisolated enum PortraitFeedPagingPolicy {
     }
     // MARK: - Preload
 
+    /// The real committed swipe may promote the exact next card's shared
+    /// metadata borrower, but not claim foreground authority before navigation.
+    func prepareReferencePortraitCommit(to video:VideoItem) {
+        guard let owner,owner.isMacReferenceRoute,isPresentationActive,owner.allowsPortraitFeedPaging,
+              currentVideo?.bvid==owner.detail.bvid,video.bvid != owner.detail.bvid else{return}
+        neighborPreloadTask?.cancel();neighborPreloadTask=nil
+        let coordinator=owner.api.macReferenceCoordinator
+        coordinator.cancelSpeculative(ownedBy:referenceSpeculationOwner,preserving:video.bvid)
+        let account=PlaybackAccountScopeIdentity.make(libraryStore:owner.libraryStore,sessionStore:owner.api.sessionStore)
+        _=coordinator.preloadSpeculative(video,preferredQuality:owner.libraryStore.effectivePreferredVideoQuality,
+            cdnPreference:owner.libraryStore.effectivePlaybackCDNPreference,expectedAccountScope:account,
+            intent:.pressedCandidate,source:"portraitCommit",owner:referenceSpeculationOwner,sequential:true)
+    }
+    private func preloadReferenceNeighbors(owner:VideoDetailViewModel,current:VideoItem,neighbors:[VideoItem],coverURLs:[URL]) {
+        let api=owner.api,coordinator=api.macReferenceCoordinator
+        let quality=owner.libraryStore.effectivePreferredVideoQuality,cdn=owner.libraryStore.effectivePlaybackCDNPreference
+        let account=PlaybackAccountScopeIdentity.make(libraryStore:owner.libraryStore,sessionStore:api.sessionStore)
+        coordinator.cancelSpeculative(ownedBy:referenceSpeculationOwner,preserving:neighbors.first?.bvid)
+        neighborPreloadTask=Task(priority:.utility){[weak self,weak owner] in
+            guard let self,let owner,owner.canPreloadPortraitNeighbors(for:current.bvid),
+                  await owner.waitForFirstFrameOrFailure() else{return}
+            func currentOwner()->Bool {
+                !Task.isCancelled && self.isPresentationActive && self.currentVideo?.bvid==current.bvid
+                    && owner.canPreloadPortraitNeighbors(for:current.bvid)
+                    && owner.stablePlayerViewModel?.hasPresentedPlayback==true
+                    && owner.macReferenceReceipt?.isCurrentScope()==true
+                    && PlaybackAccountScopeIdentity.make(libraryStore:owner.libraryStore,sessionStore:api.sessionStore)==account
+            }
+            guard currentOwner(),!PlaybackEnvironment.current.shouldPreferConservativePlayback else{return}
+            for video in neighbors {
+                guard currentOwner() else{return}
+                let outcome=coordinator.preloadSpeculative(video,preferredQuality:quality,cdnPreference:cdn,
+                    expectedAccountScope:account,intent:.visibleCandidate,source:"portraitNeighbor",owner:self.referenceSpeculationOwner,sequential:true)
+                if outcome != .declined {
+                    _=await coordinator.awaitSpeculativeReady(video,owner:self.referenceSpeculationOwner,
+                        expectedAccountScope:account,preferredQuality:quality,cdnPreference:cdn)
+                }
+            }
+            guard currentOwner(),PortraitFeedChromePolicy.showsCoverPlaceholderDuringPaging,!coverURLs.isEmpty else{return}
+            await RemoteImageCache.shared.prefetch(coverURLs,targetPixelSize:PortraitFeedCoverImage.targetPixelSize,maximumConcurrentLoads:2)
+        }
+    }
     /// Give the current video its first frame before using the same focused-playback exception as related
     /// prefetch. Ordinary utility requests for other videos are rejected during the five-second focus window.
     func preloadNeighbors() {
@@ -772,6 +818,10 @@ nonisolated enum PortraitFeedPagingPolicy {
         let previous = neighbor(.previous)
         let coverURLs = [next, previous, secondNext].compactMap { $0?.portraitFeedCoverURL }
         neighborPreloadTask?.cancel()
+        if owner.isMacReferenceRoute {
+            preloadReferenceNeighbors(owner:owner,current:current,neighbors:[next,secondNext,previous].compactMap{$0},coverURLs:coverURLs)
+            return
+        }
         neighborPreloadTask = Task(priority: .utility) { [weak owner] in
             guard owner?.canPreloadPortraitNeighbors(for: current.bvid) == true else { return }
             await VideoPreloadCenter.shared.prioritizePlayback(for: current)
