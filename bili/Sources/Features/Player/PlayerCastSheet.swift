@@ -3771,6 +3771,7 @@ struct PlayerCastSheet: View {
                     to: device,
                     metadata: request.activeCastMetadata
                 )
+                guard !Task.isCancelled,media.isReferenceCastAuthorized else{throw CatalogError.changedScope}
                 applyResolvedQualityMetadata(from: media, requestedQuality: targetQuality)
                 pausedLocallyForCastEntry = false
                 request.pauseLocalPlayback()

@@ -617,7 +617,8 @@ private nonisolated final class DLNASOAPClient: Sendable {
     }
 
     nonisolated func setAVTransportURI(
-        on device: DLNADevice, uri: URL, title: String, mimeType: String, isLive: Bool
+        on device: DLNADevice, uri: URL, title: String, mimeType: String, isLive: Bool,
+        referenceCastPermit:ReferenceCastPermit?=nil
     ) async throws {
         let metadata = DLNACastingProtocolHelpers.buildDIDLLiteMetadata(
             uri: uri, title: title, mimeType: mimeType, isLive: isLive)
@@ -630,7 +631,7 @@ private nonisolated final class DLNASOAPClient: Sendable {
                 to: device.avTransportControlURL,
                 serviceType: DLNACastingProtocolHelpers.avTransportServiceType,
                 action: "SetAVTransportURI",
-                body: bodyWithMeta
+                body: bodyWithMeta,referenceCastPermit:referenceCastPermit
             )
         } catch DLNACastError.soapFault {
             // Some legacy TV renderers reject DIDL-Lite metadata; retry with empty metadata.
@@ -639,17 +640,17 @@ private nonisolated final class DLNASOAPClient: Sendable {
                 to: device.avTransportControlURL,
                 serviceType: DLNACastingProtocolHelpers.avTransportServiceType,
                 action: "SetAVTransportURI",
-                body: bodyPlain
+                body: bodyPlain,referenceCastPermit:referenceCastPermit
             )
         }
     }
 
-    nonisolated func play(on device: DLNADevice) async throws {
+    nonisolated func play(on device: DLNADevice,referenceCastPermit:ReferenceCastPermit?=nil) async throws {
         _ = try await sendSOAP(
             to: device.avTransportControlURL,
             serviceType: DLNACastingProtocolHelpers.avTransportServiceType,
             action: "Play",
-            body: "<InstanceID>0</InstanceID><Speed>1</Speed>"
+            body: "<InstanceID>0</InstanceID><Speed>1</Speed>",referenceCastPermit:referenceCastPermit
         )
     }
 
@@ -671,13 +672,13 @@ private nonisolated final class DLNASOAPClient: Sendable {
         )
     }
 
-    nonisolated func seek(on device: DLNADevice, to seconds: TimeInterval) async throws {
+    nonisolated func seek(on device: DLNADevice, to seconds: TimeInterval,referenceCastPermit:ReferenceCastPermit?=nil) async throws {
         let target = DLNACastingProtocolHelpers.formatDLNATime(seconds)
         _ = try await sendSOAP(
             to: device.avTransportControlURL,
             serviceType: DLNACastingProtocolHelpers.avTransportServiceType,
             action: "Seek",
-            body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(target)</Target>"
+            body: "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>\(target)</Target>",referenceCastPermit:referenceCastPermit
         )
     }
 
@@ -724,7 +725,8 @@ private nonisolated final class DLNASOAPClient: Sendable {
     }
 
     nonisolated private func sendSOAP(
-        to url: URL, serviceType: String, action: String, body: String
+        to url: URL, serviceType: String, action: String, body: String,
+        referenceCastPermit:ReferenceCastPermit?=nil
     ) async throws -> Data {
         let envelope = DLNACastingProtocolHelpers.buildSOAPEnvelope(
             serviceType: serviceType, action: action, body: body)
@@ -735,6 +737,8 @@ private nonisolated final class DLNASOAPClient: Sendable {
         request.setValue("\"\(serviceType)#\(action)\"", forHTTPHeaderField: "SOAPAction")
         request.httpBody = Data(envelope.utf8)
 
+        try Task.checkCancellation()
+        if let referenceCastPermit,!(await referenceCastPermit.isCurrent()){throw CatalogError.changedScope}
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw DLNACastError.soapFault(statusCode: 0, detail: nil)
@@ -761,9 +765,12 @@ private nonisolated final class DLNALocalMediaProxyServer: @unchecked Sendable {
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private let urlSession: URLSession
+    private let protectedReferenceMedia:Bool
     private var isStopped = false
 
-    nonisolated init(upstreamURL: URL, headers: [String: String], mimeType: String, isLive: Bool) {
+    nonisolated init(upstreamURL: URL, headers: [String: String], mimeType: String, isLive: Bool,
+        protectedReferenceMedia:Bool=false) {
+        self.protectedReferenceMedia=protectedReferenceMedia
         self.upstreamURL = upstreamURL
         self.headers = headers
         self.mimeType = mimeType
@@ -771,7 +778,10 @@ private nonisolated final class DLNALocalMediaProxyServer: @unchecked Sendable {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 0
-        self.urlSession = URLSession(configuration: config)
+        if protectedReferenceMedia {
+            config.httpShouldSetCookies=false;config.httpCookieStorage=nil;config.urlCache=nil
+            self.urlSession=URLSession(configuration:config,delegate:SharedMediaProbeRedirectFence(),delegateQueue:nil)
+        }else{self.urlSession=URLSession(configuration:config)}
     }
 
     deinit {
@@ -947,11 +957,18 @@ private nonisolated final class DLNALocalMediaProxyServer: @unchecked Sendable {
         if let rangeHeader, !rangeHeader.isEmpty {
             request.setValue(rangeHeader, forHTTPHeaderField: "Range")
         }
+        if protectedReferenceMedia {request=SharedMediaProbeRedirectFence.sanitized(request)}
         do {
             let (bytes, response) = try await urlSession.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {
                 sendSimpleStatus("502 Bad Gateway", on: connection)
                 return
+            }
+            if protectedReferenceMedia {
+                guard [200,206].contains(http.statusCode),
+                      SharedMediaProbeRedirectFence.permitsRedirect(original:upstreamURL,target:http.url) else {
+                    sendSimpleStatus("502 Bad Gateway",on:connection);return
+                }
             }
             let statusPhrase = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             var headerLines = [
@@ -1287,6 +1304,7 @@ private nonisolated final class DLNASSDPDiscoveryEngine: @unchecked Sendable {
         metadata: DLNAActiveCastMedia? = nil,
         overrideLocalProxy: Bool? = nil
     ) async throws {
+        try Task.checkCancellation();guard media.isReferenceCastAuthorized else{throw CatalogError.changedScope}
         isConnecting = true
         statusMessage = "正在连接到 \(device.friendlyName)…"
         defer { isConnecting = false }
@@ -1294,9 +1312,14 @@ private nonisolated final class DLNASSDPDiscoveryEngine: @unchecked Sendable {
         if let previous = activeDevice, previous.id != device.id {
             try? await soapClient.stop(on: previous)
         }
+        try Task.checkCancellation();guard media.isReferenceCastAuthorized else{throw CatalogError.changedScope}
         stopLocalProxy()
 
-        let shouldProxy = overrideLocalProxy ?? (usesLocalProxy || media.requiresHeaderProxyByDefault)
+        // An external renderer cannot enforce the app's signed redirect and
+        // MCDN policy. Reference DLNA therefore uses the existing LAN proxy
+        // with the shared media redirect fence, not an unchecked remote URL.
+        let protectedReference=media.referenceCastPermit != nil
+        let shouldProxy = protectedReference || (overrideLocalProxy ?? (usesLocalProxy || media.requiresHeaderProxyByDefault))
         usesLocalProxy = shouldProxy
         let targetURI: URL
         if shouldProxy {
@@ -1304,9 +1327,10 @@ private nonisolated final class DLNASSDPDiscoveryEngine: @unchecked Sendable {
                 upstreamURL: media.url,
                 headers: media.headers,
                 mimeType: media.mimeType,
-                isLive: media.isLive
+                isLive: media.isLive,protectedReferenceMedia:protectedReference
             )
             targetURI = try await proxy.start()
+            guard !Task.isCancelled,media.isReferenceCastAuthorized else{proxy.stop();throw CatalogError.changedScope}
             localProxyServer = proxy
         } else {
             targetURI = media.url
@@ -1317,16 +1341,17 @@ private nonisolated final class DLNASSDPDiscoveryEngine: @unchecked Sendable {
             uri: targetURI,
             title: media.title,
             mimeType: media.mimeType,
-            isLive: media.isLive
+            isLive: media.isLive,referenceCastPermit:media.referenceCastPermit
         )
-        try await soapClient.play(on: device)
+        try await soapClient.play(on: device,referenceCastPermit:media.referenceCastPermit)
 
         if !media.isLive, startTime > 3 {
             // Give the renderer a brief moment to initialize before seeking to phone position.
             try? await Task.sleep(nanoseconds: 700_000_000)
-            try? await soapClient.seek(on: device, to: startTime)
+            try? await soapClient.seek(on: device, to: startTime,referenceCastPermit:media.referenceCastPermit)
         }
 
+        guard !Task.isCancelled,media.isReferenceCastAuthorized else{throw CatalogError.changedScope}
         activeDevice = device
         activeMedia = media
         let resolvedQualityTitle = media.qualityTitle ?? metadata?.qualityTitle
