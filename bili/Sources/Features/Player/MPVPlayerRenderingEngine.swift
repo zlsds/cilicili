@@ -6354,7 +6354,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     }
                 case .exhausted:
                     observedAudioURLHost = nil
-                    recordTapLaunchFailure(reason: "audioExhausted")
+                    recordTapAttemptFailure(reason: "audioExhausted")
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
                     externalAudioWaitDeadline = nil
@@ -6457,7 +6457,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             case let .loadCommandResult(code, message, submittedAt):
                 if code < 0 {
                     let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
-                    recordTapLaunchFailure(reason: redactedMessage.isEmpty ? "loadCommandFailed(\(code))" : redactedMessage)
+                    recordTapAttemptFailure(reason: redactedMessage.isEmpty ? "loadCommandFailed(\(code))" : redactedMessage)
                     hasFailedCurrentMedia = true
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
@@ -6500,7 +6500,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
             case let .endFileError(code, message, videoReceipt):
                 let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
-                recordTapLaunchFailure(reason: redactedMessage.isEmpty ? "endFileError(\(code))" : redactedMessage)
+                recordTapAttemptFailure(reason: redactedMessage.isEmpty ? "endFileError(\(code))" : redactedMessage)
                 hasFailedCurrentMedia = true
                 isWaitingForExternalAudio = false
                 isWaitingForInitialExternalAudioOpen = false
@@ -6897,7 +6897,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         clearTapDrawableMeasurement()
     }
-    private func recordTapLaunchFailure(reason:String){
+    private func recordTapAttemptFailure(reason:String){
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
         videoStartupAuthorizationSeed=nil
@@ -6906,19 +6906,26 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let trimmed=redacted.trimmingCharacters(in:.whitespacesAndNewlines)
             let boundedReason=trimmed.isEmpty ? "playbackFailed" : String(trimmed.prefix(120))
             StartupTapMeasurementLedger.shared.evidence(intent,attempt:attempt,values:["qualificationGate":tapLastGate])
-            StartupTapMeasurementLedger.shared.recordLaunchFailure(intent,attempt:attempt,reason:boundedReason)
+            StartupTapMeasurementLedger.shared.recordAttemptFailure(intent,attempt:attempt,reason:boundedReason)
         }
         clearTapDrawableMeasurement()
     }
     #if DEBUG
-    func debugRecordTapLaunchFailureForTest(
+    func debugRecordTapAttemptFailureForTest(
         source: PlayerStreamSource,
         attempt: UUID,
         reason: String
     ) {
         self.source = source
         self.tapAttempt = attempt
-        recordTapLaunchFailure(reason: reason)
+        recordTapAttemptFailure(reason: reason)
+    }
+    func debugRecordTapLaunchFailureForTest(
+        source: PlayerStreamSource,
+        attempt: UUID,
+        reason: String
+    ) {
+        debugRecordTapAttemptFailureForTest(source: source, attempt: attempt, reason: reason)
     }
     var debugHasActiveTapAttemptForTest: Bool { tapAttempt != nil }
     #endif

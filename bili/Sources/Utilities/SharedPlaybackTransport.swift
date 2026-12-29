@@ -887,7 +887,76 @@ nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
     let engineMarker: StartupLaunchEngineMarker
     let isResumeExcluded: Bool
     let failureReason: String?
+    let lastAttemptFailureReason: String?
     let invalidationReason: String?
+
+    init(
+        ownerID: UUID,
+        tapID: UUID,
+        bvid: String,
+        cid: Int?,
+        attemptID: UUID?,
+        attemptIndex: Int,
+        source: String,
+        apiReadyMs: Double?,
+        apiReadyUsesReceiveFallback: Bool,
+        latestRetryAPIReadyMs: Double?,
+        latestRetryPlayURLSource: String?,
+        loadSubmittedMs: Double?,
+        nativeLoadfileCallMs: Double?,
+        fileLoadedMs: Double?,
+        audioReadyMs: Double?,
+        videoAdvanceMs: Double?,
+        qualifiedDrawableMs: Double?,
+        engineFirstFrameMarkerMs: Double?,
+        restartMarkerMs: Double?,
+        detailReadyMs: Double?,
+        apiAdmittedMs: Double?,
+        viewModelInitMs: Double?,
+        totalMs: Double?,
+        totalEvidenceKind: StartupLaunchTotalEvidenceKind,
+        cacheDisposition: StartupLaunchCacheDisposition,
+        rawCacheDisposition: String?,
+        playURLSource: String?,
+        engineMarker: StartupLaunchEngineMarker,
+        isResumeExcluded: Bool,
+        failureReason: String?,
+        lastAttemptFailureReason: String? = nil,
+        invalidationReason: String?
+    ) {
+        self.ownerID = ownerID
+        self.tapID = tapID
+        self.bvid = bvid
+        self.cid = cid
+        self.attemptID = attemptID
+        self.attemptIndex = attemptIndex
+        self.source = source
+        self.apiReadyMs = apiReadyMs
+        self.apiReadyUsesReceiveFallback = apiReadyUsesReceiveFallback
+        self.latestRetryAPIReadyMs = latestRetryAPIReadyMs
+        self.latestRetryPlayURLSource = latestRetryPlayURLSource
+        self.loadSubmittedMs = loadSubmittedMs
+        self.nativeLoadfileCallMs = nativeLoadfileCallMs
+        self.fileLoadedMs = fileLoadedMs
+        self.audioReadyMs = audioReadyMs
+        self.videoAdvanceMs = videoAdvanceMs
+        self.qualifiedDrawableMs = qualifiedDrawableMs
+        self.engineFirstFrameMarkerMs = engineFirstFrameMarkerMs
+        self.restartMarkerMs = restartMarkerMs
+        self.detailReadyMs = detailReadyMs
+        self.apiAdmittedMs = apiAdmittedMs
+        self.viewModelInitMs = viewModelInitMs
+        self.totalMs = totalMs
+        self.totalEvidenceKind = totalEvidenceKind
+        self.cacheDisposition = cacheDisposition
+        self.rawCacheDisposition = rawCacheDisposition
+        self.playURLSource = playURLSource
+        self.engineMarker = engineMarker
+        self.isResumeExcluded = isResumeExcluded
+        self.failureReason = failureReason
+        self.lastAttemptFailureReason = lastAttemptFailureReason
+        self.invalidationReason = invalidationReason
+    }
 
     var effectiveSubmitMs: Double? {
         if let nativeLoadfileCallMs, nativeLoadfileCallMs.isFinite, nativeLoadfileCallMs >= 0 {
@@ -967,6 +1036,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     static let retryAPIReadyTitle = "重试取流完成"
     static let retryRecoveryIntervalTitle = "恢复间隔"
     static let retryPlayURLSourceTitle = "当前重试来源"
+    static let lastAttemptFailureTitle = "上次尝试失败"
     static let phaseNote = "同次点击单调时钟 6 段拆分；并行阶段会标注早于前项毫秒数，未观测阶段显示未记录（不以 0 ms 代替）。"
     private static let defaultPlayURLSourceTitles: [String: String] = [
         "playableCache": "可播放缓存",
@@ -1117,6 +1187,10 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 totalKind = .unrecorded
                 totalMs = nil
                 totalText = totalKind.displayTitle
+            } else if snapshot.lastAttemptFailureReason != nil {
+                totalKind = .pending
+                totalMs = nil
+                totalText = isPending ? "等待首帧（重试中）" : "尝试失败（未确认终态）"
             } else {
                 totalKind = .pending
                 totalMs = nil
@@ -1217,6 +1291,12 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         }
         if !excluded, let reason = snapshot?.failureReason ?? snapshot?.invalidationReason, !reason.isEmpty {
             contextRows.append(StartupDiagnosticsRow(title: "启动状态备注", value: reason))
+        } else if !excluded,
+                  snapshot?.qualifiedDrawableMs == nil,
+                  !(snapshot?.engineFirstFrameMarkerMs != nil && snapshot?.engineMarker != .mpv),
+                  let attemptFailure = snapshot?.lastAttemptFailureReason, !attemptFailure.isEmpty
+        {
+            contextRows.append(StartupDiagnosticsRow(title: lastAttemptFailureTitle, value: attemptFailure))
         }
 
         return StartupDiagnosticsPresentation(
@@ -1280,6 +1360,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         var engineMarker: StartupLaunchEngineMarker = .unknown
         var isResumeExcluded = false
         var failureReason: String?
+        var lastAttemptFailureReason: String?
         var invalidationReason: String?
     }
     private let legacyOwner=UUID()
@@ -1460,13 +1541,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         storeSnapshot(for:record)
         return true
     }
-    func beginAttempt(_ intent:StartupTapIntent,bvid:String)->UUID? {
-        guard var record=records[intent.id],let cid=record.boundCID,
-              matches(intent,bvid:bvid,cid:cid,at:clock()) else{return nil}
-        // Keep the original tap clock and capture the previous attempt's last
-        // observed stages before replacing its measurement identity.
-        if record.attempt != nil{emit(record,phase:"attemptEnded",extra:["reason":"supersededByRetry"])}
-        let id=UUID();record.attempt=id;record.attemptIndex+=1
+    private func clearAttemptMarkers(on record: inout Record) {
         for key in ["prepareMs","prepareWorkMs","relayPreflightMs","loadSubmittedMs","fileLoadedMs","restartMarkerMs",
                     "audioReadyMs","videoAdvanceMs","rawFirstDrawableMs","rawAfterReadyDrawableMs","nativeRawDrawableArmedMs",
                     "nativeReadyGateMs","nativeVideoAdvanceGateMs","engineFirstFrameMarkerMs","qualifiedDrawableMs",
@@ -1490,7 +1565,17 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         record.qualifiedDrawableMs = nil
         record.engineFirstFrameMarkerMs = nil
         record.restartMarkerMs = nil
+    }
+    func beginAttempt(_ intent:StartupTapIntent,bvid:String)->UUID? {
+        guard var record=records[intent.id],let cid=record.boundCID,
+              matches(intent,bvid:bvid,cid:cid,at:clock()) else{return nil}
+        // Keep the original tap clock and capture the previous attempt's last
+        // observed stages before replacing its measurement identity.
+        if record.attempt != nil{emit(record,phase:"attemptEnded",extra:["reason":"supersededByRetry"])}
+        let id=UUID();record.attempt=id;record.attemptIndex+=1
+        clearAttemptMarkers(on: &record)
         record.failureReason = nil
+        record.lastAttemptFailureReason = nil
         record.invalidationReason = nil
         records[intent.id]=record;emit(record,phase:"attempt")
         storeSnapshot(for:record)
@@ -1682,6 +1767,33 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         storeSnapshot(for: record)
         remove(record)
     }
+    /// Records a non-terminal engine attempt failure while keeping the active tap record alive
+    /// so higher-level recovery can start a subsequent attempt on the exact same tap.
+    /// Clears the failed attempt ID and markers immediately so late callbacks from that attempt are fenced.
+    func recordAttemptFailure(
+        _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
+        attempt id: UUID,
+        reason: String
+    ) {
+        guard active(intent, attempt: id),
+              var record = records[intent.id], record.claimed,
+              record.qualifiedDrawableMs == nil, !record.isResumeExcluded
+        else { return }
+        if isExpired(record, at: clock()) {
+            retire(record, reason: "measurementExpired")
+            return
+        }
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
+        let boundedReason = Self.boundedRedactedFailureReason(reason)
+        emit(record, phase: "attemptEnded", extra: ["reason": boundedReason])
+        clearAttemptMarkers(on: &record)
+        record.attempt = nil
+        record.lastAttemptFailureReason = boundedReason
+        records[intent.id] = record
+        storeSnapshot(for: record)
+    }
     func recordLaunchFailure(
         _ intent: StartupTapIntent,
         bvid: String? = nil,
@@ -1700,6 +1812,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         let boundedReason = Self.boundedRedactedFailureReason(reason)
         record.failureReason = boundedReason
+        record.lastAttemptFailureReason = nil
         emit(record, phase: "unknown", extra: ["reason": boundedReason])
         storeSnapshot(for: record)
         remove(record)
@@ -1924,6 +2037,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             engineMarker: record.engineMarker,
             isResumeExcluded: record.isResumeExcluded,
             failureReason: record.failureReason,
+            lastAttemptFailureReason: record.lastAttemptFailureReason,
             invalidationReason: record.invalidationReason)
     }
     private func storeSnapshot(for record: Record) {
