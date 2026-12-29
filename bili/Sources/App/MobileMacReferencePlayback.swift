@@ -216,10 +216,11 @@ nonisolated enum MacReferencePlaybackMode {
                   catalog.isCurrentSelection(plan),let trace=traceBox.trace,
                   let manifest=plan.manualManifest,manifest.cid==actualCID,manifest.bvid==movie.bvid
             else{throw CatalogError.changedScope}
-            // Current reference scope is DASH cold-from-start only. A
-            // progressive/PGC/manual/recovery route is not falsely measured
-            // as shared until its real native adapter is migrated.
-            guard plan.variant.videoStream != nil,plan.variant.audioStream != nil else{throw CatalogError.unsupported}
+            // The shared backend also supports the single integrated DURL
+            // plan with its own direct native grant. Multipart/other formats
+            // are not silently passed to the older mobile path.
+            guard (plan.variant.videoStream != nil && plan.variant.audioStream != nil) ||
+                    SharedReferenceDASHPreparation.isSingleProgressive(plan) else{throw CatalogError.unsupported}
             let video=VideoItem(bvid:movie.bvid,aid:details.aid ?? movie.aid,title:details.title ?? movie.title,
                 pic:movie.pic,desc:details.desc,duration:movie.duration,pubdate:movie.pubdate,owner:details.owner,
                 stat:details.stat,cid:actualCID,pages:details.pages,dimension:details.dimension,

@@ -1069,6 +1069,19 @@ nonisolated struct MacRelatedReturnStack {
             if referenceRecovery==nil {referenceRecovery=SharedReferenceDASHRecoveryOwner(mediaID:mediaID,movie:movie,cid:cid,catalog:catalog)}
             referencePreparation=SharedReferenceDASHPreparation(plan:plan,mediaID:mediaID,attempt:attempt,nativeAttempt:.desktop(attempt))
         }else{referencePreparation=nil}
+        if let plan=activePlan,SharedReferenceDASHPreparation.isSingleProgressive(plan) {
+            let reference=SharedReferenceDASHPreparation(plan:plan,mediaID:mediaID,attempt:attempt,nativeAttempt:.desktop(attempt))
+            let exactOwner=generation==mediaID && nativeSession.ownsPreparation(attempt) && catalog.isCurrentSelection(plan)
+                && plan.manualManifest?.bvid==current?.bvid && plan.manualManifest?.cid==currentCID
+            guard case .submit(let selected)=reference.prepareProgressive(video:url,ownerCurrent:exactOwner) else{
+                reference.retire();stopRelay(next:.terminal);loadingPlayback=false
+                playbackIssue=CatalogError.changedScope.localizedDescription;return
+            }
+            referencePreparation=reference
+            stagePreparedNative(url:selected.video,relay:nil,mediaID:mediaID,attempt:attempt,audio:nil,fallback:nil,
+                deferredInitialPrimary:nil,backupProbeLease:nil)
+            return
+        }
         if let plan=activePlan,plan.expectsExternalAudio,createsInitialAudioPrecheck {
             experimentalOrigin=experimentalAudioSpentMediaID==mediaID ? nil:experimentalAudioOrigin(plan:plan,mediaID:mediaID,attempt:attempt,recordDecision:true)
             if experimentalOrigin != nil{
