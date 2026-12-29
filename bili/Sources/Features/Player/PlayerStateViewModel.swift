@@ -831,6 +831,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return context.sourceForAVTransition(base:streamSource,position:position,mode:mode)
                 .map(AVPlayerHLSBridgeEngine.canPrepareStreamSource)==true
         }
+        if context.receipt.enginePreference == .avPlayer {
+            // The initial AV preference survives Listen; validate the exact
+            // actual AV video presentation before transferring the old owner.
+            return context.sourceForAVTransition(base:streamSource,position:position,mode:mode)
+                .map(AVPlayerHLSBridgeEngine.canPrepareStreamSource)==true
+        }
         return context.sourceForPlatformTransition(base:streamSource,position:position,mode:mode)?.videoURL != nil
     }
     struct ReferenceOwnerFence:Equatable {
