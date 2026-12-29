@@ -265,6 +265,95 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             selectedAudio:audio,reusableUntil:expiry),videoScope)
     }
 
+    func testSharedRetainedAudioRoundExactOwnerAndNoVideoTransfer() throws {
+        typealias Policy=SharedAudioRecoveryVideoRetention
+        let videoURL=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?deadline=4100000000")!
+        let videoBackup=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/video.m4s?deadline=4100000000")!
+        let audio1URL=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let audio2URL=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/audio2.m4s?deadline=4100000000")!
+        func stream(_ fields:[String:Any]) throws -> DASHStream {
+            try JSONDecoder().decode(DASHStream.self,from:JSONSerialization.data(withJSONObject:fields))
+        }
+        let video=try stream(["id":112,"baseUrl":videoURL.absoluteString,"backupUrl":[videoBackup.absoluteString],
+            "codecs":"hev1.1.6.L120.B0","codecid":12,"bandwidth":1_500_000,"width":1920,"height":1080,"frame_rate":"30"])
+        let audio1=try stream(["id":30280,"baseUrl":audio1URL.absoluteString,"codecs":"mp4a.40.2","bandwidth":198618])
+        let audio2=try stream(["id":30232,"baseUrl":audio2URL.absoluteString,"codecs":"mp4a.40.2","bandwidth":99618])
+        func variant(videoURL:URL,quality:Int=112)->PlayVariant {
+            .init(quality:quality,title:"fixture",videoURL:videoURL,audioURL:audio1URL,
+                videoStream:video,audioStream:audio1,codec:"HEVC",resolution:"1080",frameRate:"30",
+                bandwidth:1_500_000,isHDR:false,badge:nil)
+        }
+        let oldVariant=variant(videoURL:videoURL)
+        let nextVariant=oldVariant.replacingAudio(stream:audio2,url:audio2URL)
+        XCTAssertTrue(Policy.sameVideoRendition(oldVariant,nextVariant))
+        XCTAssertFalse(Policy.sameVideoRendition(oldVariant,variant(videoURL:videoBackup)))
+        XCTAssertFalse(Policy.sameVideoRendition(oldVariant,variant(videoURL:videoURL,quality:80)))
+        let now=Date(timeIntervalSince1970:1_800_000_000)
+        let expiry=now.addingTimeInterval(3600),account="123|7"
+        func declaration(credential:Int=7,epoch:UInt64=4,expiry overrideExpiry:Date?=nil,
+                         urls overrideURLs:[URL]?=nil,quality:Int=112)->Policy.Declaration {
+            .init(bvid:"fixture",cid:42,accountMID:123,credentialVersion:credential,accountScope:"123|\(credential)",
+                networkScope:.init(networkClass:"wifi",networkGeneration:epoch),networkSelection:.automatic,
+                streamSource:.defaultValue,requiresHardwareDecode:true,prefersBackup:false,cellular:false,
+                video:video,quality:quality,range:.sdr,selectedURL:videoURL.absoluteString,
+                orderedVideoURLs:(overrideURLs ?? [videoURL,videoBackup]).map(\.absoluteString),reusableUntil:overrideExpiry ?? expiry)
+        }
+        let old=Policy.AudioRound(video:declaration(),variant:oldVariant,candidates:[audio1URL],scopedExcluded:[])
+        let next=Policy.AudioRound(video:declaration(),variant:nextVariant,candidates:[audio2URL],scopedExcluded:[])
+        let strict=SharedAudioAttemptReceipt(admitted:[audio1URL],confirmed:[audio1URL],redirects:[audio1URL])
+        let noRedirect=SharedAudioAttemptReceipt(admitted:[audio1URL],confirmed:[audio1URL])
+        let loopback=URL(string:"http://127.0.0.1:12345/fixture")!
+        let desktopAttempt=UUID()
+        for attempt in [MPVDirectVideoOpenReceipt.Attempt.desktop(desktopAttempt),.mobile(8)] {
+            let session:String
+            switch attempt {
+            case .desktop(let uuid):session=uuid.uuidString
+            case .mobile(let generation):session="fixture-\(generation)"
+            }
+            let relayScope=try MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:video,selectedVideoURL:videoURL,
+                sessionID:session,accountScope:account,cdnPreference:.automatic,usesAutomaticSelection:true,
+                approvedDeclaredOrder:[videoURL,videoBackup]).get()
+            func owner(mediaID:String="owner",seekEpoch:UInt64=0,paused:Bool=false,
+                       resume:Double=0,relayScope overrideScope:MPVStableVideoRangeRelayScope?=nil)->Policy.Owner {
+                .init(mediaOwnerID:mediaID,attempt:attempt,relayScope:overrideScope ?? relayScope,seekEpoch:seekEpoch,resumeTime:resume,paused:paused)
+            }
+            let currentOwner=owner()
+            XCTAssertTrue(Policy.mayRetain(previous:old,next:next,exhausted:strict,owner:currentOwner,
+                currentRound:1,ownerCurrent:true,now:now))
+            let receipt=try XCTUnwrap(Policy.issue(previous:old,next:next,exhausted:strict,owner:currentOwner,
+                currentRound:1,ownerCurrent:true,verifiedRelayURL:loopback,now:now))
+            XCTAssertTrue(receipt.permits(owner:currentOwner,round:next,roundNumber:2,verifiedRelayURL:loopback,ownerCurrent:true,now:now))
+            // The actual native Relay proof is mandatory; expired, stale,
+            // changed seek/pause/media/round or wrong URL cannot consume it.
+            XCTAssertFalse(receipt.permits(owner:currentOwner,round:next,roundNumber:2,verifiedRelayURL:nil,ownerCurrent:true,now:now))
+            XCTAssertFalse(receipt.permits(owner:currentOwner,round:next,roundNumber:2,verifiedRelayURL:loopback,ownerCurrent:false,now:now))
+            XCTAssertFalse(receipt.permits(owner:currentOwner,round:next,roundNumber:2,verifiedRelayURL:loopback,ownerCurrent:true,now:expiry))
+            XCTAssertFalse(receipt.permits(owner:currentOwner,round:next,roundNumber:3,verifiedRelayURL:loopback,ownerCurrent:true,now:now))
+            for changedOwner in [owner(mediaID:"other"),owner(seekEpoch:1),owner(paused:true),owner(resume:1)] {
+                XCTAssertFalse(receipt.permits(owner:changedOwner,round:next,roundNumber:2,verifiedRelayURL:loopback,ownerCurrent:true,now:now))
+            }
+            for changedDeclaration in [declaration(credential:8),declaration(epoch:5),
+                declaration(expiry:expiry.addingTimeInterval(1)),declaration(urls:[videoBackup,videoURL]),declaration(quality:80)] {
+                let changed=Policy.AudioRound(video:changedDeclaration,variant:nextVariant,candidates:[audio2URL],scopedExcluded:[])
+                XCTAssertFalse(Policy.mayRetain(previous:old,next:changed,exhausted:strict,owner:currentOwner,
+                    currentRound:1,ownerCurrent:true,now:now))
+                XCTAssertFalse(receipt.permits(owner:currentOwner,round:changed,roundNumber:2,verifiedRelayURL:loopback,ownerCurrent:true,now:now))
+            }
+            let wrongScope=MPVStableVideoRangeRelayScope(sessionID:"other",accountScope:relayScope.accountScope,
+                representationID:relayScope.representationID,approvedURLs:relayScope.approvedURLs,isAutomaticSelection:true)
+            XCTAssertFalse(Policy.mayRetain(previous:old,next:next,exhausted:strict,owner:owner(relayScope:wrongScope),
+                currentRound:1,ownerCurrent:true,now:now))
+            XCTAssertFalse(Policy.mayRetain(previous:old,next:next,exhausted:noRedirect,owner:currentOwner,
+                currentRound:1,ownerCurrent:true,now:now))
+            XCTAssertFalse(Policy.mayRetain(previous:old,next:next,exhausted:strict,owner:currentOwner,
+                currentRound:3,ownerCurrent:true,now:now))
+            XCTAssertNil(Policy.issue(previous:old,next:next,exhausted:strict,owner:currentOwner,
+                currentRound:1,ownerCurrent:true,verifiedRelayURL:nil,now:now))
+            XCTAssertNil(Policy.issue(previous:old,next:next,exhausted:strict,owner:currentOwner,
+                currentRound:1,ownerCurrent:true,verifiedRelayURL:videoURL,now:now))
+        }
+    }
+
     func testSharedPreparationAdmissionNoAudioDirectAndManualFallbackArePreserved() throws {
         let video=URL(string:"file:///tmp/fixture-progressive.mp4")!
         let audio=URL(string:"file:///tmp/fixture-audio.m4a")!
