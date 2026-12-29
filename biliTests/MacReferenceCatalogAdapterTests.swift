@@ -1,6 +1,11 @@
 import Foundation
 import QuartzCore
 import XCTest
+#if os(iOS)
+import AVFoundation
+import CoreVideo
+import os
+#endif
 #if os(macOS)
 @testable import CiliciliMac
 #else
@@ -23,7 +28,7 @@ import XCTest
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private enum AdvertisedAVFixture:Equatable {case autoCodec,forcedHEVC,progressive}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false,verifyNativeProgressive:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -140,6 +145,12 @@ import XCTest
             let previewAuthority=SharedReferenceOwnerAuthority(id:viewportOwner)
             let fixtureForegroundAuthority=SharedReferenceOwnerAuthority(id:UUID())
             var heldLocalRange:Task<(Data,URLResponse),Error>?
+            #if os(iOS)
+            var nativeStandby:PlayerStateViewModel?,nativeSource:PlayerStreamSource?
+            var nativeAV:AVPlayerHLSBridgeEngine?
+            let nativeActivations=OSAllocatedUnfairLock(initialState:0)
+            defer{nativeStandby?.stop(reason:.navigation)}
+            #endif
             defer{heldLocalRange?.cancel();progressiveLease?.retire()}
             if verifyProgressiveRelay {
                 XCTAssertTrue(SharedReferenceDASHPreparation.isSingleProgressive(speculative.plan))
@@ -192,9 +203,32 @@ import XCTest
                 }catch{}
                 XCTAssertFalse(stale.isAlive)
                 XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0"])
+                var nativeViewport=viewportOwner
+                #if os(iOS)
+                if verifyNativeProgressive {
+                    let media=try await Self.makeNativeProgressiveFixture()
+                    let variant=speculative.plan.variant
+                    let base=PlayerStreamSource(metricsID:Self.bvid,videoURL:variant.videoURL,audioURL:nil,
+                        videoStream:nil,audioStream:nil,alternateVideoRenditions:[],referer:"https://www.bilibili.com/",
+                        httpHeaders:[:],title:"native fixture",durationHint:1,isLiveStream:false,isLiveHLS:false,
+                        liveHLSFormat:nil,resumeTime:0,dynamicRange:variant.dynamicRange,cdnPreference:.automatic)
+                    let source=try XCTUnwrap(ReferencePlaybackContext.speculativeAVSource(plan:speculative.plan,base:base))
+                    let av=AVPlayerHLSBridgeEngine(audioSession:PlaybackAudioSession(deactivate:{true},activate:{
+                        nativeActivations.withLockUnchecked{$0+=1};return true
+                    }))
+                    let vm=PlayerStateViewModel(videoURL:source.videoURL,audioURL:nil,title:source.title,
+                        referer:source.referer,durationHint:source.durationHint,dynamicRange:source.dynamicRange,
+                        cdnPreference:source.cdnPreference,requestedCDNPreference:source.requestedCDNPreference,
+                        metricsID:source.metricsID,httpHeaders:source.httpHeaders,engine:av,
+                        prefersBackupAudioURL:source.prefersBackupAudioURL)
+                    nativeStandby=vm;nativeAV=av;nativeSource=source;nativeViewport=vm.referencePlaybackOwnerID
+                    ProgressiveStandbyRangeFixture.reset(weakETag:false,media:media)
+                }else{ProgressiveStandbyRangeFixture.reset(weakETag:false)}
+                #else
                 ProgressiveStandbyRangeFixture.reset(weakETag:false)
+                #endif
                 let lease=try await catalog.prepareSpeculativeProgressiveRelay(speculative,
-                    viewportOwnerID:viewportOwner,ownerIsCurrent:{previewAuthority.isLive},
+                    viewportOwnerID:nativeViewport,ownerIsCurrent:{previewAuthority.isLive},
                     previewSecurityOwner:{previewAuthority.isLive},sessionPool:pool)
                 progressiveLease=lease
                 let local=try XCTUnwrap(lease.localURL)
@@ -203,6 +237,25 @@ import XCTest
                 XCTAssertEqual(local.host,"127.0.0.1")
                 XCTAssertFalse(lease.markNativeReady(localURL:declared))
                 XCTAssertFalse(lease.reserveForConfirmedTransfer())
+                #if os(iOS)
+                if verifyNativeProgressive {
+                    let vm=try XCTUnwrap(nativeStandby)
+                    XCTAssertTrue(vm.prepareForReferenceStandbyPrewarm(receipt:speculative,
+                        ownerCurrent:{previewAuthority.isLive},securityOwner:{previewAuthority.isLive},catalog:catalog))
+                    let deadline=CACurrentMediaTime()+4.5
+                    var reserved=false
+                    while CACurrentMediaTime()<deadline && !vm.isStandbyPrewarmFailed {
+                        if vm.reserveReferenceStandbyForConfirmedTransfer(){reserved=true;break}
+                        try await Task.sleep(for:.milliseconds(20))
+                    }
+                    XCTAssertTrue(reserved,"Actual native AV item must become ready, paused and idle before transfer")
+                    guard reserved else{throw URLError(.cannotDecodeContentData)}
+                    XCTAssertTrue(lease.isAlive);XCTAssertEqual(nativeActivations.withLockUnchecked{$0},0)
+                    XCTAssertFalse(lease.isPromoted)
+                    previewAuthority.retire()
+                }
+                #endif
+                if !verifyNativeProgressive{
                 // Native readiness is a fixture signal here. The actual relay
                 // listener, strict upstream GET, and subsequent local GET are real.
                 XCTAssertTrue(lease.markNativeReady(localURL:local))
@@ -215,6 +268,7 @@ import XCTest
                 try await Task.sleep(for:.milliseconds(40))
                 XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0"],
                     "Local request during hold cannot launch a new upstream task")
+                }
             }
             #if os(iOS)
             let confirmed=try coordinator.beginCard(video:seed)
@@ -271,6 +325,24 @@ import XCTest
             XCTAssertFalse(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:UUID()))
             if let progressiveLease {
                 let previous=try XCTUnwrap(progressiveLease.localURL)
+                #if os(iOS)
+                if verifyNativeProgressive {
+                    let vm=try XCTUnwrap(nativeStandby),av=try XCTUnwrap(nativeAV),source=try XCTUnwrap(nativeSource)
+                    XCTAssertEqual(receipt.commitInitialResumeTarget(),0)
+                    let context=try XCTUnwrap(ReferencePlaybackContext(receipt:receipt,plan:plan,securityOwner:foregroundProgressiveSecurity))
+                    XCTAssertTrue(context.bind(ownerID:vm.referencePlaybackOwnerID))
+                    XCTAssertTrue(vm.bindReferenceStandbyNativeItem(context:context,receipt:speculative,
+                        expectedSource:source,ownerID:vm.referencePlaybackOwnerID))
+                    let native=try XCTUnwrap(av.currentReferenceNativeItem)
+                    XCTAssertTrue(vm.promoteReferenceStandby(shouldAutoplay:false,playbackRate:.x10))
+                    XCTAssertEqual(av.currentReferenceNativeItem,native,"Native promotion must reuse the actual item")
+                    XCTAssertFalse(vm.promoteReferenceStandby(shouldAutoplay:false,playbackRate:.x10))
+                    XCTAssertTrue(progressiveLease.isPromoted);XCTAssertEqual(progressiveLease.localURL,previous)
+                    XCTAssertEqual(nativeActivations.withLockUnchecked{$0},0)
+                    vm.stop(reason:.navigation);XCTAssertFalse(progressiveLease.isAlive)
+                }
+                #endif
+                if !verifyNativeProgressive {
                 XCTAssertTrue(catalog.promoteSpeculativeProgressiveRelay(progressiveLease,plan:plan,trace:trace,
                     ownerID:owner,securityOwner:foregroundProgressiveSecurity))
                 XCTAssertTrue(progressiveLease.isPromoted)
@@ -282,6 +354,7 @@ import XCTest
                 XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0","bytes=10-10"])
                 XCTAssertFalse(catalog.promoteSpeculativeProgressiveRelay(progressiveLease,plan:plan,trace:trace,
                     ownerID:owner,securityOwner:foregroundProgressiveSecurity),"exact one-shot transfer")
+                }
             }
             var mismatched=plan
             let manifest=try XCTUnwrap(plan.manualManifest)
@@ -1125,6 +1198,46 @@ import XCTest
     func testActualProgressiveStandbyRelayStrictIdentityAndHeldClaim() async throws {
         try await run(knownCID:false,ordinaryMode:.avPlayerPaused,verifySpeculativeAdapter:true,verifyProgressiveRelay:true)
     }
+    #if os(iOS)
+    func testActualProgressiveStandbyNativeItemTransfersWithoutNewPlayURLOrAudioFocus() async throws {
+        try await run(knownCID:false,ordinaryMode:.avPlayerPaused,verifySpeculativeAdapter:true,
+            verifyProgressiveRelay:true,verifyNativeProgressive:true)
+    }
+    /// Tiny original black-frame silent MP4 (no external media or network).
+    private static func makeNativeProgressiveFixture() async throws -> Data {
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mp4")
+        defer{try? FileManager.default.removeItem(at:url)}
+        let writer=try AVAssetWriter(outputURL:url,fileType:.mp4)
+        writer.shouldOptimizeForNetworkUse=true
+        let input=AVAssetWriterInput(mediaType:.video,outputSettings:[
+            AVVideoCodecKey:AVVideoCodecType.h264,AVVideoWidthKey:64,AVVideoHeightKey:64])
+        let adaptor=AVAssetWriterInputPixelBufferAdaptor(assetWriterInput:input,sourcePixelBufferAttributes:[
+            kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String:64,kCVPixelBufferHeightKey as String:64])
+        guard writer.canAdd(input) else{throw URLError(.cannotDecodeContentData)}
+        writer.add(input)
+        guard writer.startWriting() else{throw writer.error ?? URLError(.cannotDecodeContentData)}
+        writer.startSession(atSourceTime:.zero)
+        for frame in 0..<12 {
+            let deadline=CACurrentMediaTime()+2
+            while !input.isReadyForMoreMediaData && CACurrentMediaTime()<deadline {try await Task.sleep(for:.milliseconds(5))}
+            var pixel:CVPixelBuffer?
+            guard let pool=adaptor.pixelBufferPool,
+                  CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault,pool,&pixel)==kCVReturnSuccess,
+                  let pixel,input.isReadyForMoreMediaData else{throw URLError(.cannotDecodeContentData)}
+            CVPixelBufferLockBaseAddress(pixel,[])
+            if let bytes=CVPixelBufferGetBaseAddress(pixel){memset(bytes,0,CVPixelBufferGetDataSize(pixel))}
+            CVPixelBufferUnlockBaseAddress(pixel,[])
+            guard adaptor.append(pixel,withPresentationTime:CMTime(value:Int64(frame),timescale:12)) else{
+                throw writer.error ?? URLError(.cannotDecodeContentData)
+            }
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else{throw writer.error ?? URLError(.cannotDecodeContentData)}
+        return try Data(contentsOf:url)
+    }
+    #endif
     func testRetiredActualExplicitViewOwnerCannotPublishOrOpenWBI() async throws {
         try await run(knownCID:false,retireExplicitView:true)
     }
@@ -1347,17 +1460,35 @@ private final class ProgressiveStandbyRangeFixture:URLProtocol,@unchecked Sendab
     nonisolated(unsafe) private static var captured:[String]=[]
     nonisolated(unsafe) private static var weakETag=false
     nonisolated(unsafe) private static var beforeTerminal:(@Sendable()->Void)?
-    static func reset(weakETag:Bool,beforeTerminal:(@Sendable()->Void)?=nil){
-        lock.withLock{captured=[];self.weakETag=weakETag;self.beforeTerminal=beforeTerminal}
+    nonisolated(unsafe) private static var media:Data?
+    static func reset(weakETag:Bool,beforeTerminal:(@Sendable()->Void)?=nil,media:Data?=nil){
+        lock.withLock{captured=[];self.weakETag=weakETag;self.beforeTerminal=beforeTerminal;self.media=media}
     }
     static func ranges()->[String]{lock.withLock{captured}}
     override class func canInit(with request:URLRequest)->Bool{true}
     override class func canonicalRequest(for request:URLRequest)->URLRequest{request}
     override func startLoading(){
         let range=request.value(forHTTPHeaderField:"Range") ?? "-"
-        let weak=Self.lock.withLock{Self.captured.append(range);return Self.weakETag}
-        guard let url=request.url,url.host=="upos-sz-mirrorcos.bilivideo.com",url.path=="/v80.mp4",
-              ["bytes=0-0","bytes=10-10"].contains(range) else{
+        let (weak,media)=Self.lock.withLock{Self.captured.append(range);return(Self.weakETag,Self.media)}
+        guard let url=request.url,url.host=="upos-sz-mirrorcos.bilivideo.com",url.path=="/v80.mp4" else{
+            client?.urlProtocol(self,didFailWithError:URLError(.badURL));return
+        }
+        if let media {
+            let parts=range.dropFirst("bytes=".count).split(separator:"-",omittingEmptySubsequences:false)
+            guard range.hasPrefix("bytes="),parts.count==2,let start=Int(parts[0]),start>=0,start<media.count else {
+                client?.urlProtocol(self,didFailWithError:URLError(.badURL));return
+            }
+            let end=min(Int(parts[1]) ?? media.count-1,media.count-1)
+            guard end>=start else{client?.urlProtocol(self,didFailWithError:URLError(.badURL));return}
+            let bytes=media.subdata(in:start..<(end+1))
+            let response=HTTPURLResponse(url:url,statusCode:206,httpVersion:"HTTP/1.1",headerFields:[
+                "Content-Range":"bytes \(start)-\(end)/\(media.count)","Content-Length":String(bytes.count),
+                "ETag":"\"standby\"","Accept-Ranges":"bytes","Content-Type":"video/mp4"])!
+            client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+            client?.urlProtocol(self,didLoad:bytes)
+            client?.urlProtocolDidFinishLoading(self);return
+        }
+        guard ["bytes=0-0","bytes=10-10"].contains(range) else{
             client?.urlProtocol(self,didFailWithError:URLError(.badURL));return
         }
         let offset=range=="bytes=0-0" ? 0:10
