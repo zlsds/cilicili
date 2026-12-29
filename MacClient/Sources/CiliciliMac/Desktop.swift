@@ -1586,42 +1586,47 @@ nonisolated struct MacRelatedReturnStack {
                         MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: plan.scope, ttl: 180)
                     }
                 }
-                if let localURL {
-                    self.relayStage="中继已接管 · \(elapsed) ms"
-                    self.launchNative(url:localURL,relay:relay,mediaID:mediaID,attempt:attempt,joinedAudio:joinedAudio)
-                    emitPreflightDiag()
-                    return
-                }
-                emitPreflightDiag()
                 let evidence=observedEvidence
-                self.confirmedUnplayableVideoURLs.formUnion(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
-                if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
-                   NetworkPathSnapshot.shared.networkUnavailable != true {
-                    for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
-                        PlaybackCDNRouteHealthStore.shared.record(
-                            url: entry.url, scope: plan.scope, succeeded: false, isStartup: true,
-                            slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,
-                            nativeVideoLegToFirstObservedBodyMilliseconds: nil)
+                if localURL==nil {
+                    self.confirmedUnplayableVideoURLs.formUnion(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
+                    if scope.isAutomaticSelection,plan.scope.isCurrent(),!plan.scope.isUnknown,
+                       NetworkPathSnapshot.shared.networkUnavailable != true {
+                        for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                            PlaybackCDNRouteHealthStore.shared.record(
+                                url: entry.url, scope: plan.scope, succeeded: false, isStartup: true,
+                                slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,
+                                nativeVideoLegToFirstObservedBodyMilliseconds: nil)
+                        }
                     }
                 }
-                let candidate=(!scope.isAutomaticSelection && evidence[preferred]?.disposition.blocksDirectFallbackThisAttempt == true) ? nil : MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
-                    approvedURLs:scope.approvedURLs,evidence:evidence,excludedURLs:self.confirmedUnplayableVideoURLs,isAutomaticSelection:scope.isAutomaticSelection)
-                relay.stop();self.nativeRelay=nil
-                // Same exact trap policy as mobile. Never speculatively switch for a
-                // timeout/validator-only failure, healthy clean URL, or proven MCDN.
-                // Exhaustion with no direct candidate can also admit a declared clean
-                // alternate before terminating, without repeating a failed route.
-                if !self.ready, self.catalog.isCurrentSelection(plan),
-                   MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(
-                    primaryURL: preferred, directURL: candidate, approvedURLs: scope.approvedURLs,
-                    evidence: evidence, excludedURLs: self.confirmedUnplayableVideoURLs,
-                    isAutomaticSelection: scope.isAutomaticSelection, hasSameQualityCleanAlternative: true),
-                   let replacement = plan.sameQualityCleanRedirectAlternative(excludingFailedURLs: self.confirmedUnplayableVideoURLs),
-                   self.catalog.isCurrentSelection(replacement), let alternateURL = replacement.videoCandidates.first
-                {
-                    // No native handle was submitted for this attempt. If the in-flight
-                    // audio precheck held single-open slots bound to the stopped relay,
-                    // reset it so the replacement relay starts its own bound precheck.
+                let admission:SharedRelayStartupExecution.VideoRouteAdmission<MacDeclaredPlaybackPlan>=SharedRelayStartupExecution.resolveVideo(localURL:localURL,
+                    pinnedAnchor:localURL.flatMap{relay.pinnedDeclaredVideoURL(for:$0)},approvedURLs:scope.approvedURLs,
+                    evidence:evidence,excludedURLs:self.confirmedUnplayableVideoURLs,
+                    isAutomaticSelection:scope.isAutomaticSelection,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+                    ownerCurrent:self.catalog.isCurrentSelection(plan),cleanAlternate:{
+                        guard !self.ready,let replacement=plan.sameQualityCleanRedirectAlternative(excludingFailedURLs:self.confirmedUnplayableVideoURLs),
+                              self.catalog.isCurrentSelection(replacement),let alternateURL=replacement.videoCandidates.first
+                        else{return nil}
+                        return .init(payload:replacement,url:alternateURL)
+                    })
+                switch admission {
+                case .ready(let local):
+                    self.relayStage="中继已接管 · \(elapsed) ms"
+                    self.launchNative(url:local,relay:relay,mediaID:mediaID,attempt:attempt,joinedAudio:joinedAudio)
+                    emitPreflightDiag()
+                    return
+                case .stale:
+                    emitPreflightDiag()
+                    self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription
+                    self.stopRelay(next:.terminal);return
+                case .direct(let candidate):
+                    emitPreflightDiag();relay.stop();self.nativeRelay=nil
+                    self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
+                    self.selectedRoute = .selected(url:candidate)
+                    self.launchNative(url:candidate,relay:nil,mediaID:mediaID,attempt:attempt,joinedAudio:joinedAudio)
+                case .sameQualityAlternate(let replacement,let proof,let skippedDirect):
+                    emitPreflightDiag();relay.stop();self.nativeRelay=nil
+                    guard let alternateURL=replacement.videoCandidates.first else{return}
                     if self.experimentalAudioOwner != nil || self.experimentalAudioSpentMediaID == mediaID {
                         self.audioPrecheckTask?.cancel()
                         self.audioPrecheckTask = nil
@@ -1636,73 +1641,33 @@ nonisolated struct MacRelatedReturnStack {
                     self.activePlan = replacement
                     self.pendingNativeURL = alternateURL
                     self.selectedRoute = .selected(url: alternateURL)
-                    self.relayStage = "重定向受限 · 同清晰度切换编码"
+                    self.relayStage = proof == .redirectTrap ? "重定向受限 · 同清晰度切换编码":"线路不可用 · 同清晰度切换编码"
                     MacPlaybackDiagLogger.write(["event":"relayDirectSkipTrap","bvid":self.current?.bvid ?? "unknown",
-                        "reason":"disallowedRedirect","decision":"sameQualityCleanAlternate","mediaGeneration":mediaID.uuidString,
-                        "directCandidate":candidate == nil ? "none" : "unverifiedMCDN",
+                        "reason":proof == .redirectTrap ? "disallowedRedirect" : (evidence[preferred]?.reason ?? "preflightExhausted"),
+                        "decision":"sameQualityCleanAlternate","mediaGeneration":mediaID.uuidString,
+                        "directCandidate":skippedDirect == nil ? "none" : "unverifiedMCDN",
                         "fromQuality":plan.variant.quality,"toQuality":replacement.variant.quality,
                         "fromCodec":plan.variant.codec ?? "unknown","toCodec":replacement.variant.codec ?? "unknown",
                         "videoHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for: alternateURL.host)])
                     self.startNativeIfReady()
                     return
-                }
-                guard let candidate else{
-                    // Before declaring preflight exhaustion, allow automatic mode to try
-                    // a clean same-quality alternate codec (bounded to maxAlternates = 2).
-                    if !self.ready, self.catalog.isCurrentSelection(plan), plan.networkSelection.isAutomatic,
-                       !evidence.values.contains(where: { $0.disposition == .transientUnavailable }) {
-                        for failedURL in scope.approvedURLs where evidence[failedURL]?.disposition == .confirmedUnplayable {
-                            self.confirmedUnplayableVideoURLs.insert(failedURL)
-                        }
-                        if let replacement = plan.sameQualityCleanRedirectAlternative(excludingFailedURLs: self.confirmedUnplayableVideoURLs),
-                           self.catalog.isCurrentSelection(replacement), let alternateURL = replacement.videoCandidates.first
-                        {
-                            if self.experimentalAudioOwner != nil || self.experimentalAudioSpentMediaID == mediaID {
-                                self.audioPrecheckTask?.cancel()
-                                self.audioPrecheckTask = nil
-                                self.cancelExperimentalAudioProof()
-                                if self.experimentalAudioSpentMediaID == mediaID {
-                                    self.experimentalAudioSpentMediaID = nil
-                                }
-                            }
-                            self.pendingPreNativeTrapSingleOpen = (mediaID: mediaID, variantID: replacement.variant.id)
-                            self.relayStartTask = nil
-                            self.nativeSession.reset(to:.idle)
-                            self.activePlan = replacement
-                            self.pendingNativeURL = alternateURL
-                            self.selectedRoute = .selected(url: alternateURL)
-                            self.relayStage = "线路不可用 · 同清晰度切换编码"
-                            MacPlaybackDiagLogger.write(["event":"relayDirectSkipTrap","bvid":self.current?.bvid ?? "unknown",
-                                "reason":evidence[preferred]?.reason ?? "preflightExhausted","decision":"sameQualityCleanAlternate",
-                                "mediaGeneration":mediaID.uuidString,"directCandidate":"none",
-                                "fromQuality":plan.variant.quality,"toQuality":replacement.variant.quality,
-                                "fromCodec":plan.variant.codec ?? "unknown","toCodec":replacement.variant.codec ?? "unknown",
-                                "videoHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for: alternateURL.host)])
-                            self.startNativeIfReady()
-                            return
-                        }
-                    }
-                    // No native engine was submitted. End the exact tap/attempt
-                    // as a preflight failure rather than leaving an orphaned timer.
-                    let rejected=evidence[preferred]
+                case .terminal(let terminal):
+                    emitPreflightDiag();relay.stop();self.nativeRelay=nil
+                    let rejected=terminal.rejection
                     var fields:[String:Any]=["event":"videoPreflightRejected","bvid":self.current?.bvid ?? "local",
                         "nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-",
-                        "tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","reason":rejected?.reason ?? "noEligibleDeclaredRoute",
+                        "tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","reason":terminal.reason,
                         "disposition":rejected?.disposition.rawValue ?? "unknown","approvedCount":scope.approvedURLs.count,
-                        "confirmedFailedCount":scope.approvedURLs.filter{evidence[$0]?.disposition == .confirmedUnplayable}.count,
+                        "confirmedFailedCount":terminal.confirmedFailures.count,
                         "cdnMode":plan.networkSelection.mode,"elapsedMs":elapsed]
                     if let code=rejected?.statusCode{fields["httpStatus"]=code}
                     MacPlaybackDiagLogger.write(fields)
-                    self.recordTerminalStartupFailure("videoPreflightRejected: \(rejected?.reason ?? "noEligibleDeclaredRoute")")
+                    self.recordTerminalStartupFailure("videoPreflightRejected: \(terminal.reason)")
                     self.pendingNativeURL=nil;self.stopRelay(next:.terminal)
-                    let hasTransientRoute=scope.approvedURLs.contains{evidence[$0]?.disposition == .transientUnavailable}
-                    self.relayStage=hasTransientRoute ? "节点暂不可用":"确认节点不可用"
-                    self.playbackIssue=hasTransientRoute ? "当前线路暂不可用，请重试":"已确认不可播放的线路，未盲目重连。"
+                    self.relayStage=terminal.hasCurrentTransient ? "节点暂不可用":"确认节点不可用"
+                    self.playbackIssue=terminal.hasCurrentTransient ? "当前线路暂不可用，请重试":"已确认不可播放的线路，未盲目重连。"
                     self.ready=false;self.loadingPlayback=false;return
                 }
-                self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
-                self.selectedRoute = .selected(url:candidate)
-                self.launchNative(url:candidate,relay:nil,mediaID:mediaID,attempt:attempt,joinedAudio:joinedAudio)
             }
             if !singleOpenEnabled,let origin=experimentalOrigin,let precheck=audioPrecheckTask {
                 beginExperimentalAudioProof(origin:origin,precheck:precheck,relay:relay)
