@@ -1381,12 +1381,18 @@ extension UIApplication {
                 cacheDisposition:reference.trace.cacheDisposition,playURLSource:"macReferenceShared",at:reference.trace.readyAt)
             StartupTapMeasurementLedger.shared.evidence(intent,values:[
                 "backend":"macReferenceShared","referenceOwner":reference.id.uuidString,
+                "referenceDriverEnteredMs":StartupTapMeasurementLedger.formatTraceOffset(reference.driverEnteredAt,since:intent.at),
+                "referenceSearchReturnedMs":StartupTapMeasurementLedger.formatTraceOffset(reference.searchReturnedAt,since:intent.at),
+                "referenceStreamRequestedMs":StartupTapMeasurementLedger.formatTraceOffset(reference.streamRequestedAt,since:intent.at),
                 "referenceProducer":String(reference.trace.producerOrder),"referenceOrigin":reference.trace.origin.rawValue,
                 "requestedQuality":String(reference.trace.requestedQuality),"selectedQuality":String(reference.trace.selectedQuality),
                 "networkEpoch":String(reference.trace.networkEpoch),"referenceJoinBudgetNs":String(reference.trace.joinBudgetNanoseconds),
                 "detailWorkMs":String(format:"%.1f",reference.trace.detailsWorkMs),
                 "playURLWorkMs":String(format:"%.1f",reference.trace.playURLWorkMs)
             ])
+            StartupTapMeasurementLedger.shared.recordPlayURLTrace(intent,bvid:detail.bvid,cid:cid,
+                values:DesktopCatalog.startupNetworkEvidence(clock:reference.trace.networkClock,
+                    wbiWindowScope:reference.trace.wbiWindowScope,tapAt:intent.at,cache:reference.trace.cacheDisposition))
         }
         PlayerMetricsLog.record(.manifestStage,metricsID:detail.bvid,message:
             "backend=macReferenceShared phase=planAssigned owner=\(reference.id.uuidString) producer=\(reference.trace.producerOrder) cid=\(cid) q=\(plan.variant.quality) cache=\(reference.trace.cacheDisposition)")
