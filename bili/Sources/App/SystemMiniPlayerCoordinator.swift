@@ -156,7 +156,7 @@ import UIKit
     func prepareForOpeningLiveRoom(_ targetRoom: LiveRoom) {
         if let session = activeSession, session.liveRoom?.roomID != targetRoom.roomID { stopActiveMiniPlayer() }
     }
-    func stopActiveMiniPlayer() {
+    func stopActiveMiniPlayer(flushHistory:Bool=true) {
         finalizeRetiringSessionImmediately()
         guard let session = activeSession else {
             detachStagingContainer(for: nil)
@@ -171,7 +171,7 @@ import UIKit
         player.onPictureInPictureDidStop = nil
         player.onPictureInPictureFailedToStart = nil
         player.restoreUserInterfaceForPictureInPictureStop = nil
-        session.flushOwnedHistory()
+        if flushHistory{session.flushOwnedHistory()}
         player.stopPictureInPictureIfNeeded()
         if player.isPictureInPictureActive {
             player.pauseForNavigation()
@@ -344,6 +344,27 @@ import UIKit
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         return scenes.filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
             .flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.flatMap(\.windows).first
+    }
+    /// Explicit cloud-history continuation is not a generic mini restore.
+    /// Validate and mint its actual shared owner before changing presentation.
+    /// The new receipt owns the exact requested CID/position; an old retained
+    /// position must neither replace that intent nor flush stale cloud history.
+    static func beginReferenceHistorySuccessor(coordinator:MobileMacReferenceCoordinator,
+        video:VideoItem,cid:Int,target:Double,sourceRequest:CloudHistoryReadRequest) throws -> MobileMacReferencePending {
+        let inApp=InAppMiniPlayerCoordinator.shared,system=Self.shared
+        let oldInApp=inApp.activeSession.flatMap{$0.currentReferenceContext != nil ? $0.playerViewModel:nil}
+        let oldSystem=system.activeSession.flatMap{$0.currentReferenceContext != nil ? $0.playerViewModel:nil}
+        let pending=try coordinator.beginHistory(video:video,cid:cid,target:target,sourceRequest:sourceRequest)
+        // The call above is synchronous on MainActor. Still fence both by
+        // exact object identity: reentrant lifecycle callbacks cannot close
+        // an independently installed replacement.
+        if let oldInApp,inApp.activeSession?.playerViewModel===oldInApp {
+            inApp.close(flushHistory:false)
+        }
+        if let oldSystem,system.activeSession?.playerViewModel===oldSystem {
+            system.stopActiveMiniPlayer(flushHistory:false)
+        }
+        return pending
     }
     static func currentReferenceSession(bvid:String?,aid:Int?,explicitCID:Int?) -> RetainedSession? {
         [InAppMiniPlayerCoordinator.shared.activeSession, Self.shared.activeSession].compactMap{$0}.first { session in
