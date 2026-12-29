@@ -1066,10 +1066,11 @@ nonisolated struct MacRelatedReturnStack {
         // their original ownership (never start another producer).
         if referenceRecovery?.mediaID != mediaID {referenceRecovery?.retire();referenceRecovery=nil}
         if let plan=activePlan,plan.variant.videoStream != nil,plan.expectsExternalAudio,
-           createsInitialAudioPrecheck,plan.manualManifest != nil,
-           plan.networkSelection.isAutomatic,MPVStableVideoRangeRelayPolicy.stored(),!MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled,
-           let movie=current,let cid=currentCID,
-           (referenceRecovery != nil || (!movie.isPGC && nativeResumeTime<=0.25 && !nativeResumePaused && recoveryAttemptCount==0 && audioRecoveryRefreshAttempts==0 && audioRecoveryCompatibilityAttempts==0)) {
+           createsInitialAudioPrecheck,let manifest=plan.manualManifest,
+           SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(plan.networkSelection.preference),
+           !MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled,
+           let movie=current,let cid=currentCID,manifest.bvid==movie.bvid,manifest.cid==cid,
+           (referenceRecovery != nil || (recoveryAttemptCount==0 && audioRecoveryRefreshAttempts==0 && audioRecoveryCompatibilityAttempts==0)) {
             if referenceRecovery==nil {referenceRecovery=SharedReferenceDASHRecoveryOwner(mediaID:mediaID,movie:movie,cid:cid,catalog:catalog)}
             referencePreparation=SharedReferenceDASHPreparation(plan:plan,mediaID:mediaID,attempt:attempt,nativeAttempt:.desktop(attempt))
         }else{referencePreparation=nil}
@@ -1126,23 +1127,21 @@ nonisolated struct MacRelatedReturnStack {
             stopRelay(next:.terminal)
             playbackIssue="没有其他可用的已声明视频线路。";loadingPlayback=false;return
         }
-        let resolution=MPVStableVideoRangeRelayScope.resolveDeclaredVideo(
-            stream:stream,selectedVideoURL:preferred,sessionID:attempt.uuidString,
-            accountScope:accountScope,
-            cdnPreference:plan.networkSelection.preference,usesAutomaticSelection:plan.networkSelection.isAutomatic,approvedDeclaredOrder:eligible,
-            excludedFailedURLs:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
-        guard case .success(let rawScope)=resolution else{
-            // Exact shared scope disallowed/foreign source: do not silently bypass it.
+        let resolution=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:preferred,sessionID:attempt.uuidString,excluded:excluded)
+        guard case .success(let scope)=resolution else{
             stopRelay(next:.terminal)
             playbackIssue="视频线路未通过中继身份校验。";loadingPlayback=false;return
         }
         guard MPVStableVideoRangeRelayPolicy.stored() else{
             beginInitialAudioPrecheck()
-            relayStage="中继已关闭 · 直连";launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt);return
+            relayStage="中继已关闭 · 直连"
+            if let reference=referencePreparation,let recovery=referenceRecovery {
+                launchReferencePreparation(reference,recovery:recovery,initialDirectURL:preferred,mediaID:mediaID,attempt:attempt,
+                    deadline:CACurrentMediaTime()+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000,
+                    securityOwner:referenceSecurityOwner(plan))
+            }else{launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt)}
+            return
         }
-        let scope=MPVStableVideoRangeRelayScope(sessionID:rawScope.sessionID,accountScope:rawScope.accountScope,
-            representationID:rawScope.representationID,approvedURLs:rawScope.approvedURLs.filter{!excluded.contains($0) && (plan.networkSelection.isAutomatic || $0==preferred)},
-            isAutomaticSelection:rawScope.isAutomaticSelection,routeSummary:rawScope.routeSummary)
         let started=CACurrentMediaTime()
         let videoAuthorization:MPVVideoOpenRangeHandoff.Authorization? = {
             guard MPVVideoOpenRangeHandoff.enabled,NSApp.isActive,
