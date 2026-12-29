@@ -359,6 +359,24 @@ nonisolated struct LiveHLSPrefetchMetrics: Equatable, Sendable {
     let failovers: Int
 }
 
+/// A proxy closes permanently. This synchronous fence starts at stop(), not
+/// after its asynchronous cache cleanup, and is shared with actual admissions.
+nonisolated final class LiveHLSProxyLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false
+    var isClosed: Bool { lock.withLock { closed } }
+    @discardableResult func close() -> Bool {
+        lock.withLock {
+            guard !closed else { return false }
+            closed = true
+            return true
+        }
+    }
+    func check() throws {
+        guard !isClosed else { throw CancellationError() }
+    }
+}
+
 /// Bounded in-memory segment prefetch store with in-flight deduplication (`fetchOrJoin`).
 /// Guarantees zero duplicate upstream downloads when `AVPlayer` requests a segment that
 /// is already being prefetched or has just landed in memory.
@@ -380,6 +398,7 @@ actor LiveHLSSegmentPrefetchStore {
     private var totalBytes = 0
     private var pending: [URL: Task<CachedSegment, Error>] = [:]
     private var activePrefetches = 0
+    private var generation: UInt64 = 0
 
     private var cacheHits = 0
     private var coalescedHits = 0
@@ -400,52 +419,66 @@ actor LiveHLSSegmentPrefetchStore {
         self.maxPrefetchConcurrency = max(maxPrefetchConcurrency, 1)
     }
 
-    func schedulePrefetch(
-        url: URL, isInit: Bool,
+    @discardableResult func schedulePrefetch(
+        url: URL, isInit: Bool, lifetime: LiveHLSProxyLifetime? = nil,
         fetcher: @escaping @Sendable () async throws -> (data: Data, contentType: String)
-    ) {
+    ) -> Task<Void, Never>? {
+        guard lifetime?.isClosed != true else { return nil }
         let now = CACurrentMediaTime()
         trimExpired(now: now)
-        guard entries[url] == nil, pending[url] == nil else { return }
-        guard isInit || activePrefetches < maxPrefetchConcurrency else { return }
+        guard entries[url] == nil, pending[url] == nil else { return nil }
+        guard isInit || activePrefetches < maxPrefetchConcurrency else { return nil }
 
         activePrefetches += 1
         let task = Task<CachedSegment, Error>(priority: .utility) {
+            try lifetime?.check()
             let fetched = try await fetcher()
             return CachedSegment(
                 data: fetched.data, contentType: fetched.contentType, isInit: isInit, storedAt: CACurrentMediaTime())
         }
         pending[url] = task
 
-        Task(priority: .utility) {
+        // Return the existing completion observer for deterministic owner tests.
+        return Task(priority: .utility) {
             do {
                 let segment = try await task.value
-                self.completePrefetch(url: url, task: task, result: .success(segment))
+                self.completePrefetch(url: url, task: task, lifetime: lifetime, result: .success(segment))
             } catch {
-                self.completePrefetch(url: url, task: task, result: .failure(error))
+                self.completePrefetch(url: url, task: task, lifetime: lifetime, result: .failure(error))
             }
         }
     }
 
     func fetchOrJoin(
-        url: URL, isInit: Bool,
+        url: URL, isInit: Bool, lifetime: LiveHLSProxyLifetime? = nil,
         fetcher: @escaping @Sendable () async throws -> (data: Data, contentType: String)
     ) async throws -> CachedSegment {
+        try lifetime?.check()
         let now = CACurrentMediaTime()
         trimExpired(now: now)
         if let hit = entries[url] {
             cacheHits += 1
             return hit
         }
+        let admittedGeneration = generation
         if let existingTask = pending[url] {
             coalescedHits += 1
-            let segment = try await existingTask.value
-            store(segment, for: url)
-            return segment
+            do {
+                let segment = try await existingTask.value
+                guard admittedGeneration == generation, lifetime?.isClosed != true else { throw CancellationError() }
+                // A normal owner may already have published; never restore a
+                // completed segment over a new owner after eviction/replacement.
+                if pending[url] == existingTask { store(segment, for: url) }
+                return segment
+            } catch {
+                guard admittedGeneration == generation, lifetime?.isClosed != true else { throw CancellationError() }
+                throw error
+            }
         }
 
         onDemandMisses += 1
         let task = Task<CachedSegment, Error>(priority: .userInitiated) {
+            try lifetime?.check()
             let fetched = try await fetcher()
             return CachedSegment(
                 data: fetched.data, contentType: fetched.contentType, isInit: isInit, storedAt: CACurrentMediaTime())
@@ -453,16 +486,22 @@ actor LiveHLSSegmentPrefetchStore {
         pending[url] = task
         do {
             let segment = try await task.value
-            if pending[url] == task { pending[url] = nil }
+            guard admittedGeneration == generation, pending[url] == task, lifetime?.isClosed != true else {
+                throw CancellationError()
+            }
+            pending[url] = nil
             store(segment, for: url)
             return segment
         } catch {
+            guard admittedGeneration == generation else { throw CancellationError() }
             if pending[url] == task { pending[url] = nil }
+            try lifetime?.check()
             throw error
         }
     }
 
     func invalidateAll() {
+        generation &+= 1
         for task in pending.values { task.cancel() }
         pending.removeAll()
         entries.removeAll()
@@ -482,10 +521,14 @@ actor LiveHLSSegmentPrefetchStore {
             failovers: failovers)
     }
 
-    private func completePrefetch(url: URL, task: Task<CachedSegment, Error>, result: Result<CachedSegment, Error>) {
+    private func completePrefetch(url: URL, task: Task<CachedSegment, Error>,
+        lifetime: LiveHLSProxyLifetime?, result: Result<CachedSegment, Error>) {
+        // A canceled fetch can ignore cancellation and return data later.
+        // Its old observer must not publish or debit a new owner's budget.
+        guard pending[url] == task else { return }
         activePrefetches = max(0, activePrefetches - 1)
-        if pending[url] == task { pending[url] = nil }
-        if case .success(let segment) = result {
+        pending[url] = nil
+        if lifetime?.isClosed != true, case .success(let segment) = result {
             prefetchCompleted += 1
             store(segment, for: url)
         }
@@ -556,7 +599,8 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
 
     nonisolated(unsafe) private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     nonisolated(unsafe) private var isStarted = false
-    nonisolated(unsafe) private var isClosed = false
+    private let lifetime = LiveHLSProxyLifetime()
+    private var isClosed: Bool { lifetime.isClosed }
     nonisolated(unsafe) private var baseURL: URL?
 
     init(
@@ -605,7 +649,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                     switch state {
                     case .ready:
                         guard claimed.withLock({ let was = $0; $0 = true; return !was }) else { return }
-                        guard let self, let port = self.listener.port,
+                        guard let self, !self.isClosed, let port = self.listener.port,
                             let root = URL(string: "http://127.0.0.1:\(port.rawValue)")
                         else {
                             self?.listener.cancel()
@@ -631,6 +675,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
     }
 
     func stop() {
+        guard lifetime.close() else { return }
         let store = prefetchStore
         let tracker = healthTracker
         let id = metricsID
@@ -646,7 +691,6 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         }
         queue.async { [weak self] in
             guard let self else { return }
-            self.isClosed = true
             self.isStarted = false
             self.listener.cancel()
             self.activeConnections.values.forEach { $0.cancel() }
@@ -736,7 +780,17 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         sendError(404, reason: "Not Found", to: connection)
     }
 
+    // Same lifetime is checked around the real upstream playlist fetch;
+    // a response arriving after stop is never admitted for rewrite/prefetch.
+    func fetchPlaylistCandidate(_ url: URL) async throws -> LiveHLSUpstreamResponse {
+        try lifetime.check()
+        let response = try await fetcher.fetch(url: url, headers: headers, timeout: 4.0)
+        try lifetime.check()
+        return response
+    }
+
     private func servePlaylist(explicitURL: URL?, request: HLSProxyRequest, to connection: NWConnection) async {
+        guard !isClosed else { connection.cancel(); return }
         let (requestNumber, warmPlaylist): (Int, LiveHLSWarmPlaylist?) = routeLock.withLock { state in
             state.playlistRequestCount += 1
             let warm = (explicitURL == nil && state.playlistRequestCount == 1) ? state.initialWarmPlaylist : nil
@@ -773,7 +827,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                     let isInit = target.isInit
                     let fetcher = self.fetcher
                     let headers = self.headers
-                    await prefetchStore.schedulePrefetch(url: targetURL, isInit: isInit) {
+                    await prefetchStore.schedulePrefetch(url: targetURL, isInit: isInit, lifetime: lifetime) {
                         let res = try await fetcher.fetch(url: targetURL, headers: headers, timeout: 5.0)
                         guard (200...299).contains(res.statusCode), !res.data.isEmpty else {
                             throw URLError(.badServerResponse)
@@ -796,9 +850,10 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         var lastStatus = 502
 
         for candidateURL in candidates {
+            guard !isClosed else { connection.cancel(); return }
             let start = CACurrentMediaTime()
             do {
-                let response = try await fetcher.fetch(url: candidateURL, headers: headers, timeout: 4.0)
+                let response = try await fetchPlaylistCandidate(candidateURL)
                 guard (200...299).contains(response.statusCode),
                     let playlistText = String(data: response.data, encoding: .utf8),
                     playlistText.contains("#EXTM3U")
@@ -829,7 +884,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                         let isInit = target.isInit
                         let fetcher = self.fetcher
                         let headers = self.headers
-                        await prefetchStore.schedulePrefetch(url: targetURL, isInit: isInit) {
+                        await prefetchStore.schedulePrefetch(url: targetURL, isInit: isInit, lifetime: lifetime) {
                             let res = try await fetcher.fetch(url: targetURL, headers: headers, timeout: 5.0)
                             guard (200...299).contains(res.statusCode), !res.data.isEmpty else {
                                 throw URLError(.badServerResponse)
@@ -845,6 +900,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                     extraHeaders: [("Cache-Control", "no-store")], to: connection)
                 return
             } catch {
+                guard !isClosed, !Task.isCancelled, !(error is CancellationError) else { connection.cancel(); return }
                 if explicitURL == nil { healthTracker.recordFailure(url: candidateURL) }
             }
         }
@@ -858,8 +914,9 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         let headers = self.headers
 
         for attempt in 0..<2 {
+            guard !isClosed, !Task.isCancelled else { connection.cancel(); return }
             do {
-                let segment = try await prefetchStore.fetchOrJoin(url: remoteURL, isInit: isInit) {
+                let segment = try await prefetchStore.fetchOrJoin(url: remoteURL, isInit: isInit, lifetime: lifetime) {
                     let res = try await fetcher.fetch(url: remoteURL, headers: headers, timeout: 6.0)
                     guard (200...299).contains(res.statusCode), !res.data.isEmpty else {
                         throw URLError(.badServerResponse)
@@ -869,6 +926,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
                 sendBody(segment.data, contentType: segment.contentType, request: request, extraHeaders: [], to: connection)
                 return
             } catch {
+                guard !isClosed, !Task.isCancelled, !(error is CancellationError) else { connection.cancel(); return }
                 if attempt == 0 {
                     try? await Task.sleep(nanoseconds: 120_000_000)
                 }
@@ -926,6 +984,7 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         _ data: Data, contentType: String, request: HLSProxyRequest,
         extraHeaders: [(String, String)], to connection: NWConnection
     ) {
+        guard !isClosed else { connection.cancel(); return }
         let bodyData: Data
         let servedRange: HTTPByteRange?
         if let reqRange = request.range?.clamped(toLength: Int64(data.count)),
@@ -948,7 +1007,8 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
         for (key, value) in extraHeaders { headers[key] = value }
         var raw = HLSProxyHTTPResponse(statusLine: built.statusLine, headers: headers).headerData
         raw.append(responseBody)
-        queue.async {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { connection.cancel(); return }
             connection.send(content: raw, completion: .contentProcessed { _ in
                 connection.cancel()
             })
@@ -956,10 +1016,12 @@ nonisolated final class LiveHLSLocalPrefetchProxy: @unchecked Sendable {
     }
 
     private func sendError(_ statusCode: Int, reason: String, to connection: NWConnection) {
+        guard !isClosed else { connection.cancel(); return }
         let built = HLSProxyHTTPResponseBuilder.errorResponse(statusCode: statusCode, reason: reason)
         var raw = built.response.headerData
         raw.append(built.body)
-        queue.async {
+        queue.async { [weak self] in
+            guard let self, !self.isClosed else { connection.cancel(); return }
             connection.send(content: raw, completion: .contentProcessed { _ in
                 connection.cancel()
             })
