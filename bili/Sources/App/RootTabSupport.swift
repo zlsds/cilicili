@@ -371,6 +371,7 @@ enum StartupMeasuredVideoPayload: Hashable {
     case portraitDetail(PortraitFeedDetailRoute)
     case comment(VideoCommentRoute)
     case part(PlaybackLinkVideoPartRoute)
+    case referenceCard(VideoItem,MobileMacReferencePending)
 
     var explicitCID:Int? { if case .part(let route)=self {return route.selectedCID};return nil }
 }
@@ -388,6 +389,11 @@ extension View {
                 switch admitted.payload {
                 case .video(let video):
                     VideoDetailView(seedVideo:video,startupRouteMeasurement:admitted.measurement)
+                case .referenceCard(let seed,let pending):
+                    VideoDetailView(seedVideo:seed,
+                        playbackOptions:VideoDetailPlaybackOptions(recordsPlaybackHistory:false,
+                            resumesPlaybackHistory:false,usesStartupCaches:false,macReferencePending:pending),
+                        startupRouteMeasurement:admitted.measurement)
                 case .portraitFeed(let route):
                     VideoDetailView(seedVideo:route.startVideo,portraitFeed:route.session,
                         startupRouteMeasurement:admitted.measurement)

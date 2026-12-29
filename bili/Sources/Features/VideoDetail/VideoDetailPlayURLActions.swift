@@ -307,7 +307,7 @@ extension VideoDetailViewModel {
         return trimmed.isEmpty ? "-" : String(trimmed.map { $0.isWhitespace || $0 == "|" ? "_" : $0 })
     }
     func loadPlayURL(entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil,authoritativeDemand:MobileAuthoritativeDemandOwner?=nil) async {
-        if playbackOptions.macReferenceReceipt != nil {
+        if isMacReferenceRoute {
             // No silent fallback to the independent old mobile coordinator:
             // manual/resume/recovery are explicitly outside this cold reference.
             resetPlayURLStateForFailure("Mac 参考后端尚未迁移此播放动作")

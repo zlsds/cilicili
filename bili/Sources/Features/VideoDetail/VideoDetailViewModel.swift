@@ -17,6 +17,7 @@ nonisolated struct VideoDetailPlaybackOptions: Equatable, Sendable {
     var initialSelectedPageCID:Int?=nil
     var foregroundLinkReceipt: SharedForegroundLinkReceipt? = nil
     var macReferenceReceipt:MobileMacReferencePlaybackReceipt?=nil
+    var macReferencePending:MobileMacReferencePending?=nil
     static let performanceTest = VideoDetailPlaybackOptions(
         recordsPlaybackHistory: false, resumesPlaybackHistory: false, usesStartupCaches: false)
 }
@@ -901,6 +902,13 @@ extension UIApplication {
     var playURLLoadCoordinator = PlayURLLoadCoordinator()
     var startupPlayURLRequest: StartupPlayURLRequest?
     var activeMacReferencePlan:MacDeclaredPlaybackPlan?
+    var activeMacReferenceReceipt:MobileMacReferencePlaybackReceipt?
+    var macReferenceReceipt:MobileMacReferencePlaybackReceipt? {
+        activeMacReferenceReceipt ?? playbackOptions.macReferenceReceipt
+    }
+    var isMacReferenceRoute:Bool {
+        playbackOptions.macReferenceReceipt != nil || playbackOptions.macReferencePending != nil
+    }
     var startupPlayURLGeneration = 0
     nonisolated struct CloudHistoryResumeFetch: Sendable {
         let id = UUID()
@@ -947,7 +955,8 @@ extension UIApplication {
     var isPlaybackInvalidatedForNavigation = false {
         didSet { if isPlaybackInvalidatedForNavigation {
             detailStartupDemandFence.invalidate()
-            playbackOptions.macReferenceReceipt?.retire()
+            macReferenceReceipt?.retire()
+            playbackOptions.macReferencePending?.retire()
         } }
     }
     var isPlaybackTerminatedForNavigation = false
@@ -1195,8 +1204,30 @@ extension UIApplication {
     }
     func load() async {
         guard !isPlaybackInvalidatedForNavigation else { return }
-        if let reference=playbackOptions.macReferenceReceipt {
+        if let reference=macReferenceReceipt {
             loadMacReferenceInitial(reference)
+            return
+        }
+        if let pending=playbackOptions.macReferencePending {
+            guard !isInitialLoadInFlight else{return}
+            isInitialLoadInFlight=true;state = .loading
+            defer{isInitialLoadInFlight=false}
+            do{
+                let reference=try await pending.resolve()
+                try Task.checkCancellation()
+                guard !isPlaybackInvalidatedForNavigation,reference.id==pending.id,
+                      pending.bvid==detail.bvid,reference.video.bvid==detail.bvid,reference.isCurrent() else{
+                    reference.retire();return
+                }
+                // Never let a seed CID become authority. The actual common
+                // Catalog's /view-verified part is the only plan CID.
+                detail=reference.video;selectedCID=reference.cid
+                loadMacReferenceInitial(reference)
+            }catch{
+                if !isPlaybackInvalidatedForNavigation,!Task.isCancelled {
+                    state = .failed("Mac 参考后端：\(error.localizedDescription)")
+                }
+            }
             return
         }
         prefetchSeedUploaderAvatarIfNeeded()
@@ -1270,6 +1301,7 @@ extension UIApplication {
         hasStartedInitialLoad=true
         initialLoadExecutionCount += 1
         hasResolvedDetailMetadata=true
+        activeMacReferenceReceipt=reference
         activeMacReferencePlan=plan
         currentPlayURLData=manifest.data
         currentPlayURLContextScope=currentPlaybackSourceContextScope()
