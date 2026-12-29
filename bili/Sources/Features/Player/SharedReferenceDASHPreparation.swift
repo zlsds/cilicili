@@ -243,7 +243,13 @@ nonisolated enum MacAudioPrecheckAdapter{
         let capturedScope = plan.scope
         let roundBudget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:openAudio != nil,
             isInitialRound:audioRound==1,allowsAggressiveBudget:true)
-        let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:nativeAttempt ?? .desktop(attempt),
+        let diagnosticOwner:SharedAudioTerminalEvidence.ProbePlan.Owner
+        switch nativeAttempt {
+        case .mobile(let generation)?:diagnosticOwner = .mobile(generation)
+        case .desktop(let id)?:diagnosticOwner = .desktop(id)
+        case nil:diagnosticOwner = .desktop(attempt)
+        }
+        let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:diagnosticOwner,
             admitted:Set(plan.audioCandidates),networkEpoch:capturedScope.networkGeneration)
         var outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,initialRoundBudget:openAudio != nil ? roundBudget:nil,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
             verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,
