@@ -821,6 +821,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let callbackGeneration:Int
         let intentEpoch:UInt64
         let userSeek:Date?
+        let explicitPause:Int
+        let explicitSeek:UInt64
         let wantsAutoplay:Bool
     }
     func referenceOwnerFence(for candidate:PlayerRenderingEngine)->ReferenceOwnerFence? {
@@ -829,7 +831,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
               !isStandbyPrewarm,!isPictureInPictureActive else{return nil}
         return .init(ownerID:referencePlaybackOwnerID,engineID:ObjectIdentifier(engine),
             preparationGeneration:mediaPreparationGeneration,callbackGeneration:engineCallbackGeneration,
-            intentEpoch:referenceIntentEpoch,userSeek:lastUserSeekAt,wantsAutoplay:wantsAutoplay)
+            intentEpoch:referenceIntentEpoch,userSeek:lastUserSeekAt,explicitPause:explicitPauseGeneration,
+            explicitSeek:explicitSeekGeneration,wantsAutoplay:wantsAutoplay)
     }
     /// Same-owner surface attachment during cold preparation is expected.
     /// Engine/prepare/callback generation and intent/seek, not view geometry,
@@ -846,6 +849,115 @@ enum PlayerScrubInteractionSource: String, Sendable {
               seamlessPlaybackHandoffSource==nil else{return false}
         referenceSourceOverride=replacement
         return true
+    }
+
+    @ObservationIgnored private var referenceNativeRecoveryTask:Task<Void,Never>?
+    @ObservationIgnored private var referenceNativeRecoveryTaskID:UUID?
+    private func cancelReferenceNativeRecovery(){
+        referenceNativeRecoveryTask?.cancel();referenceNativeRecoveryTask=nil;referenceNativeRecoveryTaskID=nil
+    }
+    /// A real submitted native failure consumes the same bounded Mac recovery
+    /// owner as pre-native preparation. No second mobile URL/quality resolver.
+    func recoverReferencePlaybackFailure(reason:HLSBridgeFailureReason?,preservedIntent:Bool)->Bool {
+        guard let context=referencePlaybackContext else{return false}
+        if referenceNativeRecoveryTask != nil{return true}
+        // Pre-native failures already went through the shared execute owner.
+        // Until AV adapter reports an equivalent actual native grant it cannot
+        // create another recovery owner here.
+        guard let reason,let candidate=engine as? MPVPlayerRenderingEngine,
+              let fence=referenceOwnerFence(for:candidate),!isUserSeeking,
+              context.ownsNativeSubmission(ownerID:referencePlaybackOwnerID,attempt:candidate.referenceNativeAttempt) else{return false}
+        let recovery=context.recoveryOwner,initialPlan=context.currentPlan
+        let nativeAttempt=candidate.referenceNativeAttempt,declaredVideo=candidate.referenceSubmittedDeclaredVideoURL
+        let retainedToken=candidate.referenceRetainedAudioToken
+        let base=streamSourceForPreparation()
+        let current:@MainActor @Sendable()->Bool={[weak self,weak candidate,weak context] in
+            guard let self,let candidate,let context,self.referencePlaybackContext===context,
+                  self.referenceOwnerFenceIsCurrent(fence,for:candidate),context.recoveryOwner===recovery,
+                  !self.isUserSeeking else{return false}
+            return true
+        }
+        if reason.category != .externalAudioExhausted {
+            guard let retry=recovery.reserveVideoRetry(plan:initialPlan,reason:reason,currentAttempt:nativeAttempt,
+                actualDeclaredURL:declaredVideo,actualDirect:reason.directVideoOpenReceipt?.attempt==nativeAttempt &&
+                    reason.directVideoOpenReceipt?.exactURL==declaredVideo,
+                existingExcluded:candidate.currentStartConfirmedFailedVideoURLs,hasPresented:hasPresentedPlayback,ownerCurrent:current()),
+                  context.commitRecoveredPlan(retry.plan,expected:initialPlan,ownerID:referencePlaybackOwnerID,base:base,
+                    apply:{self.commitReferenceRecoveredSource(expected:base,replacement:$0,fence:fence,engine:candidate)}) != nil else{return false}
+            finishReferenceNativeRebuild(candidate,context:context,preservedIntent:preservedIntent)
+            return true
+        }
+        let receipt=reason.audioAttemptReceipt ?? SharedAudioAttemptReceipt(admitted:[])
+        guard let ticket=recovery.reserve(plan:initialPlan,receipt:receipt,source:"native",preferredVideoHost:declaredVideo?.host,
+              ownerCurrent:current(),editingSeek:isUserSeeking) else{return false}
+        let taskID=UUID();referenceNativeRecoveryTaskID=taskID
+        referenceNativeRecoveryTask=Task{@MainActor [weak self,weak candidate,weak context] in
+            guard let self,let candidate,let context else{return}
+            var old=initialPlan,ownedTicket=ticket
+            var oldSource=base
+            defer{if self.referenceNativeRecoveryTaskID==taskID {self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil}}
+            do {
+                while current(),!Task.isCancelled {
+                    let compatible:Bool
+                    if case .compatible=ownedTicket.action{compatible=true}else{compatible=false}
+                    if !compatible{candidate.stop()}
+                    let result=try await recovery.resolve(ownedTicket,relay:nil,nativeOwner:nil,currentRound:2,ownerCurrent:current)
+                    guard current(),!Task.isCancelled else{throw CancellationError()}
+                    let keep=compatible && MacRetainedAudioCompatibilityPolicy.mayKeepNativeVideo(old:old,next:result.plan,
+                        currentDeclaredURL:declaredVideo,tokenPresent:retainedToken != nil && candidate.referenceRetainedAudioToken==retainedToken,ownerCurrent:current())
+                    if keep,let retainedToken {
+                        let checked=await MacAudioPrecheckAdapter.run(result.plan,mediaID:context.receipt.id,
+                            attempt:context.receipt.id,audioRound:2,nativeAttempt:nativeAttempt)
+                        guard current(),!Task.isCancelled else{checked.outcome.backupProbeLease?.dispose();throw CancellationError()}
+                        let exact=SharedReferenceDASHPreparation.audioReceipt(result.plan,checked)
+                        let primary=(checked.outcome.deferredInitialPrimary ?? checked.outcome.audioFiles.first).flatMap(URL.init(string:))
+                        var ordered=[URL]();for url in [primary].compactMap({$0})+(checked.outcome.fallbackAudio ?? []).compactMap(URL.init(string:)) where !ordered.contains(url){ordered.append(url)}
+                        guard let committed=context.commitRecoveredPlan(result.plan,expected:old,ownerID:self.referencePlaybackOwnerID,base:oldSource,
+                            apply:{self.commitReferenceRecoveredSource(expected:oldSource,replacement:$0,fence:fence,engine:candidate)}) else{
+                            checked.outcome.backupProbeLease?.dispose();throw CancellationError()
+                        }
+                        if checked.outcome.allConfirmedUnavailable || ordered.isEmpty {
+                            checked.outcome.backupProbeLease?.dispose();candidate.stop()
+                            guard let next=recovery.reserve(plan:result.plan,receipt:exact,source:"retainedPrecheck",
+                                preferredVideoHost:declaredVideo?.host,ownerCurrent:current(),editingSeek:self.isUserSeeking) else{throw PlayerEngineError.unsupportedMedia}
+                            old=result.plan;oldSource=committed;ownedTicket=next;continue
+                        }
+                        let securityOwner=context.securityOwner,authority=context.receipt.referenceOwnerAuthority,scope=result.plan.scope
+                        let reattached=await candidate.reattachReferenceRetainedAudio(token:retainedToken,plan:result.plan,ordered:ordered,
+                            receipt:exact,lease:checked.outcome.backupProbeLease,ownerCurrent:{authority.isLive && securityOwner() && scope.isCurrent()})
+                        guard current(),!Task.isCancelled else{throw CancellationError()}
+                        if reattached {
+                            context.markNativeSubmitted(ownerID:self.referencePlaybackOwnerID,attempt:nativeAttempt)
+                            self.lastFailureReason=nil;self.errorMessage=nil;self.failedAttemptFenceActive=false
+                            self.wantsAutoplay=preservedIntent
+                            if preservedIntent{candidate.play()}
+                            return
+                        }
+                        self.finishReferenceNativeRebuild(candidate,context:context,preservedIntent:preservedIntent);return
+                    }
+                    guard context.commitRecoveredPlan(result.plan,expected:old,ownerID:self.referencePlaybackOwnerID,base:oldSource,
+                        apply:{self.commitReferenceRecoveredSource(expected:oldSource,replacement:$0,fence:fence,engine:candidate)}) != nil else{throw CancellationError()}
+                    self.finishReferenceNativeRebuild(candidate,context:context,preservedIntent:preservedIntent);return
+                }
+            }catch{
+                guard current(),!Task.isCancelled else{return}
+                recovery.retire();self.recordPlaybackFailure(message:DASHAudioRecovery.exhausted,reason:reason)
+                self.playbackPhase = .failed(self.errorMessage)
+                self.onPlaybackFailureWithReason?(self.errorMessage,self.lastFailureReason)
+                self.onPlaybackFailure?(self.errorMessage)
+            }
+        }
+        return true
+    }
+    private func finishReferenceNativeRebuild(_ candidate:MPVPlayerRenderingEngine,context:ReferencePlaybackContext,preservedIntent:Bool){
+        guard engine===candidate,context.owns(ownerID:referencePlaybackOwnerID) else{return}
+        candidate.stop();lastFailureReason=nil;errorMessage=nil;failedAttemptFenceActive=false
+        mediaPreparationTask?.cancel();mediaPreparationTask=nil
+        wantsAutoplay=preservedIntent
+        context.configureReferenceMPV(candidate,ownerCurrent:{[weak self,weak context] in
+            guard let self,let context else{return false};return self.referencePlaybackContext===context && context.owns(ownerID:self.referencePlaybackOwnerID)
+        })
+        rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface:allowsPlaybackRecoveryWithDetachedSurface)
     }
 
     var surfaceHostWindowScene: UIWindowScene? { surfaceView?.window?.windowScene }
@@ -4090,6 +4202,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if !retainingAppBackgroundResumeIntent {
             navigationAudioSuspension?.shouldResumePlayback = false
             explicitPauseGeneration &+= 1
+            cancelReferenceNativeRecovery()
             failurePlaybackIntentSnapshot = nil
             shouldResumePlaybackAfterAppBackground = false
             if !preservesAppBackgroundSurfaceRecovery {
@@ -4293,6 +4406,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         isStopping = true
         isTerminated = true
+        cancelReferenceNativeRecovery()
         // A deliberate handoff moves the presentation lease before old-player
         // stop. Only the VM still owning that exact lease can retire it.
         if referencePlaybackContext?.owns(ownerID: referencePlaybackOwnerID) == true {
@@ -4506,6 +4620,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
         ActivePlaybackCoordinator.shared.activate(self)
         recoveryAttemptCount = 0
         resetPlaybackRecoveryWaitTracking()
+        if let context=referencePlaybackContext {
+            cancelReferenceNativeRecovery()
+            guard context.resetExplicitRecovery(ownerID:referencePlaybackOwnerID) else{return}
+            if let candidate=engine as? MPVPlayerRenderingEngine {
+                context.configureReferenceMPV(candidate,ownerCurrent:{[weak self,weak context] in
+                    guard let self,let context else{return false};return self.referencePlaybackContext===context && context.owns(ownerID:self.referencePlaybackOwnerID)
+                })
+            }
+        }
         wantsAutoplay = true
         errorMessage = nil
         lastFailureReason = nil
@@ -6561,8 +6684,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
             recordPlaybackFailure(message: resolvedMessage, reason: engine.lastFailureReason)
             playbackPhase = .failed(errorMessage)
             PlayerMetricsLog.record(.failed, metricsID: metricsID, title: title, message: errorMessage)
-            onPlaybackFailureWithReason?(errorMessage, lastFailureReason)
-            onPlaybackFailure?(errorMessage)
+            if !recoverReferencePlaybackFailure(reason:lastFailureReason,preservedIntent:intentBeforeFailure) {
+                onPlaybackFailureWithReason?(errorMessage, lastFailureReason)
+                onPlaybackFailure?(errorMessage)
+            }
         }
         syncStandbyPictureInPictureAnchorIfNeeded()
         syncRemotePlaybackControls()
@@ -6677,6 +6802,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         manualResumeRecoveryTiming = nil
         lastUserSeekAt = Date()
         explicitSeekGeneration &+= 1
+        cancelReferenceNativeRecovery()
         lastExplicitSeekTarget = nil
         onExplicitRecoverySeek?()
         cancelStartupResumeCorrectionAfterUserSeek()

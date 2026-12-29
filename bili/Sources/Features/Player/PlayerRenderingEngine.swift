@@ -80,6 +80,14 @@ struct PlayerStreamSource: Equatable, Sendable {
     private(set) var currentPlan:MacDeclaredPlaybackPlan
     private(set) var planGeneration:UInt64=0
     private var presentationOwner:UUID?
+    private var nativeSubmission:(owner:UUID,attempt:MPVDirectVideoOpenReceipt.Attempt,revision:UInt64)?
+    func beginNativePreparation(ownerID:UUID){if owns(ownerID:ownerID){nativeSubmission=nil}}
+    func markNativeSubmitted(ownerID:UUID,attempt:MPVDirectVideoOpenReceipt.Attempt){
+        if owns(ownerID:ownerID){nativeSubmission=(ownerID,attempt,planGeneration)}
+    }
+    func ownsNativeSubmission(ownerID:UUID,attempt:MPVDirectVideoOpenReceipt.Attempt)->Bool {
+        owns(ownerID:ownerID) && nativeSubmission?.owner==ownerID && nativeSubmission?.attempt==attempt && nativeSubmission?.revision==planGeneration
+    }
     var onPlanCommitted:((MacDeclaredPlaybackPlan)->Void)?
     private var retired=false
 
@@ -108,6 +116,12 @@ struct PlayerStreamSource: Equatable, Sendable {
     /// Explicit quality/representation action already resolved by the same
     /// Catalog owner. This is a different requested declaration, not an
     /// automatic retry or another refresh budget for the failed one.
+    func resetExplicitRecovery(ownerID:UUID)->Bool {
+        guard owns(ownerID:ownerID),let catalog=receipt.catalogIfCurrent else{return false}
+        recoveryOwner.retire();nativeSubmission=nil
+        recoveryOwner=SharedReferenceDASHRecoveryOwner(mediaID:receipt.id,movie:receipt.movie,cid:receipt.cid,catalog:catalog)
+        return true
+    }
     func adoptManualPlan(_ candidate:MacDeclaredPlaybackPlan,ownerID:UUID)->Bool {
         guard owns(ownerID:ownerID),canAdoptRecoveredPlan(candidate),let catalog=receipt.catalogIfCurrent else{return false}
         recoveryOwner.retire()

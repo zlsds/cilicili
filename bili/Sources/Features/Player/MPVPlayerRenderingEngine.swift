@@ -4948,6 +4948,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         // Capture scope once so prepare, fallback ordering, and retry share the exact same epoch.
         let audioRecoveryScope = PlaybackCDNRouteHealthScope.current()
         let context=referencePlaybackContext
+        if let context,let owner=viewModel?.referencePlaybackOwnerID {context.beginNativePreparation(ownerID:owner)}
         var capturedReferencePlan=context?.currentPlan ?? referenceDASHPlan
         let capturedReferenceCurrent=referenceDASHCurrent
         // Never silently re-enter the old mobile planner for a reference
@@ -6287,7 +6288,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     playbackURL:localURL,usedRescue:resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue==true)
             }
             syncImmediateUnpauseAllowed()
-            if referenceRound != nil {referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)}
+            if referenceRound != nil {
+                referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)
+                if let context,let owner=viewModel?.referencePlaybackOwnerID {context.markNativeSubmitted(ownerID:owner,attempt:.mobile(generation))}
+            }
             bridge.loadMedia(request,startupTapSignal:startupTapSignal)
             onLoadingProgressChange?(0.55)
 

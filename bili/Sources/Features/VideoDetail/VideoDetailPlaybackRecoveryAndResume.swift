@@ -916,6 +916,7 @@ extension VideoDetailViewModel {
         source: VideoDetailPlaybackRecoveryFailureSource = .playerCallback,
         preservedPlaybackIntent: Bool? = nil
     ) {
+        if isMacReferenceRoute {return} // The actual submitted reference owner exclusively consumes recovery.
         // Register connectivity observer BEFORE checking offline so first offline failure always auto-reconnects.
         ensurePlaybackConnectivityObserver()
         let isOfflineLocalVariant = failedVariant.videoURL?.isFileURL == true || failedVariant.audioURL?.isFileURL == true

@@ -989,6 +989,7 @@ extension VideoDetailViewModel {
             else { return }
             let preservedIntent = playerViewModel.consumeFailurePlaybackIntent()
             self.finishPlaybackStartupWaiters(with: .failed)
+            if self.isMacReferenceRoute {return}
             if self.restoreCompatibleVideoListenAudioAfterFailure(message) { return }
             if self.restoreVideoAfterVideoListenFailure(message) { return }
             let beforePlayerGen = self.startupPlayerGeneration

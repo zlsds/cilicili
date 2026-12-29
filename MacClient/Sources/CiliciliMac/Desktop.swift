@@ -549,6 +549,10 @@ nonisolated struct MacRelatedReturnStack {
                         self.audioRecoveryFailedURLs.removeAll();self.audioRecoveryRefreshAttempts=0;self.audioRecoveryCompatibilityHistory = .init();self.audioRefreshHadGenuineExhaustion=false;self.compatibilityPrecheckSpent=false;self.audioRecoveryCDNConfiguration=next.audioContinuitySettings?.cdn;self.selectedAudioSpecification=nil;self.compatibleAudioReceipt=nil
                         self.restartMilliseconds=nil;self.rawRestartMilliseconds=nil;self.drawableMilliseconds=nil
                         self.fileLoadedMilliseconds=nil;self.audioReadyMilliseconds=nil;self.audioReadySinceSubmitMilliseconds=nil;self.playbackIssue=nil
+                        if self.referenceRecovery != nil {
+                            self.referenceRecovery?.retire()
+                            self.referenceRecovery=SharedReferenceDASHRecoveryOwner(mediaID:mediaID,movie:movie,cid:cid,catalog:self.catalog)
+                        }
                         self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
                         MacPlaybackDiagLogger.write(["event":"manualRenditionCommitted","id":trace.id.uuidString,"from":oldKey?.testIdentifier ?? "unknown",
                             "to":requested.testIdentifier,"cid":cid,"resume":self.nativeResumeTime,"paused":self.nativeResumePaused,"rate":restore.rate,
@@ -4456,6 +4460,7 @@ nonisolated struct MacRelatedReturnStack {
 #if canImport(Libmpv)
         invalidateCloudResume()
         cancelPlaybackCompletion()
+        referenceRecovery?.retire();referenceRecovery=nil
         audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil;retainedAudioRecoveryTaskID=nil;cancelEarlyAudioRefresh();earlyAudioRefreshOwner.reset();audioRecoveryFailedURLs.removeAll();audioRecoveryRefreshAttempts=0;audioRecoveryCompatibilityHistory = .init();audioRefreshHadGenuineExhaustion=false;compatibilityPrecheckSpent=false;audioRecoveryCDNConfiguration=nil;compatibleAudioReceipt=nil
         manualSwitchTask?.cancel();manualSwitchTask=nil;manualRenditionTrace=nil;manualSwitchPending=false;manualRestoreControls=nil;manualVariantIssue=nil
         let closingID=generation
