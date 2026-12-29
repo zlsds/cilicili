@@ -76,6 +76,12 @@ nonisolated enum MacReadyAudioHandoffPolicy {
         appActive:Bool,keyWindow:Bool,windowVisible:Bool,viewVisible:Bool,retirementObserved:Bool)->Bool {
         surface == .ready && appActive && keyWindow && windowVisible && viewVisible && retirementObserved
     }
+    /// An actual confirmed foreground demand may reserve its *existing*
+    /// initializer while the first native surface is mounting. Only actual
+    /// visible presentation may promote that reservation to native consumption.
+    static func permitsReferenceOpenPreflight(confirmed:Bool,ownerCurrent:Bool,appActive:Bool,wantsPlayback:Bool)->Bool {
+        confirmed && ownerCurrent && appActive && wantsPlayback
+    }
     /// Validate all actual native candidates, plus any still-eligible receipt
     /// candidate the existing BackupProbeLease can promote. Never infer from
     /// one chosen URL or use a normalized authority as signed identity.
@@ -98,10 +104,39 @@ nonisolated enum MacReadyAudioHandoffPolicy {
     // Monotonic per-offer UI retirement; queue reads no AppKit state. This
     // is a local-admission gate only, never the ongoing raw/accepted owner.
     nonisolated final class PendingForegroundAdmission:@unchecked Sendable {
+        private enum Phase:Equatable {case awaitingPresentation,ready,retired}
         private let lock=NSLock()
-        private var pending=true
-        func retire(){lock.withLock{pending=false}}
-        var isCurrent:Bool{lock.withLock{pending}}
+        private var phase:Phase
+        private var retirementObserver:NSObjectProtocol?
+        let requiresPresentationReady:Bool
+        init(requiresPresentationReady:Bool=false,retirementNotification:Notification.Name?=nil){
+            self.requiresPresentationReady=requiresPresentationReady
+            phase=requiresPresentationReady ? .awaitingPresentation:.ready
+            if let retirementNotification {
+                // The platform supplies its actual loss-of-foreground event.
+                // Observe even if the first view has not attached yet.
+                let observer=NotificationCenter.default.addObserver(forName:retirementNotification,object:nil,queue:nil){[weak self] _ in self?.retire()}
+                let keep=lock.withLock{if phase == .retired{return false};retirementObserver=observer;return true}
+                if !keep{NotificationCenter.default.removeObserver(observer)}
+            }
+        }
+        deinit {retire()}
+        func retire(){
+            let observer=lock.withLock{()->NSObjectProtocol? in
+                phase = .retired;let old=retirementObserver;retirementObserver=nil;return old
+            }
+            if let observer{NotificationCenter.default.removeObserver(observer)}
+        }
+        // Probe ownership is deliberately not native local attach authority.
+        var isCurrent:Bool{lock.withLock{phase != .retired}}
+        var permitsConsumption:Bool{lock.withLock{phase == .ready}}
+        @discardableResult func confirmPresentation(eligible:Bool)->Bool {
+            lock.withLock {
+                guard phase != .retired else{return false}
+                guard eligible else{phase = .retired;return false}
+                phase = .ready;return true
+            }
+        }
     }
 }
 
@@ -903,4 +938,142 @@ nonisolated enum MacPlaybackDiagLogger{
         row.merge(extra){_,new in new}
         MacPlaybackDiagLogger.write(row)
     }
+}
+
+/// A confirmed-demand bridge from the authoritative Catalog result to the
+/// actual first native attempt. The same `SharedReferenceDASHPreparation`
+/// executes and owns both producers; this is a one-shot ownership carrier,
+/// not a second retrieval/route/backend policy. The coordinator retains it
+/// until native transfer or explicit retirement.
+@MainActor final class SharedReferenceEarlyDASHReservation {
+    struct Claim {
+        let round:SharedReferenceDASHPreparation
+        let relay:MPVStableVideoRangeRelay?
+        let initialDirectURL:URL?
+        let deadline:Double
+        let relaySessionID:String
+        let openAudioReservation:MPVStableVideoRangeRelay.OpenAudioReservation?
+        let audioPresentation:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?
+        let audioAuthorization:SharedForegroundAudioAuthorization?
+    }
+    private enum State:Equatable {case pending,claimed,transferred,retired}
+    private nonisolated final class ForegroundObservation:@unchecked Sendable {
+        private let token:NSObjectProtocol
+        init(name:Notification.Name,retired:@escaping @Sendable()->Void){
+            token=NotificationCenter.default.addObserver(forName:name,object:nil,queue:.main){_ in retired()}
+        }
+        deinit{NotificationCenter.default.removeObserver(token)}
+    }
+    private var state:State = .pending
+    private var foregroundObservation:ForegroundObservation?
+    private var claim:Claim?
+    private var ownedRound:SharedReferenceDASHPreparation?
+    let mediaID:UUID
+    let nativeGeneration:Int
+    private let securityOwner:@Sendable ()->Bool
+    var needsInitialAdmission:Bool {state != .transferred}
+    private init(claim:Claim,mediaID:UUID,generation:Int,securityOwner:@escaping @Sendable()->Bool){
+        self.claim=claim;self.ownedRound=claim.round;self.mediaID=mediaID;nativeGeneration=generation;self.securityOwner=securityOwner
+    }
+    /// Start only a confirmed foreground *demand* with an authoritative exact
+    /// declaration. `nativeGeneration=1` is a real reservation for a new MPV
+    /// engine: its actual first prepare must adopt the matching generation.
+    /// No prediction, cache warmup, speculative endpoint or extra media task.
+    static func start(plan:MacDeclaredPlaybackPlan,mediaID:UUID,nativeGeneration:Int=1,foregroundProof:Bool,
+        securityOwner:@escaping @Sendable()->Bool,ownerCurrent:Bool,foregroundRetirement:Notification.Name?=nil,
+        onForegroundRetired:(@MainActor @Sendable ()->Void)?=nil,
+        debugConfigureSession:(@Sendable(URLSessionConfiguration)->Void)?=nil,
+        debugRelayFactory:((MPVStableVideoRangeRelayScope,MPVVideoOpenRangeHandoff.Authorization?)throws->MPVStableVideoRangeRelay)?=nil)->SharedReferenceEarlyDASHReservation? {
+        guard nativeGeneration==1,ownerCurrent,securityOwner(),plan.scope.isCurrent(),plan.networkSelection == .current(),
+              let manifest=plan.manualManifest,manifest.cid>0,PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
+              plan.networkSelection.isAutomatic,plan.expectsExternalAudio,plan.variant.videoStream != nil,
+              MPVStableVideoRangeRelayPolicy.stored(),let preferred=plan.videoCandidates.first else{return nil}
+        let attempt=UUID(),nativeAttempt=MPVDirectVideoOpenReceipt.Attempt.mobile(nativeGeneration)
+        // This is exactly the actual iOS first prepare's session identity, not
+        // a temporary probe key. It is checked again on take/adoption.
+        let sessionID="\(manifest.bvid)-\(nativeGeneration)"
+        guard case .success(let scope)=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:preferred,
+                sessionID:sessionID,excluded:[]) else{return nil}
+        let round=SharedReferenceDASHPreparation(plan:plan,mediaID:mediaID,attempt:attempt,nativeAttempt:nativeAttempt)
+        let started=CACurrentMediaTime(),deadline=started+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000
+        let auth=SharedReferenceDASHPreparation.videoAuthorization(plan:plan,relayScope:scope,
+            preferred:scope.approvedURLs.first ?? preferred,foregroundProof:foregroundProof,securityOwner:securityOwner)
+        let relay:MPVStableVideoRangeRelay?
+        do {
+            #if DEBUG
+            if let debugRelayFactory {relay=try debugRelayFactory(scope,auth)}
+            else {relay=try SharedReferenceDASHPreparation.makeRelay(scope:scope,metricsID:manifest.bvid,authorization:auth)}
+            #else
+            relay=try SharedReferenceDASHPreparation.makeRelay(scope:scope,metricsID:manifest.bvid,authorization:auth)
+            #endif
+        }catch{relay=nil}
+        var direct:URL?,reservation:MPVStableVideoRangeRelay.OpenAudioReservation?
+        var presentation:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?,audioAuth:SharedForegroundAudioAuthorization?
+        if let relay {
+            let owners=SharedReferenceDASHPreparation.openAudioOwners(plan:plan,scope:relay.scope,attempt:nativeAttempt,
+                foregroundProof:foregroundProof,chainClean:true)
+            if !owners.isEmpty {
+                let token=MacReadyAudioHandoffPolicy.PendingForegroundAdmission(requiresPresentationReady:true,retirementNotification:foregroundRetirement)
+                if let offer=relay.reserveOpenAudioInitializations(owners:owners,isCurrentOwner:securityOwner,isCurrentAdmission:{
+                    token.isCurrent && securityOwner() && plan.scope.isCurrent() && plan.networkSelection == .current() &&
+                    MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection)
+                },enabled:true){
+                    reservation=offer;presentation=token
+                    audioAuth=SharedForegroundAudioAuthorization(securityOwner:securityOwner,startupAdmission:{
+                        token.permitsConsumption && securityOwner() && plan.scope.isCurrent() && plan.networkSelection == .current() &&
+                        PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) &&
+                        MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection)
+                    })
+                    round.log("openAudioReserved",round:1,extra:["reservedCount":owners.count,"beforeNativeAdapter":true])
+                }else{token.retire()}
+            }
+        }else{
+            let admission:SharedRelayStartupExecution.VideoRouteAdmission<Void>=SharedRelayStartupExecution.resolveVideo(localURL:nil,pinnedAnchor:nil,
+                approvedURLs:scope.approvedURLs,evidence:[:],excludedURLs:[],isAutomaticSelection:scope.isAutomaticSelection,
+                excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,ownerCurrent:ownerCurrent && securityOwner(),cleanAlternate:{nil})
+            guard case .direct(let url)=admission else{return nil};direct=url
+        }
+        let openAudio:SharedReferenceDASHPreparation.OpenAudio? = if let relay,let reservation {(relay,reservation)}else{nil}
+        guard round.beginAudio(openAudio:openAudio,debugConfigureSession:debugConfigureSession) != nil else{round.retire();relay?.stop();presentation?.retire();return nil}
+        if let relay,round.beginVideo(relay)==nil {round.retire();relay.stop();presentation?.retire();return nil}
+        let claim=Claim(round:round,relay:relay,initialDirectURL:direct,deadline:deadline,relaySessionID:sessionID,
+            openAudioReservation:reservation,audioPresentation:presentation,audioAuthorization:audioAuth)
+        round.log("catalogReadyReservation",round:1,extra:["beforeNativeAdapter":true])
+        let reservationOwner=Self(claim:claim,mediaID:mediaID,generation:nativeGeneration,securityOwner:securityOwner)
+        if let foregroundRetirement {
+            reservationOwner.foregroundObservation=ForegroundObservation(name:foregroundRetirement){[weak reservationOwner] in
+                MainActor.assumeIsolated {
+                    if reservationOwner?.retireBeforeNativeTransfer()==true {onForegroundRetired?()}
+                }
+            }
+        }
+        return reservationOwner
+    }
+    func take(plan:MacDeclaredPlaybackPlan,generation:Int,ownerCurrent:Bool)->Claim? {
+        guard state == .pending,let claim,generation==nativeGeneration,ownerCurrent,securityOwner(),
+              claim.round.nativeAttempt == .mobile(generation),claim.round.mediaID==mediaID,
+              claim.relaySessionID=="\(plan.manualManifest?.bvid ?? "")-\(generation)",
+              MacEarlyAudioRefreshOwnership.matchesPreparedPlan(claim.round.plan,plan,compatibility:plan.usesAudioCompatibilityFallback)
+        else{return nil}
+        state = .claimed
+        claim.round.log("nativeAdapterAdoptedReservation",round:claim.round.roundNumber)
+        return claim
+    }
+    /// A strict same-owner compatible recovery successor remains under the
+    /// same logical owner's cancellation, even after the pending wrapper was consumed.
+    func replaceOwnedRound(_ round:SharedReferenceDASHPreparation){
+        guard state == .claimed,round.mediaID==mediaID,round.nativeAttempt == .mobile(nativeGeneration) else{return}
+        ownedRound=round
+    }
+    func markNativeTransferred(_ round:SharedReferenceDASHPreparation)->Bool {
+        guard state == .claimed,ownedRound===round,securityOwner() else{return false}
+        state = .transferred;foregroundObservation=nil;claim=nil;ownedRound=nil
+        return true
+    }
+    @discardableResult func retireBeforeNativeTransfer()->Bool {
+        guard state == .pending || state == .claimed else{return false}
+        state = .retired;foregroundObservation=nil;claim?.audioPresentation?.retire();ownedRound?.retire();ownedRound=nil;claim=nil
+        return true
+    }
+    func retire(){_ = retireBeforeNativeTransfer()}
 }
