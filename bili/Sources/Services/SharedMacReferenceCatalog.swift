@@ -366,6 +366,10 @@ nonisolated final class SharedReferenceOwnerAuthority:@unchecked Sendable {
     private var live=true
     init(id:UUID){self.id=id}
     var isLive:Bool{lock.withLock{live}}
+    /// Linearize a tiny, non-suspending ownership transition against the
+    /// actual logical route retirement; the closure must not re-enter this
+    /// authority, access UI, validate credentials, or execute native work.
+    func withLive<T>(_ operation:()->T)->T? {lock.withLock{live ? operation():nil}}
     func retire(){lock.withLock{live=false}}
 }
 nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {

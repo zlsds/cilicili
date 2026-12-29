@@ -83,18 +83,25 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
     private var state:State = .pending
     private enum State {case pending,issued,retired}
     private let validate:@Sendable ()->Bool
-    init(ownerID:UUID,generation:Int,validate:@escaping @Sendable ()->Bool) {
-        self.ownerID=ownerID;self.generation=generation;self.validate=validate
+    private let routeAuthority:SharedReferenceOwnerAuthority?
+    init(ownerID:UUID,generation:Int,routeAuthority:SharedReferenceOwnerAuthority?=nil,validate:@escaping @Sendable ()->Bool) {
+        self.ownerID=ownerID;self.generation=generation;self.routeAuthority=routeAuthority;self.validate=validate
     }
     func permitsPending(generation:Int)->Bool {
         self.generation==generation && lock.withLock{state == .pending} && validate()
     }
     func claim(generation:Int)->Bool {
+        // Full account/network/expiry validation remains outside the route
+        // lock (it may read the same authority). The subsequent one-shot state
+        // transition is atomic relative to route retirement, not just permit
+        // retirement on MainActor. No lock spans the actual native command.
         guard self.generation==generation,validate() else{return false}
-        return lock.withLock {
+        func issue()->Bool {lock.withLock {
             guard state == .pending else{return false}
             state = .issued;return true
-        }
+        }}
+        if let routeAuthority{return routeAuthority.withLive{issue()} ?? false}
+        return issue()
     }
     var wasIssued:Bool {lock.withLock{state == .issued}}
     func retire(){lock.withLock{state = .retired}}
@@ -115,7 +122,8 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
         guard owns(ownerID:ownerID),canAdoptRecoveredPlan(plan),
               MacEarlyAudioRefreshOwnership.matchesPlanIdentity(currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback) else{return nil}
         retireNativeQueuePermit()
-        let permit=SharedReferenceNativeQueuePermit(ownerID:ownerID,generation:generation,validate:validate)
+        let permit=SharedReferenceNativeQueuePermit(ownerID:ownerID,generation:generation,
+            routeAuthority:receipt.referenceOwnerAuthority,validate:validate)
         nativeQueuePermit=permit;return permit
     }
     func markNativeQueueIssued(_ permit:SharedReferenceNativeQueuePermit) {
