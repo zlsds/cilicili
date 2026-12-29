@@ -3570,6 +3570,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     private(set) var prepareCallCount = 0
     private(set) var preparePreservingCurrentItemCallCount = 0
     private(set) var seekCallCount = 0
+    var rejectSeekToTimeForTests = false
     private(set) var lastSeekTime: TimeInterval?
     private(set) var temporaryAudioSuppressionValues: [Bool] = []
     private(set) var pictureInPictureEnabledValues: [Bool] = []
@@ -3690,7 +3691,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     func seek(toTime time: TimeInterval) -> TimeInterval? {
         seekCallCount += 1
         lastSeekTime = time
-        return time
+        return rejectSeekToTimeForTests ? nil : time
     }
     func seekToLiveEdge() -> TimeInterval? { nil }
     func seek(toProgress progress: Double, duration: TimeInterval?) -> TimeInterval? {

@@ -4,6 +4,118 @@ import XCTest
 @testable import bili
 
 @MainActor final class PlayerOverlappingSeekTests: XCTestCase {
+    #if DEBUG && canImport(Libmpv)
+    func testActualMPVCommittedScrubRestartsMutedTransportOnlyForCurrentAuthorizedPlayingOwner() async throws {
+        enum Intervention: CaseIterable { case none, routeLoss, explicitPause, cancelled, initiallyPaused }
+        for intervention in Intervention.allCases {
+            ActivePlaybackCoordinator.shared.stopActivePlayback()
+            let playing = intervention != .initiallyPaused
+            var activationCount = 0
+            let session = PlaybackAudioSession(deactivate: { true }, activate: {
+                activationCount += 1
+                return true
+            })
+            let engine = MPVPlayerRenderingEngine(audioSession: session)
+            let player = PlayerStateViewModel(videoURL:nil,audioURL:nil,title:"committed seek fixture",
+                referer:"https://example.invalid",durationHint:600,engine:engine)
+            player.debugApplicationStateOverride = .active
+            let surface = VideoSurfaceContainerView()
+            defer {
+                player.stop()
+                ActivePlaybackCoordinator.shared.unregister(player)
+                _ = surface
+            }
+            engine.debugConfigurePresentationPlaybackState(wantsPlayback:playing,isMPVPaused:!playing)
+            player.attachSurface(surface,prefersNativePlaybackControls:false)
+            ActivePlaybackCoordinator.shared.activate(player)
+            player.setPlaybackIntent(playing)
+            engine.onFirstFrame?(12)
+            XCTAssertTrue(player.hasPresentedPlayback)
+            if playing { engine.play() }
+            let before=activationCount
+            player.beginUserScrubInteraction()
+            XCTAssertFalse(engine.canActivatePlaybackAudio,"A preview alone must not authorize muted transport")
+            XCTAssertFalse(player.allowsCommittedSeekRevealAudioActivation(for:engine))
+            switch intervention {
+            case .none, .initiallyPaused: break
+            case .routeLoss: session.debugHandleSessionSignalForTest(.outputLost)
+            case .explicitPause: player.pause()
+            case .cancelled: player.cancelUserScrubInteraction()
+            }
+            if intervention != .cancelled { player.seekAfterSliderCommit(to:0.55) }
+            if intervention == .none || intervention == .cancelled {
+                try await wait { engine.debugWantsPlaybackForTest && player.wantsAutoplay }
+                XCTAssertEqual(activationCount,before,"Already-active scrub must not open another audio session")
+                if intervention == .none {
+                    XCTAssertTrue(player.isUserSeeking,"No actual Metal target was presented in the fixture")
+                    XCTAssertTrue(player.allowsCommittedSeekRevealAudioActivation(for:engine))
+                    XCTAssertTrue(engine.canActivatePlaybackAudio,
+                        "Actual MPV play gate must accept the committed owner while UI mute remains")
+                    player.finishUserSeekVisualReveal()
+                    XCTAssertTrue(player.allowsCommittedSeekRevealAudioActivation(for:engine),
+                        "Premature reveal cannot release the current permit")
+                } else {
+                    XCTAssertFalse(player.allowsCommittedSeekRevealAudioActivation(for:engine))
+                }
+                player.pause()
+                XCTAssertFalse(player.allowsCommittedSeekRevealAudioActivation(for:engine))
+                XCTAssertFalse(engine.debugWantsPlaybackForTest)
+            } else {
+                try await wait { !player.isUserSeeking }
+                XCTAssertFalse(player.wantsAutoplay)
+                XCTAssertFalse(engine.debugWantsPlaybackForTest)
+                XCTAssertFalse(player.allowsCommittedSeekRevealAudioActivation(for:engine))
+                XCTAssertEqual(activationCount,before,"External loss, user pause or paused scrub never reactivates")
+            }
+        }
+    }
+    #endif
+
+    func testNewDragRetiresHeldPreviousCommitBeforeNewestRelease() async throws {
+        let (player, engine, surface, _) = makePlayer(playing: true)
+        let requests = HeldInteractiveSeeks()
+        engine.interactiveSeekHandler = { await requests.seek(progress: $0, duration: $1) }
+        defer { requests.finishAll(); player.stop(); _ = surface }
+        let before = engine.playCallCount
+        player.beginUserScrubInteraction()
+        player.seekAfterSliderCommit(to:0.4)
+        try await wait { requests.count == 1 }
+        // A second finger-down, not its release, supersedes the old commit.
+        player.beginUserScrubInteraction()
+        requests.finish(0,result:240)
+        try await Task.sleep(for:.milliseconds(100))
+        XCTAssertEqual(engine.playCallCount,before)
+        XCTAssertFalse(player.wantsAutoplay)
+        XCTAssertTrue(player.isUserSeeking)
+        player.seekAfterSliderCommit(to:0.55)
+        try await wait { requests.count == 2 }
+        engine.snapshotTime = 330
+        requests.finish(1,result:330)
+        try await wait { engine.playCallCount > before }
+        XCTAssertTrue(player.wantsAutoplay)
+        XCTAssertEqual(player.currentTime,330,accuracy:0.01)
+    }
+
+    func testNilTargetCommitRestoresPlayingIntentButNeverStartsPreviouslyPausedMedia() async throws {
+        for playing in [true,false] {
+            let (player,engine,surface,_) = makePlayer(playing:playing)
+            engine.interactiveSeekHandler = { _,_ in nil }
+            engine.rejectSeekToTimeForTests = true
+            defer { player.stop(); _ = surface }
+            let before=engine.playCallCount
+            player.beginUserScrubInteraction()
+            player.seekAfterSliderCommit(to:0.55)
+            try await wait { !player.isUserSeeking }
+            XCTAssertEqual(player.wantsAutoplay,playing)
+            if playing {
+                XCTAssertGreaterThan(engine.playCallCount,before)
+            } else {
+                XCTAssertEqual(engine.playCallCount,before)
+            }
+            XCTAssertEqual(engine.temporaryAudioSuppressionValues.last,false)
+        }
+    }
+
     func testScriptedContinuousCommitsPreservePlayingIntentAndIgnoreOlderCompletions() async throws {
         let (player, engine, surface, metricsID) = makePlayer(playing: true)
         let requests = HeldInteractiveSeeks()
