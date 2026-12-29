@@ -289,6 +289,7 @@ struct RootTabView: View {
                 ).frame(width: 0, height: 0).allowsHitTesting(false)
             }
         }.environment(\.openVideoAction, openVideo)
+            .environment(\.openOfflineVideoRouteAction,openOfflineVideo)
             .environment(\.openReferenceHistoryRouteAction,openReferenceHistory)
             .environment(\.openLiveRoomAction, openLiveRoom).environment(
             \.prewarmVideoRouteAction, beginPlaybackPreload
@@ -1278,6 +1279,18 @@ struct RootTabView: View {
     func openVideoComment(_ route: VideoCommentRoute) {
         openVideoPayload(video: route.video, route: .comment(route), traceSource: "openVideoComment")
     }
+    func openOfflineVideo(_ video:VideoItem,_ cid:Int) {
+        guard OfflineVideoCacheStore.shared.verifiedExplicitLocalPlayback(bvid:video.bvid,cid:cid) != nil else {
+            playbackLinkIssue="本地缓存文件已失效，请重新下载。";return
+        }
+        cancelPlaybackLinkResolution();recentPlaybackPreloadGate.cancelAdmission()
+        // Explicitly opening a downloaded file must not adopt a remote mini-player,
+        // including the exact same BV/CID. Normal playback routes keep reuse.
+        if InAppMiniPlayerCoordinator.shared.activeSession != nil {InAppMiniPlayerCoordinator.shared.close(flushHistory:true)}
+        if SystemMiniPlayerCoordinator.shared.activeSession != nil {SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()}
+        openVideoPayload(video:video,route:.offline(video,cid),traceSource:"explicitOfflineLocal",
+            prewarmsStartup:false,acceptsAction:false)
+    }
     private func openVideoPayload(
         video: VideoItem, route: StartupMeasuredVideoPayload, traceSource: String, suppressTransitionAnimation: Bool = false,
         prewarmsStartup:Bool=true,acceptsAction:Bool=true,confirmedAdmissionOverride:Double?=nil
@@ -1307,6 +1320,8 @@ struct RootTabView: View {
                     playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"
                 }
                 return
+            }else if case .offline=route {
+                // Explicit completed-download route; the VM revalidates the file.
             }else if case .referencePortraitFeed=route {
                 // Same confirmed owner; only the portrait presentation is platform-specific.
             }else if case .referencePortraitDetail=route {

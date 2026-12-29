@@ -18,6 +18,9 @@ nonisolated struct VideoDetailPlaybackOptions: Equatable, Sendable {
     var foregroundLinkReceipt: SharedForegroundLinkReceipt? = nil
     var macReferenceReceipt:MobileMacReferencePlaybackReceipt?=nil
     var macReferencePending:MobileMacReferencePending?=nil
+    /// Only supplied by the verified completed-download route. Never grants
+    /// a network fallback when the exact local media disappears.
+    var explicitOfflineCID:Int?=nil
     static let performanceTest = VideoDetailPlaybackOptions(
         recordsPlaybackHistory: false, resumesPlaybackHistory: false, usesStartupCaches: false)
 }
@@ -205,7 +208,8 @@ extension UIApplication {
         }
         // A pending or newly resolved reference owner is a distinct user
         // action. It may not steal the retained session during VM construction.
-        if playbackOptions.macReferenceReceipt == nil,playbackOptions.macReferencePending == nil {
+        if playbackOptions.macReferenceReceipt == nil,playbackOptions.macReferencePending == nil,
+           playbackOptions.explicitOfflineCID == nil {
             if let inAppRetainedSession = InAppMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo,
                 explicitCID:playbackOptions.initialSelectedPageCID) {
                 vm.adoptRetainedMiniPlayerSession(inAppRetainedSession, fromInAppMiniPlayer: true)
@@ -1240,6 +1244,13 @@ extension UIApplication {
     }
     func load() async {
         guard !isPlaybackInvalidatedForNavigation else { return }
+        if let offlineCID=playbackOptions.explicitOfflineCID {
+            guard !isPlaybackTerminatedForNavigation else{return}
+            if state == .loaded, stablePlayerViewModel != nil,selectedPlayVariant?.videoURL?.isFileURL==true {return}
+            if !hasStartedInitialLoad {hasStartedInitialLoad=true;initialLoadExecutionCount += 1}
+            loadExplicitOfflinePlayback(cid:selectedCID ?? offlineCID)
+            return
+        }
         if let reference=macReferenceReceipt {
             loadMacReferenceInitial(reference)
             return

@@ -21,7 +21,7 @@ struct OfflineCacheManagementView: View {
     @ObservedObject private var store = OfflineVideoCacheStore.shared
     @ObservedObject private var manager = OfflineVideoDownloadManager.shared
     @EnvironmentObject private var dependencies: AppDependencies
-    @Environment(\.openVideoAction) private var openVideoAction
+    @Environment(\.openOfflineVideoRouteAction) private var openOfflineVideoRouteAction
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.displayScale) private var displayScale
 
@@ -478,7 +478,8 @@ struct OfflineCacheManagementView: View {
         let coverURL = store.localCoverURL(for: entry)
         let siblings = store.siblingPages(for: entry.bvid)
         let item = entry.toVideoItem(coverFileURL: coverURL, siblingPages: siblings.isEmpty ? nil : siblings)
-        openVideoAction?(item)
+        // Pass the selected completed download, not a general VOD route.
+        openOfflineVideoRouteAction?(item,entry.cid)
     }
 }
 
