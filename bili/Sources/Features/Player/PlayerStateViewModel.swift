@@ -4937,10 +4937,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         pause()
     }
     private func handlePictureInPictureWillStop() {
+        (engine as? AVPlayerHLSBridgeEngine)?.setCurrentPiPForwardBufferActive(false)
         shouldPausePlaybackAfterPictureInPictureStops = isAppInBackground
         if shouldPausePlaybackAfterPictureInPictureStops { pauseForBackgroundPictureInPictureDismissal() }
     }
     private func handlePictureInPictureDidStop(isNativeController: Bool) {
+        (engine as? AVPlayerHLSBridgeEngine)?.setCurrentPiPForwardBufferActive(false)
         didFailStandbyPiPHandoff = false
         if isNativeController {
             isNativePictureInPictureActive = false
@@ -7320,6 +7322,7 @@ extension PlayerStateViewModel: AVPictureInPictureControllerDelegate {
             player.didReceiveMiniPlayerPictureInPictureWillStart = true
             player.isPictureInPictureActive = true
             player.cancelMiniPlayerPictureInPictureStartTracking()
+            (player.engine as? AVPlayerHLSBridgeEngine)?.setCurrentPiPForwardBufferActive(true)
             player.onPictureInPictureDidStart?()
         }
     }
@@ -7478,6 +7481,7 @@ extension PlayerStateViewModel: AVPlayerViewControllerDelegate {
         dispatchIfCurrentNativeController(playerViewController) { player in
             player.isNativePictureInPictureActive = true
             player.syncPictureInPictureState()
+            (player.engine as? AVPlayerHLSBridgeEngine)?.setCurrentPiPForwardBufferActive(true)
         }
     }
     nonisolated func playerViewControllerWillStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
