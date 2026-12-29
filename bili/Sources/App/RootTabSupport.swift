@@ -371,9 +371,13 @@ enum StartupMeasuredVideoPayload: Hashable {
     case portraitDetail(PortraitFeedDetailRoute)
     case comment(VideoCommentRoute)
     case part(PlaybackLinkVideoPartRoute)
-    case referenceCard(VideoItem,MobileMacReferencePending)
+    case referenceCard(VideoItem,MobileMacReferencePending,VideoCommentAnchor?)
 
-    var explicitCID:Int? { if case .part(let route)=self {return route.selectedCID};return nil }
+    var explicitCID:Int? {
+        if case .part(let route)=self {return route.selectedCID}
+        if case .referenceCard(_,let pending,_)=self {return pending.requestedCID}
+        return nil
+    }
 }
 struct StartupMeasuredVideoRoute: Hashable {
     let payload:StartupMeasuredVideoPayload
@@ -389,11 +393,11 @@ extension View {
                 switch admitted.payload {
                 case .video(let video):
                     VideoDetailView(seedVideo:video,startupRouteMeasurement:admitted.measurement)
-                case .referenceCard(let seed,let pending):
+                case .referenceCard(let seed,let pending,let anchor):
                     VideoDetailView(seedVideo:seed,
                         playbackOptions:VideoDetailPlaybackOptions(recordsPlaybackHistory:false,
                             resumesPlaybackHistory:false,usesStartupCaches:false,macReferencePending:pending),
-                        startupRouteMeasurement:admitted.measurement)
+                        initialCommentAnchor:anchor,startupRouteMeasurement:admitted.measurement)
                 case .portraitFeed(let route):
                     VideoDetailView(seedVideo:route.startVideo,portraitFeed:route.session,
                         startupRouteMeasurement:admitted.measurement)
