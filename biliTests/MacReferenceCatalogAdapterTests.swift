@@ -185,6 +185,23 @@ import XCTest
             XCTFail("retired owner unexpectedly got a fresh recovery plan")
         }catch CatalogError.changedScope {}
         XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"retired owner must not issue fresh HTTP")
+        // Same physical Mac exact-advertised manual options + executor.
+        // A second real declared representation is in the fixture payload.
+        let manifest=try XCTUnwrap(result.plan.manualManifest)
+        let options=manifest.optionVariants(plan:result.plan)
+        XCTAssertEqual(manifest.options(plan:result.plan),options.map(\.key))
+        let lower=try XCTUnwrap(options.first(where:{$0.key.quality==64}))
+        let switched=try await catalog.exactManualPlan(movie:recoveryMovie,cid:Self.cid,original:result.plan,
+            requested:lower.key,ownerIsCurrent:{true})
+        XCTAssertEqual(switched.variant.quality,64)
+        XCTAssertEqual(MacRenditionKey(switched.variant),lower.key)
+        XCTAssertEqual(switched.manualManifest?.cid,Self.cid)
+        XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"retained advertised manual switch must not fetch again")
+        do{
+            _=try await catalog.exactManualPlan(movie:recoveryMovie,cid:Self.cid,original:result.plan,
+                requested:lower.key,ownerIsCurrent:{false})
+            XCTFail("retired owner obtained a manual plan")
+        }catch CatalogError.changedScope{}
         result.commit()
         // A normal card on iOS uses the same Mac default-entry cache claim,
         // not an old mobile foreground owner; its warm evidence is identical.
@@ -312,7 +329,7 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
             }
         }else if path.contains("/wbi/playurl") {
             Self.record("wbiStart");Self.signalWBI()
-            respond(#"{"code":0,"data":{"quality":80,"accept_quality":[80],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}}"#)
+            respond(#"{"code":0,"data":{"quality":80,"accept_quality":[80,64],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"},{"id":64,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v64.m4s?deadline=1999999999","bandwidth":1100000,"codecs":"avc1.640028","codecid":7,"width":1280,"height":720,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}}"#)
         }else{
             Self.record("unexpected:"+path)
             respond(#"{"code":-404,"message":"unexpected fixture request"}"#)
