@@ -269,18 +269,25 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let video=URL(string:"file:///tmp/fixture-progressive.mp4")!
         let audio=URL(string:"file:///tmp/fixture-audio.m4a")!
         let progressive=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
-            audio:.direct(files:[],fallback:nil))
+            audio:.direct(files:[],fallback:nil,expectsExternalAudio:false))
         guard case .submit(let direct)=progressive else{return XCTFail("progressive/no external track must stay playable")}
         XCTAssertEqual(direct.video,video)
         XCTAssertTrue(direct.audioFiles.isEmpty)
         XCTAssertNil(direct.fallbackAudio)
         XCTAssertNil(direct.deferredInitialPrimary)
         let manual=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
-            audio:.direct(files:[audio],fallback:[]))
+            audio:.direct(files:[audio],fallback:[],expectsExternalAudio:true))
         guard case .submit(let selected)=manual else{return XCTFail("manual exact track must remain")}
         XCTAssertEqual(selected.audioFiles,[audio])
         XCTAssertEqual(selected.fallbackAudio,[])
         XCTAssertEqual(manual.diagnosticLabel,"submit")
+        let expectedButMissing=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.direct(files:[],fallback:nil,expectsExternalAudio:true))
+        XCTAssertEqual(expectedButMissing.diagnosticLabel,"noAdmissibleCandidate")
+        XCTAssertNil(expectedButMissing.selection)
+        let fallbackOnly=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.direct(files:[],fallback:[audio],expectsExternalAudio:true))
+        XCTAssertEqual(fallbackOnly.selection?.fallbackAudio,[audio])
     }
 
     func testSharedPreparationAdmissionValidDeferredRawAndFallbackWithoutForeignOrFailedRoute() throws {
@@ -326,9 +333,22 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(unknown.diagnosticLabel,"noAdmissibleCandidate")
         XCTAssertNil(unknown.selection)
         XCTAssertFalse(receipt.hasExhaustedEligible)
+        var actualConfirmed=MPVAudioStartupPrecheck.Outcome(audioFiles:[],fallbackAudio:nil,allConfirmedUnavailable:true,
+            lastFailedAudioHost:audio.host,lastFailedStatusCode:302,lastFailureReason:"redirect",elapsedMs:1,skippedDeadCount:0,probedCount:1)
+        actualConfirmed.confirmedFailedURLs=[audio]
         let confirmed=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
-            audio:.prechecked(result(confirmed:true),receipt:.init(admitted:[audio],confirmed:[audio])))
+            audio:.prechecked(actualConfirmed,receipt:.init(admitted:[audio],confirmed:[audio])))
         XCTAssertEqual(confirmed.diagnosticLabel,"confirmedExhausted")
+        let scopedOnly=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(result(confirmed:true),receipt:.init(admitted:[],scopedExcluded:[audio])))
+        XCTAssertEqual(scopedOnly.diagnosticLabel,"noAdmissibleCandidate")
+        let mismatchedReceipt=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(actualConfirmed,receipt:receipt))
+        XCTAssertEqual(mismatchedReceipt.diagnosticLabel,"noAdmissibleCandidate")
+        actualConfirmed.confirmedFailedURLs=[video]
+        let mismatchedObservation=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(actualConfirmed,receipt:.init(admitted:[audio],confirmed:[audio])))
+        XCTAssertEqual(mismatchedObservation.diagnosticLabel,"noAdmissibleCandidate")
         var transient=result(confirmed:false)
         transient.transientUnavailableURLs=[audio]
         let temporary=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
@@ -340,9 +360,34 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             audio:.prechecked(result(confirmed:false),receipt:staleReceipt))
         XCTAssertEqual(stale.diagnosticLabel,"stale")
         XCTAssertEqual(SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:false,
-            audio:.direct(files:[],fallback:nil)).diagnosticLabel,"stale")
+            audio:.direct(files:[],fallback:nil,expectsExternalAudio:false)).diagnosticLabel,"stale")
         XCTAssertEqual(SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:false,
             audio:.prechecked(result(confirmed:true),receipt:receipt)).diagnosticLabel,"stale")
+    }
+
+    func testSharedScopedOnlyReceiptRequiresExactCoverageBeforeCompatibility() throws {
+        let primary=URL(string:"https://fixture.bilivideo.com/audio.m4s")!
+        let backup=URL(string:"https://backup-fixture.bilivideo.com/audio.m4s")!
+        let declared=try JSONDecoder().decode(DASHStream.self,from:JSONSerialization.data(withJSONObject:[
+            "id":30280,"baseUrl":primary.absoluteString,"backupUrl":[backup.absoluteString],"codecs":"mp4a.40.2","bandwidth":198618]))
+        let hostOnly=SharedAudioAttemptReceipt(admitted:[],scopedExcluded:[primary,backup])
+        XCTAssertTrue(hostOnly.matchesDeclaredStream(declared))
+        XCTAssertFalse(hostOnly.hasExhaustedEligible)
+        XCTAssertFalse(hostOnly.authorizesCompatibleAudio(for:declared))
+        let partial=SharedAudioAttemptReceipt(admitted:[],scopedExcluded:[primary,backup],confirmed:[primary])
+        XCTAssertFalse(partial.hasExhaustedEligible)
+        XCTAssertFalse(partial.authorizesCompatibleAudio(for:declared))
+        let exactPrior=SharedAudioAttemptReceipt(admitted:[],scopedExcluded:[primary,backup],confirmed:[primary,backup])
+        XCTAssertTrue(exactPrior.hasExhaustedEligible)
+        XCTAssertTrue(exactPrior.authorizesCompatibleAudio(for:declared))
+        XCTAssertFalse(exactPrior.authorizesSecondCompatibleAudio(for:declared))
+        let actualAdmitted=SharedAudioAttemptReceipt(admitted:[primary],scopedExcluded:[backup],confirmed:[primary],redirects:[primary])
+        XCTAssertTrue(actualAdmitted.hasExhaustedEligible)
+        XCTAssertTrue(actualAdmitted.authorizesCompatibleAudio(for:declared))
+        XCTAssertTrue(actualAdmitted.authorizesSecondCompatibleAudio(for:declared))
+        let unprobedAdmitted=SharedAudioAttemptReceipt(admitted:[primary,backup],confirmed:[primary],redirects:[primary])
+        XCTAssertFalse(unprobedAdmitted.hasExhaustedEligible)
+        XCTAssertFalse(unprobedAdmitted.authorizesCompatibleAudio(for:declared))
     }
 
     func testSharedEarlyArbitrationEvidenceCannotRetireAfterVideoJoinOrWithoutProof() {
