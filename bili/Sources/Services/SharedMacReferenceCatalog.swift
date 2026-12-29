@@ -1074,7 +1074,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             supportFormats:data.supportFormats,lastPlayTime:nil,lastPlayCID:nil)
         guard let source=original.manualManifest,
               let projected=MacDeclaredPlaybackPlan.resolve(data:integrated,scope:original.scope,
-                credentialVersion:original.credentialVersion,accountMID:original.accountMID,codec:.automatic,
+                credentialVersion:original.credentialVersion,accountMID:original.accountMID,codec:.auto,
                 preferredQuality:actual,requiresHardwareDecode:false,networkSelection:original.networkSelection,
                 streamSource:original.streamSource) else{return nil}
         // The existing progressive validator requires the exact manifest. This
@@ -1158,7 +1158,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
               original.manualManifest?.bvid==movie.bvid,original.manualManifest?.cid==cid,
               requested != nil || progressive else{throw CatalogError.changedScope}
         let auth=snapshot(),key=startupKey(movie,auth:auth)
-        let codec=requested.map{VideoCodecPreference(codecOrder:[$0.codec])} ?? .automatic
+        let codec=requested.map{VideoCodecPreference(codecOrder:[$0.codec])} ?? .auto
         let source=try await freshExactDeclaredManifest(movie:movie,cid:cid,auth:auth,key:key,
             quality:original.variant.quality,codec:codec,ownerIsCurrent:{[self] in
                 ownerIsCurrent() && isCurrentSelection(original) && NetworkPathSnapshot.shared.networkUnavailable != true
