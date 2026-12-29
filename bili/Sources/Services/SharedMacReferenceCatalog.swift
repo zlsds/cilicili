@@ -1072,12 +1072,17 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let integrated=PlayURLData(code:data.code,message:data.message,durl:data.durl,dash:nil,
             quality:actual,acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,
             supportFormats:data.supportFormats,lastPlayTime:nil,lastPlayCID:nil)
-        guard let plan=MacDeclaredPlaybackPlan.resolve(data:integrated,scope:original.scope,
-            credentialVersion:original.credentialVersion,accountMID:original.accountMID,codec:.automatic,
-            preferredQuality:actual,requiresHardwareDecode:false,networkSelection:original.networkSelection,
-            streamSource:original.streamSource),SharedReferenceDASHPreparation.isSingleProgressive(plan),
-              plan.variant.quality==actual,let primary=plan.variant.videoURL,
-              plan.videoCandidates.contains(primary) else{return nil}
+        guard let source=original.manualManifest,
+              let projected=MacDeclaredPlaybackPlan.resolve(data:integrated,scope:original.scope,
+                credentialVersion:original.credentialVersion,accountMID:original.accountMID,codec:.automatic,
+                preferredQuality:actual,requiresHardwareDecode:false,networkSelection:original.networkSelection,
+                streamSource:original.streamSource) else{return nil}
+        // The existing progressive validator requires the exact manifest. This
+        // temporary cast declaration is local-only, never adopts into playback.
+        let plan=projected.retaining(.init(bvid:source.bvid,cid:source.cid,data:integrated,
+            expiresAt:expiresAt,backup:source.backup,cellular:source.cellular))
+        guard plan.variant.quality==actual,let primary=plan.variant.videoURL,
+              SharedReferenceDASHPreparation.progressiveDeclaredURL(primary,plan:plan) != nil else{return nil}
         return .init(url:primary,backups:plan.videoCandidates.filter{$0 != primary},quality:actual,
             data:integrated,expiresAt:expiresAt,requiresHeaderProxy:requiresHeaderProxy)
     }
