@@ -1042,6 +1042,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         return true
     }
+    private static func admitsAdvertisedAVFallback(_ reason:HLSBridgeFailureReason)->Bool {
+        switch reason.category {
+        case .codecUnsupported,.hardwareDecodeRejected,.decoderFailed:return true
+        default:return false
+        }
+    }
     /// AV/lock-screen/PiP recovery uses the existing shared exact declaration
     /// refresh budget, but only a real current native item can witness terminal
     /// recovery. A still-playing expired item remains intact before replacement.
@@ -1063,19 +1069,33 @@ enum PlayerScrubInteractionSource: String, Sendable {
                   av.currentReferenceNativeItem==item,!self.isUserSeeking else{return false}
             return true
         }
-        guard let ticket=recovery.reserveDeclaredRefresh(plan:initialPlan,trigger:trigger,ownerCurrent:current(),
-            actualNativeTerminal:actualTerminal) else{return false}
+        // A real current AV decoder failure may try its previously advertised
+        // same-quality compatibility rendition before any declaration refresh.
+        let advertisedFallback:MacDeclaredPlaybackPlan? = if case .terminal(let reason)=trigger,
+            actualTerminal,!returnsToMPV,current(),Self.admitsAdvertisedAVFallback(reason) {
+            context.advertisedAVFallback(ownerID:referencePlaybackOwnerID,base:base)
+        }else{nil}
+        let ticket=advertisedFallback==nil ? recovery.reserveDeclaredRefresh(plan:initialPlan,trigger:trigger,ownerCurrent:current(),
+            actualNativeTerminal:actualTerminal):nil
+        guard advertisedFallback != nil || ticket != nil else{return false}
         let taskID=UUID();referenceNativeRecoveryTaskID=taskID
         referenceNativeRecoveryTask=Task{@MainActor [weak self,weak av,weak context] in
+            defer{if let ticket{recovery.abandonDeclaredRefresh(ticket)}}
             guard let self,let av,let context else{return}
             defer{if self.referenceNativeRecoveryTaskID==taskID{self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil}}
             var postCommitFence:ReferenceOwnerFence?
             var committedRevision:UInt64?
             do{
-                let result=try await recovery.resolveDeclaredRefresh(ticket,ownerCurrent:current)
+                let next:MacDeclaredPlaybackPlan
+                if let advertisedFallback{next=advertisedFallback}
+                else if let ticket{next=try await recovery.resolveDeclaredRefresh(ticket,ownerCurrent:current).plan}
+                else{throw CancellationError()}
                 guard current(),!Task.isCancelled else{throw CancellationError()}
-                guard let committed=context.commitRecoveredPlan(result.plan,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,base:base,
-                    apply:{self.commitReferenceRecoveredSource(expected:base,replacement:$0,fence:fence,engine:av)}) else{throw CancellationError()}
+                let apply:(PlayerStreamSource)->Bool={self.commitReferenceRecoveredSource(expected:base,replacement:$0,fence:fence,engine:av)}
+                let committed = if advertisedFallback != nil {
+                    context.commitAdvertisedAVFallback(next,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,base:base,apply:apply)
+                }else{context.commitRecoveredPlan(next,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,base:base,apply:apply)}
+                guard let committed else{throw CancellationError()}
                 if returnsToMPV {
                     // Return path verifies the newly current plan again before
                     // releasing the still-working native AV item.
@@ -6044,7 +6064,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
                     return
                 }
-                try await self.preparePlatformMedia(source: effectivePreparationSource, using: self.engine, generation: preparationGeneration)
+                try await self.preparePlatformMedia(source: effectivePreparationSource, using: self.engine, generation: preparationGeneration,
+                    allowsInitialAdvertisedAVFallback:true)
                 let stillAuthorized = isDetachedMPVPrepare
                     ? ActivePlaybackCoordinator.shared.isActive(self) && self.canActivatePlayback(allowsDetachedSurface: true)
                     : self.canActivatePlayback(generation: baselineSurfaceGeneration)
@@ -6154,7 +6175,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private struct ReferencePlatformPreparationRetired: Error {}
     private func preparePlatformMedia(
         source: PlayerStreamSource, using candidate: PlayerRenderingEngine,
-        generation: Int, preservesCurrentItem: Bool = false
+        generation: Int, preservesCurrentItem: Bool = false, allowsInitialAdvertisedAVFallback:Bool=false
     ) async throws {
         guard let context = referencePlaybackContext else {
             if preservesCurrentItem {
@@ -6163,18 +6184,31 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return
         }
         let owner = referencePlaybackOwnerID
-        let capturedPlanGeneration = context.planGeneration
+        var capturedPlanGeneration = context.planGeneration
         func currentReferencePreparation() -> Bool {
             !Task.isCancelled && !isTerminated && engine === candidate && mediaPreparationGeneration == generation
                 && referencePlaybackContext === context && context.owns(ownerID: owner)
                 && (!(candidate is AVPlayerHLSBridgeEngine) || context.planGeneration == capturedPlanGeneration)
         }
         guard currentReferencePreparation() else { throw ReferencePlatformPreparationRetired() }
+        // Only actual initial video preparation may use the automatic decoder
+        // compatibility policy. Manual and external/native mode transitions
+        // preflight their exact chosen declaration and never silently switch.
+        func commitInitialAVFallback()->PlayerStreamSource? {
+            guard allowsInitialAdvertisedAVFallback,!preservesCurrentItem,!candidate.hasMedia,!hasPresentedPlayback,
+                  capturedPlanGeneration==0,currentReferencePreparation(),let fence=referenceOwnerFence(for:candidate),
+                  let fallback=context.advertisedAVFallback(ownerID:owner,base:source),
+                  let committed=context.commitAdvertisedAVFallback(fallback,expected:context.currentPlan,ownerID:owner,base:source,
+                    apply:{self.commitReferenceRecoveredSource(expected:source,replacement:$0,fence:fence,engine:candidate)}) else{return nil}
+            capturedPlanGeneration=context.planGeneration
+            return context.sourceForAVTransition(base:committed,position:source.resumeTime,mode:source.playbackContentMode)
+        }
         let preparedSource: PlayerStreamSource
         if candidate is AVPlayerHLSBridgeEngine {
-            guard let current = context.sourceForAVTransition(base: source, position: source.resumeTime, mode: source.playbackContentMode),
-                  AVPlayerHLSBridgeEngine.canPrepareStreamSource(current) else { throw PlayerEngineError.unsupportedMedia }
-            preparedSource = current
+            if let current=context.sourceForAVTransition(base:source,position:source.resumeTime,mode:source.playbackContentMode),
+               AVPlayerHLSBridgeEngine.canPrepareStreamSource(current){preparedSource=current}
+            else if let fallback=commitInitialAVFallback(){preparedSource=fallback}
+            else{throw PlayerEngineError.unsupportedMedia}
         } else if let mpvEngine = candidate as? MPVPlayerRenderingEngine {
             guard let current = context.sourceForPlatformTransition(base: source, position: source.resumeTime, mode: source.playbackContentMode),
                   source.playbackContentMode == .video else { throw PlayerEngineError.unsupportedMedia }
@@ -6193,7 +6227,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
             guard currentReferencePreparation(), !(error is CancellationError) else {
                 throw ReferencePlatformPreparationRetired()
             }
-            throw error
+            if candidate is AVPlayerHLSBridgeEngine,let reason=candidate.lastFailureReason,
+               Self.admitsAdvertisedAVFallback(reason),let fallback=commitInitialAVFallback() {
+                do{try await candidate.prepare(source:fallback)}catch {
+                    guard currentReferencePreparation(),!(error is CancellationError) else{throw ReferencePlatformPreparationRetired()}
+                    throw error
+                }
+            }else{throw error}
         }
         guard currentReferencePreparation() else { throw ReferencePlatformPreparationRetired() }
     }
