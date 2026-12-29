@@ -357,6 +357,17 @@ private nonisolated final class DesktopRequestCancellation: @unchecked Sendable{
 /// The reference catalog's account/preferences are owned by the caller's
 /// actual app account store. Desktop keeps its original standard defaults;
 /// iOS passes its already existing LibraryStore/SessionStore and risk owner.
+/// Exact confirmed reference route lifetime. Thread-safe for the existing
+/// relay/native queue's cancellation fence; it cannot prove a credential or
+/// authorize a URL by itself.
+nonisolated final class SharedReferenceOwnerAuthority:@unchecked Sendable {
+    let id:UUID
+    private let lock=NSLock()
+    private var live=true
+    init(id:UUID){self.id=id}
+    var isLive:Bool{lock.withLock{live}}
+    func retire(){lock.withLock{live=false}}
+}
 nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     struct AccountPolicy:Equatable,Sendable {
         let multiAccountEnabled:Bool
@@ -3019,8 +3030,32 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             requestedCID:selected,expiresAt:Date().addingTimeInterval(20),
             preflightReservation:verifiedReservation,viewNetworkWindow:viewNetworkWindowBox.withLock{$0}))
     }
+    /// Non-measurement confirmed route authority. Minted by the actual
+    /// platform adapter before creating its single foreground Catalog task.
+    /// It is not a tap and never grants a native handoff on its own.
+    @MainActor struct ReferenceConfirmedDemand {
+        let ownerID:UUID
+        let bvid:String?
+        let aid,page,cid:Int?
+        let confirmedAt:Double
+        let issuedAt:UInt64
+        let scope:SharedForegroundLinkScope
+        let ownerIsCurrent:@MainActor @Sendable ()->Bool
+    }
+    nonisolated struct ReferenceColdStartupProof:Sendable {
+        let ownerID:UUID
+        let entry:PlaybackLoadEntryIntent
+        let bvid:String
+        let cid,requestedQuality:Int
+        let origin:MPVExhaustedAudioLaneRecovery.ResponseOrigin
+        fileprivate init(ownerID:UUID,entry:PlaybackLoadEntryIntent,bvid:String,cid:Int,requestedQuality:Int,
+            origin:MPVExhaustedAudioLaneRecovery.ResponseOrigin) {
+            self.ownerID=ownerID;self.entry=entry;self.bvid=bvid;self.cid=cid;self.requestedQuality=requestedQuality;self.origin=origin
+        }
+    }
     nonisolated struct ReferenceTrace:Sendable {
         let ownerID:UUID?
+        let coldStartupProof:ReferenceColdStartupProof?
         let producerOrder:UInt64
         let cacheDisposition:String
         let origin:MacStartupResponseOrigin
@@ -3035,6 +3070,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         resolvedSearchReceipt:ResolvedSearchDetailReceipt?=nil,
         onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil,immediateAdmission:Bool=false,
         demandDetailObserver:MacDemandDetailObserver?=nil,referenceOwnerID:UUID?=nil,
+        referenceDemand:ReferenceConfirmedDemand?=nil,
         onReferenceReady:(@MainActor @Sendable (ReferenceTrace)->Void)?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
         try Task.checkCancellation()
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
@@ -3216,8 +3252,32 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             }
             StartupTapMeasurementLedger.shared.evidence(tap,values:["macReadyAudioCapability":reason])
         }
+        var referenceProof:ReferenceColdStartupProof?
+        if let demand=referenceDemand,referenceOwnerID==demand.ownerID,demand.ownerIsCurrent(),
+           let actualOrigin=value.raw.audioRecoveryLaneOrigin,
+           value.details.bvid==movie.bvid,
+           actualOrigin.requestStartedAt>=demand.issuedAt,
+           demand.scope.requestedQuality==quality,
+           demand.scope.matches(actualOrigin.scope,bvid:movie.bvid,cid:value.cid) {
+            let exactInput=(demand.bvid==nil || demand.bvid==movie.bvid)
+                && (demand.aid==nil || demand.aid==value.details.aid)
+                && (demand.bvid != nil || demand.aid != nil)
+            let explicitRequestedPart=(demand.cid==value.cid || (demand.cid==nil && demand.page != nil &&
+                value.details.pages?.contains(where:{$0.page==demand.page && $0.cid==value.cid})==true))
+            let entryAllowed=entryIntent == .newOpen && demand.cid==nil && demand.page==nil
+                || entryIntent == .manualPage && resolvedDetails != nil && selectedCID==value.cid && explicitRequestedPart
+            let decision=SharedForegroundStartupAdmission.disposition(entryAllowed:entryAllowed,
+                cacheMiss:measuredCache=="miss",foreground:value.requestSource == .foreground,
+                responseIsWBI:value.responseOrigin == .wbi,
+                identityMatches:exactInput && value.cid>0 && value.completedAt.isFinite &&
+                    value.completedAt>=demand.confirmedAt && value.completedAt-demand.confirmedAt<=30)
+            if decision == .admitted {
+                referenceProof=ReferenceColdStartupProof(ownerID:demand.ownerID,entry:entryIntent,bvid:movie.bvid,
+                    cid:value.cid,requestedQuality:quality,origin:actualOrigin)
+            }
+        }
         let referenceTrace=ReferenceTrace(ownerID:referenceOwnerID ?? startupTapIntent?.id ?? reusedOwner ?? commit?.ownerID,
-            producerOrder:responseOrder ?? demandOrder,cacheDisposition:warmUse,origin:value.responseOrigin,
+            coldStartupProof:referenceProof,producerOrder:responseOrder ?? demandOrder,cacheDisposition:warmUse,origin:value.responseOrigin,
             requestSource:value.requestSource,cid:value.cid,requestedQuality:quality,selectedQuality:plan.variant.quality,
             networkEpoch:key.scope.network.networkGeneration,joinBudgetNanoseconds:SharedStartupSeedCID.maximumSpeculativeJoinNanoseconds,
             detailsWorkMs:value.detailWorkMs,playURLWorkMs:value.playURLWorkMs,readyAt:CACurrentMediaTime())

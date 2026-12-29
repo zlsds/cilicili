@@ -1255,20 +1255,25 @@ struct RootTabView: View {
         if MacReferencePlaybackMode.isEnabled {
             if case .part(let part)=route,part.macReferenceReceipt != nil {
                 // Already resolved by the common Catalog; do not resolve twice.
+            }else if case .referenceCard=route {
+                // A single pending Catalog owner travels with the destination.
             }else if case .video(let seed)=route {
                 guard !InAppMiniPlayerCoordinator.shared.hasRetainedSession(for:seed),
                       !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for:seed) else{
                     playbackLinkIssue="Mac 参考后端要求新的冷播放窗口"
                     return
                 }
+                cancelPlaybackLinkResolution()
                 recentPlaybackPreloadGate.cancelAdmission()
-                startPlaybackLinkResolution{api in
-                    do {
-                        let reference=try await api.macReferenceCoordinator.openCard(video:seed)
-                        return .videoPart(.init(video:reference.video,selectedCID:reference.cid,
-                            commentAnchor:nil,macReferenceReceipt:reference))
-                    }catch is CancellationError {return .playbackUnavailable("参考后端请求已取消")}
-                    catch {return .playbackUnavailable("Mac 参考后端仅支持已迁移的从头播放 UGC DASH：\(error.localizedDescription)")}
+                do {
+                    let pending=try dependencies.api.macReferenceCoordinator.beginCard(video:seed)
+                    // Push now, as in ordinary playback. The VM awaits the
+                    // same owner while the side-window transition runs.
+                    openVideoPayload(video:seed,route:.referenceCard(seed,pending),traceSource:"macReferenceShared",
+                        suppressTransitionAnimation:suppressTransitionAnimation,prewarmsStartup:false,
+                        acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
+                }catch{
+                    playbackLinkIssue="Mac 参考后端仅支持已迁移的从头播放 UGC DASH：\(error.localizedDescription)"
                 }
                 return
             }else{
