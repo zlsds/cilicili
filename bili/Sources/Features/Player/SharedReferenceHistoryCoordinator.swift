@@ -18,7 +18,7 @@ import Foundation
         let prefetch: Task<VideoHistoryProgress?, Never>?
         let bvid: String
     }
-    private struct Initial {
+    private nonisolated struct Initial: Sendable {
         let request: CloudHistoryReadRequest
         let lease: StartupPlayURLRequestLease
     }
@@ -159,10 +159,23 @@ import Foundation
     /// The actual native submission boundary consumes the initial lease. An
     /// invalid read identity must reset only the automatic target, not explicit
     /// history/recovery/navigation intent.
-    func validateInitialBeforeNativeSubmit(catalog: DesktopCatalog) -> Bool {
-        guard let initial else { return true }
+    enum InitialAdmission: Sendable {
+        case none
+        case denied
+        case authorized(@Sendable () -> Bool)
+    }
+
+    func takeInitialAdmission(catalog: DesktopCatalog) -> InitialAdmission {
+        guard let initial else { return .none }
         self.initial = nil
-        return initial.lease.isActive && catalog.cloudHistoryReadRequest() == initial.request
+        guard initial.lease.isActive, catalog.cloudHistoryReadRequest() == initial.request,
+              let authorization = catalog.cloudHistoryNativeAuthorization(initial.request) else { return .denied }
+        return .authorized { initial.lease.isActive && authorization() }
+    }
+
+    func validateInitialBeforeNativeSubmit(catalog: DesktopCatalog) -> Bool {
+        if case .denied = takeInitialAdmission(catalog: catalog) { return false }
+        return true
     }
 
     /// The native adapter calls this from actual controls/frame observation.

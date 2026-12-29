@@ -1470,6 +1470,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
     let recoveryHeaders: MPVHTTPHeaderConfiguration
     let headers: MPVHTTPHeaderConfiguration
     let resumeTime: TimeInterval
+    let resumeAuthorization: (@Sendable () -> Bool)?
+    let onResumeTargetRejected: (@Sendable () -> Void)?
     let isVideoEnabled: Bool
     let forceHardwareDecode: Bool
     let playbackRate: Double
@@ -2054,9 +2056,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 let startValue: String
                 if let benchStart = self.autoBenchConfig?.startSeconds {
                     startValue = String(format: "%.3f", benchStart)
-                } else if request.resumeTime > 0.1 {
+                } else if request.resumeTime > 0.1, request.resumeAuthorization?() != false {
                     startValue = String(format: "%.3f", request.resumeTime)
                 } else {
+                    if request.resumeTime > 0.1 { request.onResumeTargetRejected?() }
                     startValue = "none"
                 }
                 Self.setPropertyString(handle, "start", startValue)
@@ -2375,7 +2378,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        func seek(to target: TimeInterval, keyframesOnly: Bool = false, completion: (@Sendable () -> Void)? = nil) {
+        func seek(to target: TimeInterval, keyframesOnly: Bool = false,
+                  authorization: (@Sendable () -> Bool)? = nil,
+                  onNativeCommandIssued: (@Sendable (Double) -> Void)? = nil,
+                  completion: (@Sendable () -> Void)? = nil) {
             let (generation, epoch) = positionCacheLock.withLock { ($0.generation, $0.seekGeneration) }
             let mode = keyframesOnly ? "absolute+keyframes" : "absolute"
             let targetString = String(format: "%.3f", max(target, 0))
@@ -2402,7 +2408,17 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         && state.requestedSeekTarget == target
                         && !state.isSeekSubmitted(epoch)
                 }) else { return }
+                if authorization?() == false {
+                    self.positionCacheLock.withLock { $0.submitted(epoch, succeeded: false) }
+                    return
+                }
                 if self.audioStartup.experimentalRelayCommandID != nil, self.acceptedMobileLocalAudioOwner == nil {
+                    // A history seek's authority must never be lost in the
+                    // legacy user-seek coalescing slot.
+                    if authorization != nil {
+                        self.positionCacheLock.withLock { $0.submitted(epoch, succeeded: false) }
+                        return
+                    }
                     // Initial local audio attach is still in-flight/unverified: coalesce and retain
                     // the latest seek target instead of discarding mobileLocalAudio underneath it.
                     self.pendingLocalAudioSeek = SharedPendingLocalAudioSeek(
@@ -2441,6 +2457,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         self.acceptedMobileLocalAudioSeekEpoch = 0
                     }
                 }
+                guard authorization?() != false else {
+                    self.positionCacheLock.withLock { $0.submitted(epoch, succeeded: false) }
+                    return
+                }
+                onNativeCommandIssued?(CACurrentMediaTime())
                 let status = Self.runCommand(handle, ["seek", targetString, mode])
                 self.positionCacheLock.withLock { state in
                     guard state.generation == self.currentGeneration else { return }
@@ -6115,6 +6136,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             isWaitingForInitialExternalAudioOpen = (deferredInitialPrimary != nil)
             audioReceiptContext = audioAttemptReceipt == nil ? nil : (generation,audioRecoveryScope,capturedAudioProbeContextToken,
                 .init(generation:generation,seekEpoch:currentSeekFenceGeneration))
+            let actualReferenceResumeTime = viewModel?.validatedReferenceHistoryResumeTime(source.resumeTime) ?? source.resumeTime
+            if actualReferenceResumeTime != source.resumeTime {
+                self.source = source.withResumeTime(actualReferenceResumeTime, preservingInitialDiagnostic: true)
+            }
             let request = MPVLoadRequest(
                 primaryURL: resolvedPrimaryURLString,
                 directVideoOpenCandidate: attemptedDirectVideoURL.flatMap { candidate in
@@ -6143,7 +6168,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 recoveryHeaders: Self.buildHTTPHeaderConfiguration(referer: "https://www.bilibili.com/",
                     httpHeaders: DASHAudioRecovery.mediaHeaders(referenceEffectiveSource.httpHeaders)),
                 headers: headers,
-                resumeTime: source.resumeTime,
+                resumeTime: actualReferenceResumeTime,
+                resumeAuthorization: viewModel?.takeReferenceNativeInitialAuthorization(),
+                onResumeTargetRejected: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isCurrentGeneration(generation) else { return }
+                        self.viewModel?.rejectReferenceNativeInitialTarget(actualReferenceResumeTime)
+                        self.cachedCurrentTime = 0
+                    }
+                },
                 isVideoEnabled: !isAudioOnly && !isVideoSurfaceSuspendedForBackgroundPlayback,
                 forceHardwareDecode: forceHardwareDecode,
                 playbackRate: currentRate,
@@ -6241,13 +6274,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 else{return false}
                 return true
             }()
-            if (!authorizedTapSignal && !directStartupAllowed && !authorizedReferenceSignal) || source.resumeTime > 0.25 || !request.isVideoEnabled ||
+            if (!authorizedTapSignal && !directStartupAllowed && !authorizedReferenceSignal) || actualReferenceResumeTime > 0.25 || !request.isVideoEnabled ||
                 viewModel?.wantsAutoplay != true || viewModel?.isPictureInPictureActive != false ||
                 UIApplication.shared.applicationState != .active {
                 activeForegroundStartupGrant?.retire()
                 startedRelay?.discardVideoStartupHandoff()
             }
-            if authorizedTapSignal || authorizedReferenceSignal,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
+            if authorizedTapSignal || authorizedReferenceSignal,actualReferenceResumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
                UIApplication.shared.applicationState == .active,
                let relay=startedRelay,self.videoRangeRelay===relay,let localURL=URL(string:resolvedPrimaryURLString) {
                 relay.admitNativeBodyHealthSample(sessionID:"\(source.metricsID)-\(generation)",planScope:audioRecoveryScope,
@@ -6614,9 +6647,42 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     // MARK: - Seeking & Buffering
 
+    /// A shared late history receipt is not an explicit user seek. Preserve
+    /// the tap ledger, and mark the issue time only on the real native queue.
+    func applyReferenceLateHistorySeek(_ seek: SharedReferenceHistoryCoordinator.LateSeek,
+                                      diagnosticsOwnerID: UUID?) -> TimeInterval? {
+        #if canImport(Libmpv)
+        guard hasMedia, runtime != nil, seek.authorization(), !isWaitingForExternalAudio else { return nil }
+        let target = clampSeekTime(seek.target, durationHint: nil)
+        guard target > 0.25 else { return nil }
+        let intent = source?.startupTapIntent, attempt = tapAttempt
+        if let intent, let attempt, let diagnosticsOwnerID {
+            _ = StartupTapMeasurementLedger.shared.registerLateHistorySeek(intent, owner: diagnosticsOwnerID,
+                cid: seek.cid, attempt: attempt, receipt: seek.receipt)
+        }
+        let receipt = seek.receipt, bvid = source?.metricsID ?? "-", cid = seek.cid
+        return submitSeek(to: target, explicit: false, authorization: seek.authorization, onNativeCommandIssued: { at in
+            receipt.markIssued(at: at)
+            if let attempt {
+                Task { @MainActor in
+                    StartupTapMeasurementLedger.shared.recordLateHistorySeekIssued(receipt,
+                        tapID: intent?.id, bvid: bvid, cid: cid, nativeAttemptID: attempt)
+                }
+            }
+        })
+        #else
+        return nil
+        #endif
+    }
+
     func seek(toTime time: TimeInterval) -> TimeInterval? {
-        invalidateTapMeasurement(reason:"seek")
-        guard hasMedia else { return nil }
+        submitSeek(to: time, explicit: true)
+    }
+    private func submitSeek(to time: TimeInterval, explicit: Bool,
+                            authorization: (@Sendable () -> Bool)? = nil,
+                            onNativeCommandIssued: (@Sendable (Double) -> Void)? = nil) -> TimeInterval? {
+        if explicit { invalidateTapMeasurement(reason:"seek") }
+        guard hasMedia, authorization?() != false else { return nil }
         retireReferenceRetainedAudio()
         cancelLiveScrubPreview()
         disposeActiveBackupProbeLease()
@@ -6637,7 +6703,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         isEOFReached = false
         #if canImport(Libmpv)
             runtime?.recordSeekTarget(target, generation: playbackGeneration)
-            runtime?.seek(to: target)
+            runtime?.seek(to: target, authorization: authorization, onNativeCommandIssued: onNativeCommandIssued)
         #endif
         if wantsPlayback { publishPlaybackState(.buffering) }
         return target

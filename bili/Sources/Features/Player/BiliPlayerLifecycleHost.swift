@@ -423,6 +423,7 @@ struct PlayerPlaybackProgressContext {
     let historyVideo: VideoItem?
     let historyCID: Int?
     let historyDuration, durationHint, playerDuration: TimeInterval?
+    var referencePlayer: PlayerStateViewModel? = nil
 }
 
 @MainActor final class PlayerPlaybackProgressCoordinator: ObservableObject {
@@ -443,7 +444,10 @@ struct PlayerPlaybackProgressContext {
             return }
         let duration = context.historyDuration ?? context.durationHint ?? context.playerDuration
         let cid = context.historyCID ?? historyVideo.cid
-        context.libraryStore.recordPlaybackProgress(video: historyVideo, cid: cid, progress: time, duration: duration)
+        let referenceHandled = context.referencePlayer?.saveReferenceHistoryProgress(time, duration: duration) == true
+        if !referenceHandled {
+            context.libraryStore.recordPlaybackProgress(video: historyVideo, cid: cid, progress: time, duration: duration)
+        }
         HomeRecommendFeedbackCenter.shared.recordPlayProgress(video: historyVideo, progress: time, duration: duration)
         let storedForDailyPicks = DailyPicksStoredVideo(video: historyVideo)
         let dailyPicksMID =
@@ -457,6 +461,7 @@ struct PlayerPlaybackProgressContext {
                 duration: duration,
                 accountMID: dailyPicksMID)
         }
+        if referenceHandled { historyProgressLane.cancel(); return }
         let api = context.dependencies.api
         let pgcSeasonID = historyVideo.pgcSeasonID
         let pgcEpisodeID = historyVideo.pgcEpisodeID
@@ -668,7 +673,7 @@ struct BiliPlayerViewRuntimeContextBuilder {
         PlayerPlaybackProgressContext(
             dependencies: dependencies, libraryStore: libraryStore, historyVideo: historyVideo, historyCID: historyCID,
             historyDuration: historyDuration, durationHint: configuration.durationHint,
-            playerDuration: viewModel.duration)
+            playerDuration: viewModel.duration, referencePlayer: viewModel)
     }
     private var visibilityActions: BiliPlayerPlaybackControlsVisibilityActions {
         BiliPlayerPlaybackControlsVisibilityActions(
