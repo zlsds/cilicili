@@ -158,6 +158,15 @@ nonisolated enum MacReferencePlaybackMode {
         guard bvid==movie.bvid,cid==self.cid,isCurrent() else{retire();return nil}
         return plan
     }
+    /// Only the actual foreground assignment (spent route receipt) can
+    /// adopt a preview prepared from the same immutable shared READY producer.
+    /// A speculative candidate cannot mint or replace foreground authority.
+    func matchesSpeculativeStandby(_ candidate:SharedSpeculativePlaybackPlanReceipt)->Bool {
+        guard spent,enginePreference == .avPlayer,isCurrent(),initialHistorySourceCommitted,initialResumeTarget==0,
+              candidate.key==key,candidate.cid==cid,candidate.movie.bvid==movie.bvid,
+              let catalog=coordinator?.catalog else{return false}
+        return catalog.matchesForegroundSpeculativeReceipt(candidate,plan:plan,trace:trace,ownerID:id)
+    }
     /// Same shared Catalog cache-commit method as Desktop, after the current
     /// adapter assigns the exact authoritative plan. No raw response escapes
     /// a canceled old route or promotes the old mobile preload cache.

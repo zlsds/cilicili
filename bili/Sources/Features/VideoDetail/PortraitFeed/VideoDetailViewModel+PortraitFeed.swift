@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 import UIKit
 
@@ -35,6 +36,16 @@ nonisolated enum PortraitFeedAutoAdvancePolicy {
     }
 }
 
+/// Pure UI decision; never waits on playback, changes media or grants audio.
+nonisolated enum ReferencePortraitStandbyVisualHandoffPolicy {
+    enum Decision:Equatable,Sendable {case promoted,holdPreview,cover}
+    static let deadlineNanoseconds:UInt64=350_000_000
+    static func decide(promoted:Bool,exactPending:Bool,deadlineElapsed:Bool)->Decision {
+        if promoted{return .promoted}
+        return exactPending && !deadlineElapsed ? .holdPreview:.cover
+    }
+}
+
 @MainActor struct PortraitFeedStandbyEntry {
     let bvid: String
     let cid: Int
@@ -44,6 +55,14 @@ nonisolated enum PortraitFeedAutoAdvancePolicy {
     let playerViewModel: PlayerStateViewModel
     // Nil when the standby cannot enter the automatic DASH audio planner.
     var backupAudioPreferenceSnapshot: Bool? = nil
+    // Pure speculative common READY proof; no foreground receipt/permission
+    // is minted until an actual confirmed swipe claims the same producer.
+    var referenceReceipt:SharedSpeculativePlaybackPlanReceipt?=nil
+    var referenceSource:PlayerStreamSource?=nil
+    var referenceOriginID:UUID?=nil
+    /// Revocable preview-only owner, deliberately not a foreground receipt.
+    /// Actual remote range admission cannot rely solely on the UI actor.
+    var referencePreviewAuthority:SharedReferenceOwnerAuthority?=nil
 }
 
 /// Portrait player behavior of the detail view model (Issue #78). Swiping reuses the in-place content switch
@@ -88,7 +107,20 @@ extension VideoDetailViewModel {
         return libraryStore.prefersBackupAudioURL
     }
     private func isPortraitFeedStandbyEntryUsable(_ entry: PortraitFeedStandbyEntry, bvid: String, cid: Int) -> Bool {
-        isPortraitFeedStandbyEngineEligible
+        if let candidate=entry.referenceReceipt {
+            guard isMacReferenceRoute,isPortraitFeedStandbyEngineEligible,
+                  libraryStore.playbackEnginePreference == .avPlayer,
+                  let origin=macReferenceReceipt,origin.id==entry.referenceOriginID,origin.isCurrentScope(),
+                  entry.bvid==bvid,entry.cid==cid,entry.referenceSource != nil,
+                  entry.referencePreviewAuthority?.isLive==true,
+                  !entry.playerViewModel.isTerminated,!entry.playerViewModel.isStandbyPrewarmFailed,
+                  let catalog=origin.catalogIfCurrent,catalog.isCurrentSpeculativeReceipt(candidate)
+            else{return false}
+            return true
+        }
+        // An old independently-selected standby must never enter a shared route.
+        guard !isMacReferenceRoute else{return false}
+        return isPortraitFeedStandbyEngineEligible
             && entry.bvid == bvid
             && entry.cid == cid
             && entry.backupAudioPreferenceSnapshot == portraitStandbyBackupAudioPreference(for: entry.selectedVariant)
@@ -101,14 +133,77 @@ extension VideoDetailViewModel {
             let entry = portraitFeedStandbyEntry,
             isPortraitFeedStandbyEntryUsable(entry, bvid: video.bvid, cid: targetCID)
         else { return false }
+        // A completed paused preview may be held visually while the actual
+        // confirmed Catalog owner resolves. This is not native promotion.
+        if entry.referenceReceipt != nil && !entry.playerViewModel.isStandbyReady{return false}
         return entry.playerViewModel.standbyPreviewAVPlayer === previewPlayer
     }
+    func hasPendingReferencePortraitLiveHandoff(for video:VideoItem,previewPlayer:AVPlayer?)->Bool {
+        guard let previewPlayer,let entry=pendingReferencePortraitStandby,
+              detail.bvid==video.bvid,entry.bvid==video.bvid,
+              pendingReferencePortraitStandbyScopeIsCurrent(),
+              entry.playerViewModel.standbyPreviewAVPlayer===previewPlayer else{return false}
+        return true
+    }
+    private func pendingReferencePortraitStandbyScopeIsCurrent()->Bool {
+        guard let entry=pendingReferencePortraitStandby,let candidate=entry.referenceReceipt,
+              let routeID=pendingReferencePortraitStandbyOwnerID,
+              let pending=activeMacReferencePending,pending.id==routeID,pending.ownerAuthority.isLive,
+              pending.bvid==entry.bvid,detail.bvid==entry.bvid,
+              !isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation,
+              UIApplication.shared.applicationState == .active,isPortraitFeedStandbyEngineEligible,
+              libraryStore.playbackEnginePreference == .avPlayer,
+              !entry.playerViewModel.isTerminated,!entry.playerViewModel.isStandbyPrewarmFailed,
+              PlayURLMediaExpiration.isReusable(expirationDate:candidate.expiresAt),
+              api.macReferenceCoordinator.catalog.startupSpeculationIdentity(candidate.movie)==candidate.key else{return false}
+        // Confirmed claim may already have detached the unopened READY
+        // package. The speculative broker is not a valid current-demand
+        // predicate here; exact actual foreground receipt still gates bind.
+        return true
+    }
+    func observePendingReferencePortraitStandbyScope() {
+        guard let pendingID=pendingReferencePortraitStandbyOwnerID,pendingReferencePortraitStandby != nil else{return}
+        pendingReferenceStandbyCancellables.removeAll()
+        let retireIfInvalid:@MainActor @Sendable ()->Void={[weak self] in
+            guard let self,self.pendingReferencePortraitStandbyOwnerID==pendingID else{return}
+            if !self.pendingReferencePortraitStandbyScopeIsCurrent(){
+                self.clearPendingReferencePortraitStandby()
+                self.portraitFeed?.pagingPresenter?.portraitFeedUpdateStandbyPreview(for:nil,player:nil)
+            }
+        }
+        let notifications=NotificationCenter.default
+        Publishers.Merge(notifications.publisher(for:.biliPlaybackNetworkClassDidChange),
+            notifications.publisher(for:.biliPlaybackConnectivityDidChange))
+            .sink{_ in Task{@MainActor in retireIfInvalid()}}.store(in:&pendingReferenceStandbyCancellables)
+        sessionStore.$accountConfigurationVersion.dropFirst()
+            .sink{_ in Task{@MainActor in retireIfInvalid()}}.store(in:&pendingReferenceStandbyCancellables)
+        libraryStore.objectWillChange
+            .sink{_ in Task{@MainActor in retireIfInvalid()}}.store(in:&pendingReferenceStandbyCancellables)
+        notifications.publisher(for:UIApplication.willResignActiveNotification)
+            .sink{[weak self] _ in Task{@MainActor in
+                guard let self,self.pendingReferencePortraitStandbyOwnerID==pendingID else{return}
+                self.clearPendingReferencePortraitStandby()
+                self.portraitFeed?.pagingPresenter?.portraitFeedUpdateStandbyPreview(for:nil,player:nil)
+            }}.store(in:&pendingReferenceStandbyCancellables)
+    }
+    func clearPendingReferencePortraitStandby(stopsPending:Bool=true) {
+        let entry=pendingReferencePortraitStandby
+        pendingReferenceStandbyCancellables.removeAll()
+        pendingReferencePortraitStandby=nil;pendingReferencePortraitStandbyOwnerID=nil
+        entry?.referencePreviewAuthority?.retire()
+        if stopsPending,let entry,stablePlayerViewModel !== entry.playerViewModel {
+            entry.playerViewModel.stop(reason:.replacedByAnotherPlayer)
+        }
+    }
     func clearPortraitFeedStandby() {
+        clearPendingReferencePortraitStandby()
         portraitFeedStandbyTask?.cancel()
         portraitFeedStandbyTask = nil
+        referencePortraitStandbyCancellables.removeAll()
         portraitFeed?.pagingPresenter?.portraitFeedUpdateStandbyPreview(for: nil, player: nil)
         if let entry = portraitFeedStandbyEntry {
             portraitFeedStandbyEntry = nil
+            entry.referencePreviewAuthority?.retire()
             entry.playerViewModel.stop(reason: .replacedByAnotherPlayer)
         }
     }
@@ -119,16 +214,35 @@ extension VideoDetailViewModel {
             clearPortraitFeedStandby()
             return nil
         }
+        // This is the actual confirmed swipe, not a press/hover. Pause
+        // speculative admissions before the new Catalog claim removes READY.
+        // Only a genuinely completed native standby may cross that boundary.
+        if entry.referenceReceipt != nil {
+            guard entry.playerViewModel.reserveReferenceStandbyForConfirmedTransfer() else {
+                clearPortraitFeedStandby();return nil
+            }
+            // Native exclusive range gate has closed before retiring this
+            // speculative lease. Real confirmed bind switches to its own
+            // independent route authority; no old speculative HTTP may start.
+            entry.referencePreviewAuthority?.retire()
+        }
         portraitFeedStandbyTask?.cancel()
         portraitFeedStandbyTask = nil
+        referencePortraitStandbyCancellables.removeAll()
         portraitFeedStandbyEntry = nil
         return entry
     }
     func preparePortraitFeedCommit(to video: VideoItem) {
         guard allowsPortraitFeedPaging, video.bvid != detail.bvid else { return }
-        // Reference swipes may promote shared metadata only. Native AV standby
-        // and the independent legacy media warmup are never launched here.
-        if isMacReferenceRoute {clearPortraitFeedStandby();portraitFeed?.prepareReferencePortraitCommit(to:video);return}
+        if isMacReferenceRoute {
+            // Press is not confirmation; keep only an exact current preview,
+            // never reserve or transfer its native ownership at this edge.
+            if let entry=portraitFeedStandbyEntry,
+               !isPortraitFeedStandbyEntryUsable(entry,bvid:video.bvid,cid:Self.portraitPlaybackCID(for:video) ?? entry.cid) {
+                clearPortraitFeedStandby()
+            }
+            portraitFeed?.prepareReferencePortraitCommit(to:video);return
+        }
         let api = self.api
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
@@ -159,8 +273,7 @@ extension VideoDetailViewModel {
         }
     }
     func preparePortraitFeedStandby(for nextVideo: VideoItem) {
-        // Native AVPlayer standby is not the shared reference MPV preparation.
-        if isMacReferenceRoute { clearPortraitFeedStandby(); return }
+        if isMacReferenceRoute {prepareReferencePortraitStandby(for:nextVideo);return}
         let nextCID = Self.portraitPlaybackCID(for: nextVideo)
         guard isPortraitFeedStandbyEngineEligible,
             PortraitFeedStandbyPolicy.shouldPrewarmStandby(
@@ -241,18 +354,119 @@ extension VideoDetailViewModel {
                 for: nextVideo, player: standbyPlayer.standbyPreviewAVPlayer)
         }
     }
+    /// Actual AV native standby from the common speculative Ready receipt.
+    /// The active foreground route remains untouched; no old PlayURL or
+    /// independent rendition/audio planner is called. Only one visible
+    /// next-neighbor standby can own the platform media resources.
+    private func prepareReferencePortraitStandby(for nextVideo:VideoItem) {
+        guard isPortraitFeedStandbyEngineEligible,libraryStore.playbackEnginePreference == .avPlayer,
+              playbackContentMode == .video,let origin=macReferenceReceipt,origin.isCurrentScope(),
+              let catalog=origin.catalogIfCurrent,stablePlayerViewModel?.hasPresentedPlayback==true,
+              stablePlayerViewModel?.isPreparing==false,stablePlayerViewModel?.isBuffering==false,
+              UIApplication.shared.applicationState == .active,
+              PortraitFeedStandbyPolicy.shouldPrewarmStandby(
+                allowsVerticalPaging:portraitFeed?.allowsVerticalPaging==true,isPresentationActive:isPortraitFeedPresentationActive,
+                isAudioOnly:false,isConservativeNetwork:PlaybackEnvironment.current.shouldPreferConservativePlayback,
+                isLowPowerModeEnabled:ProcessInfo.processInfo.isLowPowerModeEnabled,
+                currentBVID:detail.bvid,nextBVID:nextVideo.bvid,nextCID:Self.portraitPlaybackCID(for:nextVideo)),
+              let currentNext=portraitFeed?.neighbor(.next),currentNext.bvid==nextVideo.bvid,
+              let candidate=catalog.speculativePlanReceipt(for:Movie(nextVideo),expectedCID:Self.portraitPlaybackCID(for:nextVideo)),
+              let manifest=candidate.plan.manualManifest
+        else{clearPortraitFeedStandby();return}
+        if let entry=portraitFeedStandbyEntry,
+           entry.referenceReceipt?.matchesExactSpeculativeReceipt(candidate)==true,
+           isPortraitFeedStandbyEntryUsable(entry,bvid:candidate.movie.bvid,cid:candidate.cid) {
+            portraitFeed?.pagingPresenter?.portraitFeedUpdateStandbyPreview(for:nextVideo,player:entry.playerViewModel.standbyPreviewAVPlayer)
+            return
+        }
+        clearPortraitFeedStandby()
+        let variant=candidate.plan.variant
+        let base=PlayerStreamSource(metricsID:candidate.movie.bvid,videoURL:variant.videoURL,audioURL:variant.audioURL,
+            videoStream:variant.videoStream,audioStream:variant.audioStream,alternateVideoRenditions:[],
+            referer:"https://www.bilibili.com/",httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),
+            title:candidate.details.title ?? nextVideo.title,durationHint:nextVideo.duration.map(TimeInterval.init),
+            isLiveStream:false,isLiveHLS:false,liveHLSFormat:nil,resumeTime:0,dynamicRange:variant.dynamicRange,
+            cdnPreference:candidate.plan.networkSelection.preference,requestedCDNPreference:candidate.plan.networkSelection.preference,
+            playbackContentMode:.video,advertisedAudio:manifest.data.dash?.audio ?? [],prefersBackupAudioURL:manifest.backup)
+        guard let source=ReferencePlaybackContext.speculativeAVSource(plan:candidate.plan,base:base),
+              let scopeOwner=catalog.makeSpeculativeSecurityOwner(candidate) else{return}
+        let previewAuthority=SharedReferenceOwnerAuthority(id:UUID()),originAuthority=origin.referenceOwnerAuthority
+        let securityOwner:@Sendable ()->Bool={
+            previewAuthority.isLive && originAuthority.isLive && scopeOwner()
+        }
+        let player=PlayerStateViewModel(videoURL:source.videoURL,audioURL:source.audioURL,videoStream:source.videoStream,
+            audioStream:source.audioStream,advertisedAudio:source.advertisedAudio,alternateVideoRenditions:source.alternateVideoRenditions,
+            title:source.title,authorName:candidate.details.owner?.name,referer:source.referer,durationHint:source.durationHint,
+            resumeTime:0,startupResumePolicy:.deferred,dynamicRange:source.dynamicRange,cdnPreference:source.cdnPreference,
+            requestedCDNPreference:source.requestedCDNPreference,metricsID:source.metricsID,httpHeaders:source.httpHeaders,
+            artworkURL:nextVideo.portraitFeedCoverURL,playbackContentMode:.video,engine:AVPlayerHLSBridgeEngine(),
+            prefersBackupAudioURL:source.prefersBackupAudioURL)
+        portraitFeedStandbyEntry=PortraitFeedStandbyEntry(bvid:candidate.movie.bvid,cid:candidate.cid,
+            playURLData:manifest.data,playVariants:[variant],selectedVariant:variant,playerViewModel:player,
+            backupAudioPreferenceSnapshot:manifest.backup,referenceReceipt:candidate,referenceSource:source,
+            referenceOriginID:origin.id,referencePreviewAuthority:previewAuthority)
+        let owns:@MainActor @Sendable ()->Bool={[weak self,weak player,weak origin] in
+            guard securityOwner(),let self,let player,let origin,self.macReferenceReceipt===origin,origin.isCurrentScope(),
+                  self.portraitFeedStandbyEntry?.playerViewModel===player,
+                  self.portraitFeedStandbyEntry?.referenceReceipt?.matchesExactSpeculativeReceipt(candidate)==true,
+                  self.canPreloadPortraitNeighbors(for:origin.movie.bvid),self.isPortraitFeedStandbyEngineEligible,
+                  self.libraryStore.playbackEnginePreference == .avPlayer,
+                  (self.portraitFeed?.neighbor(.next)?.bvid==candidate.movie.bvid ||
+                    // Actual PortraitFeedSession.commit updates the index
+                    // before the synchronous switch adapter reserves READY.
+                    (self.portraitFeed?.currentVideo?.bvid==candidate.movie.bvid && self.detail.bvid==origin.movie.bvid)),
+                  UIApplication.shared.applicationState == .active,let catalog=origin.catalogIfCurrent
+            else{return false}
+            return catalog.isCurrentSpeculativeReceipt(candidate)
+        }
+        guard player.prepareForReferenceStandbyPrewarm(receipt:candidate,ownerCurrent:owns,securityOwner:securityOwner) else{
+            clearPortraitFeedStandby();return
+        }
+        // Proactively retire even an already-buffered idle item on account,
+        // network, app-state or relevant policy transitions. The exact
+        // media admission closure remains the authority for every range.
+        let retireIfInvalid:@MainActor @Sendable ()->Void={[weak self,weak player] in
+            guard let self,let player,self.portraitFeedStandbyEntry?.playerViewModel===player else{return}
+            if !owns(){self.clearPortraitFeedStandby()}
+        }
+        let notifications=NotificationCenter.default
+        Publishers.Merge(notifications.publisher(for:.biliPlaybackNetworkClassDidChange),
+            notifications.publisher(for:.biliPlaybackConnectivityDidChange))
+            .sink{_ in Task{@MainActor in retireIfInvalid()}}.store(in:&referencePortraitStandbyCancellables)
+        sessionStore.$accountConfigurationVersion.dropFirst()
+            .sink{_ in Task{@MainActor in retireIfInvalid()}}.store(in:&referencePortraitStandbyCancellables)
+        libraryStore.objectWillChange
+            .sink{_ in Task{@MainActor in retireIfInvalid()}}.store(in:&referencePortraitStandbyCancellables)
+        notifications.publisher(for:UIApplication.willResignActiveNotification)
+            .sink{[weak self,weak player] _ in
+                Task{@MainActor in
+                    guard let self,let player,self.portraitFeedStandbyEntry?.playerViewModel===player else{return}
+                    self.clearPortraitFeedStandby()
+                }
+            }.store(in:&referencePortraitStandbyCancellables)
+        portraitFeed?.pagingPresenter?.portraitFeedUpdateStandbyPreview(for:nextVideo,player:player.standbyPreviewAVPlayer)
+    }
+    func retireMismatchedReferencePortraitStandby(next:VideoItem?) {
+        guard let entry=portraitFeedStandbyEntry,entry.referenceReceipt != nil else{return}
+        guard let next,isPortraitFeedStandbyEntryUsable(entry,bvid:next.bvid,
+            cid:Self.portraitPlaybackCID(for:next) ?? entry.cid) else{clearPortraitFeedStandby();return}
+    }
     /// Switches the page to `video` without leaving it. Only the current video plays, outputs audio and
     /// reports history; every pending request of the previous video is cancelled or ignored on arrival.
     /// `startsPlayback` is 播完自动切到下一条: the next video plays although the one before has stopped at its end.
     func switchToPortraitFeedVideo(_ video: VideoItem, startsPlayback: Bool = false) {
         guard allowsPortraitFeedPaging, !VideoListenQueueBuilder.representsSameVideo(video, detail) else { return }
         if isMacReferenceRoute {
-            clearPortraitFeedStandby()
-            // Confirmed swipe/auto-advance is a content switch, not a separate
-            // playback backend. Let the same Catalog validate the declared part.
+            let targetCID=Self.portraitPlaybackCID(for:video)
+            let standby:PortraitFeedStandbyEntry?
+            if let targetCID,portraitFeedStandbyEntry?.referenceReceipt != nil {
+                standby=consumePortraitFeedStandby(for:video.bvid,cid:targetCID)
+            }else{clearPortraitFeedStandby();standby=nil}
+            // Actual shared Catalog still admits and claims this confirmed
+            // swipe. A warm native candidate can only attach afterwards.
             pendingAutomaticPlaybackIntent = startsPlayback ? true : nil
             portraitFeedNeedsInlineContentReload = true
-            switchMacReferenceContent(to: video, preferredCID: Self.portraitPlaybackCID(for: video))
+            switchMacReferenceContent(to:video,preferredCID:targetCID,referenceStandby:standby)
             return
         }
         playbackCompletionTask?.cancel()

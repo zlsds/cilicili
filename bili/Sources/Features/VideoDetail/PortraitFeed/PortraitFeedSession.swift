@@ -454,6 +454,7 @@ nonisolated enum PortraitFeedPagingPolicy {
         neighborPreloadTask = nil
         if let owner,owner.isMacReferenceRoute {
             owner.api.macReferenceCoordinator.cancelSpeculative(ownedBy:referenceSpeculationOwner)
+            owner.clearPortraitFeedStandby()
         }
         deferredPostCommitTask?.cancel()
         deferredPostCommitTask = nil
@@ -789,6 +790,7 @@ nonisolated enum PortraitFeedPagingPolicy {
             ?? owner.playbackOptions.macReferencePending?.id else{return}
         let originScope=coordinator.catalog.referenceStartupScopeIdentity()
         coordinator.cancelSpeculative(ownedBy:referenceSpeculationOwner,preserving:neighbors.first?.bvid)
+        owner.retireMismatchedReferencePortraitStandby(next:neighbors.first)
         neighborPreloadTask=Task(priority:.utility){[weak self,weak owner] in
             guard let self,let owner,owner.canPreloadPortraitNeighbors(for:current.bvid),
                   await owner.waitForFirstFrameOrFailure() else{return}
@@ -808,8 +810,11 @@ nonisolated enum PortraitFeedPagingPolicy {
                     expectedAccountScope:account,intent:.visibleCandidate,source:"portraitNeighbor",owner:self.referenceSpeculationOwner,sequential:true,
                     expectedActiveMediaID:originID,expectedActiveScope:originScope)
                 if outcome != .declined {
-                    _=await coordinator.awaitSpeculativeReady(video,owner:self.referenceSpeculationOwner,
+                    let ready=await coordinator.awaitSpeculativeReady(video,owner:self.referenceSpeculationOwner,
                         expectedAccountScope:account,preferredQuality:quality,cdnPreference:cdn)
+                    if ready,currentOwner(),self.neighbor(.next)?.bvid==video.bvid {
+                        owner.preparePortraitFeedStandby(for:video)
+                    }
                 }
             }
             guard currentOwner(),PortraitFeedChromePolicy.showsCoverPlaceholderDuringPaging,!coverURLs.isEmpty else{return}

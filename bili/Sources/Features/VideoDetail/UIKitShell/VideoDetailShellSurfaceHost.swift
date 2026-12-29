@@ -699,6 +699,7 @@ extension UIView {
     private var isCommittingPortraitFeedLiveStandbyHandoff = false
     private var committingPortraitFeedLiveStandbyVideo: VideoItem?
     private var liveStandbyHandoffCancellables = Set<AnyCancellable>()
+    private var referenceStandbyVisualWait:Task<Void,Never>?
     var isTransferredToSystemMiniPlayer: Bool { detailViewModel?.didTransferToSystemMiniPlayer == true }
     var isSurfaceBindingSuppressedForExit: Bool { detailViewModel?.isSurfaceBindingSuppressedForExit == true }
     private var canMutateBoundPlayer: Bool { !isTornDown && !isSurfaceBindingSuppressedForExit }
@@ -5490,7 +5491,54 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
         return true
     }
     private func cancelLiveStandbyHandoffInvalidationObservation() {
+        referenceStandbyVisualWait?.cancel();referenceStandbyVisualWait=nil
         liveStandbyHandoffCancellables.removeAll()
+    }
+    /// Hold only an exact paused preview's visual layer while the actual
+    /// confirmed shared receipt resolves. Never wait on the playback/native
+    /// path, activate audio, or retain a speculative media permit here.
+    @discardableResult private func waitForConfirmedReferenceStandbyVisualHandoff(
+        for video:VideoItem,views:PortraitFeedSurfacePagingViews,detailViewModel:VideoDetailViewModel)->Bool {
+        guard views.isLiveStandbyHandoffActive,
+              ReferencePortraitStandbyVisualHandoffPolicy.decide(promoted:false,
+                exactPending:detailViewModel.hasPendingReferencePortraitLiveHandoff(for:video,previewPlayer:views.neighborImageView.previewPlayer),
+                deadlineElapsed:false) == .holdPreview else{return false}
+        if referenceStandbyVisualWait != nil{return true}
+        cancelLiveStandbyHandoffInvalidationObservation()
+        let generation=views.placeholderGeneration
+        detailViewModel.$stablePlayerViewModel
+            .sink{[weak self,weak views,weak detailViewModel] _ in
+                Task{@MainActor in
+                    guard let self,let views,let detailViewModel,!self.isTornDown,
+                          self.portraitFeedPagingViews===views,views.isLiveStandbyHandoffActive,
+                          views.placeholderGeneration==generation else{return}
+                    switch ReferencePortraitStandbyVisualHandoffPolicy.decide(
+                        promoted:self.hasActivePromotedLiveStandbyHandoff(for:video,views:views,detailViewModel:detailViewModel),
+                        exactPending:detailViewModel.hasPendingReferencePortraitLiveHandoff(for:video,previewPlayer:views.neighborImageView.previewPlayer),
+                        deadlineElapsed:false) {
+                    case .promoted:
+                        self.observePromotedLiveStandbyHandoffInvalidation(for:video,views:views,detailViewModel:detailViewModel)
+                    case .cover:
+                        self.rollbackPortraitFeedLiveStandbyHandoff(for:video,views:views)
+                    case .holdPreview:break
+                    }
+                }
+            }.store(in:&liveStandbyHandoffCancellables)
+        referenceStandbyVisualWait=Task{@MainActor [weak self,weak views,weak detailViewModel] in
+            do{try await Task.sleep(nanoseconds:ReferencePortraitStandbyVisualHandoffPolicy.deadlineNanoseconds)}catch{return}
+            guard let self,let views,let detailViewModel,!self.isTornDown,
+                  self.portraitFeedPagingViews===views,views.isLiveStandbyHandoffActive,
+                  views.placeholderGeneration==generation else{return}
+            self.referenceStandbyVisualWait=nil
+            switch ReferencePortraitStandbyVisualHandoffPolicy.decide(
+                promoted:self.hasActivePromotedLiveStandbyHandoff(for:video,views:views,detailViewModel:detailViewModel),
+                exactPending:detailViewModel.hasPendingReferencePortraitLiveHandoff(for:video,previewPlayer:views.neighborImageView.previewPlayer),
+                deadlineElapsed:true) {
+            case .promoted:self.observePromotedLiveStandbyHandoffInvalidation(for:video,views:views,detailViewModel:detailViewModel)
+            case .cover,.holdPreview:self.rollbackPortraitFeedLiveStandbyHandoff(for:video,views:views)
+            }
+        }
+        return true
     }
     private func withdrawPromotedLiveStandbyHandoffIfCurrent(expectedBVID: String, generation: UInt64) {
         guard !isTornDown, let views = portraitFeedPagingViews else { return }
@@ -5621,6 +5669,11 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
     }
     func portraitFeedUpdateStandbyPreview(for video: VideoItem?, player: AVPlayer?) {
         guard let views = portraitFeedPagingViews, !isTornDown, !isContentLoanedToFullscreenStage else { return }
+        if video == nil,player == nil,views.isLiveStandbyHandoffActive,
+           let target=views.liveStandbyHandoffVideo,let detailViewModel,
+           detailViewModel.hasPendingReferencePortraitLiveHandoff(for:target,previewPlayer:views.neighborImageView.previewPlayer) {
+            return
+        }
         if video == nil, player == nil, views.isLiveStandbyHandoffActive,
             isCommittingPortraitFeedLiveStandbyHandoff || !hasActivePromotedLiveStandbyHandoff(views: views)
         {
@@ -5778,7 +5831,11 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
                 self.committingPortraitFeedLiveStandbyVideo = nil
                 if didBeginLiveHandoff, let views = self.portraitFeedPagingViews, views.isLiveStandbyHandoffActive {
                     if !self.hasActivePromotedLiveStandbyHandoff(for: committedNeighbor, views: views) {
-                        self.rollbackPortraitFeedLiveStandbyHandoff(for: committedNeighbor, views: views)
+                        if let detailViewModel=self.detailViewModel,
+                           self.waitForConfirmedReferenceStandbyVisualHandoff(for:committedNeighbor,views:views,detailViewModel:detailViewModel) {
+                            // The bounded preview-only observer will adopt or
+                            // roll back. Do not block this native UI callback.
+                        }else{self.rollbackPortraitFeedLiveStandbyHandoff(for:committedNeighbor,views:views)}
                     } else if self.liveStandbyHandoffCancellables.isEmpty, let detailViewModel = self.detailViewModel {
                         self.observePromotedLiveStandbyHandoffInvalidation(
                             for: committedNeighbor, views: views, detailViewModel: detailViewModel)
@@ -5814,9 +5871,10 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
             return
         }
         if views.isLiveStandbyHandoffActive,
-            !hasActivePromotedLiveStandbyHandoff(for: video, views: views, detailViewModel: detailViewModel)
+            !hasActivePromotedLiveStandbyHandoff(for: video, views: views, detailViewModel: detailViewModel),
+            !waitForConfirmedReferenceStandbyVisualHandoff(for:video,views:views,detailViewModel:detailViewModel)
         {
-            rollbackPortraitFeedLiveStandbyHandoff(for: video, views: views)
+            rollbackPortraitFeedLiveStandbyHandoff(for:video,views:views)
         }
         if let ratio = VideoDetailInitialVideoGeometry.metadataAspectRatio(for: video),
             ratio.isFinite, ratio > 0.1
@@ -5829,9 +5887,10 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
             onBeforeReveal: { [weak self, weak detailViewModel] player in
                 self?.syncPortraitFeedVideoGeometryBeforeReveal(video: detailViewModel?.detail, player: player)
             })
-        if views.isLiveStandbyHandoffActive {
+        if views.isLiveStandbyHandoffActive,
+           hasActivePromotedLiveStandbyHandoff(for:video,views:views,detailViewModel:detailViewModel) {
             observePromotedLiveStandbyHandoffInvalidation(
-                for: video, views: views, detailViewModel: detailViewModel)
+                for:video,views:views,detailViewModel:detailViewModel)
         }
     }
 }

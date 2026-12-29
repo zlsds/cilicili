@@ -389,6 +389,71 @@ extension VideoDetailViewModel {
             startupProvenance: createdPlayer.startupProvenance)
         signpostMessage = "bvid=\(detail.bvid) ready autoplay=\(shouldAutoplay)"
     }
+    /// Reuse the one already prepared AV item only after actual confirmed
+    /// Catalog authority and the current signed Ready producer are proved.
+    /// This never issues a second API/native prepare or admits speculative audio.
+    func installReferencePortraitStandby(_ entry:PortraitFeedStandbyEntry,reference:MobileMacReferencePlaybackReceipt,
+        plan:MacDeclaredPlaybackPlan,wantsPlayback:Bool,rate:BiliPlaybackRate)->Bool {
+        guard isMacReferenceRoute,!isPlaybackInvalidatedForNavigation,reference===macReferenceReceipt,
+              reference.enginePreference == .avPlayer,reference.isCurrent(),reference.initialResumeTarget==0,
+              let candidate=entry.referenceReceipt,let source=entry.referenceSource,
+              entry.bvid==detail.bvid,entry.cid==selectedCID,entry.selectedVariant==plan.variant,
+              reference.matchesSpeculativeStandby(candidate),entry.playerViewModel.isStandbyReady,
+              !entry.playerViewModel.isTerminated,!entry.playerViewModel.isStandbyPrewarmFailed,
+              let catalog=reference.catalogIfCurrent,
+              let context=ReferencePlaybackContext(receipt:reference,plan:plan,securityOwner:reference.makeNativeSecurityOwner(api:api)),
+              let expected=context.sourceForAVTransition(base:source,position:0,mode:.video)
+        else{return false}
+        let player=entry.playerViewModel,ownerID=player.referencePlaybackOwnerID
+        guard context.bind(ownerID:ownerID),
+              player.bindReferenceStandbyNativeItem(context:context,receipt:candidate,expectedSource:expected,ownerID:ownerID)
+        else{return false}
+        // Native ownership is now actual, not a speculative promise. Any
+        // subsequent terminal owner invalidation must not spawn a second
+        // independent playback transaction.
+        guard player.promoteReferenceStandby(shouldAutoplay:wantsPlayback,playbackRate:rate) else {
+            player.stop(reason:.replacedByAnotherPlayer)
+            playURLState = .failed("共享预备播放器所有权已失效")
+            return true
+        }
+        player.configureReferenceHistory(reference.historyCoordinator,catalog:catalog,movie:reference.movie,cid:reference.cid,
+            mediaID:reference.id,diagnosticsOwnerID:startupDiagnosticsOwnerID,
+            explicitResumeAuthorization:reference.explicitResumeAuthorization(),
+            defaults:libraryStore.sharedMacReferenceCatalogAuthority().defaults,
+            ownerCurrent:{[weak reference] in reference?.isCurrentScope()==true})
+        guard reference.isCurrentScope(),player.validatedReferenceHistoryResumeTime(0)==0 else{
+            player.stop(reason:.replacedByAnotherPlayer)
+            playURLState = .failed("共享预备播放器当前进度已失效")
+            return true
+        }
+        context.onPlanCommitted={[weak self,weak player,weak context] next in
+            guard let self,let player,let context,self.stablePlayerViewModel===player,
+                  self.macReferenceReceipt?.id==context.receipt.id else{return}
+            self.activeMacReferencePlan=next
+            self.currentPlayURLData=next.manualManifest?.data
+            self.selectedPlayVariant=next.variant
+            self.playVariants=[next.variant]
+            if self.playbackContentMode == .audioOnly{self.synchronizeReferenceListenChoice()}
+            self.stablePlayerIdentity=self.playerIdentity(for:next.variant)
+            self.syncPlayerIdentityRenderStore();self.syncPlaybackRenderStore()
+        }
+        stablePlayerViewModel?.stop(reason:.replacedByAnotherPlayer)
+        clearPlaybackTransitionPlayer()
+        stablePlayerIdentity=playerIdentity(for:plan.variant)
+        stablePlayerErrorCancellable=nil;stablePlayerFirstFrameCancellable=nil
+        if let intent=startupTapIntent{
+            StartupTapMeasurementLedger.shared.evidence(intent,values:["referenceStandby":"promoted",
+                "referenceStandbyProducer":candidate.producerID.uuidString])
+        }
+        PlayerMetricsLog.record(.manifestStage,metricsID:detail.bvid,message:
+            "backend=macReferenceShared phase=portraitStandbyPromoted owner=\(reference.id.uuidString) producer=\(candidate.producerOrder)")
+        // Same actual player callback/history/controls/surface installer.
+        // Prewarm time is not labeled as a fresh native startup phase.
+        installStablePlayerViewModel(player,variant:plan.variant,
+            resumeCandidate:.init(time:0,sourceTitle:"共享预备",reason:"同一 READY 原生媒体项",cid:reference.cid),
+            resumeTime:0,playbackRate:rate,shouldAutoplay:wantsPlayback,playbackHandoffSource:nil)
+        return true
+    }
     func installStablePlayerViewModel(
         _ playerViewModel: PlayerStateViewModel, variant: PlayVariant, resumeCandidate: PlaybackResumeCandidate,
         resumeTime: TimeInterval, playbackRate: BiliPlaybackRate, shouldAutoplay: Bool,
