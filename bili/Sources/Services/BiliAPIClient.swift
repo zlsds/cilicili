@@ -435,6 +435,15 @@ nonisolated final class BiliAPIClient: @unchecked Sendable {
         let effectivePreferredVideoQuality: Int?
         let playbackPlayableFallbackDeadlineExperimentEnabled: Bool
     }
+    // Content and playback have different account purposes. Only an exact
+    // authenticated match may use the shared authority-first demand path.
+    nonisolated func matchingAuthoritativeDemandCredentialVersion() -> Int? {
+        let content=requestSnapshot(purpose:.main), playback=requestSnapshot(purpose:.playback)
+        guard content.isLoggedIn,playback.isLoggedIn,!content.guestModeEnabled,!playback.guestModeEnabled,
+              playback.isAccountPurposeEnabled,let mid=playback.currentUserMID,mid>0,
+              content.currentUserMID==mid,content.playbackCredentialVersion==playback.playbackCredentialVersion else{return nil}
+        return playback.playbackCredentialVersion
+    }
     nonisolated func requestSnapshot(purpose: BiliAccountPurpose = .main) -> RequestSnapshot {
         let settings = libraryStore.threadSafeRequestSettings()
         let preferred = settings.preferredVideoQuality

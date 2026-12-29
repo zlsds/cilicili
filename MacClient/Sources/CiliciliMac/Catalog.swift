@@ -2085,7 +2085,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:cid,authoritativeBVID:details.bvid,pages:details.pages)
                 let authority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?
                 if let page{authority={page}}else{authority=nil}
-                if hintedCID==nil,selectedCID==nil,resolvedSearchDetails==nil,requestSource == .foreground,
+                if resolvedSearchDetails==nil,requestSource == .foreground,
+                    SharedColdForegroundDemandAdmission.allows(bvid:movie.bvid,seedCID:hintedCID,
+                        selectedCID:selectedCID,isPGC:movie.isPGC),
                     let sharedOwner=SharedAuthoritativeDemandOwner(bvid:movie.bvid,authoritativeBVID:details.bvid,
                         defaultCID:details.cid,selectedCID:cid,pages:details.pages,scope:key) {
                     do {

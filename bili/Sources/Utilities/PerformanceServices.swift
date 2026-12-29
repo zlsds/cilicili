@@ -81,6 +81,11 @@ nonisolated enum PlaybackAccountScopeIdentity {
         "\(guestModeEnabled ? "guest" : "acct")-\(playbackCredentialVersion)-\(playbackAccountCredentialVersion)-\(accountConfigurationVersion)-\(multiAccountEnabled ? 1 : 0)"
     }
 
+    static func currentRequestKey(libraryStore:LibraryStore,sessionStore:SessionStore)->String {
+        let settings=libraryStore.threadSafeRequestSettings()
+        return sessionStore.threadSafePlaybackAccountScopeKey(multiAccountEnabled:settings.multiAccountEnabled,
+            guestModeEnabled:settings.guestModeEnabled)
+    }
     @MainActor
     static func make(libraryStore: LibraryStore, sessionStore: SessionStore) -> String {
         make(
@@ -271,6 +276,12 @@ actor VideoPreloadCenter {
         accountScope: String, lease: RootPlaybackDemandFence.Lease, source: String = "manual") {
         let intent = PlaybackEntryIntent.confirmedDemand
         lease.performIfCurrent {
+            let authorityFirst=SharedColdForegroundDemandAdmission.allows(bvid:video.bvid,
+                seedCID:video.cid ?? video.pages?.first?.cid,selectedCID:video.historyCID,isPGC:video.isPGCEpisode)
+            // A stale click must not bind the center or admit work for a new account,
+            // even before the asynchronous actor-scope reset reaches this center.
+            if authorityFirst,PlaybackAccountScopeIdentity.currentRequestKey(libraryStore:api.libraryStore,
+                sessionStore:api.sessionStore) != accountScope{return}
             guard lease.issuedUptime >= latestPlaybackPriorityUptime,
                   admissionScope(for: accountScope, cdnPreference: cdnPreference) != nil else { return }
             updatePlaybackPreferences(preferredQuality: preferredQuality, cdnPreference: cdnPreference,
@@ -278,6 +289,21 @@ actor VideoPreloadCenter {
             prioritizePlayback(for: video, expectedAccountScope: accountScope, rootDemandLease: lease, requestedAt: lease.issuedUptime)
             if let historyRequest, let aid = video.aid, aid > 0 {
                 prefetchCloudHistoryProgress(aid: aid, request: historyRequest, api: api)
+            }
+            if authorityFirst,api.matchingAuthoritativeDemandCredentialVersion() != nil {
+                // The click is demand, not a new speculative PlayURL. Start or
+                // join the existing scoped detail owner only, while navigation
+                // proceeds. VideoDetailViewModel owns the subsequent PlayURL.
+                // A pre-click prediction may still complete and publish normally.
+                if let cached=cachedDetail(for:video.bvid) {
+                    promoteStartupWarmupIfPossible(for:cached,rootDemandLease:lease,requestedAt:lease.issuedUptime)
+                } else if detailBroker.pending(for:video.bvid) != nil {
+                    detailBroker.promote(video.bvid)
+                } else {
+                    _=startDetailRequest(for:video.bvid,api:api,priority:intent.priority,
+                        expectedForegroundAccount:accountScope)
+                }
+                return
             }
             preloadPlayInfo(video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                 priority: intent.priority, warmsMedia: intent.warmsMedia, mediaWarmupMode: .full, mediaWarmupDelay: 0,
@@ -961,13 +987,21 @@ actor VideoPreloadCenter {
         }
         return try await startDetailRequest(for:bvid,api:api,priority:priority).value
     }
-    private func startDetailRequest(for bvid:String,api:BiliAPIClient,priority:TaskPriority)->Task<VideoItem,Error>{
+    private func startDetailRequest(for bvid:String,api:BiliAPIClient,priority:TaskPriority,
+        expectedForegroundAccount:String?=nil)->Task<VideoItem,Error>{
         let boundAccount = currentScopeToken().accountScope, ownerID = UUID()
         let task = Task(priority: priority) { [bvid] in
             defer { self.detailBroker.finish(bvid, owner: ownerID) }
+            func foregroundAccountMatches()->Bool {
+                expectedForegroundAccount.map { $0==boundAccount && $0==PlaybackAccountScopeIdentity.currentRequestKey(
+                    libraryStore:api.libraryStore,sessionStore:api.sessionStore) } ?? true
+            }
+            try Task.checkCancellation()
+            guard foregroundAccountMatches() else{throw CancellationError()}
             let detail = try await api.fetchVideoDetail(bvid: bvid)
             try Task.checkCancellation()
-            guard self.detailBroker.owns(bvid, owner: ownerID), (self.accountScope ?? "") == boundAccount else {
+            guard self.detailBroker.owns(bvid, owner: ownerID), (self.accountScope ?? "") == boundAccount,
+                foregroundAccountMatches() else {
                 throw CancellationError()
             }
             self.storeDetail(detail)

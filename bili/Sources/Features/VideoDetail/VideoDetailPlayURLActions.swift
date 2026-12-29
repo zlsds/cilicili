@@ -246,13 +246,9 @@ extension VideoDetailViewModel {
     /// Prove the actual content (/view) and playback API contexts agree. They
     /// remain separate adapters, particularly for guest/multi-account policy.
     func currentMobileAuthoritativeDemandScope() -> MobileAuthoritativeDemandScope? {
-        let content=api.requestSnapshot(purpose:.main)
-        let playback=api.requestSnapshot(purpose:.playback)
-        guard content.isLoggedIn,playback.isLoggedIn,!content.guestModeEnabled,!playback.guestModeEnabled,
-              playback.isAccountPurposeEnabled,let mid=playback.currentUserMID,mid>0,
-              content.currentUserMID==mid,content.playbackCredentialVersion==playback.playbackCredentialVersion else{return nil}
+        guard let version=api.matchingAuthoritativeDemandCredentialVersion() else{return nil}
         return .init(playback:currentPlaybackSourceContextScope(),requestedQuality:adaptiveStartupPreferredQuality,
-            credentialVersion:playback.playbackCredentialVersion)
+            credentialVersion:version)
     }
     private func currentMobilePlaybackDemandScope()->MobileAuthoritativeDemandScope? {
         let playback=api.requestSnapshot(purpose:.playback)

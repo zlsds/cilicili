@@ -252,6 +252,15 @@ nonisolated enum SharedStartupSeedCID {
     }
 }
 
+/// Ordinary confirmed BV demand without any seed or selected part uses authoritative
+/// detail followed by foreground PlayURL, not a newly-created speculative PlayURL.
+/// Existing pending/ready prediction owners can still be adopted by each platform.
+nonisolated enum SharedColdForegroundDemandAdmission {
+    static func allows(bvid:String,seedCID:Int?,selectedCID:Int?,isPGC:Bool)->Bool {
+        !isPGC && seedCID==nil && selectedCID==nil && BiliVideoID.extractBVID(from:bvid)==bvid
+    }
+}
+
 /// One same-tap foreground operation authorized by authoritative ordinary UGC detail.
 /// Does not start a task, cache, new transport, or speculative request.
 nonisolated final class SharedAuthoritativeDemandOwner<Scope: Equatable & Sendable>: @unchecked Sendable {
