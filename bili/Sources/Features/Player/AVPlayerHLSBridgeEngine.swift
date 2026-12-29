@@ -5670,6 +5670,10 @@ actor HLSRenditionCache {
     private var memory = HLSTimedCache<HLSRendition>(ttl: 30 * 60, maxCount: 96)
     private let pendingJoinTimeoutNanoseconds: UInt64 = 420_000_000
     private var pendingBuilds: [String: PendingBuild] = [:]
+    #if DEBUG
+    private var scopedPendingJoinHook:(@Sendable()->Void)?
+    func debugSetScopedPendingJoin(_ hook:@escaping @Sendable()->Void){scopedPendingJoinHook=hook}
+    #endif
     private var fileNamesBySourceToken: [String: Set<String>] = [:]
     private var sourceTokensByFileName: [String: Set<String>] = [:]
     private var hasIndexedDiskDirectory = false
@@ -5685,52 +5689,78 @@ actor HLSRenditionCache {
             .appendingPathComponent("HLSRenditionCache-v2", isDirectory: true)
         self.hasIndexedDiskDirectory = !FileManager.default.fileExists(atPath: self.rootURL.path)
     }
-    func cachedOrBuild(for key: String, allowRevokedScopedRetry:Bool=true,
-        builder: @escaping @Sendable () async throws -> HLSRendition) async throws -> (
-        rendition: HLSRendition, state: State) {
-        if let hit = memory.value(for: key) { return (hit, .hit) }
-        if let persisted = loadPersistedEntry(for: key) {
-            memory.insert(persisted.rendition, for: key, date: persisted.date)
-            return (persisted.rendition, .disk)
+    func cachedOrBuild(for key:String,allowRevokedScopedRetry:Bool=true,
+        builder:@escaping @Sendable () async throws->HLSRendition) async throws ->(
+        rendition:HLSRendition,state:State) {
+        let callerAuthorization=ReferenceStandbyNetworkAuthorization.current
+        func validate(_ producer:(@Sendable()->Bool)?=nil)throws {
+            try Task.checkCancellation()
+            guard callerAuthorization?() != false,producer?() != false else{throw CancellationError()}
         }
-        if let pendingBuild = pendingBuilds[key] {
+        try validate()
+        if let hit=memory.value(for:key) {
+            try validate();return (hit,.hit)
+        }
+        if let persisted=loadPersistedEntry(for:key) {
+            try validate()
+            // Existing ordinary disk cache is readable under a live scope.
+            // Do not promote a scoped read into another global hot entry.
+            if callerAuthorization==nil{memory.insert(persisted.rendition,for:key,date:persisted.date)}
+            return (persisted.rendition,.disk)
+        }
+        if let pendingBuild=pendingBuilds[key] {
+            #if DEBUG
+            scopedPendingJoinHook?()
+            #endif
             do {
                 do {
-                    return (try await HLSCachePendingWaiter.value(
-                            of: pendingBuild.task, timeout: pendingJoinTimeoutNanoseconds), .pending)
-                } catch HLSCachePendingWaiter.Timeout.timedOut {
-                    let rescueTask = ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder)
-                    let (rendition, rescued) = try await HLSCachePendingWaiter.race(
-                        existing: pendingBuild.task, rescue: rescueTask)
+                    let rendition=try await HLSCachePendingWaiter.value(
+                        of:pendingBuild.task,timeout:pendingJoinTimeoutNanoseconds)
+                    try validate(pendingBuild.networkAuthorization)
+                    return (rendition,.pending)
+                }catch HLSCachePendingWaiter.Timeout.timedOut {
+                    try validate()
+                    let rescueTask=ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder)
+                    let (rendition,rescued)=try await HLSCachePendingWaiter.race(existing:pendingBuild.task,rescue:rescueTask)
+                    try validate(rescued ? callerAuthorization:pendingBuild.networkAuthorization)
                     if rescued {
-                        if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
-                        let now = Date()
-                        memory.insert(rendition, for: key, date: now)
-                        storePersistedEntry(PersistedEntry(date: now, rendition: rendition), for: key)
-                        return (rendition, .miss)
+                        if pendingBuilds[key]?.id==pendingBuild.id{pendingBuilds[key]=nil}
+                        // Scope-limited native standby owns its prepared
+                        // rendition (including raw init). Never persist it
+                        // through the old canonical path-key cache.
+                        if callerAuthorization==nil {
+                            let now=Date();memory.insert(rendition,for:key,date:now)
+                            storePersistedEntry(PersistedEntry(date:now,rendition:rendition),for:key)
+                        }
+                        return (rendition,.miss)
                     }
-                    return (rendition, .pending)
-                } catch {
-                    if pendingBuilds[key]?.id == pendingBuild.id { pendingBuilds[key] = nil }
+                    return (rendition,.pending)
+                }catch{
+                    // Cancellation of a waiter is not cancellation of a
+                    // still-current producer owned by another consumer.
+                    if !Task.isCancelled,callerAuthorization?() != false,pendingBuilds[key]?.id==pendingBuild.id{
+                        pendingBuilds[key]=nil
+                    }
                     throw error
                 }
             }catch{
                 guard allowRevokedScopedRetry,pendingBuild.networkAuthorization?()==false else{throw error}
-                try Task.checkCancellation();try ReferenceStandbyNetworkAuthorization.check()
+                try validate()
                 if pendingBuilds[key]?.id==pendingBuild.id{pendingBuilds[key]=nil}
                 return try await cachedOrBuild(for:key,allowRevokedScopedRetry:false,builder:builder)
             }
         }
-        let pendingBuild = PendingBuild(task: ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder))
-        pendingBuilds[key] = pendingBuild
+        let pendingBuild=PendingBuild(task:ReferenceStandbyNetworkAuthorization.detached(priority:.userInitiated,operation:builder))
+        pendingBuilds[key]=pendingBuild
         do {
-            let rendition = try await pendingBuild.task.value
-            guard pendingBuild.networkAuthorization?() != false else{throw CancellationError()}
-            if pendingBuilds[key]?.id==pendingBuild.id {
+            let rendition=try await pendingBuild.task.value
+            try validate(pendingBuild.networkAuthorization)
+            if pendingBuilds[key]?.id==pendingBuild.id{
                 pendingBuilds[key]=nil
-                let now=Date()
-                memory.insert(rendition,for:key,date:now)
-                storePersistedEntry(PersistedEntry(date:now,rendition:rendition),for:key)
+                if pendingBuild.networkAuthorization==nil && callerAuthorization==nil {
+                    let now=Date();memory.insert(rendition,for:key,date:now)
+                    storePersistedEntry(PersistedEntry(date:now,rendition:rendition),for:key)
+                }
             }
             return (rendition,.miss)
         }catch{
