@@ -221,6 +221,14 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
         canAdoptRecoveredPlan(candidate) && Self.source(plan:candidate,base:base,position:position,mode:base.playbackContentMode,forAV:true)
             .map(AVPlayerHLSBridgeEngine.canPrepareStreamSource)==true
     }
+    /// The AV presentation and listen UI consume exactly the same selected
+    /// signed audio stream subset. No independent audio quality/route planner.
+    static func exactAVAudioProjection(plan:MacDeclaredPlaybackPlan)->VideoListenAudioVariant? {
+        guard let audio=plan.variant.audioStream,audio.isHardwareDecodingCompatibleAudio else{return nil}
+        let candidates=plan.audioCandidates.filter{([audio.baseURL]+(audio.backupURL ?? [])).contains($0.absoluteString)}
+        guard let stream=audio.restrictingDeclaredURLs(to:candidates),let url=candidates.first else{return nil}
+        return VideoListenAudioVariant(stream:stream,url:url)
+    }
     private static func source(plan:MacDeclaredPlaybackPlan,base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode,forAV:Bool)->PlayerStreamSource? {
         if SharedReferenceDASHPreparation.isSingleProgressive(plan) {
             guard mode == .video,position.isFinite,position>=0,let selected=plan.variant.videoURL,
@@ -243,11 +251,9 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
             // The AV adapter receives only exact signed declared candidates.
             // No alternate quality/audio-track strategy can run independently.
             let videoCandidates=plan.videoCandidates
-            let audioCandidates=plan.audioCandidates.filter{([audio.baseURL]+(audio.backupURL ?? [])).contains($0.absoluteString)}
             guard let videoSubset=video.restrictingDeclaredURLs(to:videoCandidates),
-                  let audioSubset=audio.restrictingDeclaredURLs(to:audioCandidates),
-                  let v=videoCandidates.first,let a=audioCandidates.first else{return nil}
-            videoStream=videoSubset;audioStream=audioSubset;videoURL=v;audioURL=a
+                  let selected=exactAVAudioProjection(plan:plan),let v=videoCandidates.first else{return nil}
+            videoStream=videoSubset;audioStream=selected.stream;videoURL=v;audioURL=selected.url
         }else{videoStream=video;audioStream=audio;videoURL=selectedVideo;audioURL=selectedAudio}
         return PlayerStreamSource(metricsID:base.metricsID,videoURL:mode == .audioOnly ? nil:videoURL,audioURL:audioURL,
             videoStream:mode == .audioOnly ? nil:videoStream,audioStream:audioStream,alternateVideoRenditions:[],
