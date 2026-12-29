@@ -4710,7 +4710,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                         await HLSSourcePreferenceCache.shared.recordPreferredURL(
                             url, for: sourceURLs, networkClass: networkClass, scope: healthScope)
                     }
-                    if VideoRangeCache.canonicalMediaIdentity(for: url)
+                    if cacheResult.allowsLegacyCachePublication,VideoRangeCache.canonicalMediaIdentity(for: url)
                         != VideoRangeCache.canonicalMediaIdentity(for: primaryURL)
                     {
                         await VideoRangeCache.shared.store(
@@ -4749,8 +4749,8 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
         onComplete: (@Sendable (VideoRangeCacheFetchSource, URL, Int, Double) async -> Void)?) async throws -> Data {
         let fallbackStart = CACurrentMediaTime()
         let admission = await VideoRangeCache.shared.captureAdmissionReceipt(for: sourceURLs + [primaryURL])
-        let result: Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource), Error> = await withTaskGroup(
-            of: Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource), Error>.self) { group in
+        let result: Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource, allowsLegacyCachePublication:Bool), Error> = await withTaskGroup(
+            of: Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource, allowsLegacyCachePublication:Bool), Error>.self) { group in
             for (index, url) in sourceURLs.enumerated() {
                 group.addTask(priority: .userInitiated) {
                     var fetchStart = CACurrentMediaTime()
@@ -4778,7 +4778,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                                 fields: ["candidateIndex": String(index), "source": cacheResult.source == .cache
                                         ? "cache" : cacheResult.source == .pending ? "joined" : "network", ])
                         #endif
-                        return .success((index, data, cacheResult.source))
+                        return .success((index, data, cacheResult.source,cacheResult.allowsLegacyCachePublication))
                     } catch {
                         #if DEBUG
                             RecoveryRangeTaskContext.current?.record("rangeCandidateFailed", url: url, range: range,
@@ -4802,7 +4802,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
                             fields: ["candidateIndex": String(payload.index)])
                     #endif
                     group.cancelAll()
-                    return Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource), Error>.success(payload)
+                    return Result<(index: Int, data: Data, source: VideoRangeCacheFetchSource, allowsLegacyCachePublication:Bool), Error>.success(payload)
                 case .failure(let error):
                     lastError = error
                     if error is CancellationError {
@@ -4831,7 +4831,7 @@ struct LocalHLSBridge: Sendable, HLSBridgeCacheValue {
             }
             if payload.index > 0 {
                 let winnerURL = sourceURLs[safe: payload.index]
-                if winnerURL.map({ VideoRangeCache.canonicalMediaIdentity(for: $0) })
+                if payload.allowsLegacyCachePublication,winnerURL.map({ VideoRangeCache.canonicalMediaIdentity(for: $0) })
                     != VideoRangeCache.canonicalMediaIdentity(for: primaryURL)
                 {
                     await VideoRangeCache.shared.store(
