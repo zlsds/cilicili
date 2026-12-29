@@ -36,6 +36,7 @@ nonisolated enum MacReferencePlaybackMode {
     let searchReturnedAt:Double
     let streamRequestedAt:Double
     let isCardDemand:Bool
+    let enginePreference:PlaybackEnginePreference
     private let key:DesktopCatalog.StartupWarmKey
     private let capturedAuth:BiliAccountCredentialSnapshot
     private let foregroundScope:SharedForegroundLinkScope?
@@ -50,14 +51,15 @@ nonisolated enum MacReferencePlaybackMode {
         explicitHistoryRequest:CloudHistoryReadRequest?,explicitResumeTime:Double,trace:DesktopCatalog.ReferenceTrace,confirmedAt:Double,
         driverEnteredAt:Double,searchReturnedAt:Double,streamRequestedAt:Double,key:DesktopCatalog.StartupWarmKey,
         auth:BiliAccountCredentialSnapshot,foregroundScope:SharedForegroundLinkScope?,
-        commit:DesktopCatalog.StartupCacheCommit?,coordinator:MobileMacReferenceCoordinator,isCardDemand:Bool) {
+        commit:DesktopCatalog.StartupCacheCommit?,coordinator:MobileMacReferenceCoordinator,isCardDemand:Bool,
+        enginePreference:PlaybackEnginePreference) {
         id=ownerID;referenceOwnerAuthority=ownerAuthority;self.movie=movie;self.video=video;self.cid=cid;self.plan=plan
         self.details=details;self.entryIntent=entryIntent;self.initialWantsPlayback=initialWantsPlayback;self.historyCoordinator=historyCoordinator
         self.explicitHistoryRequest=explicitHistoryRequest
         initialResumeTarget=explicitResumeTime
         self.trace=trace;self.confirmedAt=confirmedAt;self.driverEnteredAt=driverEnteredAt
         self.searchReturnedAt=searchReturnedAt;self.streamRequestedAt=streamRequestedAt
-        self.isCardDemand=isCardDemand;self.key=key;capturedAuth=auth;self.foregroundScope=foregroundScope;self.commit=commit;self.coordinator=coordinator
+        self.isCardDemand=isCardDemand;self.enginePreference=enginePreference;self.key=key;capturedAuth=auth;self.foregroundScope=foregroundScope;self.commit=commit;self.coordinator=coordinator
     }
     nonisolated static func ==(lhs:MobileMacReferencePlaybackReceipt,rhs:MobileMacReferencePlaybackReceipt)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
@@ -66,10 +68,10 @@ nonisolated enum MacReferencePlaybackMode {
     /// reconstruction from mutable individual decoder/quality settings.
     func makeNativeSecurityOwner(api:BiliAPIClient)->@Sendable ()->Bool {
         let owner=referenceOwnerAuthority,expectedKey=key,expectedAuth=capturedAuth
-        let expectedForeground=foregroundScope,bvid=movie.bvid
+        let expectedForeground=foregroundScope,bvid=movie.bvid,expectedEngine=enginePreference
         let authority=api.libraryStore.sharedMacReferenceCatalogAuthority()
         return {[weak api] in
-            guard let api,owner.isLive else{return false}
+            guard let api,owner.isLive,PlaybackEnginePreference.stored(in:authority.defaults)==expectedEngine else{return false}
             if let expectedForeground,api.foregroundLinkScope() != expectedForeground {return false}
             let policy=authority.accountPolicy()
             let currentAuth=api.sessionStore.requestAccountScope(for:.playback,
@@ -109,7 +111,7 @@ nonisolated enum MacReferencePlaybackMode {
     }
     var referenceStartupOwnerID:UUID{id}
     var referenceColdPrepareAuthorized:Bool {
-        guard isCurrent(),initialWantsPlayback,initialResumeTarget<=0.25,
+        guard enginePreference == .mpv,isCurrent(),initialWantsPlayback,initialResumeTarget<=0.25,
               let foregroundScope,coordinator?.matchesColdScope(foregroundScope)==true,
               let proof=trace.coldStartupProof,
               proof.ownerID==id,proof.bvid==movie.bvid,proof.cid==cid,
@@ -215,6 +217,7 @@ nonisolated enum MacReferencePlaybackMode {
     let catalog:DesktopCatalog
     private unowned let api:BiliAPIClient
     private var activeOwner:UUID?
+    private var activeEnginePreference:PlaybackEnginePreference?
     private var activeAuthority:SharedReferenceOwnerAuthority?
     private var activeHistory:SharedReferenceHistoryCoordinator?
     private var activeEarlyDASHReservation:SharedReferenceEarlyDASHReservation?
@@ -235,7 +238,7 @@ nonisolated enum MacReferencePlaybackMode {
     func owns(_ owner:UUID)->Bool {activeOwner==owner && activeAuthority?.id==owner && activeAuthority?.isLive==true}
     fileprivate func canReadmitFailedOwner(_ owner:UUID)->Bool {activeOwner==nil || activeOwner==owner}
     func stillSupportsReference(_ owner:UUID)->Bool {
-        owns(owner) && api.libraryStore.playbackEnginePreference == .mpv &&
+        owns(owner) && activeEnginePreference == api.libraryStore.playbackEnginePreference &&
             SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(api.libraryStore.playbackCDNPreference)
     }
     func matchesColdScope(_ scope:SharedForegroundLinkScope)->Bool {
@@ -246,7 +249,7 @@ nonisolated enum MacReferencePlaybackMode {
         activeAuthority?.retire();activeAuthority=nil
         activeEarlyDASHReservation?.retire();activeEarlyDASHReservation=nil
         activeHistory?.invalidate();activeHistory=nil
-        activeOwner=nil;activeTask?.cancel();activeTask=nil
+        activeOwner=nil;activeEnginePreference=nil;activeTask?.cancel();activeTask=nil
     }
     func open(bvid:String?,aid:Int?,page:Int?,cid:Int?,sourceURL:URL?) async throws->MobileMacReferencePlaybackReceipt {
         try await beginLink(bvid:bvid,aid:aid,page:page,cid:cid,sourceURL:sourceURL).resolve()
@@ -332,8 +335,8 @@ nonisolated enum MacReferencePlaybackMode {
         pgcRoute:PgcSeasonRoute?=nil,requestedEntry:PlaybackLoadEntryIntent?=nil,requestedResume:Double?=nil,
         sourceHistoryRequest:CloudHistoryReadRequest?=nil,catalogHistoryRequest:CloudHistoryReadRequest?=nil,
         isCardDemand:Bool=false,entryDecision:SharedPlaybackEntryDecision?=nil) throws->MobileMacReferencePending {
-        guard api.libraryStore.playbackEnginePreference == .mpv,
-              SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(api.libraryStore.playbackCDNPreference) else {
+        let enginePreference=api.libraryStore.playbackEnginePreference
+        guard SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(api.libraryStore.playbackCDNPreference) else {
             throw CatalogError.unsupported
         }
         // The Mac ordinary Catalog accepts the actual playback credential,
@@ -352,7 +355,7 @@ nonisolated enum MacReferencePlaybackMode {
         let ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
         let admittedScope=catalog.referenceStartupScopeIdentity()
         let history=SharedReferenceHistoryCoordinator()
-        activeOwner=owner;activeAuthority=ownerAuthority;activeHistory=history
+        activeOwner=owner;activeEnginePreference=enginePreference;activeAuthority=ownerAuthority;activeHistory=history
         let confirmed=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:bvid,aid:aid,page:page,cid:cid,
             confirmedAt:confirmedAt,issuedAt:issuedAt,scope:foregroundScope,startupScope:admittedScope.scope,
             ownerIsCurrent:{[weak self] in
@@ -362,8 +365,8 @@ nonisolated enum MacReferencePlaybackMode {
                        self.catalog.cloudHistoryReadRequest() != catalogHistoryRequest{return false}
                 return self.catalog.referenceStartupScopeIdentity()==admittedScope
             },wantsPlayback:wantsPlayback,coldScopeIsCurrent:{[weak self] in
-                guard let self,let foregroundScope else{return false}
-                return self.owns(owner) && self.matchesColdScope(foregroundScope)
+                guard let self,let foregroundScope,enginePreference == .mpv else{return false}
+                return self.stillSupportsReference(owner) && self.matchesColdScope(foregroundScope)
             })
         let work:@MainActor @Sendable () async throws->MobileMacReferencePlaybackReceipt={[self] in
             let driverEnteredAt=CACurrentMediaTime()
@@ -433,7 +436,7 @@ nonisolated enum MacReferencePlaybackMode {
                 explicitHistoryRequest:catalogHistoryRequest,explicitResumeTime:explicitTime,
                 trace:trace,confirmedAt:confirmedAt,driverEnteredAt:driverEnteredAt,searchReturnedAt:searchReturnedAt,
                 streamRequestedAt:streamRequestedAt,key:key,auth:auth,foregroundScope:foregroundScope,commit:cacheCommit,
-                coordinator:self,isCardDemand:isCardDemand)
+                coordinator:self,isCardDemand:isCardDemand,enginePreference:enginePreference)
             // Start only the actual cold transport transaction after authoritative
             // Catalog selection. Automatic history that may still choose an
             // initial nonzero target waits for its existing shared resume decision.
