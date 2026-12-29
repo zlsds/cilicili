@@ -2954,8 +2954,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         demandDetailObserver:MacDemandDetailObserver?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
         try Task.checkCancellation()
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
+        var foregroundTiming = SharedForegroundPlayURLTiming(startedAt:CACurrentMediaTime())
+        foregroundTiming.scopeBegin = CACurrentMediaTime()
         let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
         guard snapshot()==auth else{throw CatalogError.changedScope}
+        foregroundTiming.scopeEnd = CACurrentMediaTime()
         var prepared:StartupData?
         var reclaimedDetail:(Details,Double)?
         var warmUse="miss"
@@ -2965,6 +2968,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let demandOrder = SharedStartupCacheWriteOrder.next()
         var responseOrder:UInt64?
         // Consume exactly this package; all other speculative owners become cancellable.
+        foregroundTiming.cacheBegin = CACurrentMediaTime()
         trimReadyStartupPackages()
         let claimed: StartupBroker.Claim
         let claimTime=Date()
@@ -2985,12 +2989,14 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             predictionAtClaim=ready.retentionClass == .unopenedPrediction
         case .pending(let entry):
             do{
-                let finished = await withTaskCancellationHandler {
-                    await PendingTaskDeadline.finishes(entry.task, within: SharedStartupSeedCID.maximumSpeculativeJoinNanoseconds)
+                foregroundTiming.pendingBegin = CACurrentMediaTime()
+                let completed = try await withTaskCancellationHandler {
+                    try await PendingTaskDeadline.result(of:entry.task,within:SharedStartupSeedCID.maximumSpeculativeJoinNanoseconds)
                 } onCancel: { entry.task.cancel() }
-                if finished {
+                foregroundTiming.pendingEnd = CACurrentMediaTime()
+                if let completed {
                     try Task.checkCancellation()
-                    let value=try await entry.task.value
+                    let value=try completed.get()
                     if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){
                         prepared=value;warmUse="joined";reusedOwner=entry.ownerID
                         responseOrder=entry.admissionOrder;predictionAtClaim = !entry.demand
@@ -3012,6 +3018,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }catch{try Task.checkCancellation()}
         case .miss:break
         }
+        foregroundTiming.cacheEnd = CACurrentMediaTime()
         try Task.checkCancellation()
         guard snapshot()==auth,key.scope.network.isCurrent() else{throw CatalogError.changedScope}
         // Preference changes fence pending and cold results alike; never select using a different profile from the query.
@@ -3060,6 +3067,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 warmUse="unusableFallback"
             }
             do{
+                foregroundTiming.requestBegin = CACurrentMediaTime()
                 value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key,
                     resolvedSearchDetails:resolvedDetails ?? reclaimedDetail?.0,
                     preloadedSearchWBI:preloadedSearchWBI,
@@ -3067,6 +3075,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     onDetailRequestStarted:onDetailRequestStarted,
                     reusedDetailWorkMs:resolvedDetails == nil ? reclaimedDetail?.1 ?? 0:0,immediateAdmission:immediateAdmission,
                     demandDetailObserver:demandDetailObserver)
+                foregroundTiming.resultAt = CACurrentMediaTime()
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
                 guard let resolved=resolve(value) else{throw CatalogError.unsupported}
@@ -3093,6 +3102,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let responseOrder {
             commit = .init(key:key,data:value,ownerID:reusedOwner ?? UUID(),admissionOrder:responseOrder)
         } else { commit = nil }
+        if entryIntent == .newOpen {
+            SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,
+                message:"foregroundPlayURLTimingV1 platform=mac outcome=\(warmUse) requestScope=detailAndPlayURL " +
+                    foregroundTiming.fields(readyAt:CACurrentMediaTime()))
+        }
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
         let measuredCache:String
         if let intent=startupTapIntent,warmUse=="ready" || warmUse=="joined"{

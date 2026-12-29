@@ -1156,8 +1156,10 @@ actor VideoPreloadCenter {
         if !alreadyReady, let task = matchingPendingPlayURLTask(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality) {
             pendingJoinBeginAt = CACurrentMediaTime()
             if let maximumPendingWait {
-                if maximumPendingWait > 0, await PendingTaskDeadline.finishes(task, within: maximumPendingWait) {
-                    _ = await task.value
+                if maximumPendingWait > 0,
+                    let _ = try? await PendingTaskDeadline.result(of: task, within: maximumPendingWait) {
+                    // A finished nil payload is still a finished owner, not a
+                    // cache hit; reopen exact authority just as on the old path.
                     joinedPending = true
                 }
             } else {

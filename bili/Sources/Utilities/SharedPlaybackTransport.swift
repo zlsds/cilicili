@@ -638,6 +638,17 @@ nonisolated enum PendingTaskDeadline {
         continuation.finish()
         return didFinish
     }
+    /// Wait on the already-admitted request, not on a wrapper task. The
+    /// caller owns retirement: a timed-out observer must not cancel a foreign
+    /// retained transport flight. Cancellation remains distinct from timeout.
+    static func result<Value: Sendable, Failure: Error>(of task: Task<Value, Failure>,
+        within nanoseconds: UInt64) async throws -> Result<Value, Failure>? {
+        try Task.checkCancellation()
+        let finished = await finishes(task, within: nanoseconds)
+        try Task.checkCancellation()
+        guard finished else { return nil }
+        return await task.result
+    }
     static func value<Value: Sendable>(within nanoseconds: UInt64,
         operation: @escaping @Sendable () async throws -> Value) async throws -> Value? {
         guard nanoseconds > 0 else { return nil }
@@ -787,6 +798,38 @@ nonisolated enum SharedBoundedPrefixProbe {
 
 
 /// Fixed passive trace source classification for same-attempt startup PlayURL resolution.
+nonisolated struct SharedForegroundPlayURLTiming: Sendable {
+    let startedAt: Double
+    var scopeBegin: Double?
+    var scopeEnd: Double?
+    var cacheBegin: Double?
+    var cacheEnd: Double?
+    var pendingBegin: Double?
+    var pendingEnd: Double?
+    var requestBegin: Double?
+    var requestAdmitted: Double?
+    var resultAt: Double?
+
+    static func span(_ start: Double?, _ end: Double?) -> String {
+        guard let start, let end, start.isFinite, end.isFinite, end >= start else { return "unknown" }
+        return String(format: "%.1f", (end-start)*1000)
+    }
+
+    func fields(readyAt: Double) -> String {
+        let span = Self.span
+        return [
+            "totalMs=\(span(startedAt,readyAt))",
+            "scopeMs=\(span(scopeBegin,scopeEnd))",
+            "cacheMs=\(span(cacheBegin,cacheEnd))",
+            "pendingMs=\(span(pendingBegin,pendingEnd))",
+            "preRequestMs=\(span(startedAt,requestBegin))",
+            "requestAdmissionMs=\(span(requestBegin,requestAdmitted))",
+            "requestMs=\(span(requestBegin,resultAt))",
+            "resultToReadyMs=\(span(resultAt,readyAt))"
+        ].joined(separator: " ")
+    }
+}
+
 nonisolated enum StartupPlayURLTraceSource: String, Sendable, Equatable {
     case cacheReady
     case pending
