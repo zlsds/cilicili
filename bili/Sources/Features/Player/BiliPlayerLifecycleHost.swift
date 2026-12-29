@@ -435,8 +435,24 @@ struct PlayerPlaybackProgressContext {
     func saveProgress(_ time: TimeInterval, context: PlayerPlaybackProgressContext) {
         guard BiliSharedHistoryPolicy.isEligible(progress: time,
             threshold: context.libraryStore.playbackHistorySyncThresholdSeconds,
-            incognito: context.libraryStore.incognitoModeEnabled),
-            let historyVideo = context.historyVideo else { return }
+            incognito: context.libraryStore.incognitoModeEnabled) else { return }
+        // Explicit offline and reference playback own progress independently
+        // of UI history metadata. Do not turn the legacy writer back on.
+        if let player=context.referencePlayer,let entryID=player.explicitOfflineProgressEntryID {
+            historyProgressLane.cancel()
+            guard player.hasPresentedPlayback else{return}
+            OfflineVideoCacheStore.shared.saveExplicitLocalProgress(entryID:entryID,bvid:player.metricsID,
+                videoURL:player.videoStreamURL,audioURL:player.audioStreamURL,time:time)
+            return
+        }
+        guard let historyVideo=context.historyVideo else {
+            if let player=context.referencePlayer,player.referencePlaybackContext != nil {
+                historyProgressLane.cancel()
+                _=player.saveReferenceHistoryProgress(time,
+                    duration:context.historyDuration ?? context.durationHint ?? context.playerDuration)
+            }
+            return
+        }
         let bvid = historyVideo.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
         let aid = historyVideo.aid
         guard aid != nil || !bvid.isEmpty else {
