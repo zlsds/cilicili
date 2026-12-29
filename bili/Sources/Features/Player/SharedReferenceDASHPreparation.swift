@@ -441,7 +441,7 @@ nonisolated enum MacPlaybackDiagLogger{
               PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
               let video=plan.variant.videoStream,let audio=plan.variant.audioStream,
               manifest.data.dash?.video?.contains(video)==true,manifest.data.dash?.audio?.contains(audio)==true,
-              scope.accountScope=="\(account)|\(plan.credentialVersion)",
+              let accountScope=scope.accountScope,accountScope=="\(account)|\(plan.credentialVersion)",
               scope.representationID==MPVStableVideoRangeRelayScope.declaredRepresentationID(video),
               scope.isAutomaticSelection,let first=scope.approvedURLs.first,!first.isPCDNOrMCDNURL,
               plan.knownFailedAudioCandidates.isEmpty,!plan.audioCandidates.isEmpty,
@@ -457,7 +457,7 @@ nonisolated enum MacPlaybackDiagLogger{
                 representationID:MPVStableVideoRangeRelay.experimentalAudioRepresentationID(audio),
                 approvedURLs:[url],isAutomaticSelection:true)
             return .init(attempt:attempt,seekEpoch:0,mediaBVID:manifest.bvid,cid:manifest.cid,
-                sourceScope:.init(accountScope:scope.accountScope,networkGeneration:plan.scope.networkGeneration),
+                sourceScope:.init(accountScope:accountScope,networkGeneration:plan.scope.networkGeneration),
                 relayScope:audioScope,selectedAudio:audio,reusableUntil:manifest.expiresAt)
         }
     }
