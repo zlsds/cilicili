@@ -2883,10 +2883,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         // When the search link already carries an explicit (bvid, cid), start the audited
         // off-MainActor WBI PlayURL request in parallel with /view and adopt it ONLY after
         // /view confirms exact (bvid, cid), non-PGC, and unchanged scope.
-        var parallelWBI:PreloadedSearchWBI?
-        var adoptedParallelWBI=false
-        defer { if !adoptedParallelWBI { parallelWBI?.cancel() } }
-        if let candidate=admission.overlapCandidate,scope.network.isCurrent() {
+        let viewNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
+        let resolved=try await admission.resolve(begin:{ candidate -> BiliPlaybackLinkAdmission.Pending<PreloadedSearchWBI>? in
+            guard scope.network.isCurrent() else{return nil}
             let bvid=candidate.bvid, explicitCID=candidate.cid
             let provisionalKey=Self.buildStartupKey(bvid:bvid,auth:auth)
             let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
@@ -2902,22 +2901,24 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                         onHTTPTask:{ handle.attachHTTP($0) })
                 }
                 handle.attachPreflight(preflightTask)
-                parallelWBI=handle
+                return .init(handle:handle,cancel:{handle.cancel()})
             }
-        }
-        let viewNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
-        let (item, _) = try await withTaskCancellationHandler {
-            try await get(BiliContentEndpoint.detailPath, query, VideoItem.self, auth: auth, purpose: .playback,
+            return nil
+        },fetch:{
+            let (item,_)=try await self.get(BiliContentEndpoint.detailPath,query,VideoItem.self,auth:auth,purpose:.playback,
                 onNetworkWindow:{start,end in viewNetworkWindowBox.withLock{$0=(start,end)}})
-        } onCancel: { [parallelWBI] in parallelWBI?.cancel() }
-        try Task.checkCancellation()
-        guard snapshot() == auth else { throw CatalogError.changedScope }
-        let movie = Movie(item)
-        guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
-        let verifiedPart:BiliPlaybackLinkAdmission.ExactPart?
-        do { verifiedPart=try admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages) }
-        catch is BiliPlaybackLinkAdmission.IdentityMismatch { throw CatalogError.rejected }
-        let selected=verifiedPart?.cid
+            return (item:item,movie:Movie(item))
+        },verify:{ detail in
+            let item=detail.item
+            guard self.snapshot()==auth else{throw CatalogError.changedScope}
+            guard Self.watchPage(detail.movie) != nil else{throw CatalogError.rejected}
+            do { return try admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages) }
+            catch is BiliPlaybackLinkAdmission.IdentityMismatch { throw CatalogError.rejected }
+        })
+        let item=resolved.detail.item, movie=resolved.detail.movie, selected=resolved.part?.cid
+        let parallelWBI=resolved.pending?.handle
+        var adoptedParallelWBI=false
+        defer { if !adoptedParallelWBI { parallelWBI?.cancel() } }
         let key=startupKey(movie,auth:auth)
         // A changed environment, absent default CID, or PGC route is not
         // eligible for this UGC receipt; preserve the normal fetch path.

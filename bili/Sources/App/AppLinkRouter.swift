@@ -105,28 +105,37 @@ nonisolated enum AppLinkRouter {
                 let video:VideoItem
                 let explicitCID:Int?
                 let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:aid,page:page,cid:cid)
+                if case .invalid=admission.lookup { return .playbackUnavailable("视频编号无效。") }
                 if case .deferred(let bvid)=admission.lookup {
                     explicitCID=nil
                     video=VideoItem(bvid:bvid,aid:nil,title:"正在加载",pic:nil,desc:nil,duration:nil,pubdate:nil,
                         owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil,historyResumeTime:resume)
                 }else{
-                    let item:VideoItem
-                    switch admission.lookup {
-                    case .bvid(let value): item=try await api.fetchVideoDetail(bvid:value)
-                    case .aid(let value): item=try await api.fetchVideoDetail(aid:value)
-                    case .invalid,.deferred: return .playbackUnavailable("视频编号无效。")
+                    do {
+                        let resolved=try await admission.resolve(begin:{ _ -> BiliPlaybackLinkAdmission.Pending<Never>? in
+                            // The cold route has no proof of UGC and no transport lease.
+                            // Do not start a general player/preload request in its place.
+                            nil
+                        },fetch:{ () async throws -> VideoItem in
+                            switch admission.lookup {
+                            case .bvid(let value): return try await api.fetchVideoDetail(bvid:value)
+                            case .aid(let value): return try await api.fetchVideoDetail(aid:value)
+                            case .invalid,.deferred: throw URLError(.badURL)
+                            }
+                        },verify:{ item in
+                            try admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages)
+                        })
+                        let item=resolved.detail, selected=resolved.part?.cid
+                        explicitCID=selected
+                        video=VideoItem(bvid:item.bvid,aid:item.aid,title:item.title,pic:item.pic,desc:item.desc,duration:item.duration,
+                            pubdate:item.pubdate,owner:item.owner,stat:item.stat,cid:selected ?? item.cid,pages:item.pages,dimension:item.dimension,
+                            historyResumeTime:resume,historyCID:selected == nil ? item.historyCID:nil,recommendReason:item.recommendReason,
+                            recommendationFeedback:item.recommendationFeedback,pgcSeasonID:item.pgcSeasonID,pgcEpisodeID:item.pgcEpisodeID,
+                            ugcSeason:item.ugcSeason,isChargingExclusive:item.isChargingExclusive,contentNotice:item.contentNotice,
+                            prefersPGCPlaceholder:item.prefersPGCPlaceholder,staff:item.staff)
+                    } catch is BiliPlaybackLinkAdmission.IdentityMismatch {
+                        return .playbackUnavailable("视频编号与返回内容不符。")
                     }
-                    try Task.checkCancellation()
-                    let selected:Int?
-                    do { selected=try admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages)?.cid }
-                    catch is BiliPlaybackLinkAdmission.IdentityMismatch { return .playbackUnavailable("视频编号与返回内容不符。") }
-                    explicitCID=selected
-                    video=VideoItem(bvid:item.bvid,aid:item.aid,title:item.title,pic:item.pic,desc:item.desc,duration:item.duration,
-                        pubdate:item.pubdate,owner:item.owner,stat:item.stat,cid:selected ?? item.cid,pages:item.pages,dimension:item.dimension,
-                        historyResumeTime:resume,historyCID:selected == nil ? item.historyCID:nil,recommendReason:item.recommendReason,
-                        recommendationFeedback:item.recommendationFeedback,pgcSeasonID:item.pgcSeasonID,pgcEpisodeID:item.pgcEpisodeID,
-                        ugcSeason:item.ugcSeason,isChargingExclusive:item.isChargingExclusive,contentNotice:item.contentNotice,
-                        prefersPGCPlaceholder:item.prefersPGCPlaceholder,staff:item.staff)
                 }
                 let anchor=sourceURL.flatMap(VideoCommentAnchor.init(url:))
                 if let explicitCID{return .videoPart(.init(video:video,selectedCID:explicitCID,commentAnchor:anchor))}

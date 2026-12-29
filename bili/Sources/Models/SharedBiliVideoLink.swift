@@ -261,6 +261,39 @@ nonisolated struct BiliPlaybackLinkAdmission: Sendable {
         return ExactPart(bvid: bvid, cid: cid)
     }
 
+    /// Existing platform IO, not a cache. Only an exact, verified consumer may own the
+    /// operation after this call. Cancel must be idempotent, including after completion.
+    struct Pending<Handle: Sendable>: Sendable {
+        let handle: Handle
+        let cancel: @Sendable () -> Void
+    }
+
+    /// A single demand-scoped ordering rule for both clients. An adapter without a
+    /// provisional transport supplies nil and still uses the same authoritative lookup.
+    /// Inline begin/verify preserve the caller's isolation and all of its transport fences.
+    func resolve<Detail: Sendable, Handle: Sendable>(
+        isolation: isolated (any Actor)? = #isolation,
+        begin: (ExactPart) -> Pending<Handle>?,
+        fetch: () async throws -> Detail,
+        verify: (Detail) throws -> ExactPart?
+    ) async throws -> (detail: Detail, part: ExactPart?, pending: Pending<Handle>?) {
+        try Task.checkCancellation()
+        let candidate=overlapCandidate
+        let provisional=candidate.flatMap(begin)
+        var transferred=false
+        defer { if !transferred { provisional?.cancel() } }
+        let detail=try await withTaskCancellationHandler {
+            try await fetch()
+        } onCancel: { provisional?.cancel() }
+        try Task.checkCancellation()
+        let part=try verify(detail)
+        if let provisional, let part, part == candidate {
+            transferred=true
+            return (detail,part,provisional)
+        }
+        return (detail,part,nil)
+    }
+
     /// The only link-part result allowed through navigation. A nil result is intentional:
     /// the caller still owns its ordinary default/history behavior.
     func verifiedPart(actualBVID: String, actualAID: Int?, defaultCID: Int?, pages: [VideoPage]?) throws -> ExactPart? {
