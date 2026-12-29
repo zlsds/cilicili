@@ -14,7 +14,7 @@ import XCTest
         let data=try decode(#"{"quality":80,"accept_quality":[80],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/f.mp4?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}"#)
         let expiry=Date().addingTimeInterval(120)
         return try XCTUnwrap(MacDeclaredPlaybackPlan.resolve(data:data,scope:.current(),credentialVersion:1,
-            accountMID:41,codec:.automatic,preferredQuality:80,networkSelection:.automatic))
+            accountMID:41,codec:.auto,preferredQuality:80,networkSelection:.automatic))
             .retaining(.init(bvid:"BV17x411w7KC",cid:111,data:data,expiresAt:expiry,backup:false,cellular:false))
     }
     func testCastProjectionOnlyUsesExactCompleteDeclaredDURLAndRetainsOriginalDASH() throws {
