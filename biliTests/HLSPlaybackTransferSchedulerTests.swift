@@ -110,6 +110,64 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         switch attempt {case .desktop(let id):return id.uuidString;case .mobile(let generation):return "\(bvid)-\(generation)"}
     }
 
+    @MainActor func testCatalogReadyReferenceReservationStartsActualProducersBeforeSingleNativeAdoption() async throws {
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
+        ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+        let mediaID=UUID(),upstream=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+            handler:{_,_ in .chunks([Data([65])],terminalError:nil)})
+        let reservation=try XCTUnwrap(SharedReferenceEarlyDASHReservation.start(plan:plan,mediaID:mediaID,
+            foregroundProof:false,securityOwner:{true},ownerCurrent:true,debugConfigureSession:fixture.config,
+            debugRelayFactory:{scope,_ in try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:upstream)}))
+        defer{reservation.retire()}
+        for _ in 0..<100 {
+            if !upstream.recordedRanges.isEmpty,!ReferenceDASHAudioFixtureProtocol.requests.withLock({$0}).isEmpty {break}
+            try await Task.sleep(nanoseconds:5_000_000)
+        }
+        XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+        XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"],"Actual workers run before native owner claims reservation")
+        XCTAssertNil(reservation.take(plan:plan,generation:2,ownerCurrent:true))
+        XCTAssertNil(reservation.take(plan:plan,generation:1,ownerCurrent:false))
+        let claim=try XCTUnwrap(reservation.take(plan:plan,generation:1,ownerCurrent:true))
+        XCTAssertNil(reservation.take(plan:plan,generation:1,ownerCurrent:true))
+        XCTAssertEqual(claim.round.nativeAttempt,.mobile(1));XCTAssertEqual(claim.round.mediaID,mediaID)
+        let relay=try XCTUnwrap(claim.relay);defer{relay.stop()}
+        let recovery=SharedReferenceDASHRecoveryOwner(mediaID:mediaID,movie:fixture.movie,cid:fixture.cid,catalog:fixture.catalog)
+        let result=try await claim.round.execute(recovery:recovery,initialDirectURL:claim.initialDirectURL,initialExcludedVideo:[],
+            relaySessionID:claim.relaySessionID,metricsID:fixture.movie.bvid,deadline:claim.deadline,
+            ownerCurrent:{fixture.catalog.isCurrentSelection($0)},foregroundProof:{false},securityOwner:{true},nativeOwner:{_ in nil},
+            onPlanCommit:{_,_ in XCTFail("Healthy early reservation cannot change plan");return false},onRound:{_ in XCTFail("No duplicate producer")},
+            onRelay:{_ in XCTFail("No duplicate relay")},onVideoFailures:{_ in XCTFail("Healthy fixture")})
+        XCTAssertTrue(result.owner===claim.round);XCTAssertTrue(result.relay===relay)
+        XCTAssertTrue(claim.round.take(selection:result.selection,ownerCurrent:true,actualRelay:relay))
+        XCTAssertTrue(reservation.markNativeTransferred(claim.round))
+        XCTAssertFalse(reservation.markNativeTransferred(claim.round))
+        XCTAssertFalse(reservation.retireBeforeNativeTransfer(),"Coordinator must not tear down an already-transferred playback relay")
+        XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+        XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"])
+    }
+
+    @MainActor func testEarlyReferenceReservationRetiresActualPendingWorkerOnForegroundLoss() async throws {
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
+        ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+        let notification=Notification.Name("early-reference-owner-fixture-\(UUID())")
+        let retired=OSAllocatedUnfairLock(initialState:0)
+        let upstream=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+            handler:{_,_ in .stallAfter([])})
+        let reservation=try XCTUnwrap(SharedReferenceEarlyDASHReservation.start(plan:plan,mediaID:UUID(),
+            foregroundProof:false,securityOwner:{true},ownerCurrent:true,foregroundRetirement:notification,
+            onForegroundRetired:{retired.withLock{$0+=1}},debugConfigureSession:fixture.config,
+            debugRelayFactory:{scope,_ in try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:upstream)}))
+        for _ in 0..<100 {if !upstream.recordedRanges.isEmpty{break};try await Task.sleep(nanoseconds:5_000_000)}
+        XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+        NotificationCenter.default.post(name:notification,object:nil)
+        XCTAssertEqual(retired.withLock{$0},1)
+        XCTAssertNil(reservation.take(plan:plan,generation:1,ownerCurrent:true))
+        XCTAssertFalse(reservation.retireBeforeNativeTransfer())
+        NotificationCenter.default.post(name:notification,object:nil)
+        XCTAssertEqual(retired.withLock{$0},1)
+        XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"],"No additional request after logical owner retires")
+    }
+
     @MainActor func testActualMacReferenceOwnerRunsOneHTTPAudioAndVideoProducerBeforeSingleNativeGrant() async throws {
         let fixture=try referenceExecuteFixture(),plan=fixture.plan
         for nativeAttempt in [MPVDirectVideoOpenReceipt.Attempt.desktop(UUID()),.mobile(13)] {
