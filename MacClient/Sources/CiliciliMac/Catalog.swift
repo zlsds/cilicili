@@ -434,8 +434,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     typealias StartupWarmKey = PlaybackRequestIdentity<StartupWarmScope>
     nonisolated final class PreloadedSearchWBI: @unchecked Sendable {
         typealias OffMainWBIHTTPOutcome = (result:Result<PlayURLData,Error>,requestStartedAt:UInt64,networkWindow:(start:Double,end:Double)?)
+        typealias OffMainWBIFlight = SharedPlaybackTransportFlight<OffMainWBIHTTPOutcome,Never>
         typealias PreflightResult = (suppression:StartupWBISuppressionStatus?,hint:StartupWBIRouteHint?,decision:StartupPlayURLSchedulingDecision,
-            inFlight:(startedAt:CFTimeInterval,task:Task<OffMainWBIHTTPOutcome,Never>)?)
+            inFlight:(startedAt:CFTimeInterval,task:OffMainWBIFlight)?)
         let cid:Int
         let queryQuality:Int
         let keys:WBIKeys
@@ -453,19 +454,20 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             if shouldCancel{task.cancel()}
         }
-        func attachHTTP(_ task:Task<OffMainWBIHTTPOutcome,Never>) {
+        func attachHTTP(_ flight:OffMainWBIFlight) {
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
-                s.httpCancel={task.cancel()};return false
+                s.httpCancel={flight.retire()};return false
             }
-            if shouldCancel{task.cancel()}
+            if shouldCancel{flight.retire()}
         }
         func attachHTTP(_ task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>) {
+            let flight=SharedPlaybackTransportFlight(task:task)
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
-                s.httpCancel={task.cancel()};return false
+                s.httpCancel={flight.retire()};return false
             }
-            if shouldCancel{task.cancel()}
+            if shouldCancel{flight.retire()}
         }
         func awaitPreflight() async -> PreflightResult? {
             let task=state.withLock{s in s.cancelled ? nil : s.preflight}
@@ -474,7 +476,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 await task.value
             } onCancel: { self.cancel() }
             if state.withLock({$0.cancelled}) {
-                value.inFlight?.task.cancel()
+                value.inFlight?.task.retire()
                 return nil
             }
             return value
@@ -2194,7 +2196,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchPiliPlusWBIQualityAttempt(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,queryQuality:Int,requestedQuality:Int,keys:WBIKeys,
-        preloaded:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>?=nil,
+        preloaded:PreloadedSearchWBI.OffMainWBIFlight?=nil,
         preloadedStartedAt:CFTimeInterval?=nil,
         onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async -> PiliPlusWBIQualityAttempt {
         let started=preloadedStartedAt ?? CACurrentMediaTime()
@@ -2208,10 +2210,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let requestStartedAt:UInt64
             let response:PlayURLData
             if let preloaded {
-                let completed=await withTaskCancellationHandler {
-                    await preloaded.value
-                } onCancel: { preloaded.cancel() }
-                try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+                let completed=await preloaded.exclusiveValue()
+                try Task.checkCancellation();guard fence(),preloaded.authority.permitsConsumption else{throw CatalogError.changedScope}
                 if let window=completed.networkWindow {
                     onNetworkWindow?(window.start,window.end)
                 }
@@ -2252,7 +2252,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchWBIStartupRaceAttempt(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,quality:Int,
-        preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)?=nil,
+        preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:PreloadedSearchWBI.OffMainWBIFlight)?=nil,
         onAttemptWindow:(@Sendable (Double,Double)->Void)?=nil,
         onWinningAttemptWindow:(@Sendable (Double,Double)->Void)?=nil) async -> StartupPlayURLAttempt {
         let started=preloadedInitial?.startedAt ?? CACurrentMediaTime()
@@ -2272,7 +2272,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let attemptWindows=OSAllocatedUnfairLock<(initial:(start:Double,end:Double)?,rescue:(start:Double,end:Double)?)>(initialState:(nil,nil))
             let outcome=try await SharedPiliPlusWBIStartupPolicy.run(requestedQuality:quality,keys:keys,
                 request:{[self] q,activeKeys in
-                    let preloaded:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>?
+                    let preloaded:PreloadedSearchWBI.OffMainWBIFlight?
                     let preloadedStartedAt:CFTimeInterval?
                     if let initial=preloadedInitial,initial.queryQuality==q,
                        consumedPreload.withLock({used in guard !used else{return false};used=true;return true}) {
@@ -2402,7 +2402,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         routeOwner:StartupRouteOwner,hintKey:StartupWBIRouteHintKey,canSuppressWBI:Bool,
         networkClass:PlaybackEnvironment.NetworkClass,
         initialRequest:OffMainStartupWBIRequest?,
-        onHTTPTask:(@Sendable (Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)->Void)?=nil
+        onHTTPTask:(@Sendable (PreloadedSearchWBI.OffMainWBIFlight)->Void)?=nil
     ) async -> PreloadedSearchWBI.PreflightResult {
         let suppression=await routeOwner.health.suppressionStatus()
         let hint=await routeOwner.hints.hint(for:hintKey)
@@ -2477,8 +2477,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             return (result,requestStartedAt,networkWindowBox.withLock{$0})
         }
-        onHTTPTask?(task)
-        return (suppression,hint,decision,(startedAt,task))
+        let flight=PreloadedSearchWBI.OffMainWBIFlight(task:task)
+        onHTTPTask?(flight)
+        return (suppression,hint,decision,(startedAt,flight))
     }
 
     private func fetchStartupRaw(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,
@@ -2523,12 +2524,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 await offMainTask.value
             } onCancel: { offMainTask.cancel() }
         }
-        defer { preflight.inFlight?.task.cancel() }
+        defer { preflight.inFlight?.task.retire() }
         let suppression=preflight.suppression
         let hint=preflight.hint
         let shouldRaceWBI = !canSuppressWBI || (suppression==nil && hint != .webpageOnly)
         let decision=preflight.decision
-        let preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)? =
+        let preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:PreloadedSearchWBI.OffMainWBIFlight)? =
             preflight.inFlight.flatMap { live in cachedWBIKeys.map { (initialQueryQuality,$0,live.startedAt,live.task) } }
         let routing=StartupPlayURLRoutingPlan(schedulingDecision:decision,shouldRaceWBI:shouldRaceWBI,piliPlusStyleEnabled:true,
             allowsWebpage:foreground && pageAuthority != nil,allowsDelayedHedge:foreground && !environment.shouldPreferConservativePlayback)

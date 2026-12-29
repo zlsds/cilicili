@@ -520,7 +520,7 @@ extension BiliAPIClient {
                 "playURLRequestJoined source=\(source, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) qn=\(requestedQuality, privacy: .public)"
             )
             let joinBeginAt = CACurrentMediaTime()
-            let joinedData = try await awaitPendingPlayURLRequest(existingRequest.task, role: "joined", source: source,
+            let joinedData = try await awaitPendingPlayURLRequest(existingRequest, role: "joined", source: source,
                 bvid: bvid, cid: cid, requestID: existingRequest.id, requestedQuality: requestedQuality,
                 isStartup: isStartup, coordinatorStart: coordinatorStart)
             BiliPlayURLRequestTraceContext.current?.recordCoordinatorPendingJoin(
@@ -528,6 +528,7 @@ extension BiliAPIClient {
             return joinedData
         }
         let requestID = UUID()
+        let authority=SharedPlaybackFlightAuthority(id:requestID)
         let startGate = PendingPlayURLRequestStartGate()
         let task = Task<PlayURLData, Error>(priority: .userInitiated) {
             await startGate.wait()
@@ -553,7 +554,11 @@ extension BiliAPIClient {
                             startupPage:cacheKey.startupPage)
                     }
                 } else { storageKey = cacheKey }
-                await self.playURLCache.store(data, for: storageKey, scope: scope)
+                try Task.checkCancellation()
+                guard authority.permitsConsumption else{throw CancellationError()}
+                await self.playURLCache.store(data, for: storageKey, scope: scope,publicationAuthority:authority)
+                try Task.checkCancellation()
+                guard authority.permitsConsumption else{throw CancellationError()}
                 await self.state.clearPendingPlayURLRequest(for: pendingKey, id: requestID)
                 return data
             } catch {
@@ -561,15 +566,15 @@ extension BiliAPIClient {
                 throw error
             }
         }
-        let request = PendingPlayURLRequest(id: requestID, task: task)
+        let request = PendingPlayURLRequest(authority:authority,task:task)
         if let existingRequest = await state.insertPendingPlayURLRequestIfAbsent(request, for: pendingKey) {
-            task.cancel()
+            request.retire()
             await startGate.open()
             PlayerMetricsLog.logger.info(
                 "playURLRequestJoinedAfterRace source=\(source, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) qn=\(requestedQuality, privacy: .public)"
             )
             let joinBeginAt = CACurrentMediaTime()
-            let joinedData = try await awaitPendingPlayURLRequest(existingRequest.task, role: "raceJoined", source: source,
+            let joinedData = try await awaitPendingPlayURLRequest(existingRequest, role: "raceJoined", source: source,
                 bvid: bvid, cid: cid, requestID: existingRequest.id, requestedQuality: requestedQuality,
                 isStartup: isStartup, coordinatorStart: coordinatorStart)
             BiliPlayURLRequestTraceContext.current?.recordCoordinatorPendingJoin(
@@ -579,10 +584,10 @@ extension BiliAPIClient {
         BiliPlayURLRequestTraceContext.current?.recordCoordinatorOwnerRequest(bvid: bvid, cid: cid)
         await startGate.open()
         return try await awaitPendingPlayURLRequest(
-            task, role: "owner", source: source, bvid: bvid, cid: cid, requestID: requestID,
+            request, role: "owner", source: source, bvid: bvid, cid: cid, requestID: requestID,
             requestedQuality: requestedQuality, isStartup: isStartup, coordinatorStart: coordinatorStart)
     }
-    private func awaitPendingPlayURLRequest(_ task: Task<PlayURLData, Error>, role: String, source: String,
+    private func awaitPendingPlayURLRequest(_ flight: PendingPlayURLRequest, role: String, source: String,
         bvid: String, cid: Int, requestID: UUID, requestedQuality: Int, isStartup: Bool,
         coordinatorStart: CFTimeInterval) async throws -> PlayURLData {
         let lookupMilliseconds = Int(PlayerMetricsLog.elapsedMilliseconds(since: coordinatorStart).rounded())
@@ -596,7 +601,7 @@ extension BiliAPIClient {
             Task(priority: .utility) { [self] in await recordStartupSchedulerMessage(message, bvid: bvid) }
         }
         do {
-            let data = try await Self.awaitSharedTask(task)
+            let data = try await flight.retainedValue()
             recordResult("success")
             return data
         } catch {
@@ -634,15 +639,18 @@ extension BiliAPIClient {
         let stageKey = cacheKey + "|net=\(NetworkPathSnapshot.shared.networkGeneration)"
         if let existingTask = await state.playURLStageTask(for: stageKey) {
             logPlayURLStage("\(stage)Joined", bvid: bvid, cid: cid, start: start)
-            return try await Self.awaitSharedTask(existingTask.task)
+            return try await existingTask.retainedValue()
         }
         let requestID = UUID()
+        let authority=SharedPlaybackFlightAuthority(id:requestID)
         let startGate = PendingPlayURLRequestStartGate()
         let task = Task<PlayURLData, Error>(priority: .userInitiated) { [self] in
             await startGate.wait()
             try Task.checkCancellation()
             do {
                 let value = try await operation()
+                try Task.checkCancellation()
+                guard authority.permitsConsumption else{throw CancellationError()}
                 await state.clearPlayURLStageTask(for: stageKey, id: requestID)
                 return value
             } catch {
@@ -652,15 +660,15 @@ extension BiliAPIClient {
                 throw error
             }
         }
-        let request = PendingPlayURLStageRequest(id: requestID, task: task)
+        let request = PendingPlayURLStageRequest(authority:authority,task:task)
         if let existingTask = await state.insertPlayURLStageTaskIfAbsent(request, for: stageKey) {
-            task.cancel()
+            request.retire()
             await startGate.open()
             logPlayURLStage("\(stage)JoinedAfterRace", bvid: bvid, cid: cid, start: start)
-            return try await Self.awaitSharedTask(existingTask.task)
+            return try await existingTask.retainedValue()
         }
         await startGate.open()
-        return try await Self.awaitSharedTask(task)
+        return try await request.retainedValue()
     }
     nonisolated static func playURLFailureCacheKey(
         stage: String, bvid: String, cid: Int, qn: Int, cookieMode: String, credentialVersion: Int

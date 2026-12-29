@@ -14,15 +14,8 @@ nonisolated struct PendingPlayURLRequestKey: Hashable, Sendable {
     let scope: PlayURLCacheLoginScope
 }
 
-nonisolated struct PendingPlayURLRequest: Sendable {
-    let id: UUID
-    let task: Task<PlayURLData, Error>
-}
-
-nonisolated struct PendingPlayURLStageRequest: Sendable {
-    let id: UUID
-    let task: Task<PlayURLData, Error>
-}
+typealias PendingPlayURLRequest = SharedPlaybackTransportFlight<PlayURLData,Error>
+typealias PendingPlayURLStageRequest = SharedPlaybackTransportFlight<PlayURLData,Error>
 
 nonisolated enum HomeRecommendClaimResult: Sendable {
     case prewarmedVideos([VideoItem])
@@ -263,7 +256,7 @@ actor BiliAPIClientState {
         return nil
     }
     func clearPendingPlayURLRequest(for key: PendingPlayURLRequestKey, id: UUID) {
-        if playURLRequestTasks[key]?.id == id { playURLRequestTasks[key] = nil }
+        if let flight=playURLRequestTasks[key],flight.id==id {flight.complete();playURLRequestTasks[key]=nil}
     }
     func playURLStageTask(for key: String) -> PendingPlayURLStageRequest? { playURLStageTasks[key] }
     func insertPlayURLStageTaskIfAbsent(_ request: PendingPlayURLStageRequest, for key: String)
@@ -273,7 +266,7 @@ actor BiliAPIClientState {
         return nil
     }
     func clearPlayURLStageTask(for key: String, id: UUID) {
-        if playURLStageTasks[key]?.id == id { playURLStageTasks[key] = nil }
+        if let flight=playURLStageTasks[key],flight.id==id {flight.complete();playURLStageTasks[key]=nil}
     }
     func clearPlayURLFailuresAndTasks(containing bvid: String, cid: Int? = nil) async {
         guard !bvid.isEmpty else { return }
@@ -285,20 +278,20 @@ actor BiliAPIClientState {
             playURLFailureCache[key] = nil
         }
         for key in playURLStageTasks.keys.filter({ $0.contains(identity) }) {
-            playURLStageTasks[key]?.task.cancel()
+            playURLStageTasks[key]?.retire()
             playURLStageTasks[key] = nil
         }
         for key in playURLRequestTasks.keys.filter({ $0.cacheKey.bvid == bvid && (cid == nil || $0.cacheKey.cid == cid) }) {
-            playURLRequestTasks[key]?.task.cancel()
+            playURLRequestTasks[key]?.retire()
             playURLRequestTasks[key] = nil
         }
     }
     func clearAllPlayURLFailuresAndTasks() async {
         await startupWBIRouteHints.clear()
         playURLFailureCache.removeAll()
-        playURLStageTasks.values.forEach { $0.task.cancel() }
+        playURLStageTasks.values.forEach { $0.retire() }
         playURLStageTasks.removeAll()
-        playURLRequestTasks.values.forEach { $0.task.cancel() }
+        playURLRequestTasks.values.forEach { $0.retire() }
         playURLRequestTasks.removeAll()
     }
     func cachedPlayURLFailure(for key: String) -> BiliAPIError? {
@@ -323,32 +316,6 @@ actor BiliAPIClientState {
     }
 }
 
-nonisolated final class PendingTaskWaiter<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Value, Error>?
-    private var result: Result<Value, Error>?
-    func value() async throws -> Value {
-        try await withCheckedThrowingContinuation { continuation in
-            let existing: Result<Value, Error>? = lock.withLock {
-                if let result { return result }
-                self.continuation = continuation
-                return nil
-            }
-            if let existing { continuation.resume(with: existing) }
-        }
-    }
-    func succeed(_ value: Value) { complete(.success(value)) }
-    func fail(_ error: Error) { complete(.failure(error)) }
-    private func complete(_ result: Result<Value, Error>) {
-        let continuation: CheckedContinuation<Value, Error>? = lock.withLock {
-            guard self.result == nil else { return nil }
-            self.result = result
-            defer { self.continuation = nil }
-            return self.continuation
-        }
-        continuation?.resume(with: result)
-    }
-}
 
 nonisolated struct InteractionRequestContext: Sendable {
     let cookieHeader: String

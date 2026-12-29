@@ -513,6 +513,102 @@ nonisolated enum SharedRelayMetrics {
     }
 }
 
+/// Request authority is independent of its waiting consumers. A retained HTTP
+/// owner may finish after one waiter exits; an explicit retired owner cannot
+/// publish even if its transport observes cancellation late.
+nonisolated final class SharedPlaybackFlightAuthority: @unchecked Sendable {
+    private enum Phase {case running,completed,retired}
+    let id:UUID
+    private let lock=NSLock()
+    private var phase:Phase = .running
+    private var consumers=Set<UUID>()
+    init(id:UUID=UUID()){self.id=id}
+    var permitsConsumption:Bool{lock.withLock{phase != .retired}}
+    var consumerCount:Int{lock.withLock{consumers.count}}
+    func beginConsumer()->UUID?{
+        lock.withLock{guard phase != .retired else{return nil};let token=UUID();consumers.insert(token);return token}
+    }
+    func endConsumer(_ token:UUID){lock.withLock{_ = consumers.remove(token)}}
+    /// Normal completion seals further publication, but existing waiters still
+    /// receive the completed result. No caller may revive a retired owner.
+    func complete(){lock.withLock{if phase == .running{phase = .completed}}}
+    func retire(){lock.withLock{phase = .retired}}
+    /// Run only synchronous owner-local cache mutation under this fence. Never
+    /// suspend, invoke transport, or enter another actor while holding it.
+    @discardableResult func performPublication(_ body:()->Void)->Bool{
+        lock.withLock{guard phase == .running else{return false};body();return true}
+    }
+}
+
+/// A real existing transport Task, with explicit owner lifetime instead of
+/// equating waiter cancellation with HTTP cancellation. The registry remains
+/// in the caller's existing actor. This does not add another transport, timer,
+/// retry, or speculative request, and never auto-retires the last waiter.
+nonisolated final class SharedPlaybackTransportFlight<Value:Sendable,Failure:Error>: @unchecked Sendable {
+    let authority:SharedPlaybackFlightAuthority
+    let task:Task<Value,Failure>
+    var id:UUID{authority.id}
+    init(authority:SharedPlaybackFlightAuthority,task:Task<Value,Failure>){self.authority=authority;self.task=task}
+    convenience init(id:UUID=UUID(),task:Task<Value,Failure>){self.init(authority:.init(id:id),task:task)}
+    func complete(){authority.complete()}
+    func retire(){authority.retire();task.cancel()}
+    /// Retained/coalesced mobile flight: exit this consumer promptly without
+    /// cancelling the shared HTTP owner or any child stage.
+    func retainedValue() async throws->Value {
+        try Task.checkCancellation()
+        guard let consumer=authority.beginConsumer() else{throw CancellationError()}
+        defer{authority.endConsumer(consumer)}
+        let waiter=PendingTaskWaiter<Value>()
+        Task {switch await task.result{case .success(let value):waiter.succeed(value);case .failure(let error):waiter.fail(error)}}
+        let value=try await withTaskCancellationHandler {
+            try await waiter.value()
+        } onCancel:{waiter.fail(CancellationError())}
+        try Task.checkCancellation()
+        guard authority.permitsConsumption else{throw CancellationError()}
+        return value
+    }
+    /// Existing desktop exclusive ownership: cancel the actual task and drain
+    /// its completion. The caller still checks its captured scope afterwards.
+    func exclusiveResult() async->Result<Value,Failure>{
+        let consumer=authority.beginConsumer()
+        defer{if let consumer{authority.endConsumer(consumer)}}
+        return await withTaskCancellationHandler{await task.result}onCancel:{self.retire()}
+    }
+}
+
+nonisolated extension SharedPlaybackTransportFlight where Failure == Never {
+    func exclusiveValue() async->Value {
+        switch await exclusiveResult(){case .success(let value):return value;case .failure(let impossible):switch impossible{}}
+    }
+}
+
+nonisolated final class PendingTaskWaiter<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var result: Result<Value, Error>?
+    func value() async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            let existing: Result<Value, Error>? = lock.withLock {
+                if let result { return result }
+                self.continuation = continuation
+                return nil
+            }
+            if let existing { continuation.resume(with: existing) }
+        }
+    }
+    func succeed(_ value: Value) { complete(.success(value)) }
+    func fail(_ error: Error) { complete(.failure(error)) }
+    private func complete(_ result: Result<Value, Error>) {
+        let continuation: CheckedContinuation<Value, Error>? = lock.withLock {
+            guard self.result == nil else { return nil }
+            self.result = result
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        continuation?.resume(with: result)
+    }
+}
+
 nonisolated enum PendingTaskDeadline {
     static func finishes<Value: Sendable, Failure: Error>(_ task: Task<Value, Failure>, within nanoseconds: UInt64)
         async -> Bool {

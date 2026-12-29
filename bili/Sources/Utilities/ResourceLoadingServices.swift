@@ -91,7 +91,8 @@ actor PlayURLCache {
         value(for: key, scope: scope, requiredQuality: requiredQuality,
             allowsVerifiedLowerQualityFallback: allowsVerifiedLowerQualityFallback) != nil
     }
-    func store(_ data: PlayURLData, for key: PlayURLCacheKey, scope: PlayURLCacheLoginScope) {
+    func store(_ data: PlayURLData, for key: PlayURLCacheKey, scope: PlayURLCacheLoginScope,
+        publicationAuthority:SharedPlaybackFlightAuthority?=nil) {
         guard scope.isLoggedIn, !scope.guestModeEnabled, data.hasPlayableStreamPayload,
             data.code == nil || data.code == 0,
             !(data.quality.map { $0 <= 0 } == true && data.highestPlayableQuality <= 0)
@@ -102,10 +103,13 @@ actor PlayURLCache {
         guard !usesMediaExpiration || PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now) else {
             return
         }
-        entries[key] = Entry(data: data, scope: scope, storedAt: now, expiresAt: expiresAt,
-            usesMediaURLExpiration: usesMediaExpiration, lastAccessedAt: now)
-        stores += 1
-        trimIfNeeded()
+        let publish={ [self] in
+            entries[key] = Entry(data: data, scope: scope, storedAt: now, expiresAt: expiresAt,
+                usesMediaURLExpiration: usesMediaExpiration, lastAccessedAt: now)
+            stores += 1
+            trimIfNeeded()
+        }
+        if let publicationAuthority {publicationAuthority.performPublication(publish)}else{publish()}
     }
     func playableFallback(bvid: String, cid: Int, platform: String? = nil, scope: PlayURLCacheLoginScope)
         -> PlayURLData? {
