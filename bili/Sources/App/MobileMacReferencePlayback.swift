@@ -309,7 +309,8 @@ nonisolated enum MacReferencePlaybackMode {
                 movie=seed;selected=cid;searchReceipt=nil
             }else{
                 (movie,selected,searchReceipt)=try await catalog.resolveSearchVideo(
-                    bvid:bvid,aid:aid,page:page,cid:cid,expectedAuth:auth)
+                    bvid:bvid,aid:aid,page:page,cid:cid,expectedAuth:auth,
+                    permitsExplicitRawOverlap:requestedEntry != .historyContinuation)
             }
             try Task.checkCancellation()
             guard confirmed.ownerIsCurrent(),catalog.snapshot()==auth else{throw CatalogError.changedScope}
