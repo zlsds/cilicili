@@ -1093,7 +1093,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     /// TV projection remains first; only typed compatibility/empty-format
     /// failure can enter the existing HTML5 WBI single-DURL fallback.
     func castProjection(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,requestedQuality:Int,
-        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws->CastProjection {
+        forceFresh:Bool=false,ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws->CastProjection {
         try Task.checkCancellation()
         guard requestedQuality>0,cid>0,ownerIsCurrent(),isCurrentSelection(original),
               let manifest=original.manualManifest,manifest.bvid==movie.bvid,manifest.cid==cid else{throw CatalogError.changedScope}
@@ -1105,7 +1105,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
         // A currently declared complete progressive movie can be reused without
         // another HTTP request. Do not mistake normal DASH data for a cast URL.
-        if manifest.data.quality==requestedQuality,
+        if !forceFresh,manifest.data.quality==requestedQuality,
            let existing=Self.declaredCastProjection(data:manifest.data,expiresAt:manifest.expiresAt,
                 requestedQuality:requestedQuality,original:original,requiresHeaderProxy:true) {return existing}
         let referer="https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(movie.bvid))"
