@@ -373,6 +373,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let multiAccountEnabled:Bool
         let guestModeEnabled:Bool
         let privacyGeneration:Int
+        var incognitoModeEnabled:Bool=false
     }
     let defaults:UserDefaults
     let accountPolicy:@Sendable ()->AccountPolicy
@@ -407,6 +408,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     private let recommendationDefaults:UserDefaults
     private let historyDefaults: UserDefaults
     private var observedHistoryIncognito: Bool
+    private var observedHistoryAccountPolicy:SharedReferenceCatalogAuthority.AccountPolicy
     private var historyPrivacyGeneration = 0
     private var historyReadLease=StartupPlayURLRequestLease()
     private var cloudHistoryBroker=SharedCloudHistoryReadBroker()
@@ -778,7 +780,8 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         self.ownsRiskEpoch=injectedRisk==nil
         self.recommendationDefaults=recommendationDefaults
         self.historyDefaults=historyDefaults
-        observedHistoryIncognito=historyDefaults.bool(forKey:CiliPrivacyStorage.incognito)
+        observedHistoryAccountPolicy=referenceAuthority.accountPolicy()
+        observedHistoryIncognito=historyDefaults.bool(forKey:CiliPrivacyStorage.incognito) || observedHistoryAccountPolicy.incognitoModeEnabled
         // Persistent macOS file-based login Keychain (TN3137/TN3125), isolated service namespace,
         // non-syncable, zero UserDefaults/DP fallback. Fail-closed to in-memory for any fixture or
         // non-official bundle ID so ad-hoc QA/test builds can NEVER trigger login Keychain ACL prompts.
@@ -847,9 +850,13 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         _ = refreshHistoryIncognito()
     }
     private func refreshHistoryIncognito() -> Bool {
-        let current = historyDefaults.bool(forKey: CiliPrivacyStorage.incognito)
-        if current != observedHistoryIncognito {
+        let policy=referenceAuthority.accountPolicy()
+        let current = historyDefaults.bool(forKey: CiliPrivacyStorage.incognito) || policy.incognitoModeEnabled
+        // The mobile LibraryStore increments its generation synchronously on
+        // privacy transitions; comparing only the persisted Boolean misses ABA.
+        if current != observedHistoryIncognito || policy != observedHistoryAccountPolicy {
             observedHistoryIncognito = current
+            observedHistoryAccountPolicy=policy
             historyPrivacyGeneration &+= 1
             historyReadLease.invalidate();historyReadLease=StartupPlayURLRequestLease()
             cloudHistoryBroker.cancelAll()
@@ -869,13 +876,16 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     /// executing a deferred seek, without entering the main actor.
     func cloudHistoryNativeAuthorization(_ request:CloudHistoryReadRequest)->(@Sendable ()->Bool)? {
         guard cloudHistoryReadRequest()==request else{return nil}
-        let lease=historyReadLease,account=self.account
+        let lease=historyReadLease,account=self.account,authority=referenceAuthority
+        let capturedPolicy=authority.accountPolicy()
         return {
-            // All in-app privacy mutations synchronously retire this lease.
-            // Persisted external changes are checked on the main-actor admission.
-            guard lease.isActive else{return false}
+            // Mobile's thread-safe privacy epoch is checked at the exact
+            // native command, even before the main-actor cache sees its ABA.
+            let policy=authority.accountPolicy()
+            guard lease.isActive,policy==capturedPolicy,!policy.incognitoModeEnabled,
+                  policy.multiAccountEnabled==request.identity.multiAccountEnabled else{return false}
             let current=account.threadSafeCredentialSnapshot(for:.historyRead,
-                multiAccountEnabled:request.identity.multiAccountEnabled)
+                multiAccountEnabled:policy.multiAccountEnabled)
             return current.isLoggedIn && current.isPurposeEnabled &&
                 current.accountMID==request.identity.accountMID && current.version==request.identity.credentialVersion &&
                 current.cookieHeader==request.cookieHeader
