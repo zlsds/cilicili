@@ -827,21 +827,22 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let explicitPause:Int
         let explicitSeek:UInt64
         let wantsAutoplay:Bool
+        let allowsPlatformPiP:Bool
     }
-    func referenceOwnerFence(for candidate:PlayerRenderingEngine)->ReferenceOwnerFence? {
+    func referenceOwnerFence(for candidate:PlayerRenderingEngine,allowsPlatformPiP:Bool=false)->ReferenceOwnerFence? {
         guard engine===candidate,!isTerminated,ActivePlaybackCoordinator.shared.isActive(self),
               referencePlaybackContext?.owns(ownerID:referencePlaybackOwnerID)==true,
-              !isStandbyPrewarm,!isPictureInPictureActive else{return nil}
+              !isStandbyPrewarm,allowsPlatformPiP || !isPictureInPictureActive else{return nil}
         return .init(ownerID:referencePlaybackOwnerID,engineID:ObjectIdentifier(engine),
             preparationGeneration:mediaPreparationGeneration,callbackGeneration:engineCallbackGeneration,
             intentEpoch:referenceIntentEpoch,userSeek:lastUserSeekAt,explicitPause:explicitPauseGeneration,
-            explicitSeek:explicitSeekGeneration,wantsAutoplay:wantsAutoplay)
+            explicitSeek:explicitSeekGeneration,wantsAutoplay:wantsAutoplay,allowsPlatformPiP:allowsPlatformPiP)
     }
     /// Same-owner surface attachment during cold preparation is expected.
     /// Engine/prepare/callback generation and intent/seek, not view geometry,
     /// own the verified backend request; the native surface has its own gate.
     func referenceOwnerFenceIsCurrent(_ fence:ReferenceOwnerFence,for candidate:PlayerRenderingEngine)->Bool {
-        referenceOwnerFence(for:candidate)==fence
+        referenceOwnerFence(for:candidate,allowsPlatformPiP:fence.allowsPlatformPiP)==fence
     }
     func commitReferenceRecoveredSource(expected:PlayerStreamSource,replacement:PlayerStreamSource,
                                         fence:ReferenceOwnerFence,engine candidate:PlayerRenderingEngine)->Bool {
@@ -864,6 +865,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
     func recoverReferencePlaybackFailure(reason:HLSBridgeFailureReason?,preservedIntent:Bool)->Bool {
         guard let context=referencePlaybackContext else{return false}
         if referenceNativeRecoveryTask != nil{return true}
+        if let reason,let av=engine as? AVPlayerHLSBridgeEngine,let item=av.currentReferenceTerminalItem {
+            return refreshReferenceAVDeclaration(av:av,context:context,item:item,trigger:.terminal(reason),
+                returnsToMPV:false,preservedIntent:preservedIntent)
+        }
         // Pre-native failures already went through the shared execute owner.
         // Until AV adapter reports an equivalent actual native grant it cannot
         // create another recovery owner here.
@@ -968,6 +973,79 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }catch{
                 guard current(),!Task.isCancelled else{return}
                 recovery.retire();self.recordPlaybackFailure(message:DASHAudioRecovery.exhausted,reason:reason)
+                self.playbackPhase = .failed(self.errorMessage)
+                self.onPlaybackFailureWithReason?(self.errorMessage,self.lastFailureReason)
+                self.onPlaybackFailure?(self.errorMessage)
+            }
+        }
+        return true
+    }
+    /// AV/lock-screen/PiP recovery uses the existing shared exact declaration
+    /// refresh budget, but only a real current native item can witness terminal
+    /// recovery. A still-playing expired item remains intact before replacement.
+    private func refreshReferenceAVDeclaration(av:AVPlayerHLSBridgeEngine,context:ReferencePlaybackContext,
+        item:AVPlayerHLSBridgeEngine.ReferenceNativeItemReceipt,trigger:SharedReferenceDASHRecoveryOwner.DeclaredRefreshTrigger,
+        returnsToMPV:Bool,preservedIntent:Bool)->Bool {
+        if referenceNativeRecoveryTask != nil{return true}
+        guard let fence=referenceOwnerFence(for:av,allowsPlatformPiP:true),!isUserSeeking,
+              av.currentReferenceNativeItem==item else{return false}
+        let actualTerminal:Bool
+        switch trigger {
+        case .terminal:actualTerminal=av.currentReferenceTerminalItem==item
+        case .expiredSignedManifest:actualTerminal=false
+        }
+        let recovery=context.recoveryOwner,initialPlan=context.currentPlan,base=streamSourceForPreparation()
+        let current:@MainActor @Sendable ()->Bool={[weak self,weak av,weak context] in
+            guard let self,let av,let context,self.referencePlaybackContext===context,
+                  self.referenceOwnerFenceIsCurrent(fence,for:av),context.recoveryOwner===recovery,
+                  av.currentReferenceNativeItem==item,!self.isUserSeeking else{return false}
+            return true
+        }
+        guard let ticket=recovery.reserveDeclaredRefresh(plan:initialPlan,trigger:trigger,ownerCurrent:current(),
+            actualNativeTerminal:actualTerminal) else{return false}
+        let taskID=UUID();referenceNativeRecoveryTaskID=taskID
+        referenceNativeRecoveryTask=Task{@MainActor [weak self,weak av,weak context] in
+            guard let self,let av,let context else{return}
+            defer{if self.referenceNativeRecoveryTaskID==taskID{self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil}}
+            var postCommitFence:ReferenceOwnerFence?
+            var committedRevision:UInt64?
+            do{
+                let result=try await recovery.resolveDeclaredRefresh(ticket,ownerCurrent:current)
+                guard current(),!Task.isCancelled else{throw CancellationError()}
+                guard let committed=context.commitRecoveredPlan(result.plan,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,base:base,
+                    apply:{self.commitReferenceRecoveredSource(expected:base,replacement:$0,fence:fence,engine:av)}) else{throw CancellationError()}
+                if returnsToMPV {
+                    // Return path verifies the newly current plan again before
+                    // releasing the still-working native AV item.
+                    self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil
+                    self.returnFromStandbyPiPToMPV();return
+                }
+                self.mediaPreparationTask?.cancel();self.mediaPreparationTask=nil
+                self.mediaPreparationGeneration &+= 1
+                let generation=self.mediaPreparationGeneration,revision=context.planGeneration
+                self.lastFailureReason=nil;self.errorMessage=nil;self.failedAttemptFenceActive=false
+                self.wantsAutoplay=preservedIntent
+                postCommitFence=self.referenceOwnerFence(for:av,allowsPlatformPiP:true);committedRevision=revision
+                try await self.preparePlatformMedia(source:committed,using:av,generation:generation,preservesCurrentItem:true)
+                guard !Task.isCancelled,let postCommitFence,self.referenceOwnerFenceIsCurrent(postCommitFence,for:av),
+                      self.referencePlaybackContext===context,context.owns(ownerID:self.referencePlaybackOwnerID),context.planGeneration==revision,
+                      av.currentReferenceNativeItem?.planGeneration==revision else{return}
+                if self.wantsAutoplay {self.startPreparedPlayback(allowsDetachedSurface:self.allowsPlaybackRecoveryWithDetachedSurface)}
+                self.syncRemotePlaybackControls(forceNowPlayingTimeUpdate:true)
+            }catch{
+                guard !Task.isCancelled,self.referenceNativeRecoveryTaskID==taskID,self.engine===av,
+                      self.referencePlaybackContext===context,context.owns(ownerID:self.referencePlaybackOwnerID) else{return}
+                if let postCommitFence,let committedRevision {
+                    guard self.referenceOwnerFenceIsCurrent(postCommitFence,for:av),context.planGeneration==committedRevision else{return}
+                }else{guard current() else{return}}
+                if returnsToMPV {
+                    self.needsRestoreMPVOnForeground=true
+                    PlayerMetricsLog.diagnostic("referencePiPReturn=declaredRefreshFailed")
+                    return
+                }
+                // No second AV-specific fetch, alternate codec or fabricated audio receipt.
+                let reason: HLSBridgeFailureReason? = if case .terminal(let reason)=trigger {reason}else{nil}
+                self.recordPlaybackFailure(message:error.localizedDescription,reason:reason)
                 self.playbackPhase = .failed(self.errorMessage)
                 self.onPlaybackFailureWithReason?(self.errorMessage,self.lastFailureReason)
                 self.onPlaybackFailure?(self.errorMessage)
@@ -7727,6 +7805,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 // Keep the existing AV item and its playback state intact until
                 // the shared provider supplies a valid current plan.
                 needsRestoreMPVOnForeground = true
+                if let av=engine as? AVPlayerHLSBridgeEngine,let item=av.currentReferenceNativeItem,
+                   context.owns(ownerID:referencePlaybackOwnerID),
+                   refreshReferenceAVDeclaration(av:av,context:context,item:item,trigger:.expiredSignedManifest,
+                     returnsToMPV:true,preservedIntent:wantsAutoplay) {return}
                 PlayerMetricsLog.diagnostic("referencePiPReturn=awaitingCurrentPlan")
                 return
             }

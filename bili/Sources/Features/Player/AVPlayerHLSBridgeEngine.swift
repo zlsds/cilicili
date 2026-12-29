@@ -73,6 +73,30 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     private weak var playerViewController: AVPlayerViewController?
     private var lastDisplayDynamicRangePolicySummary: String?
     private var playerItem: AVPlayerItem?
+    struct ReferenceNativeItemReceipt:Equatable {
+        let ownerID:UUID
+        let planGeneration:UInt64
+        let playbackGeneration:Int
+        let itemID:ObjectIdentifier
+    }
+    private var referenceNativeItem:ReferenceNativeItemReceipt?
+    private var referenceTerminalItem:ReferenceNativeItemReceipt?
+    var currentReferenceNativeItem:ReferenceNativeItemReceipt? {
+        guard let receipt=referenceNativeItem,let item=playerItem,isCurrentPlayerItem(item),
+              receipt.itemID==ObjectIdentifier(item),receipt.playbackGeneration==playbackGeneration,
+              let vm=viewModel,let context=vm.referencePlaybackContext,
+              vm.referencePlaybackOwnerID==receipt.ownerID,context.owns(ownerID:receipt.ownerID),
+              context.planGeneration==receipt.planGeneration else{return nil}
+        return receipt
+    }
+    var currentReferenceTerminalItem:ReferenceNativeItemReceipt? {
+        guard let receipt=currentReferenceNativeItem,referenceTerminalItem==receipt else{return nil}
+        return receipt
+    }
+    private func markReferenceTerminalItem(_ item:AVPlayerItem) {
+        guard isCurrentPlayerItem(item),let receipt=currentReferenceNativeItem else{return}
+        referenceTerminalItem=receipt
+    }
     private var videoOutput: AVPlayerItemVideoOutput?
     private var lastVideoFrameImage: UIImage?
     private var asyncFirstFrameSeedTask, recoveryFrameCacheTask, idleVideoOutputDetachTask: Task<Void, Never>?
@@ -888,6 +912,12 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         // A live Listen stream can still carry muxed video; use the requested presentation mode, not its tracks.
         player.preventsDisplaySleepDuringVideoPlayback = source.playbackContentMode == .video
         player.replaceCurrentItem(with: item)
+        referenceTerminalItem=nil;referenceNativeItem=nil
+        if let referenceContext,let referenceOwner,referenceContext.owns(ownerID:referenceOwner),
+           referenceContext.planGeneration==referencePlanGeneration,player.currentItem===item {
+            referenceNativeItem = .init(ownerID:referenceOwner,planGeneration:referenceContext.planGeneration,
+                playbackGeneration:targetGeneration,itemID:ObjectIdentifier(item))
+        }
         if preservesCurrentItemUntilReplacement {
             if !preservesAdoptedItem, oldItem !== item {
                 oldItem?.cancelPendingSeeks()
@@ -1051,6 +1081,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         publishPlaybackState(.paused)
     }
     func stop() {
+        referenceNativeItem=nil;referenceTerminalItem=nil
         setCurrentPiPForwardBufferActive(false)
         #if DEBUG
             debugRecoveryEvent("sessionEnded", fields: ["reason": "itemOrSessionTransition"])
@@ -1718,12 +1749,14 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             self.lastPlaybackFailureReason = HLSBridgeFailureReason(
                 layer: .avPlayerItem, category: .timeout, statusCode: nil, urlHost: nil, rangeDescription: nil,
                 underlyingDescription: message)
+            self.markReferenceTerminalItem(item)
             self.publishPlaybackState(.failed(message))
         }
     }
     private func handleHLSRemoteFailure(_ reason: HLSBridgeFailureReason, generation: Int) {
         guard isCurrentPlaybackGeneration(generation), !isStopped, reason.shouldFailPlaybackImmediately else { return }
         lastPlaybackFailureReason = reason
+        if let item=playerItem{markReferenceTerminalItem(item)}
         itemReadinessTimeoutTask?.cancel()
         itemReadinessTimeoutTask = nil
         cancelTerminalStallWatchdog()
@@ -2527,7 +2560,10 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         guard isCurrentPlayerItem(item), let source else { return false }
         // In reference mode the shared recovery owner decides any fresh
         // media/retry; native AV failure is delivered to the current player.
-        guard viewModel?.referencePlaybackContext == nil else { return false }
+        if viewModel?.referencePlaybackContext != nil {
+            markReferenceTerminalItem(item)
+            return false // exact typed actual item failure forwarded to the one shared owner
+        }
         let recoveryGeneration = playbackGeneration
         guard source.audioURL != nil || hlsBridge != nil else { return false }
         guard shouldAttemptSameSourceRecovery(item: item, errorMessage: errorMessage) else {
