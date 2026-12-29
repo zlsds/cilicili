@@ -23,7 +23,7 @@ import XCTest
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private enum AdvertisedAVFixture:Equatable {case autoCodec,forcedHEVC,progressive}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -92,7 +92,7 @@ import XCTest
         if verifySpeculativeAdapter {
             guard catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:false,isFocusedOtherPlayback:false)
             else{throw XCTSkip("Actual fixture host environment blocks ordinary speculative metadata admission")}
-            MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false,progressiveOnly:verifyProgressiveRelay)
             let seed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:nil,
                 pubdate:nil,owner:nil,stat:nil,cid:Self.cid,pages:nil,dimension:nil)
             let movie=Movie(seed),key=catalog.startupSpeculationIdentity(movie)
@@ -136,6 +136,86 @@ import XCTest
             XCTAssertFalse(catalog.isCurrentSpeculativeReceipt(speculative,now:speculative.completedDate.addingTimeInterval(StartupSpeculationPolicy.readyTTL+1)))
             XCTAssertTrue(catalog.visibleStartupCoverage().ready.contains(Self.bvid),"Speculative receipt never consumes READY")
             XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"Receipt peeks issue no media/API work")
+            var progressiveLease:SharedSpeculativeProgressiveRelayLease?
+            let previewAuthority=SharedReferenceOwnerAuthority(id:viewportOwner)
+            let fixtureForegroundAuthority=SharedReferenceOwnerAuthority(id:UUID())
+            var heldLocalRange:Task<(Data,URLResponse),Error>?
+            defer{heldLocalRange?.cancel();progressiveLease?.retire()}
+            if verifyProgressiveRelay {
+                XCTAssertTrue(SharedReferenceDASHPreparation.isSingleProgressive(speculative.plan))
+                let strictScope=try XCTUnwrap(MPVStableVideoRangeRelayScope.resolveDeclaredProgressive(
+                    plan:speculative.plan,sessionID:UUID().uuidString))
+                let declared=try XCTUnwrap(speculative.plan.variant.videoURL)
+                XCTAssertEqual(strictScope.approvedURLs,[declared])
+                XCTAssertFalse(strictScope.isAutomaticSelection)
+                XCTAssertNil(MPVStableVideoRangeRelayScope.resolveDeclaredProgressive(plan:speculative.plan,
+                    sessionID:UUID().uuidString,now:speculative.expiresAt.addingTimeInterval(1)))
+                let pool=MPVRelaySharedSessionPool(sessionConfiguration:{
+                    let configuration=URLSessionConfiguration.ephemeral
+                    configuration.protocolClasses=[ProgressiveStandbyRangeFixture.self]
+                    return configuration
+                })
+                // Weak ETag cannot create a local item or consume the metadata READY.
+                ProgressiveStandbyRangeFixture.reset(weakETag:true)
+                do {
+                    _ = try await catalog.prepareSpeculativeProgressiveRelay(speculative,
+                        viewportOwnerID:viewportOwner,ownerIsCurrent:{previewAuthority.isLive},
+                        previewSecurityOwner:{previewAuthority.isLive},sessionPool:pool)
+                    XCTFail("Weak validator must not create progressive standby")
+                }catch{}
+                XCTAssertTrue(catalog.isCurrentSpeculativeReceipt(speculative))
+                XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0"])
+                // Revoke exact preview after the fixture body was emitted and
+                // before URLProtocol emits terminal success. No stale strict
+                // receipt may escape even if the underlying HTTP succeeded.
+                let retiredBeforeTerminal=SharedReferenceOwnerAuthority(id:viewportOwner)
+                ProgressiveStandbyRangeFixture.reset(weakETag:false,beforeTerminal:{retiredBeforeTerminal.retire()})
+                do{
+                    _=try await catalog.prepareSpeculativeProgressiveRelay(speculative,viewportOwnerID:viewportOwner,
+                        ownerIsCurrent:{retiredBeforeTerminal.isLive},previewSecurityOwner:{retiredBeforeTerminal.isLive},
+                        sessionPool:pool)
+                    XCTFail("Retired before terminal cannot return a strict prepared receipt")
+                }catch{}
+                XCTAssertTrue(catalog.isCurrentSpeculativeReceipt(speculative))
+                XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0"])
+                // The replacement closure must never resurrect the previous
+                // speculative owner even when the ready metadata is identical.
+                let oldPreview=SharedReferenceOwnerAuthority(id:viewportOwner)
+                ProgressiveStandbyRangeFixture.reset(weakETag:false)
+                let stale=try await catalog.prepareSpeculativeProgressiveRelay(speculative,viewportOwnerID:viewportOwner,
+                    ownerIsCurrent:{oldPreview.isLive},previewSecurityOwner:{oldPreview.isLive},sessionPool:pool)
+                oldPreview.retire()
+                do{
+                    _=try await catalog.prepareSpeculativeProgressiveRelay(speculative,viewportOwnerID:viewportOwner,
+                        ownerIsCurrent:{previewAuthority.isLive},previewSecurityOwner:{previewAuthority.isLive},sessionPool:pool)
+                    XCTFail("Replacement closure resurrected old preview")
+                }catch{}
+                XCTAssertFalse(stale.isAlive)
+                XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0"])
+                ProgressiveStandbyRangeFixture.reset(weakETag:false)
+                let lease=try await catalog.prepareSpeculativeProgressiveRelay(speculative,
+                    viewportOwnerID:viewportOwner,ownerIsCurrent:{previewAuthority.isLive},
+                    previewSecurityOwner:{previewAuthority.isLive},sessionPool:pool)
+                progressiveLease=lease
+                let local=try XCTUnwrap(lease.localURL)
+                XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0"])
+                XCTAssertEqual(lease.signedURL,declared)
+                XCTAssertEqual(local.host,"127.0.0.1")
+                XCTAssertFalse(lease.markNativeReady(localURL:declared))
+                XCTAssertFalse(lease.reserveForConfirmedTransfer())
+                // Native readiness is a fixture signal here. The actual relay
+                // listener, strict upstream GET, and subsequent local GET are real.
+                XCTAssertTrue(lease.markNativeReady(localURL:local))
+                XCTAssertTrue(lease.reserveForConfirmedTransfer())
+                previewAuthority.retire()
+                var request=URLRequest(url:local,timeoutInterval:3)
+                request.setValue("bytes=10-10",forHTTPHeaderField:"Range")
+                let localSession=URLSession(configuration:.ephemeral)
+                heldLocalRange=Task {try await localSession.data(for:request)}
+                try await Task.sleep(for:.milliseconds(40))
+                XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0"],
+                    "Local request during hold cannot launch a new upstream task")
+            }
             #if os(iOS)
             let confirmed=try coordinator.beginCard(video:seed)
             let receipt=try await confirmed.resolve()
@@ -157,6 +237,7 @@ import XCTest
                 _=receipt.commitInitialResumeTarget()
                 XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"MPV must not adopt speculative AV item")
             }
+            let foregroundProgressiveSecurity=receipt.makeNativeSecurityOwner(api:api)
             // This is a genuine confirmed owner. A delayed old related row
             // presenting an obsolete media identity must not inherit its
             // focused-preload permission, even with the same account/scope.
@@ -171,8 +252,15 @@ import XCTest
                 intent:.visibleCandidate,source:"relatedRow",sequential:true),.declined)
             XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
             #else
-            let box=TraceBox(),owner=UUID()
-            let (plan,_,cid,_)=try await catalog.stream(movie,expectedAuth:auth,referenceOwnerID:owner,onReferenceReady:{box.trace=$0})
+            let box=TraceBox(),owner=fixtureForegroundAuthority.id
+            let foregroundProgressiveSecurity=catalog.makeSpeculativeSecurityOwner(speculative).map{security in
+                { @Sendable in fixtureForegroundAuthority.isLive && security() }
+            } ?? {false}
+            let demand=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:movie.bvid,aid:movie.aid,page:nil,cid:nil,
+                confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
+                scope:nil,startupScope:key.scope,ownerIsCurrent:{fixtureForegroundAuthority.isLive})
+            let (plan,_,cid,_)=try await catalog.stream(movie,expectedAuth:auth,referenceOwnerID:owner,
+                referenceDemand:demand,onReferenceReady:{box.trace=$0})
             XCTAssertEqual(cid,Self.cid);XCTAssertEqual(box.trace?.cacheDisposition,"ready")
             let trace=try XCTUnwrap(box.trace)
             #endif
@@ -181,6 +269,20 @@ import XCTest
             XCTAssertFalse(catalog.isCurrentSpeculativeReceipt(speculative),"Unopened READY was actually claimed; old speculative authority is gone")
             XCTAssertTrue(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:owner))
             XCTAssertFalse(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:UUID()))
+            if let progressiveLease {
+                let previous=try XCTUnwrap(progressiveLease.localURL)
+                XCTAssertTrue(catalog.promoteSpeculativeProgressiveRelay(progressiveLease,plan:plan,trace:trace,
+                    ownerID:owner,securityOwner:foregroundProgressiveSecurity))
+                XCTAssertTrue(progressiveLease.isPromoted)
+                XCTAssertEqual(progressiveLease.localURL,previous)
+                let range=try XCTUnwrap(heldLocalRange)
+                let (data,response)=try await range.value
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode,206)
+                XCTAssertEqual(data,Data([10]))
+                XCTAssertEqual(ProgressiveStandbyRangeFixture.ranges(),["bytes=0-0","bytes=10-10"])
+                XCTAssertFalse(catalog.promoteSpeculativeProgressiveRelay(progressiveLease,plan:plan,trace:trace,
+                    ownerID:owner,securityOwner:foregroundProgressiveSecurity),"exact one-shot transfer")
+            }
             var mismatched=plan
             let manifest=try XCTUnwrap(plan.manualManifest)
             mismatched.manualManifest = .init(bvid:manifest.bvid,cid:manifest.cid,data:manifest.data,
@@ -1020,6 +1122,9 @@ import XCTest
         try await run(knownCID:false,ordinaryMode:.avPlayerPaused,verifySpeculativeAdapter:true)
     }
     #endif
+    func testActualProgressiveStandbyRelayStrictIdentityAndHeldClaim() async throws {
+        try await run(knownCID:false,ordinaryMode:.avPlayerPaused,verifySpeculativeAdapter:true,verifyProgressiveRelay:true)
+    }
     func testRetiredActualExplicitViewOwnerCannotPublishOrOpenWBI() async throws {
         try await run(knownCID:false,retireExplicitView:true)
     }
@@ -1114,18 +1219,22 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     nonisolated(unsafe) private static var omitAudio=false
     nonisolated(unsafe) private static var advertisedAVFixture=false
     nonisolated(unsafe) private static var fixtureProgressive=false
+    nonisolated(unsafe) private static var progressiveOnly=false
     nonisolated(unsafe) private static var fence=DispatchSemaphore(value:0)
     private let cancellationLock=NSLock()
     private var stopped=false
     private var manualHeldView=false
     private var manualHeldWBI=false
-    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false,advertisedAVFixture:Bool=false,includesProgressive:Bool=false,holdsFirstWBIManually:Bool=false) {
+    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false,advertisedAVFixture:Bool=false,includesProgressive:Bool=false,holdsFirstWBIManually:Bool=false,progressiveOnly:Bool=false) {
         lock.lock();defer{lock.unlock()}
         eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;holdFirstWBIManually=holdsFirstWBIManually;omitAudio=omitSelectedAudio
-        failFirstView=failsFirstView;self.advertisedAVFixture=advertisedAVFixture;fixtureProgressive=includesProgressive;fence=DispatchSemaphore(value:0)
+        failFirstView=failsFirstView;self.advertisedAVFixture=advertisedAVFixture;fixtureProgressive=includesProgressive;self.progressiveOnly=progressiveOnly;fence=DispatchSemaphore(value:0)
     }
     private static func currentPlayData()->String {
         lock.withLock{
+            if progressiveOnly {
+                return #"{"quality":80,"accept_quality":[80],"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/v80.mp4?deadline=1999999999","length":1000,"size":4096}]}"#
+            }
             if advertisedAVFixture {
                 let dash=Self.avFallbackPlayData
                 return fixtureProgressive ? dash.replacingOccurrences(of:#""quality":80,"#,with:#""quality":80,"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/v80.mp4?deadline=1999999999"}],"#):dash
@@ -1229,3 +1338,36 @@ private final class MacReferenceLegacyTrap:URLProtocol,@unchecked Sendable {
     override func stopLoading(){}
 }
 #endif
+
+
+// Only the test-injected session can reach this synthetic byte object. No
+// registered/global protocol and no external media request.
+private final class ProgressiveStandbyRangeFixture:URLProtocol,@unchecked Sendable {
+    private static let lock=NSLock()
+    nonisolated(unsafe) private static var captured:[String]=[]
+    nonisolated(unsafe) private static var weakETag=false
+    nonisolated(unsafe) private static var beforeTerminal:(@Sendable()->Void)?
+    static func reset(weakETag:Bool,beforeTerminal:(@Sendable()->Void)?=nil){
+        lock.withLock{captured=[];self.weakETag=weakETag;self.beforeTerminal=beforeTerminal}
+    }
+    static func ranges()->[String]{lock.withLock{captured}}
+    override class func canInit(with request:URLRequest)->Bool{true}
+    override class func canonicalRequest(for request:URLRequest)->URLRequest{request}
+    override func startLoading(){
+        let range=request.value(forHTTPHeaderField:"Range") ?? "-"
+        let weak=Self.lock.withLock{Self.captured.append(range);return Self.weakETag}
+        guard let url=request.url,url.host=="upos-sz-mirrorcos.bilivideo.com",url.path=="/v80.mp4",
+              ["bytes=0-0","bytes=10-10"].contains(range) else{
+            client?.urlProtocol(self,didFailWithError:URLError(.badURL));return
+        }
+        let offset=range=="bytes=0-0" ? 0:10
+        let response=HTTPURLResponse(url:url,statusCode:206,httpVersion:"HTTP/1.1",headerFields:[
+            "Content-Range":"bytes \(offset)-\(offset)/4096","Content-Length":"1",
+            "ETag":weak ? "W/\"standby\"":"\"standby\"","Accept-Ranges":"bytes","Content-Type":"video/mp4"])!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        client?.urlProtocol(self,didLoad:Data([UInt8(offset)]))
+        Self.lock.withLock{Self.beforeTerminal}?()
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading(){}
+}
