@@ -20,7 +20,9 @@ import XCTest
     }
 
     private enum PendingCase {case dropUnclaimed,supersedeHeld}
-    private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false) async throws {
+    private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest}
+    private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
+        ordinaryMode:OrdinaryMode?=nil) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -46,9 +48,12 @@ import XCTest
         library.setVideoCodecPreference(.forceH264)
         library.setPreferredVideoQuality(80)
         library.setPlaybackEnginePreference(.mpv)
-        library.setVideoDetailAutoplayEnabled(true)
+        library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused)
+        if ordinaryMode == .guestRecommendation{library.setGuestModeEnabled(true)}
         let account=SessionStore(keychain:.inMemory(service:namespace))
-        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"])
+        if ordinaryMode != .guest {
+            try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"])
+        }
         let oldConfiguration=URLSessionConfiguration.ephemeral
         oldConfiguration.protocolClasses=[MacReferenceLegacyTrap.self]
         MacReferenceLegacyTrap.reset()
@@ -71,7 +76,7 @@ import XCTest
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         #endif
         let auth=catalog.snapshot()
-        XCTAssertTrue(auth.isLoggedIn)
+        XCTAssertEqual(auth.isLoggedIn,ordinaryMode != .guest)
         MacPersistedWBIKeyStore.save(keys:.init(imgKey:"0123456789abcdef0123456789abcdef",
             subKey:"abcdef0123456789abcdef0123456789"),storedAt:Date(),
             accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
@@ -148,7 +153,8 @@ import XCTest
             XCTAssertEqual(route.selectedCID,Self.cid)
             let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
             XCTAssertNil(receipt.take(bvid:Self.bvid,cid:Self.cid),"receipt must be one-shot")
-            XCTAssertTrue(receipt.referenceColdStartupAuthorized)
+            XCTAssertEqual(receipt.referenceColdStartupAuthorized,ordinaryMode==nil)
+            XCTAssertEqual(receipt.initialWantsPlayback,ordinaryMode != .paused)
             XCTAssertEqual(receipt.referenceStartupOwnerID,receipt.id)
             return .init(plan:plan,trace:receipt.trace,commit:{receipt.commitAssignedPlan()},authority:receipt.referenceOwnerAuthority)
             #endif
@@ -160,10 +166,14 @@ import XCTest
         XCTAssertEqual(result.trace.origin,.wbi)
         XCTAssertEqual(result.trace.cacheDisposition,"miss")
         XCTAssertNotNil(result.trace.ownerID)
-        let cold=try XCTUnwrap(result.trace.coldStartupProof)
-        XCTAssertEqual(Optional(cold.ownerID),result.trace.ownerID)
-        XCTAssertEqual(cold.bvid,Self.bvid)
-        XCTAssertEqual(cold.cid,Self.cid)
+        if ordinaryMode == nil {
+            let cold=try XCTUnwrap(result.trace.coldStartupProof)
+            XCTAssertEqual(Optional(cold.ownerID),result.trace.ownerID)
+            XCTAssertEqual(cold.bvid,Self.bvid)
+            XCTAssertEqual(cold.cid,Self.cid)
+        }else{
+            XCTAssertNil(result.trace.coldStartupProof,"ordinary playback is not an authenticated playing cold grant")
+        }
         XCTAssertEqual(result.plan.manualManifest?.cid,Self.cid)
         XCTAssertNotNil(result.plan.variant.videoStream)
         XCTAssertNotNil(result.plan.variant.audioStream)
@@ -177,6 +187,11 @@ import XCTest
         else{XCTAssertLessThan(view,wbi)}
         #if os(iOS)
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0,"actual old mobile transport must not run")
+        if let ordinaryMode {
+            XCTAssertEqual(events.contains("wbiFixtureAuthenticated"),ordinaryMode != .guest,
+                "guest-recommendation preference must never strip actual playback login")
+            return
+        }
         #endif
 
         // The real shared fresh-recovery executor may never issue a new
@@ -453,6 +468,15 @@ import XCTest
         try await run(knownCID:true,additionalRoutes:true)
     }
     #if os(iOS)
+    func testPausedOrdinaryOpenStillUsesSharedCatalogWithoutColdGrant() async throws {
+        try await run(knownCID:false,ordinaryMode:.paused)
+    }
+    func testGuestRecommendationKeepsActualAuthenticatedPlaybackWithoutColdGrant() async throws {
+        try await run(knownCID:false,ordinaryMode:.guestRecommendation)
+    }
+    func testGuestOrdinaryOpenUsesSharedCatalogWithoutAuthenticatedColdGrant() async throws {
+        try await run(knownCID:false,ordinaryMode:.guest)
+    }
     func testDropUnclaimedPendingCancelsActualHeldViewWithoutWBI() async throws {
         try await run(knownCID:false,pendingCase:.dropUnclaimed)
     }
@@ -525,7 +549,11 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
                 respond(#"{"code":0,"data":{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":120},{"cid":222,"page":2,"part":"P2","duration":120}]}}"#)
             }
         }else if path.contains("/wbi/playurl") {
-            Self.record("wbiStart");Self.signalWBI()
+            Self.record("wbiStart")
+            if request.value(forHTTPHeaderField:"Cookie")?.contains("SESSDATA=fixture")==true {
+                Self.record("wbiFixtureAuthenticated")
+            }
+            Self.signalWBI()
             respond("{\"code\":0,\"data\":"+Self.playData+"}")
         }else if path=="/pgc/view/web/season" {
             Self.record("pgcSeasonStart")
