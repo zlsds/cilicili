@@ -266,3 +266,98 @@ nonisolated enum MacAudioRefreshFailureEvidence {
 
 
 }
+
+nonisolated enum MacMPVRecoveryPolicy {
+    static func classifyFailure(
+        code: Int32,
+        message: String = "",
+        hasFileLoaded: Bool,
+        didReportFirstFrame: Bool
+    ) -> HLSBridgeFailureReason {
+        MPVEndFileErrorCode.classifyEndFileError(
+            code: code,
+            message: message,
+            hasFileLoaded: hasFileLoaded,
+            didReportFirstFrame: didReportFirstFrame)
+    }
+
+    static func externalAudioExhaustedReason() -> HLSBridgeFailureReason {
+        HLSBridgeFailureReason(
+            layer: .stream,
+            category: .externalAudioExhausted,
+            statusCode: nil,
+            urlHost: nil,
+            rangeDescription: nil,
+            underlyingDescription: DASHAudioRecovery.exhausted)
+    }
+
+    /// Always checks externalAudioRecoveryDecision first so 503 V4.1 audio exhaustion
+    /// never penalizes the video variant/codec or requests a CDN refresh.
+    static func recoveryDecision(
+        message: String,
+        reason: HLSBridgeFailureReason?,
+        failedVariantID: String,
+        selectedVariantID: String?,
+        hasFallbackVariant: Bool,
+        playURLIsLoading: Bool,
+        recoveryAttemptCount: Int,
+        maxRecoveryReloadAttempts: Int,
+        isPlaybackInvalidatedForNavigation: Bool,
+        hasPendingNavigationInterruption: Bool,
+        canRequestBoundedPlayURLRefresh: Bool,
+        coordinator: inout VideoDetailPlaybackRecoveryCoordinator
+    ) -> VideoDetailPlaybackRecoveryDecision {
+        if let audioDecision = VideoDetailPlaybackRecoveryCoordinator.externalAudioRecoveryDecision(
+            message: message,
+            reason: reason,
+            failedVariantID: failedVariantID,
+            selectedVariantID: selectedVariantID,
+            isPlaybackInvalidatedForNavigation: isPlaybackInvalidatedForNavigation,
+            canRequestBoundedPlayURLRefresh: canRequestBoundedPlayURLRefresh)
+        {
+            return audioDecision
+        }
+        return coordinator.receiveFailure(
+            VideoDetailPlaybackRecoveryInput(
+                source: .playerCallback,
+                message: message,
+                reason: reason,
+                failedVariantID: failedVariantID,
+                selectedVariantID: selectedVariantID,
+                hasFallbackVariant: hasFallbackVariant,
+                playURLIsLoading: playURLIsLoading,
+                recoveryAttemptCount: recoveryAttemptCount,
+                maxRecoveryReloadAttempts: maxRecoveryReloadAttempts,
+                isPlaybackInvalidatedForNavigation: isPlaybackInvalidatedForNavigation,
+                hasPendingNavigationInterruption: hasPendingNavigationInterruption))
+    }
+
+    /// Same-representation recovery may select a declared address outside the
+    /// initial three preferred routes. Carry that exact selection into preflight,
+    /// not an unrelated prior address. Do not increase the initial plan budget.
+    static func startupRouteCandidates(preferred: URL, planned: [URL], stream: DASHStream,
+        excluded: Set<URL>,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> [URL] {
+        SharedReferenceDASHPreparation.orderedVideoCandidates(preferred:preferred,planned:planned,stream:stream,
+            excluded:excluded,excludeBiliMCDN:excludeBiliMCDN)
+    }
+
+    static func selectSameRepresentationAlternate(
+        for variant: PlayVariant,
+        confirmedFailedDirectURL: URL? = nil,
+        usesAutomaticCDNSelection: Bool,
+        excludedURLs: Set<URL>,
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        healthSummary: (String?) -> PlaybackCDNRouteHealthSummary
+    ) -> PlayVariant? {
+        SameRepresentationRouteCandidateSelector.selectAlternateVariant(
+            for: variant,
+            confirmedFailedDirectURL: confirmedFailedDirectURL,
+            usesAutomaticCDNSelection: usesAutomaticCDNSelection,
+            excludedURLs: excludedURLs,
+            excludeBiliMCDN:excludeBiliMCDN,
+            rankCandidates: { candidates in
+                SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(
+                    candidates, healthSummary: healthSummary)
+            })
+    }
+}
