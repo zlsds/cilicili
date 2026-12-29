@@ -303,6 +303,13 @@ import XCTest
             var expired=result.plan;let manifest=try XCTUnwrap(result.plan.manualManifest)
             expired.manualManifest=MacRenditionManifest(bvid:manifest.bvid,cid:manifest.cid,data:manifest.data,
                 expiresAt:Date().addingTimeInterval(-10),backup:manifest.backup,cellular:manifest.cellular)
+            let cancelledOwner=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog)
+            let cancelled=try XCTUnwrap(cancelledOwner.reserveDeclaredRefresh(plan:expired,trigger:.expiredSignedManifest,ownerCurrent:true,actualNativeTerminal:false))
+            let beforeCancelled=MacReferenceHTTPFixture.events()
+            do{_=try await cancelledOwner.resolveDeclaredRefresh(cancelled,ownerCurrent:{false});XCTFail("Retired PiP owner must not fetch a declaration")}
+            catch CatalogError.changedScope{}
+            XCTAssertEqual(MacReferenceHTTPFixture.events(),beforeCancelled)
+            XCTAssertNil(cancelledOwner.reserveDeclaredRefresh(plan:expired,trigger:.expiredSignedManifest,ownerCurrent:true,actualNativeTerminal:false),"No second fresh request after cancelled exact slot")
             let exp=try XCTUnwrap(rejectedOwner.reserveDeclaredRefresh(plan:expired,trigger:.expiredSignedManifest,ownerCurrent:true,actualNativeTerminal:false))
             MacReferenceHTTPFixture.reset(holdsViewForWBI:false,omitSelectedAudio:true)
             do{_=try await rejectedOwner.resolveDeclaredRefresh(exp,ownerCurrent:{true});XCTFail("Fresh manifest lacking exact selected audio may not downgrade")}
@@ -542,6 +549,10 @@ import XCTest
         XCTAssertEqual(av.advertisedAudio.count, 1)
         XCTAssertTrue(plan.videoCandidates.contains(try XCTUnwrap(av.videoURL)))
         XCTAssertTrue(plan.audioCandidates.contains(try XCTUnwrap(av.audioURL)))
+        let platformCapability=AVPlayerHLSBridgeEngine.canPrepareStreamSource(av)
+        XCTAssertEqual(context.canOfferAVTransition(base:base),platformCapability)
+        XCTAssertEqual(context.canPrepareRecoveredAVTransition(plan,base:base,position:17.5),platformCapability)
+        XCTAssertEqual(MacReferenceHTTPFixture.events(),platformEvents,"A standby capability query must not spend a fresh request")
         let listen = try XCTUnwrap(context.sourceForAVTransition(base: base, position: 17.5, mode: .audioOnly))
         XCTAssertNil(listen.videoURL)
         XCTAssertNil(listen.videoStream)
@@ -598,6 +609,8 @@ import XCTest
         XCTAssertFalse(securityOwner())
         XCTAssertFalse(context.owns(ownerID: newID))
         XCTAssertNil(context.sourceForAVTransition(base: base, position: 17.5, mode: .video))
+        XCTAssertFalse(context.canOfferAVTransition(base:base),"Retired credential cannot advertise standby admission")
+        XCTAssertFalse(context.canPrepareRecoveredAVTransition(plan,base:base,position:17.5))
         newPlayer.stop(reason: .navigation)
         XCTAssertFalse(context.owns(ownerID: newID))
         XCTAssertNil(context.sourceForPlatformTransition(base: base, position: 17.5, mode: .video))
