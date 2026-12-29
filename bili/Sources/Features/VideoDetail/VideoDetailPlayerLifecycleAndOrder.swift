@@ -536,21 +536,7 @@ extension VideoDetailViewModel {
                MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback) {
                 return context
             }
-            let authority=receipt.referenceOwnerAuthority
-            let session=sessionStore,library=libraryStore
-            let settings=library.threadSafeRequestSettings()
-            let credentialAtAdoption=session.requestAccountScope(for:.playback,multiAccountEnabled:settings.multiAccountEnabled,
-                guestModeEnabled:settings.guestModeEnabled).credential
-            let securityOwner:@Sendable ()->Bool={
-                guard authority.isLive else{return false}
-                let current=library.threadSafeRequestSettings()
-                guard current.guestModeEnabled==settings.guestModeEnabled,current.multiAccountEnabled==settings.multiAccountEnabled,
-                      current.playbackStreamSourcePreference==settings.playbackStreamSourcePreference else{return false}
-                let credential=session.requestAccountScope(for:.playback,multiAccountEnabled:current.multiAccountEnabled,
-                    guestModeEnabled:current.guestModeEnabled).credential
-                return credential.isLoggedIn==credentialAtAdoption.isLoggedIn && credential.isPurposeEnabled==credentialAtAdoption.isPurposeEnabled
-                    && credential.accountMID==plan.accountMID && credential.version==plan.credentialVersion
-            }
+            let securityOwner=receipt.makeNativeSecurityOwner(api:api)
             return ReferencePlaybackContext(receipt:receipt,plan:plan,securityOwner:securityOwner)
         }
         if referenceMode,!(resolvedEngine is MPVPlayerRenderingEngine),resolvedEngine != nil {

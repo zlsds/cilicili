@@ -2002,6 +2002,10 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             preferredQuality:SharedPlaybackQualityPreference.storedTarget(in:authority.defaults,networkClass:environment.networkClass),
             codecPolicy:scope.codec.rawValue,scope:scope)
     }
+    nonisolated static func referenceStartupKeyIsCurrent(bvid:String,auth:BiliAccountCredentialSnapshot,
+        key:StartupWarmKey,authority:SharedReferenceCatalogAuthority)->Bool {
+        Self.buildStartupKey(bvid:bvid,auth:auth,authority:authority)==key
+    }
     private func currentStartupWarmScope(auth:BiliAccountCredentialSnapshot)->StartupWarmScope{
         Self.buildStartupWarmScope(auth:auth,authority:referenceAuthority)
     }

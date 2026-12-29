@@ -53,6 +53,23 @@ nonisolated enum MacReferencePlaybackMode {
     }
     nonisolated static func ==(lhs:MobileMacReferencePlaybackReceipt,rhs:MobileMacReferencePlaybackReceipt)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
+    /// The queue and early producer use precisely the same captured Catalog
+    /// key/credential scope as the admitting receipt. No MainActor hop, no
+    /// reconstruction from mutable individual decoder/quality settings.
+    func makeNativeSecurityOwner(api:BiliAPIClient)->@Sendable ()->Bool {
+        let owner=referenceOwnerAuthority,expectedKey=key,expectedAuth=capturedAuth
+        let expectedForeground=foregroundScope,bvid=movie.bvid
+        let authority=api.libraryStore.sharedMacReferenceCatalogAuthority()
+        return {[weak api] in
+            guard let api,owner.isLive else{return false}
+            if let expectedForeground,api.foregroundLinkScope() != expectedForeground {return false}
+            let policy=authority.accountPolicy()
+            let currentAuth=api.sessionStore.requestAccountScope(for:.playback,
+                multiAccountEnabled:policy.multiAccountEnabled,guestModeEnabled:policy.guestModeEnabled).credential
+            return currentAuth==expectedAuth && DesktopCatalog.referenceStartupKeyIsCurrent(bvid:bvid,
+                auth:currentAuth,key:expectedKey,authority:authority)
+        }
+    }
     func isCurrentScope()->Bool {
         guard referenceOwnerAuthority.isLive,let coordinator,coordinator.stillSupportsReference(id) else{return false}
         let catalog=coordinator.catalog
