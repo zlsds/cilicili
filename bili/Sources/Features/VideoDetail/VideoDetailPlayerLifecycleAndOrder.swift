@@ -1826,6 +1826,10 @@ extension VideoDetailViewModel {
             message: "playbackOrder action=replayCurrent order=\(libraryStore.videoPlaybackOrder.rawValue)")
     }
     func performEndedOverlayCandidate(_ candidate: PlayerEndedOverlayCandidate) {
+        guard !isMacReferenceRoute else{
+            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移自动续播/切集")
+            return
+        }
         endedOverlayController.reset()
         switch candidate.target {
         case .page(let cid, let pageNumber, let part, let duration):
@@ -1909,6 +1913,16 @@ extension VideoDetailViewModel {
         pgcSeasonInfo: PgcSeasonInfo? = nil,
         alreadyAttemptedDataLoad: Bool = false
     ) {
+        if isMacReferenceRoute {
+            // Never set old next-item intent or visit counters for an
+            // unsupported transition. Local replay and pause remain native.
+            switch action {
+            case .pause,.replayCurrent:break
+            default:
+                transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移自动续播")
+                return
+            }
+        }
         let orderRaw = libraryStore.videoPlaybackOrder.rawValue
         switch action {
         case .pause:
@@ -1964,6 +1978,10 @@ extension VideoDetailViewModel {
         )
     }
     func selectRelatedVideoInPlace(_ video: VideoItem) {
+        guard !isMacReferenceRoute else{
+            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移原位切换相关视频")
+            return
+        }
         guard playbackContentMode == .video, !isPlaybackInvalidatedForNavigation, !isPlaybackTerminatedForNavigation,
             !VideoListenQueueBuilder.representsSameVideo(video, detail)
         else { return }
@@ -1997,6 +2015,7 @@ extension VideoDetailViewModel {
         }
     }
     private func applyRelatedVideoInPlaceSwitch(_ video: VideoItem) {
+        guard !isMacReferenceRoute else{return}
         guard playbackContentMode == .video, !isPlaybackInvalidatedForNavigation, !isPlaybackTerminatedForNavigation
         else { return }
         saveCurrentPlaybackProgressBeforeContentSwitch()
