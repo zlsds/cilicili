@@ -1703,6 +1703,9 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     }
     private func handleCurrentItemReadyToPlay(_ item: AVPlayerItem) {
         guard isCurrentPlayerItem(item) else { return }
+        // A real presented frame may precede AVPlayerItem's ready KVO.
+        // Reapply the live preference only after current readiness is proved.
+        refreshLiveSteadyBuffer(for: item)
         #if DEBUG
             if let metricsID = source?.metricsID {
                 PlayerMetricsLog.recordStartupTraceEvent(
@@ -2359,6 +2362,9 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrentPlayerItem(item) else { return }
                     self.seekDirectLiveHLSToLiveEdgeIfNeeded(item)
+                    // A short initial live window can expand without any
+                    // network-environment notification. Re-evaluate the hint.
+                    self.refreshLiveSteadyBuffer(for: item)
                 }
             }, ]
         func observeNotification(
@@ -3044,8 +3050,10 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             resumeFrameObservation=nil
         }
         didReportFirstFrame = true
-        if isDirectLiveHLS, source?.isLiveStream == true,
-           isCurrentPlayerItem(item), item.status == .readyToPlay {
+        if isDirectLiveHLS, source?.isLiveStream == true, isCurrentPlayerItem(item) {
+            // This is evidence of the actual frame's exact item, not of
+            // readiness. AVFoundation may still report .unknown here; the
+            // separate current-ready guard controls every buffer update.
             liveSteadyFrameItem = item
         }
         hlsBridge?.endStartupMediaHedge()
