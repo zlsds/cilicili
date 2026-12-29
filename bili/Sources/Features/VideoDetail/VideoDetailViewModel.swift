@@ -1348,9 +1348,10 @@ extension UIApplication {
         // No old detail/PlayURL/preload/history orchestration. Shared plan
         // is handed directly to the platform's MPV surface adapter.
         if let catalog=reference.catalogIfCurrent {
+            let historyDefaults=libraryStore.sharedMacReferenceCatalogAuthority().defaults
             reference.historyCoordinator.prepare(movie:reference.movie,cid:cid,details:reference.details,
                 plan:plan,catalog:catalog,mediaID:reference.id,
-                localElapsed:{MacLocalHistory(catalog:catalog).entries.first(where:{$0.id==reference.movie.bvid && $0.cid==cid})?.elapsed},
+                localElapsed:{MacLocalHistory(catalog:catalog,defaults:historyDefaults).entries.first(where:{$0.id==reference.movie.bvid && $0.cid==cid})?.elapsed},
                 ownerCurrent:{[weak self,weak reference] in
                     guard let self,let reference else{return false}
                     return !self.isPlaybackInvalidatedForNavigation && self.macReferenceReceipt===reference && reference.isCurrentScope()
