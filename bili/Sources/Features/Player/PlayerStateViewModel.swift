@@ -463,7 +463,7 @@ enum PlayerNowPlayingPublicationPolicy {
         let center = MPRemoteCommandCenter.shared()
         center.skipForwardCommand.preferredIntervals = [15]
         center.skipBackwardCommand.preferredIntervals = [15]
-        registerCommand(center.playCommand) { $0.play() }
+        registerCommand(center.playCommand) { $0.playFromUserInteraction() }
         registerCommand(center.pauseCommand) { $0.pause() }
         registerCommand(center.togglePlayPauseCommand) { $0.togglePlayback() }
         registerCommand(center.skipForwardCommand) { $0.seek(by: 15) }
@@ -605,6 +605,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private(set) var lastExplicitSeekTarget: TimeInterval?
     @ObservationIgnored var onExplicitRecoverySeek: (@MainActor () -> Void)?
     @ObservationIgnored var onExplicitRetryRequested: (@MainActor () -> Void)?
+    @ObservationIgnored var onExplicitReferenceReconnectReopen: (@MainActor (Double) -> Bool)?
     @ObservationIgnored var onBufferingPressure: ((Int) -> Void)?
     @ObservationIgnored var onFirstFramePresented: (@MainActor () -> Void)?
     @ObservationIgnored var onExplicitPlaybackStartRequested: (@MainActor () -> Void)?
@@ -886,13 +887,36 @@ enum PlayerScrubInteractionSource: String, Sendable {
         return true
     }
 
+    private struct ReferenceDeferredReconnect {
+        var ticket:SharedReferenceDASHRecoveryOwner.DeferredReconnect
+        let context:ReferencePlaybackContext
+        let engineID:ObjectIdentifier
+        let callbackGeneration:Int
+        let preparationGeneration:Int
+        var pauseGeneration:Int
+        var seekGeneration:UInt64
+        var intentEpoch:UInt64
+        var requiresExplicitRetry=false
+    }
+    @ObservationIgnored private var referenceDeferredReconnect:ReferenceDeferredReconnect?
+    @ObservationIgnored private var referenceReconnectReopenTarget:Double?
     @ObservationIgnored private var referenceNativeRecoveryTask:Task<Void,Never>?
     @ObservationIgnored private var referenceNativeRecoveryTaskID:UUID?
     @ObservationIgnored private var referenceReturningCastPermit:ReferenceCastPermit?
     @ObservationIgnored private var referenceAirPlayReturnPending=false
     @ObservationIgnored private var referenceForwardPiPController:AVPictureInPictureController?
     @ObservationIgnored private var referenceForwardPiPDidStart=false
-    private func cancelReferenceNativeRecovery(){
+    private func cancelReferenceNativeRecovery(preservingDeferredReconnect:Bool=false){
+        if var pending=referenceDeferredReconnect {
+            if preservingDeferredReconnect,referenceNativeRecoveryTask==nil {
+                pending.requiresExplicitRetry=true;referenceDeferredReconnect=pending
+            }else{
+                // A consumed refresh is never refunded. Its stopped/old
+                // epoch player can only be reopened on a new explicit command.
+                if referenceNativeRecoveryTask != nil{referenceReconnectReopenTarget=pending.ticket.position}
+                pending.context.recoveryOwner.cancelDeferredReconnect(pending.ticket.id);referenceDeferredReconnect=nil
+            }
+        }
         referenceNativeRecoveryTask?.cancel();referenceNativeRecoveryTask=nil;referenceNativeRecoveryTaskID=nil
         referenceReturningCastPermit=nil
         if let controller=referenceForwardPiPController {
@@ -900,10 +924,157 @@ enum PlayerScrubInteractionSource: String, Sendable {
             rejectReferenceForwardPiP(controller,reason:"cancelled")
         }
     }
+    private func deferReferenceTerminalReconnect(context:ReferencePlaybackContext,reason:HLSBridgeFailureReason,preservedIntent:Bool)->Bool {
+        if let pending=referenceDeferredReconnect,pending.context===context{return true}
+        guard referenceNativeRecoveryTask==nil,!isTerminated,!isStandbyPrewarm,!isUserSeeking,
+              navigationAudioSuspension==nil,ActivePlaybackCoordinator.shared.isActive(self),
+              context.ownsReconnectPresentation(ownerID:referencePlaybackOwnerID) else{return false}
+        let terminal:Bool
+        if let mpv=engine as? MPVPlayerRenderingEngine {
+            terminal=context.ownsPreviouslySubmittedForReconnect(ownerID:referencePlaybackOwnerID,attempt:mpv.referenceNativeAttempt)
+        }else if let av=engine as? AVPlayerHLSBridgeEngine {terminal=av.hasExactReferenceTerminalForReconnect}
+        else{terminal=false}
+        let position=streamSourceForPreparation().resumeTime
+        guard let ticket=context.recoveryOwner.deferTerminalReconnect(plan:context.currentPlan,reason:reason,position:position,
+            wantsPlayback:preservedIntent,ownerCurrent:true,actualNativeTerminal:terminal) else{return false}
+        mediaPreparationTask?.cancel();mediaPreparationTask=nil;mediaPreparationGeneration &+= 1
+        context.retireNativeSubmissionForReconnect(ownerID:referencePlaybackOwnerID)
+        invalidateReferenceHistoryResume();failedAttemptFenceActive=true
+        referenceDeferredReconnect = .init(ticket:ticket,context:context,engineID:ObjectIdentifier(engine),
+            callbackGeneration:engineCallbackGeneration,preparationGeneration:mediaPreparationGeneration,
+            pauseGeneration:explicitPauseGeneration,seekGeneration:explicitSeekGeneration,intentEpoch:referenceIntentEpoch)
+        engine.stop();wantsAutoplay=preservedIntent;isPlaying=false;isPreparing=false;isBuffering=preservedIntent
+        playbackPhase=preservedIntent ? .recovering:.paused
+        PlayerMetricsLog.diagnostic("referenceReconnect=deferredOfflineTerminal")
+        return true
+    }
+    /// Explicit interaction is authoritative even when the old decoder was
+    /// stopped for the outage. Never auto-resume the pre-seek position.
+    private func handleParkedReferenceReconnectSeek(progress:Double?=nil,delta:Double?=nil)->Bool {
+        let parked=referenceDeferredReconnect
+        guard let previousPosition=parked?.ticket.position ?? referenceReconnectReopenTarget else{return false}
+        if let parked {
+            guard contextForParkedReconnectIsCurrent(parked) else{cancelReferenceNativeRecovery();return true}
+        }else{
+            guard !isTerminated,ActivePlaybackCoordinator.shared.isActive(self),
+                  referencePlaybackContext?.ownsReconnectPresentation(ownerID:referencePlaybackOwnerID)==true else{return true}
+        }
+        let total=duration ?? durationHint
+        let requested:Double
+        if let progress {
+            guard progress.isFinite,let total,total.isFinite,total>0 else{return true}
+            requested=min(max(progress,0),1)*total
+        }else if let delta,delta.isFinite {
+            let target=previousPosition+delta
+            guard target.isFinite else{return true}
+            requested=max(0,min(target,total.flatMap{$0.isFinite && $0>0 ? $0:nil} ?? Double.greatestFiniteMagnitude))
+        }else{return true}
+        markUserSeekIntent() // invalidates exact prior seek/pause witness; a consumed request is cancelled, never refunded
+        if var pending=referenceDeferredReconnect,pending.ticket.id==parked?.ticket.id {
+            guard contextForParkedReconnectIsCurrent(pending),
+                  let updated=pending.context.recoveryOwner.retargetDeferredReconnect(pending.ticket,position:requested,
+                    wantsPlayback:false,ownerCurrent:true) else{
+                cancelReferenceNativeRecovery();return true
+            }
+            pending.ticket=updated;pending.requiresExplicitRetry=true;referenceDeferredReconnect=pending
+        }
+        if referenceDeferredReconnect==nil,referenceReconnectReopenTarget != nil{referenceReconnectReopenTarget=requested}
+        pendingStartupResume=nil;lastExplicitSeekTarget=requested
+        updatePlaybackTime(requested,force:true,countsAsNaturalPlayback:false,isExplicitSeek:true)
+        wantsAutoplay=false;isPlaying=false;isPreparing=false;isBuffering=false;playbackPhase = .paused
+        syncRemotePlaybackControls();return true
+    }
+    private func contextForParkedReconnectIsCurrent(_ pending:ReferenceDeferredReconnect)->Bool {
+        referencePlaybackContext===pending.context && ObjectIdentifier(engine)==pending.engineID
+            && engineCallbackGeneration==pending.callbackGeneration && mediaPreparationGeneration==pending.preparationGeneration
+            && !isTerminated && ActivePlaybackCoordinator.shared.isActive(self)
+            && pending.context.ownsReconnectPresentation(ownerID:referencePlaybackOwnerID)
+    }
+    private func reopenReferenceAfterConsumedReconnectOnExplicitRequest()->Bool {
+        guard let target=referenceReconnectReopenTarget,target.isFinite,target>=0,
+              !isTerminated,referenceDeferredReconnect==nil,referenceNativeRecoveryTask==nil,
+              let context=referencePlaybackContext,context.ownsReconnectPresentation(ownerID:referencePlaybackOwnerID),
+              ActivePlaybackCoordinator.shared.isActive(self),let reopen=onExplicitReferenceReconnectReopen,
+              reopen(target) else{return false}
+        // Keep the target until the real FE owner closes this player; an
+        // explicitly cancelled queued reopen must remain explicitly retryable.
+        return true
+    }
+    private func resumeReferenceDeferredReconnect(explicitUserRetry:Bool=false)->Bool {
+        guard var pending=referenceDeferredReconnect else{return false}
+        let context=pending.context,recovery=context.recoveryOwner
+        guard !isTerminated,!isUserSeeking,navigationAudioSuspension==nil,ActivePlaybackCoordinator.shared.isActive(self),
+              referencePlaybackContext===context,ObjectIdentifier(engine)==pending.engineID,
+              engineCallbackGeneration==pending.callbackGeneration,mediaPreparationGeneration==pending.preparationGeneration,
+              context.ownsReconnectPresentation(ownerID:referencePlaybackOwnerID) else{
+            recovery.cancelDeferredReconnect(pending.ticket.id);referenceDeferredReconnect=nil;return false
+        }
+        if explicitUserRetry,referenceNativeRecoveryTask==nil {
+            guard let updated=recovery.retargetDeferredReconnect(pending.ticket,position:pending.ticket.position,
+                wantsPlayback:true,ownerCurrent:true) else{return false}
+            pending.ticket=updated;pending.requiresExplicitRetry=false
+            pending.pauseGeneration=explicitPauseGeneration;pending.seekGeneration=explicitSeekGeneration;pending.intentEpoch=referenceIntentEpoch
+            referenceDeferredReconnect=pending;wantsAutoplay=true;playbackPhase = .recovering
+        }
+        guard !pending.requiresExplicitRetry,pending.pauseGeneration==explicitPauseGeneration,
+              pending.seekGeneration==explicitSeekGeneration,pending.intentEpoch==referenceIntentEpoch else{return true}
+        guard referenceNativeRecoveryTask==nil,NetworkPathSnapshot.shared.networkUnavailable==false else{return true}
+        let ticket=pending.ticket,base=streamSourceForPreparation().withResumeTime(ticket.position)
+        let exact=pending
+        let current:@MainActor @Sendable ()->Bool={[weak self,weak context] in
+            guard let self,let context,let parked=self.referenceDeferredReconnect,parked.ticket.id==ticket.id,
+                  self.referencePlaybackContext===context,!self.isTerminated,!self.isUserSeeking,
+                  self.navigationAudioSuspension==nil,ActivePlaybackCoordinator.shared.isActive(self),
+                  ObjectIdentifier(self.engine)==exact.engineID,self.engineCallbackGeneration==exact.callbackGeneration,
+                  self.mediaPreparationGeneration==exact.preparationGeneration,self.explicitPauseGeneration==exact.pauseGeneration,
+                  self.explicitSeekGeneration==exact.seekGeneration,self.referenceIntentEpoch==exact.intentEpoch,
+                  context.ownsReconnectPresentation(ownerID:self.referencePlaybackOwnerID) else{return false}
+            return true
+        }
+        guard recovery.takeDeferredReconnect(ticket,ownerCurrent:current()) else{return true}
+        let taskID=UUID();referenceNativeRecoveryTaskID=taskID
+        referenceNativeRecoveryTask=Task{@MainActor [weak self,weak context] in
+            defer{recovery.cancelDeferredReconnect(ticket.id)}
+            guard let self,let context else{return}
+            defer{if self.referenceNativeRecoveryTaskID==taskID {
+                self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil
+                if self.referenceDeferredReconnect?.ticket.id==ticket.id{self.referenceDeferredReconnect=nil}
+            }}
+            do {
+                let result=try await recovery.resolveDeferredReconnect(ticket,ownerCurrent:current)
+                guard current(),!Task.isCancelled,context.commitReconnectedPlan(result.plan,ticket:ticket,
+                    ownerID:self.referencePlaybackOwnerID,base:base,apply:{self.referenceSourceOverride=$0}) else{throw CancellationError()}
+                self.referenceDeferredReconnect=nil;self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil
+                self.bindEngine(self.engine,restoreVolumeState:true)
+                self.pendingStartupResume=nil
+                self.updatePlaybackTime(ticket.position,force:true,countsAsNaturalPlayback:false)
+                self.lastFailureReason=nil;self.errorMessage=nil;self.failedAttemptFenceActive=false
+                self.wantsAutoplay=ticket.wantsPlayback
+                if let mpv=self.engine as? MPVPlayerRenderingEngine {
+                    context.configureReferenceMPV(mpv,ownerCurrent:{[weak self,weak context] in
+                        guard let self,let context else{return false}
+                        return self.referencePlaybackContext===context && context.owns(ownerID:self.referencePlaybackOwnerID)
+                    })
+                }
+                self.rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface:self.allowsPlaybackRecoveryWithDetachedSurface,explicitReferenceRetry:true)
+                PlayerMetricsLog.diagnostic("referenceReconnect=committedExactNewEpoch")
+            }catch{
+                guard current(),!Task.isCancelled else{return}
+                self.referenceReconnectReopenTarget=ticket.position
+                self.recordPlaybackFailure(message:error.localizedDescription,reason:ticket.reason)
+                self.playbackPhase = .failed(self.errorMessage);self.wantsAutoplay=false
+                self.onPlaybackFailureWithReason?(self.errorMessage,self.lastFailureReason);self.onPlaybackFailure?(self.errorMessage)
+            }
+        }
+        return true
+    }
     /// A real submitted native failure consumes the same bounded Mac recovery
     /// owner as pre-native preparation. No second mobile URL/quality resolver.
     func recoverReferencePlaybackFailure(reason:HLSBridgeFailureReason?,preservedIntent:Bool)->Bool {
         guard let context=referencePlaybackContext else{return false}
+        if let reason,referenceForwardPiPController==nil,
+           (engine as? AVPlayerHLSBridgeEngine)?.currentReferenceCastPermit==nil,
+           deferReferenceTerminalReconnect(context:context,reason:reason,preservedIntent:preservedIntent){return true}
         if let av=engine as? AVPlayerHLSBridgeEngine,let permit=av.currentReferenceCastPermit {
             // Cast projection failure is not canonical DASH/audio evidence.
             if referenceReturningCastPermit===permit {
@@ -1514,6 +1685,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let nowPlayingPlayerID = ObjectIdentifier(self)
         Task { @MainActor in PlayerRemoteControlSession.shared.clearIfCurrentPlayerID(nowPlayingPlayerID) }
         engineCallbackGeneration &+= 1
+        cancelReferenceNativeRecovery()
         cancelPreparationAndStartupTasks()
         scrubSeekTask?.cancel()
         scrubSeekTask = nil
@@ -1564,6 +1736,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         onPlaybackFailure = nil
         onPlaybackFailureWithReason = nil
         onExplicitRetryRequested = nil
+        onExplicitReferenceReconnectReopen=nil;referenceReconnectReopenTarget=nil
         onFirstFramePresented = nil
         onPlaybackEnded = nil
         onNextTrackRequested = nil
@@ -1652,6 +1825,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             return
         }
+        if referenceDeferredReconnect != nil,resumeReferenceDeferredReconnect(){return}
         guard wasOffline else { return }
         let pendingReason = deferredOfflineRecoveryReason
         deferredOfflineRecoveryReason = nil
@@ -4044,7 +4218,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         mediaPreparationTask = nil
     }
     private func rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: Bool = false,explicitReferenceRetry:Bool=false) {
-        guard !isTerminated else{return}
+        guard !isTerminated,referenceDeferredReconnect==nil else{return}
         if referencePlaybackContext != nil,let av=engine as? AVPlayerHLSBridgeEngine,av.currentReferenceCastPermit != nil {
             if !av.isExternalPlaybackActive,DLNACastSessionManager.shared.airPlayRouteName==nil {
                 _=returnReferenceAirPlayToLocal(preservedIntent:wantsAutoplay || isPlaying)
@@ -4663,7 +4837,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if !retainingAppBackgroundResumeIntent {
             navigationAudioSuspension?.shouldResumePlayback = false
             explicitPauseGeneration &+= 1
-            cancelReferenceNativeRecovery()
+            cancelReferenceNativeRecovery(preservingDeferredReconnect:true)
             failurePlaybackIntentSnapshot = nil
             shouldResumePlaybackAfterAppBackground = false
             if !preservesAppBackgroundSurfaceRecovery {
@@ -4702,6 +4876,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             StartupTapMeasurementLedger.shared.invalidateResumeMeasurement(token,reason:"navigation")
         }
         explicitPauseGeneration &+= 1
+        cancelReferenceNativeRecovery()
         failurePlaybackIntentSnapshot = nil
         hasPublishedNowPlayingInCurrentBackgroundSession = false
         retainedPausedNativeForBackground = nil
@@ -4937,6 +5112,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         onPlaybackFailure = nil
         onPlaybackFailureWithReason = nil
         onExplicitRetryRequested = nil
+        onExplicitReferenceReconnectReopen=nil;referenceReconnectReopenTarget=nil
         onBufferingPressure = nil
         onFirstFramePresented = nil
         onPictureInPictureDidStart = nil
@@ -5073,12 +5249,19 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     func playFromUserInteraction() {
         guard !isTerminated else { return }
+        if referenceDeferredReconnect != nil {
+            ActivePlaybackCoordinator.shared.activate(self)
+            if resumeReferenceDeferredReconnect(explicitUserRetry:true){return}
+        }
+        if referenceReconnectReopenTarget != nil,reopenReferenceAfterConsumedReconnectOnExplicitRequest(){return}
         recordManualResumePlayRequest()
         play()
     }
     func retryPlaybackFromError() {
         guard !isTerminated else { return }
         ActivePlaybackCoordinator.shared.activate(self)
+        if referenceDeferredReconnect != nil,resumeReferenceDeferredReconnect(explicitUserRetry:true){return}
+        if referenceReconnectReopenTarget != nil,reopenReferenceAfterConsumedReconnectOnExplicitRequest(){return}
         recoveryAttemptCount = 0
         resetPlaybackRecoveryWaitTracking()
         if let context=referencePlaybackContext {
@@ -5129,6 +5312,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     func seek(to progress: Double) {
         guard !isTerminated else { return }
+        if handleParkedReferenceReconnectSeek(progress:progress){return}
         guard engine.hasMedia else { return }
         markUserSeekIntent()
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
@@ -5178,6 +5362,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
 
     func seekAfterSliderCommit(to progress: Double) {
         guard !isTerminated else { return }
+        if handleParkedReferenceReconnectSeek(progress:progress){return}
         guard engine.hasMedia else { return }
         cancelLiveScrubPreview()
         markUserSeekIntent()
@@ -5395,7 +5580,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     func seekAfterUserScrub(to progress: Double) {
-        guard !isTerminated, engine.hasMedia else { return }
+        guard !isTerminated else{return}
+        if handleParkedReferenceReconnectSeek(progress:progress){return}
+        guard engine.hasMedia else { return }
         markUserSeekIntent()
         cancelSeekRecoveryTracking()
         let initialSnapshot = engine.snapshot(durationHint: durationHint)
@@ -5442,6 +5629,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         #endif
         guard !isTerminated else { return }
         cancelUserSeekRevealDeadline(reason: "newScrub")
+        if handleParkedReferenceReconnectSeek(delta:0){return}
         guard engine.hasMedia else { return }
         markUserSeekIntent()
         guard hasPresentedPlayback else { return }
@@ -5513,6 +5701,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     func seek(by interval: TimeInterval) {
         guard !isTerminated else { return }
+        if handleParkedReferenceReconnectSeek(delta:interval){return}
         guard engine.hasMedia else { return }
         markUserSeekIntent()
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
@@ -6007,7 +6196,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         rescheduleTimeObserverIfNeeded(force: true)
     }
     private func prepareMediaAndPlay() {
-        guard !isTerminated else { return }
+        guard !isTerminated,referenceDeferredReconnect==nil else { return }
         guard mediaPreparationTask == nil else { return }
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
         let isDetachedMPVPrepare = (surfaceView == nil) && allowsSameOwnerDetachedMPVPrepare
@@ -7284,7 +7473,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         manualResumeRecoveryTiming = nil
         lastUserSeekAt = Date()
         explicitSeekGeneration &+= 1
-        cancelReferenceNativeRecovery()
+        cancelReferenceNativeRecovery(preservingDeferredReconnect:true)
         lastExplicitSeekTarget = nil
         onExplicitRecoverySeek?()
         cancelStartupResumeCorrectionAfterUserSeek()

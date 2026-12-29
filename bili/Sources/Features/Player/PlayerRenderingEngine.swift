@@ -109,7 +109,7 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
 @MainActor final class ReferencePlaybackContext {
     let receipt:MobileMacReferencePlaybackReceipt
     private(set) var recoveryOwner:SharedReferenceDASHRecoveryOwner
-    let securityOwner:@Sendable ()->Bool
+    private(set) var securityOwner:@Sendable ()->Bool
     private(set) var currentPlan:MacDeclaredPlaybackPlan
     private(set) var planGeneration:UInt64=0
     private var presentationOwner:UUID?
@@ -162,6 +162,30 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
         retired=true;presentationOwner=nil;recoveryOwner.retire();receipt.retire()
     }
     func isCurrentScope()->Bool {!retired && receipt.isCurrentScope() && securityOwner()}
+    func ownsReconnectPresentation(ownerID:UUID)->Bool {
+        !retired && presentationOwner==ownerID && receipt.isReconnectPresentationCurrent()
+            && recoveryOwner.ownsReconnectPresentation(plan:currentPlan,ownerCurrent:true)
+    }
+    func ownsPreviouslySubmittedForReconnect(ownerID:UUID,attempt:MPVDirectVideoOpenReceipt.Attempt)->Bool {
+        ownsReconnectPresentation(ownerID:ownerID) && nativeSubmission?.owner==ownerID
+            && nativeSubmission?.attempt==attempt && nativeSubmission?.revision==planGeneration
+    }
+    func retireNativeSubmissionForReconnect(ownerID:UUID) {
+        guard ownsReconnectPresentation(ownerID:ownerID) else{return}
+        retireNativeQueuePermit();nativeSubmission=nil;receipt.retireNativeSecurityForReconnect()
+    }
+    func commitReconnectedPlan(_ next:MacDeclaredPlaybackPlan,ticket:SharedReferenceDASHRecoveryOwner.DeferredReconnect,
+        ownerID:UUID,base:PlayerStreamSource,apply:(PlayerStreamSource)->Void)->Bool {
+        guard ownsReconnectPresentation(ownerID:ownerID),
+              MacEarlyAudioRefreshOwnership.matchesPlanIdentity(currentPlan,ticket.plan,compatibility:ticket.plan.usesAudioCompatibilityFallback),
+              let source=Self.source(plan:next,base:base,position:ticket.position,mode:base.playbackContentMode,forAV:false),
+              recoveryOwner.consumeReconnectResult(ticket,plan:next,ownerCurrent:true),
+              let newSecurity=receipt.rebindAfterReconnect(next) else{return false}
+        retireNativeQueuePermit();nativeSubmission=nil;securityOwner=newSecurity
+        currentPlan=next;planGeneration &+= 1
+        apply(source);onPlanCommitted?(next)
+        return true
+    }
     func canAdoptRecoveredPlan(_ candidate:MacDeclaredPlaybackPlan)->Bool {
         isCurrentScope() && receipt.canAdoptRecoveredPlan(candidate)
     }

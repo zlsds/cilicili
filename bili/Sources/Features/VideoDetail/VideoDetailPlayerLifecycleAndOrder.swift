@@ -990,6 +990,25 @@ extension VideoDetailViewModel {
             guard !self.canActivatePlaybackAfterNavigation else { return true }
             return await PictureInPictureRestoreCoordinator.shared.restorePlaybackUI(for: self.detail)
         }
+        playerViewModel.onExplicitReferenceReconnectReopen = {[weak self,weak playerViewModel] target in
+            guard let self,let playerViewModel,self.stablePlayerViewModel===playerViewModel,self.isMacReferenceRoute,
+                  !self.isPlaybackInvalidatedForNavigation,!self.isPlaybackTerminatedForNavigation,
+                  self.referenceRetryAllowed,self.isRouteVisibleForPlaybackReturn?() != false,
+                  let context=playerViewModel.referencePlaybackContext,
+                  context.receipt.id==self.macReferenceReceipt?.id,context.receipt.cid==self.selectedCID,
+                  context.receipt.movie.bvid==self.detail.bvid,
+                  context.ownsReconnectPresentation(ownerID:playerViewModel.referencePlaybackOwnerID) else{return false}
+            let owner=context.receipt.id,cid=context.receipt.cid,rate=playerViewModel.playbackRate
+            let pauseGeneration=playerViewModel.explicitPauseGeneration,seekGeneration=playerViewModel.explicitSeekGeneration
+            Task{@MainActor [weak self,weak playerViewModel] in
+                guard let self,let playerViewModel,self.stablePlayerViewModel===playerViewModel,
+                      self.macReferenceReceipt?.id==owner,self.selectedCID==cid,!self.isPlaybackInvalidatedForNavigation,!self.isPlaybackTerminatedForNavigation,
+                      playerViewModel.explicitPauseGeneration==pauseGeneration,playerViewModel.explicitSeekGeneration==seekGeneration,
+                      playerViewModel.referencePlaybackContext?.ownsReconnectPresentation(ownerID:playerViewModel.referencePlaybackOwnerID)==true else{return}
+                await self.reloadMacReferencePlayback(entry:.recovery,target:target,wantsPlaybackOverride:true,rateOverride:rate)
+            }
+            return true
+        }
         playerViewModel.onExplicitRetryRequested = { [weak self, weak playerViewModel] in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
             self.resetPlaybackRecoveryBudgetsForExplicitUserRetry()

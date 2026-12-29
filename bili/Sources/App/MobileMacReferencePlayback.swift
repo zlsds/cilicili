@@ -22,7 +22,7 @@ nonisolated enum MacReferencePlaybackMode {
     let movie:Movie
     let video:VideoItem
     let cid:Int
-    let plan:MacDeclaredPlaybackPlan
+    private(set) var plan:MacDeclaredPlaybackPlan
     let details:DesktopCatalog.Details
     let entryIntent:PlaybackLoadEntryIntent
     let initialWantsPlayback:Bool
@@ -37,12 +37,13 @@ nonisolated enum MacReferencePlaybackMode {
     let streamRequestedAt:Double
     let isCardDemand:Bool
     let enginePreference:PlaybackEnginePreference
-    private let key:DesktopCatalog.StartupWarmKey
+    private var key:DesktopCatalog.StartupWarmKey
     private let capturedAuth:BiliAccountCredentialSnapshot
-    private let foregroundScope:SharedForegroundLinkScope?
+    private var foregroundScope:SharedForegroundLinkScope?
     private let commit:DesktopCatalog.StartupCacheCommit?
     private weak var coordinator:MobileMacReferenceCoordinator?
     private var spent=false
+    private var nativeSecurityEpoch=SharedReferenceOwnerAuthority(id:UUID())
     private var didCommit=false
     var earlyDASHReservation:SharedReferenceEarlyDASHReservation?
 
@@ -67,11 +68,11 @@ nonisolated enum MacReferencePlaybackMode {
     /// key/credential scope as the admitting receipt. No MainActor hop, no
     /// reconstruction from mutable individual decoder/quality settings.
     func makeNativeSecurityOwner(api:BiliAPIClient)->@Sendable ()->Bool {
-        let owner=referenceOwnerAuthority,expectedKey=key,expectedAuth=capturedAuth
+        let owner=referenceOwnerAuthority,nativeEpoch=nativeSecurityEpoch,expectedKey=key,expectedAuth=capturedAuth
         let expectedForeground=foregroundScope,bvid=movie.bvid,expectedEngine=enginePreference
         let authority=api.libraryStore.sharedMacReferenceCatalogAuthority()
         return {[weak api] in
-            guard let api,owner.isLive,PlaybackEnginePreference.stored(in:authority.defaults)==expectedEngine else{return false}
+            guard let api,owner.isLive,nativeEpoch.isLive,PlaybackEnginePreference.stored(in:authority.defaults)==expectedEngine else{return false}
             if let expectedForeground,api.foregroundLinkScope() != expectedForeground {return false}
             let policy=authority.accountPolicy()
             let currentAuth=api.sessionStore.requestAccountScope(for:.playback,
@@ -86,6 +87,26 @@ nonisolated enum MacReferencePlaybackMode {
         return !Task.isCancelled && catalog.snapshot()==capturedAuth &&
             catalog.startupSpeculationIdentity(movie)==key && catalog.isCurrentSelection(plan) &&
             plan.manualManifest.map{$0.bvid==movie.bvid && $0.cid==cid}==true
+    }
+    /// The original route still owns presentation during an offline epoch;
+    /// this is not a permission to open its old signed media or API request.
+    func isReconnectPresentationCurrent()->Bool {
+        guard spent,referenceOwnerAuthority.isLive,let coordinator,coordinator.stillSupportsReference(id) else{return false}
+        return coordinator.catalog.snapshot()==capturedAuth
+    }
+    /// Caller already consumed the actual common reconnect result. Rotate the
+    /// exact network-bound key and retire the old cold grant, without changing
+    /// the logical media owner or restoring a spent cache receipt.
+    func retireNativeSecurityForReconnect(){nativeSecurityEpoch.retire();earlyDASHReservation?.retire();earlyDASHReservation=nil}
+    func rebindAfterReconnect(_ next:MacDeclaredPlaybackPlan)->(@Sendable ()->Bool)? {
+        guard isReconnectPresentationCurrent(),let coordinator,
+              coordinator.catalog.isCurrentSelection(next),next.manualManifest?.bvid==movie.bvid,next.manualManifest?.cid==cid,
+              next.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true else{return nil}
+        let newKey=coordinator.catalog.startupSpeculationIdentity(movie)
+        earlyDASHReservation?.retire();earlyDASHReservation=nil
+        nativeSecurityEpoch.retire();nativeSecurityEpoch=SharedReferenceOwnerAuthority(id:UUID())
+        foregroundScope=nil;key=newKey;plan=next
+        return makeNativeSecurityOwner(api:coordinator.reconnectPlaybackAPI)
     }
     func isCurrent()->Bool {
         isCurrentScope() && plan.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true
@@ -241,6 +262,7 @@ nonisolated enum MacReferencePlaybackMode {
             recommendationDefaults:authority.defaults,historyDefaults:authority.defaults,
             referenceAuthority:authority,risk:api.riskControl)
     }
+    fileprivate var reconnectPlaybackAPI:BiliAPIClient{api}
     func owns(_ owner:UUID)->Bool {activeOwner==owner && activeAuthority?.id==owner && activeAuthority?.isLive==true}
     fileprivate func canReadmitFailedOwner(_ owner:UUID)->Bool {activeOwner==nil || activeOwner==owner}
     func stillSupportsReference(_ owner:UUID)->Bool {

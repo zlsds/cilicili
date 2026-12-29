@@ -216,6 +216,19 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
               context.planGeneration==receipt.planGeneration else{return nil}
         return receipt
     }
+    private var exactReferenceItemForReconnect:ReferenceNativeItemReceipt? {
+        guard let receipt=referenceNativeItem,let item=playerItem,isCurrentPlayerItem(item),
+              receipt.itemID==ObjectIdentifier(item),receipt.playbackGeneration==playbackGeneration,
+              let vm=viewModel,let context=vm.referencePlaybackContext,
+              vm.referencePlaybackOwnerID==receipt.ownerID,context.ownsReconnectPresentation(ownerID:receipt.ownerID),
+              context.planGeneration==receipt.planGeneration else{return nil}
+        return receipt
+    }
+    var hasExactReferenceTerminalForReconnect:Bool {
+        guard NetworkPathSnapshot.shared.networkUnavailable==true,referenceCastPermit==nil,
+              let receipt=exactReferenceItemForReconnect else{return false}
+        return referenceTerminalItem==receipt || playerItem?.status == .failed
+    }
     var currentReferenceTerminalItem:ReferenceNativeItemReceipt? {
         guard let receipt=currentReferenceNativeItem,referenceTerminalItem==receipt else{return nil}
         return receipt
@@ -228,7 +241,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     private func markReferenceTerminalItem(_ item:AVPlayerItem) {
         guard isCurrentPlayerItem(item) else{return}
         if currentReferenceCastPermit != nil {referenceCastTerminalItem=referenceCastNativeItem;return}
-        guard let receipt=currentReferenceNativeItem else{return}
+        guard let receipt=currentReferenceNativeItem ?? (NetworkPathSnapshot.shared.networkUnavailable==true ? exactReferenceItemForReconnect:nil) else{return}
         referenceTerminalItem=receipt
     }
     private var videoOutput: AVPlayerItemVideoOutput?
