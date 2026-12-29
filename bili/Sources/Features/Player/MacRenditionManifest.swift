@@ -51,23 +51,33 @@ nonisolated struct MacRenditionManifest:Sendable {
             quality:data.quality,acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,
             supportFormats:data.supportFormats,lastPlayTime:data.lastPlayTime,lastPlayCID:data.lastPlayCID)
     }
+    nonisolated struct Option:Sendable {
+        let key:MacRenditionKey
+        let variant:PlayVariant
+    }
     func options(plan:MacDeclaredPlaybackPlan) -> [MacRenditionKey] {
+        optionVariants(plan:plan).map(\.key)
+    }
+    /// Both UI adapters use the same exact server-declared representation
+    /// options. The mobile quality label may project a subset, but cannot
+    /// reconstruct CDN candidates or rerun a separate selection policy.
+    func optionVariants(plan:MacDeclaredPlaybackPlan)->[Option] {
         var seen=Set<MacRenditionKey>()
         // Filter both the actual manifest and the mobile selector result; never expose supportFormats placeholders.
-        return (data.dash?.video ?? []).flatMap { stream -> [MacRenditionKey] in
+        return (data.dash?.video ?? []).flatMap { stream -> [Option] in
             guard let frozen=Self.withDeclaredVideo([stream], in:data),stream.videoCodecFamily != .unknown else {return []}
             return SharedPlaybackVariantSelection.variants(from:frozen,usesDeclaredAutomaticMPV:plan.networkSelection.isAutomatic,cdnPreference:plan.networkSelection.preference,
                 codecPreference:.init(codecOrder:[stream.videoCodecFamily]),requiresHardwareDecode:plan.requiresHardwareDecode,
                 prefersBackupAudioURL:backup,scope:plan.scope,isCellularNetwork:cellular,
-                declaredNetwork:plan.networkSelection).compactMap { variant -> MacRenditionKey? in
+                declaredNetwork:plan.networkSelection).compactMap { variant -> Option? in
                 guard let choice=MacRenditionKey(variant),choice.codec==stream.videoCodecFamily,!seen.contains(choice),
-                      MacDeclaredPlaybackPlan.resolve(data:frozen,scope:plan.scope,credentialVersion:plan.credentialVersion,
+                      let selected=MacDeclaredPlaybackPlan.resolve(data:frozen,scope:plan.scope,credentialVersion:plan.credentialVersion,
                         accountMID:plan.accountMID,codec:.init(codecOrder:[choice.codec]),preferredQuality:choice.quality,
                         requiresHardwareDecode:plan.requiresHardwareDecode,prefersBackupAudioURL:backup,
-                        isCellularNetwork:cellular,exactRendition:choice,networkSelection:plan.networkSelection,streamSource:plan.streamSource) != nil else{return nil}
+                        isCellularNetwork:cellular,exactRendition:choice,networkSelection:plan.networkSelection,streamSource:plan.streamSource) else{return nil}
                 seen.insert(choice)
-                return choice
+                return .init(key:choice,variant:selected.variant)
             }
-        }.sorted { a,b in a.quality == b.quality ? a.codec.rawValue < b.codec.rawValue : a.quality > b.quality }
+        }.sorted { a,b in a.key.quality == b.key.quality ? a.key.codec.rawValue < b.key.codec.rawValue : a.key.quality > b.key.quality }
     }
 }
