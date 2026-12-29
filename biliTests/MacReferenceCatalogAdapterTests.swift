@@ -846,6 +846,15 @@ import os
             #else
             try account.saveLoginCookies(["DedeUserID":"310012","SESSDATA":"fixture2","bili_jct":"fixture-csrf2"])
             #endif
+            // Login makes the new account main, but this fixture has explicitly
+            // enabled multi-account routing. Playback remains the original role
+            // until the real shared SessionStore role selection changes it.
+            XCTAssertEqual(catalog.snapshot().accountMID,310011)
+            XCTAssertEqual(catalog.snapshot(),auth)
+            try account.selectPlaybackAccount(mid:310012)
+            XCTAssertEqual(catalog.snapshot().accountMID,310012)
+            XCTAssertNotEqual(catalog.snapshot(),auth)
+            XCTAssertNotEqual(catalog.snapshot().version,auth.version)
             network.set(false)
             XCTAssertFalse(changed.takeDeferredReconnect(a,ownerCurrent:true));XCTAssertFalse(changed.declaredRefreshUsed)
             XCTAssertEqual(MacReferenceHTTPFixture.events(),before)
