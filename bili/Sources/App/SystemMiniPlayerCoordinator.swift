@@ -43,7 +43,7 @@ import UIKit
         var hasPictureInPictureStarted = false
         /// The retained player is itself the presentation owner. No new Catalog
         /// receipt or native attempt is minted just because the detail is rebuilt.
-        var currentReferenceContext: ReferencePlaybackContext? {
+        @MainActor var currentReferenceContext: ReferencePlaybackContext? {
             guard liveRoom == nil, !playerViewModel.isTerminated,
                   let context=playerViewModel.referencePlaybackContext,
                   context.owns(ownerID:playerViewModel.referencePlaybackOwnerID),
@@ -52,7 +52,7 @@ import UIKit
             else{return nil}
             return context
         }
-        func flushOwnedHistory() {
+        @MainActor func flushOwnedHistory() {
             guard recordsPlaybackHistory else{return}
             if playerViewModel.saveReferenceHistoryProgress(playerViewModel.currentTime,
                 duration:playerViewModel.duration,bvid:video.bvid,cid:selectedCID) {return}
@@ -76,8 +76,8 @@ import UIKit
     func claimLiveSessionIfMatching(roomID: Int) -> RetainedSession? {
         claimMatchingSession { $0.liveRoom?.roomID == roomID }
     }
-    func claimSessionIfMatching(for targetVideo: VideoItem) -> RetainedSession? {
-        claimMatchingSession { Self.matches(session: $0, targetVideo: targetVideo) }
+    func claimSessionIfMatching(for targetVideo: VideoItem,explicitCID:Int?=nil) -> RetainedSession? {
+        claimMatchingSession { Self.matches(session: $0, targetVideo: targetVideo,explicitCID:explicitCID) }
     }
     private func claimMatchingSession(_ predicate: (RetainedSession) -> Bool) -> RetainedSession? {
         guard let session = activeSession else { return nil }
@@ -335,7 +335,7 @@ import UIKit
         currentReferenceSession(bvid:targetVideo.bvid.isEmpty ? nil:targetVideo.bvid,
             aid:targetVideo.aid,explicitCID:explicitCID ?? targetVideo.cid) != nil
     }
-    static func matches(session: RetainedSession, targetVideo: VideoItem) -> Bool {
+    static func matches(session: RetainedSession, targetVideo: VideoItem,explicitCID:Int?=nil) -> Bool {
         if session.playerViewModel.referencePlaybackContext != nil || MacReferencePlaybackMode.isEnabled {
             guard session.currentReferenceContext != nil else{return false}
         }
@@ -346,6 +346,7 @@ import UIKit
         } else {
             return targetVideo.id == session.video.id
         }
+        if let explicitCID {return session.selectedCID==explicitCID}
         if let targetCID = targetVideo.cid, let sessionCID = session.selectedCID { return targetCID == sessionCID }
         return true
     }

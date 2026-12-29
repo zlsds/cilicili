@@ -203,10 +203,16 @@ extension UIApplication {
                 SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
             }
         }
-        if let inAppRetainedSession = InAppMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
-            vm.adoptRetainedMiniPlayerSession(inAppRetainedSession, fromInAppMiniPlayer: true)
-        } else if let retainedSession = SystemMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
-            vm.adoptRetainedMiniPlayerSession(retainedSession)
+        // A pending or newly resolved reference owner is a distinct user
+        // action. It may not steal the retained session during VM construction.
+        if playbackOptions.macReferenceReceipt == nil,playbackOptions.macReferencePending == nil {
+            if let inAppRetainedSession = InAppMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo,
+                explicitCID:playbackOptions.initialSelectedPageCID) {
+                vm.adoptRetainedMiniPlayerSession(inAppRetainedSession, fromInAppMiniPlayer: true)
+            } else if let retainedSession = SystemMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo,
+                explicitCID:playbackOptions.initialSelectedPageCID) {
+                vm.adoptRetainedMiniPlayerSession(retainedSession)
+            }
         }
         if let portraitFeed {
             vm.portraitFeed = portraitFeed
@@ -907,6 +913,7 @@ extension UIApplication {
     var referenceContentSwitchTask:Task<Void,Never>?
     private var didEnterMacReferenceRoute=false
     private var supersededInitialReferenceReceipt=false
+    private var didRelinquishReferenceToMini=false
     var macReferenceReceipt:MobileMacReferencePlaybackReceipt? {
         activeMacReferenceReceipt ?? (activeMacReferencePending == nil && !supersededInitialReferenceReceipt ? playbackOptions.macReferenceReceipt:nil)
     }
@@ -914,7 +921,18 @@ extension UIApplication {
         didEnterMacReferenceRoute || activeMacReferenceReceipt != nil || activeMacReferencePending != nil ||
             playbackOptions.macReferenceReceipt != nil || playbackOptions.macReferencePending != nil
     }
+    func relinquishReferenceToRetainedPlayer(_ player:PlayerStateViewModel) {
+        guard let context=player.referencePlaybackContext,
+              context.owns(ownerID:player.referencePlaybackOwnerID),
+              [InAppMiniPlayerCoordinator.shared.activeSession,SystemMiniPlayerCoordinator.shared.activeSession]
+                .compactMap({$0}).contains(where:{$0.playerViewModel===player && $0.currentReferenceContext===context}) else{return}
+        // Old detail callbacks can arrive after the new view already claimed
+        // this same player. The old detail has permanently relinquished it.
+        didRelinquishReferenceToMini=true;supersededInitialReferenceReceipt=true
+        activeMacReferenceReceipt=nil;activeMacReferencePending=nil
+    }
     func adoptCurrentReferenceRetainedContext(_ context: ReferencePlaybackContext) {
+        didRelinquishReferenceToMini=false
         didEnterMacReferenceRoute=true
         activeMacReferenceReceipt=context.receipt
         activeMacReferencePlan=context.currentPlan
@@ -966,11 +984,7 @@ extension UIApplication {
     var isPlaybackInvalidatedForNavigation = false {
         didSet { if isPlaybackInvalidatedForNavigation {
             detailStartupDemandFence.invalidate()
-            let retainedReference=didTransferToSystemMiniPlayer && stablePlayerViewModel.map { player in
-                [InAppMiniPlayerCoordinator.shared.activeSession,SystemMiniPlayerCoordinator.shared.activeSession]
-                    .compactMap{$0}.contains{$0.playerViewModel===player && $0.currentReferenceContext?.receipt.id==macReferenceReceipt?.id}
-            }==true
-            if !retainedReference {
+            if !didRelinquishReferenceToMini {
                 macReferenceReceipt?.retire()
                 activeMacReferencePending?.retire()
                 playbackOptions.macReferencePending?.retire()

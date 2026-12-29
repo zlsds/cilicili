@@ -451,10 +451,10 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         return true
     }
 
-    func claimSessionIfMatching(for targetVideo: VideoItem) -> SystemMiniPlayerCoordinator.RetainedSession? {
+    func claimSessionIfMatching(for targetVideo: VideoItem,explicitCID:Int?=nil) -> SystemMiniPlayerCoordinator.RetainedSession? {
         guard let session = activeSession,
             session.liveRoom == nil,
-            SystemMiniPlayerCoordinator.matches(session: session, targetVideo: targetVideo)
+            SystemMiniPlayerCoordinator.matches(session: session, targetVideo: targetVideo,explicitCID:explicitCID)
         else { return nil }
 
         let player = session.playerViewModel
