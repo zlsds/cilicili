@@ -419,7 +419,7 @@ extension VideoDetailViewModel {
             else{return false}
             return catalog.isCurrentSpeculativeReceipt(candidate)
         }
-        guard player.prepareForReferenceStandbyPrewarm(receipt:candidate,ownerCurrent:owns,securityOwner:securityOwner) else{
+        guard player.prepareForReferenceStandbyPrewarm(receipt:candidate,ownerCurrent:owns,securityOwner:securityOwner,catalog:catalog) else{
             clearPortraitFeedStandby();return
         }
         // Proactively retire even an already-buffered idle item on account,
