@@ -3190,6 +3190,144 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
                 Self.queryValue(named:"cid",in:$0)=="24682"
         }.count, 1)
     }
+    @MainActor func testForegroundOwnerColdUsesOneActualPlayURLRequest() async throws {
+        try await assertForegroundOwnerSingleRequest(arm: .cold)
+    }
+    @MainActor func testForegroundOwnerReadyCacheUsesOneActualPlayURLRequest() async throws {
+        try await assertForegroundOwnerSingleRequest(arm: .ready)
+    }
+    @MainActor func testForegroundOwnerPendingPreloadUsesOneActualPlayURLRequest() async throws {
+        try await assertForegroundOwnerSingleRequest(arm: .pending)
+    }
+    @MainActor func testSupersededForegroundOwnerDoesNotCancelForeignPlayURLFlight() async throws {
+        try await assertForegroundOwnerSingleRequest(arm: .supersede)
+    }
+
+    private enum ForegroundOwnerArm: String { case cold, ready, pending, supersede }
+
+    @MainActor private func assertForegroundOwnerSingleRequest(arm: ForegroundOwnerArm) async throws {
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let identities: [ForegroundOwnerArm:(String,Int)] = [
+            .cold:("BV1Z9a2k6Qf1",98765451), .ready:("BV1Z9a2k6Qf2",98765452),
+            .pending:("BV1Z9a2k6Qf3",98765453), .supersede:("BV1Z9a2k6Qg1",98765454)]
+        let (bvid,cid) = try XCTUnwrap(identities[arm])
+        let counter = RequestContractCounter(), recorder = RequestContractRecorder()
+        let requestStarted = expectation(description:"actual PlayURL owner \(arm.rawValue)")
+        requestStarted.assertForOverFulfill = false
+        let responseRelease = DispatchSemaphore(value:0)
+        let holdResponse = arm == .pending || arm == .supersede
+        let defaults = UserDefaults.standard, oldCodec = UserDefaults.standard.object(forKey: VideoCodecPreference.storageKey)
+        defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            if request.url?.path == "/x/web-interface/nav" {
+                return Self.response(for: request,body:
+                    #"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#)
+            }
+            if request.url?.path == "/x/player/wbi/playurl",
+                Self.queryValue(named:"bvid",in:request) == bvid,
+                Self.queryValue(named:"cid",in:request) == String(cid) {
+                let n = counter.increment()
+                requestStarted.fulfill()
+                if holdResponse && n == 1 { _ = responseRelease.wait(timeout:.now()+5) }
+                let body = Self.playableDASHResponse(quality:80)
+                    .replacingOccurrences(of:"https://video.example.com/",with:"http://127.0.0.1:9/")
+                    .replacingOccurrences(of:"https://audio.example.com/",with:"http://127.0.0.1:9/")
+                return Self.response(for:request,body:body)
+            }
+            return Self.response(for:request,body:#"{"code":-404,"message":"fixture endpoint absent"}"#)
+        }
+        defer {
+            responseRelease.signal()
+            RequestContractURLProtocol.reset()
+            if let oldCodec { defaults.set(oldCodec,forKey:VideoCodecPreference.storageKey) }
+            else { defaults.removeObject(forKey:VideoCodecPreference.storageKey) }
+        }
+        let api = try makeAPI(cookieHeader:"SESSDATA=test; DedeUserID=1001",playURLCache:PlayURLCache(),
+            webPagePlayInfoStreamFetch:{ request,_ in recorder.record(request); throw BiliAPIError.emptyPlayURL })
+        api.libraryStore.setPreferredVideoQuality(80)
+        api.libraryStore.setCellularPreferredVideoQuality(80)
+        api.libraryStore.setVideoDetailAutoplayEnabled(false)
+        let seed = try JSONDecoder.bili.decode(VideoItem.self,from:Data(
+            #"{"bvid":"\#(bvid)","cid":\#(cid),"title":"foreground owner fixture","pages":[{"cid":\#(cid),"page":1,"part":"P1"}]}"#.utf8))
+        let center = VideoPreloadCenter.shared
+        await center.invalidatePerformanceTestCaches(for:bvid)
+        let account = PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)
+        _ = await center.bindAuthoritativeAccountScope(account)
+        let cdn = api.libraryStore.effectivePlaybackCDNPreference
+        let scope = await center.currentScopeToken(accountScope:account,cdnPreference:cdn)
+        let model = VideoDetailViewModel(seedVideo:seed,api:api,libraryStore:api.libraryStore,sessionStore:api.sessionStore,
+            sponsorBlockService:SponsorBlockService(),playbackOptions:.init(recordsPlaybackHistory:false,
+                resumesPlaybackHistory:false,usesStartupCaches:true))
+        defer {model.stopPlaybackForNavigation()}
+        var foreign: Task<PlayURLData,Error>?
+        if arm == .ready {
+            let data = try await api.fetchStartupPlayURL(bvid:bvid,cid:cid,preferredQuality:80,requestSource:.foreground)
+            await fulfillment(of:[requestStarted],timeout:3)
+            await center.store(data,bvid:bvid,cid:cid,page:nil,preferredQuality:80,cdnPreference:cdn,
+                warmsMedia:false,scopeToken:scope)
+            let ready = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,
+                maximumPendingWait:0,scopeToken:scope)
+            XCTAssertNotNil(ready.pendingOrCached)
+        } else if arm == .pending {
+            await center.preloadPlayInfo(bvid:bvid,cid:cid,page:nil,api:api,preferredQuality:80,
+                cdnPreference:cdn,priority:.userInitiated,preloadSource:"foregroundOwnerFixture",expectedAccountScope:account)
+            await fulfillment(of:[requestStarted],timeout:3)
+        } else if arm == .supersede {
+            foreign = Task {try await api.fetchStartupPlayURL(bvid:bvid,cid:cid,preferredQuality:80,requestSource:.foreground)}
+            await fulfillment(of:[requestStarted],timeout:3)
+        }
+        let loading = Task {await model.loadPlayURLIfNeeded()}
+        if arm == .cold {
+            await fulfillment(of:[requestStarted],timeout:3)
+        }
+        if arm == .pending || arm == .supersede {
+            // Prove the VM actually joined the underlying foreign HTTP flight
+            // before releasing it. A mere loading flag would also pass when
+            // the preload became ready before the foreground had observed it.
+            let snapshot = api.requestSnapshot(purpose:.playback)
+            let cacheKey = PlayURLCacheKey(bvid:bvid,cid:cid,requestedQuality:80,audioLanguage:"default",
+                fnval:"4048",fnver:"0",platform:BiliAPIClient.playURLCachePlatform(
+                    snapshot.playbackStreamSourcePreference.cachePlatform,requestedQuality:80,isStartup:true),
+                startupPage:nil)
+            let loginScope = PlayURLCacheLoginScope(isLoggedIn:snapshot.isLoggedIn,userMID:snapshot.currentUserMID,
+                guestModeEnabled:snapshot.guestModeEnabled,credentialVersion:snapshot.playbackCredentialVersion)
+            let key = PendingPlayURLRequestKey(cacheKey:cacheKey,scope:loginScope)
+            var joined: PendingPlayURLRequest?
+            for _ in 0..<300 {
+                if let actual = await api.state.pendingPlayURLRequest(for:key), actual.authority.consumerCount >= 2 {
+                    joined = actual
+                    break
+                }
+                try await Task.sleep(for:.milliseconds(5))
+            }
+            XCTAssertNotNil(joined,"real VM must observe existing PlayURL HTTP owner before release")
+            XCTAssertNotNil(model.startupPlayURLRequest)
+            if arm == .supersede { model.stopPlaybackForNavigation() }
+            responseRelease.signal()
+            if arm == .supersede {
+                let retained = try await XCTUnwrap(foreign).value
+                XCTAssertEqual(retained.quality,80)
+                XCTAssertTrue(joined?.authority.permitsConsumption == true)
+            }
+        }
+        await loading.value
+        if arm == .supersede {
+            XCTAssertNil(model.selectedPlayVariant)
+        } else {
+            XCTAssertEqual(model.selectedPlayVariant?.quality,80)
+            XCTAssertEqual(model.playURLState,.loaded)
+            if arm == .ready { XCTAssertTrue(["pendingCache","playableCache","cache"].contains(model.lastPlayURLSource ?? "")) }
+            if arm == .cold { XCTAssertEqual(model.lastPlayURLSource,"network") }
+        }
+        XCTAssertEqual(counter.currentValue,1,"same exact declared PlayURL identity must have one HTTP owner")
+        let playRequests = recorder.requests.filter{$0.url?.path == "/x/player/wbi/playurl" &&
+            Self.queryValue(named:"bvid",in:$0)==bvid && Self.queryValue(named:"cid",in:$0)==String(cid)}
+        XCTAssertEqual(playRequests.count,1)
+        model.stopPlaybackForNavigation()
+        await center.invalidatePerformanceTestCaches(for:bvid)
+    }
+
     @MainActor func testFetchPlayURLDoesNotCoalesceDifferentPreferredQualityKeys() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let defaults = UserDefaults.standard

@@ -140,6 +140,50 @@ final class SharedStartupCacheTransactionTests: XCTestCase {
         XCTAssertFalse(broker.markReadyOpened(other.receipt(key: "other"), now: t.addingTimeInterval(91), aliasMatches: { _ in true }))
     }
 
+    func testSharedForegroundDeadlineCompletedNilIsNotTimeout() async throws {
+        let task = Task<Int?, Never> { nil }
+        let completion = try await PendingTaskDeadline.result(of: task, within: 1_000_000_000)
+        guard case .some(.success(let payload)) = completion else { return XCTFail("completed nil was mistaken for timeout") }
+        XCTAssertNil(payload)
+    }
+    func testSharedForegroundDeadlineTimeoutDoesNotCancelForeignTask() async throws {
+        let gate = CompletionGate()
+        let task = Task<Int, Never> { await gate.wait() }
+        let start = Date()
+        let completion = try await PendingTaskDeadline.result(of: task, within: 20_000_000)
+        XCTAssertNil(completion)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.8)
+        XCTAssertFalse(task.isCancelled)
+        await gate.release(112)
+        let retained = try await PendingTaskDeadline.result(of: task, within: 1_000_000_000)
+        XCTAssertEqual(retained?.get(),112)
+    }
+    func testSharedForegroundDeadlineConsumerCancellationPreservesForeignTask() async throws {
+        let gate = CompletionGate()
+        let task = Task<Int, Never> { await gate.wait() }
+        let consumer = Task { try await PendingTaskDeadline.result(of:task,within:1_000_000_000) }
+        consumer.cancel()
+        do {
+            _ = try await consumer.value
+            XCTFail("consumer cancellation must not be reported as deadline")
+        } catch is CancellationError {}
+        XCTAssertFalse(task.isCancelled)
+        await gate.release(80)
+        let retained = await task.value
+        XCTAssertEqual(retained,80)
+    }
+    func testSharedForegroundDeadlineTraceMissingIntervalsDoNotBecomeZero() {
+        var timing = SharedForegroundPlayURLTiming(startedAt:1.0)
+        timing.scopeBegin=1.1;timing.scopeEnd=1.2
+        timing.requestBegin=1.3;timing.requestAdmitted=1.31;timing.resultAt=1.5
+        let fields=timing.fields(readyAt:1.6)
+        XCTAssertTrue(fields.contains("scopeMs=100.0"))
+        XCTAssertTrue(fields.contains("pendingMs=unknown"))
+        XCTAssertTrue(fields.contains("requestAdmissionMs=10.0"))
+        XCTAssertTrue(fields.contains("requestMs=200.0"))
+        XCTAssertTrue(fields.contains("resultToReadyMs=100.0"))
+    }
+
     func testCommitCannotPromoteUnrelatedAliasAndClaimWrongPartLeavesOwner() {
         var broker = Broker()
         let entry = Broker.Ready(value: 80, date: t, expiresAt: t.addingTimeInterval(600))
