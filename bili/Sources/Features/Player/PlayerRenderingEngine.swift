@@ -135,6 +135,19 @@ struct PlayerStreamSource: Equatable, Sendable {
         return Self.source(plan:currentPlan,base:base,position:position,mode:mode,forAV:true)
     }
     private static func source(plan:MacDeclaredPlaybackPlan,base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode,forAV:Bool)->PlayerStreamSource? {
+        if SharedReferenceDASHPreparation.isSingleProgressive(plan) {
+            guard mode == .video,position.isFinite,position>=0,let selected=plan.variant.videoURL,
+                  let direct=SharedReferenceDASHPreparation.progressiveDeclaredURL(selected,plan:plan) else{return nil}
+            return PlayerStreamSource(metricsID:base.metricsID,videoURL:direct,audioURL:nil,videoStream:nil,audioStream:nil,
+                alternateVideoRenditions:[],referer:"https://www.bilibili.com/",
+                httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),
+                title:base.title,durationHint:base.durationHint,isLiveStream:false,isLiveHLS:false,liveHLSFormat:nil,resumeTime:position,
+                dynamicRange:plan.variant.dynamicRange,cdnPreference:plan.networkSelection.preference,
+                requestedCDNPreference:plan.networkSelection.preference,playbackContentMode:.video,
+                advertisedAudio:[],startupTapIntent:position<=0.25 ? base.startupTapIntent:nil,
+                resumeMeasurement:base.resumeMeasurement?.target==position ? base.resumeMeasurement:nil,
+                prefersBackupAudioURL:plan.manualManifest?.backup ?? base.prefersBackupAudioURL)
+        }
         guard let video=plan.variant.videoStream,let audio=plan.variant.audioStream,
               let selectedVideo=plan.variant.videoURL,let selectedAudio=plan.variant.audioURL,position.isFinite,position>=0 else{return nil}
         let videoStream:DASHStream,audioStream:DASHStream

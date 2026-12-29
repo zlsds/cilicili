@@ -4741,14 +4741,16 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         if referenceBackendRequired,capturedReferencePlan==nil {
             throw PlayerEngineError.unsupportedMedia
         }
+        let referenceProgressive=capturedReferencePlan.map(SharedReferenceDASHPreparation.isSingleProgressive) ?? false
         if let reference=capturedReferencePlan {
             guard capturedReferenceCurrent?()==true,reference.scope==audioRecoveryScope,
                   reference.networkSelection == .current(),reference.manualManifest?.bvid==source.metricsID,
                   reference.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true,
                   reference.variant.videoStream==source.videoStream,reference.variant.audioStream==source.audioStream,
                   reference.variant.videoURL==source.videoURL,reference.variant.audioURL==source.audioURL,
-                  reference.expectsExternalAudio,!isAudioOnly,!source.isLiveStream,(context != nil || source.resumeTime<=0.25),
-                  source.usesAutomaticCDNSelection else{throw CancellationError()}
+                  (reference.expectsExternalAudio || referenceProgressive),!isAudioOnly,!source.isLiveStream,(context != nil || source.resumeTime<=0.25),
+                  (referenceProgressive ? source.usesAutomaticCDNSelection==reference.networkSelection.isAutomatic : source.usesAutomaticCDNSelection)
+            else{throw CancellationError()}
         }
         // Only run automatic remote precheck for eligible HTTPS bilivideo DASH audio, or
         // automatic-MPV third-party HTTPS audio (e.g. edge.mountaintoys.cn) when the actual
@@ -5064,7 +5066,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 return seed
             }()
             let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection>
-            if let plan=capturedReferencePlan {
+            if referenceProgressive {
+                // No relay or audio probe for an integrated single DURL.
+                relayScopeResult = .failure(.disabled)
+            }else if let plan=capturedReferencePlan {
                 guard MPVStableVideoRangeRelayPolicy.stored() else{throw PlayerEngineError.unsupportedMedia}
                 relayScopeResult=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:primaryURL,
                     sessionID:"\(source.metricsID)-\(generation)",excluded:confirmedFailedDirectVideoURLs)
@@ -5148,18 +5153,24 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: declared.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
                 }
             case .failure(let reason):
-                if referenceRound != nil {
+                if referenceProgressive,let referenceRound {
+                    guard case .submit(let selected)=referenceRound.prepareProgressive(video:primaryURL,
+                        ownerCurrent:preparationOwnerDisposition() == .current) else{try failRetiredPreparationOwner()}
+                    referenceSelection=selected
+                }else if referenceRound != nil {
                     let message="视频线路未通过中继身份校验"
                     hasFailedCurrentMedia=true;lastErrorMessage=message
                     lastPlaybackFailureReason=HLSBridgeFailureReason(layer:.remoteRange,category:.openFailureUnknownTrack,
                         statusCode:nil,urlHost:nil,rangeDescription:nil,underlyingDescription:reason.rawValue)
                     publishPlaybackState(.failed(message));throw PlayerEngineError.unsupportedMedia
                 }
+                if !referenceProgressive {
                 let routeFields = resolvedAutoPlan.map { " \($0.routeLogFields)" } ?? " origin=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host))"
                 let fallbackMode = (resolvedAutoPlan?.mode == .directDeclared) ? "directDeclared" : "directFallback"
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID,
                     message: "relayStart state=\(fallbackMode) reason=\(reason.rawValue) effective=\(source.cdnPreference.rawValue) primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
+                }
             }
 
             if shouldRunAutoAudioPrecheck, let plan = audioCandidatePlan, plan.hasDeclaredCandidates {
@@ -5736,7 +5747,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     code: -1,
                     userInfo: [NSLocalizedDescriptionKey: DASHAudioRecovery.exhausted])
             }
-            if let prepared=referencePrepared {
+            if referenceProgressive {
+                guard preparationOwnerDisposition() == .current,let selected=referenceSelection else{try failRetiredPreparationOwner()}
+                resolvedPrimaryURLString=selected.video.absoluteString
+                resolvedAudioFiles=[];fallbackAudioURLStrings=nil;deferredInitialPrimary=nil
+            }else if let prepared=referencePrepared {
                 let selected=prepared.selection
                 let outcome=prepared.audio.outcome
                 audioAttemptReceipt=prepared.receipt;precheckLease=outcome.backupProbeLease

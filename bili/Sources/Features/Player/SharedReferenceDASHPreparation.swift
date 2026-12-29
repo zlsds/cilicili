@@ -548,6 +548,35 @@ nonisolated enum MacPlaybackDiagLogger{
             confirmed:audio.outcome.confirmedFailedURLs,redirects:audio.outcome.confirmedRedirectFailures,
             unconfirmed:audio.outcome.unconfirmedProbeURLs,diagnosticProbePlan:audio.outcome.diagnosticProbePlan)
     }
+    /// Single progressive DURL is one integrated A/V file, not a DASH leg.
+    /// Use the exact selected signed URL already admitted by Catalog; never
+    /// probe it as a relay anchor or synthesize a separate audio receipt.
+    nonisolated static func isSingleProgressive(_ plan:MacDeclaredPlaybackPlan)->Bool {
+        plan.variant.isProgressiveFastStart && plan.variant.videoStream == nil &&
+        plan.variant.audioStream == nil && plan.variant.audioURL == nil && !plan.expectsExternalAudio &&
+        plan.audioCandidates.isEmpty && plan.manualManifest?.data.durl?.count == 1
+    }
+    nonisolated static func progressiveDeclaredURL(_ video:URL,plan:MacDeclaredPlaybackPlan,now:Date=Date())->URL? {
+        guard isSingleProgressive(plan),let manifest=plan.manualManifest,let item=manifest.data.durl?.first,
+              PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt,now:now),
+              ([item.url]+(item.backupURL ?? [])).contains(video.absoluteString),
+              plan.videoCandidates.contains(where:{$0.absoluteString==video.absoluteString}),
+              BiliDeclaredMediaPolicy.acceptsRelay(video),plan.networkSelection.permitsDeclaredMediaURL(video),
+              !video.isFileURL else{return nil}
+        return video
+    }
+    func prepareProgressive(video:URL,ownerCurrent:Bool)->AudioAdmission {
+        guard !retired,!spent,ownerCurrent,audioTask==nil,videoTask==nil,relay==nil,
+              let direct=Self.progressiveDeclaredURL(video,plan:plan) else{return .stale}
+        if let prepared{return prepared.selection.video==direct ? .submit(prepared.selection):.stale}
+        let result=SharedRelayStartupExecution.admitPreparation(video:direct,ownerCurrent:ownerCurrent,
+            audio:.direct(files:[],fallback:nil,expectsExternalAudio:false))
+        if let selection=result.selection {
+            prepared=(selection,nil)
+            log("progressiveDirectPrepared",round:roundNumber)
+        }
+        return result
+    }
     /// Compute the actual same-input Mac final admission once. The adapter can
     /// attach local audio proof or stage the native layer, but cannot alter
     /// the signed selection or consume the grant twice.
@@ -579,6 +608,11 @@ nonisolated enum MacPlaybackDiagLogger{
               prepared.selection.video==selection.video,prepared.selection.audioFiles==selection.audioFiles,
               prepared.selection.fallbackAudio==selection.fallbackAudio,
               prepared.selection.deferredInitialPrimary==selection.deferredInitialPrimary else{return false}
+        if Self.isSingleProgressive(plan) {
+            guard actualRelay==nil,relay==nil,prepared.anchor==nil,
+                  Self.progressiveDeclaredURL(selection.video,plan:plan) != nil,
+                  selection.audioFiles.isEmpty,selection.fallbackAudio==nil,selection.deferredInitialPrimary==nil else{return false}
+        }
         if let anchor=prepared.anchor {
             guard let relay,self.relay===actualRelay,
                 relay.pinnedDeclaredVideoURL(for:selection.video)==anchor else{return false}
