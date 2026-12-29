@@ -882,6 +882,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var appBackgroundSurfaceRecoveryLastRenderedTime: TimeInterval?
     @ObservationIgnored private var appBackgroundSurfaceRecoveryStableSampleCount = 0
     @ObservationIgnored private var shouldResumePlaybackAfterUserScrub = false
+    private struct CommittedSeekRevealAudioPermit {
+        let scrubGeneration: Int
+        let seekIntentGeneration: UInt64
+        let pauseGeneration: Int
+        let engineGeneration: Int
+        let externalAudioEpoch: UInt64
+    }
+    @ObservationIgnored private var committedSeekRevealAudioPermit: CommittedSeekRevealAudioPermit?
+    // Captured before the first temporary scrub pause, not after its async seek.
+    @ObservationIgnored private var scrubExternalAudioEpoch: UInt64?
     @ObservationIgnored private var surfaceReadinessConfirmationTask: Task<Void, Never>?
     @ObservationIgnored private var surfaceLayoutStabilizationTask: Task<Void, Never>?
     @ObservationIgnored private var surfaceMigrationTask: Task<Void, Never>?
@@ -4240,15 +4250,24 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isStopping = false
     }
     private func cancelScrubSeekTasks(resetUserSeeking: Bool) {
+        let hadCommittedRevealMute = committedSeekRevealAudioPermit != nil
+        committedSeekRevealAudioPermit = nil
+        scrubExternalAudioEpoch = nil
         scrubSeekGeneration &+= 1
         scrubSeekTask?.cancel()
         scrubSeekTask = nil
         cancelLiveScrubPreview()
-        if resetUserSeeking, isUserSeeking {
+        if resetUserSeeking, isUserSeeking || hadCommittedRevealMute {
+            let wasSeeking = isUserSeeking
             isUserSeeking = false
             shouldResumePlaybackAfterUserScrub = false
             clearPendingUserSeekRevealTarget()
-            engine.setTemporaryAudioSuppressed(false)
+            // A pause just before delayed UI reveal also retires this seek's mute,
+            // without undoing a separate newer startup/navigation suppression.
+            if wasSeeking || (navigationAudioSuspension == nil && !isSuppressingAudioForStartupFirstFrame
+                && !isStandbyPrewarm && !hasPendingSeamlessPlaybackHandoff) {
+                engine.setTemporaryAudioSuppressed(false)
+            }
         }
         clearActiveUserScrubInteraction()
     }
@@ -4391,6 +4410,26 @@ enum PlayerScrubInteractionSource: String, Sendable {
         } else { signpostMessage = "mode=tap target=\(String(format: "%.3f", progress)) skipped" }
         invalidatePictureInPicturePlaybackState()
     }
+    private var currentScrubExternalAudioEpoch: UInt64? {
+        (engine as? MPVPlayerRenderingEngine)?.committedSeekExternalAudioEpoch
+    }
+    private func canResumeCommittedScrub(externalAudioEpoch: UInt64?) -> Bool {
+        guard canActivatePlayback(), engine.hasMedia, !audioInterruptionState.isActive,
+              navigationAudioSuspension == nil, !isPlaybackStoppedForAppBackground else { return false }
+        return currentScrubExternalAudioEpoch == externalAudioEpoch
+    }
+    /// Only the current media/seek owner can restart muted transport while a
+    /// seek-reveal snapshot is held. The actual mute remains in the renderer.
+    func allowsCommittedSeekRevealAudioActivation(for candidate: PlayerRenderingEngine) -> Bool {
+        guard engine === candidate, let permit = committedSeekRevealAudioPermit,
+              permit.scrubGeneration == scrubSeekGeneration,
+              permit.seekIntentGeneration == explicitSeekGeneration,
+              permit.pauseGeneration == explicitPauseGeneration,
+              permit.engineGeneration == engineCallbackGeneration,
+              wantsAutoplay else { return false }
+        return canResumeCommittedScrub(externalAudioEpoch: permit.externalAudioEpoch)
+    }
+
     func seekAfterSliderCommit(to progress: Double) {
         guard !isTerminated else { return }
         guard engine.hasMedia else { return }
@@ -4401,8 +4440,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         playbackRecoveryWatchdogTask?.cancel()
         playbackRecoveryWatchdogTask = nil
         let initialSnapshot = engine.snapshot(durationHint: durationHint)
-        let shouldResumeAfterSeek =
-            shouldResumePlaybackAfterUserScrub || wantsAutoplay || isPlaying || initialSnapshot.isPlaying
+        let shouldResumeAfterSeek = isUserSeeking
+            ? (shouldResumePlaybackAfterUserScrub || wantsAutoplay)
+            : (wantsAutoplay || (playbackPhase != .paused && (isPlaying || initialSnapshot.isPlaying)))
+        let externalAudioEpoch = isUserSeeking
+            ? (scrubExternalAudioEpoch ?? currentScrubExternalAudioEpoch) : currentScrubExternalAudioEpoch
+        scrubExternalAudioEpoch = externalAudioEpoch
+        committedSeekRevealAudioPermit = nil
         shouldResumePlaybackAfterUserScrub = shouldResumeAfterSeek
         wantsAutoplay = false
         scrubSeekGeneration &+= 1
@@ -4446,15 +4490,20 @@ enum PlayerScrubInteractionSource: String, Sendable {
         scheduleCommittedScrubSeekTask(
             isSliderCommit: true, targetProgress: targetProgress, resolvedDuration: resolvedDuration,
             optimisticTargetTime: optimisticTargetTime, shouldResumeAfterSeek: shouldResumeAfterSeek,
+            externalAudioEpoch: externalAudioEpoch,
             recoveryBaselineContext: recoveryBaselineContext, userSeekStart: userSeekStart, generation: generation,
             signpostState: signpostState)
         invalidatePictureInPicturePlaybackState()
     }
     private func scheduleCommittedScrubSeekTask(
         isSliderCommit: Bool, targetProgress: Double, resolvedDuration: TimeInterval,
-        optimisticTargetTime: TimeInterval?, shouldResumeAfterSeek: Bool, recoveryBaselineContext: String,
-        userSeekStart: CFTimeInterval, generation: Int, signpostState: OSSignpostIntervalState) {
+        optimisticTargetTime: TimeInterval?, shouldResumeAfterSeek: Bool, externalAudioEpoch: UInt64?,
+        recoveryBaselineContext: String, userSeekStart: CFTimeInterval, generation: Int,
+        signpostState: OSSignpostIntervalState) {
         let mode = isSliderCommit ? "slider" : "scrub"
+        let seekIntentGeneration = explicitSeekGeneration
+        let pauseGeneration = explicitPauseGeneration
+        let engineGeneration = engineCallbackGeneration
         scrubSeekTask?.cancel()
         scrubSeekTask = Task(priority: .userInitiated) { @MainActor [weak self] in
             guard let self else {
@@ -4470,16 +4519,28 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             if !isSliderCommit, !self.usesNativePlaybackSurfaceController {
                 try? await Task.sleep(nanoseconds: self.seekCoalescingDelayNanoseconds)
-                guard !Task.isCancelled, !self.isTerminated, self.scrubSeekGeneration == generation else {
+                guard !Task.isCancelled, !self.isTerminated, self.scrubSeekGeneration == generation,
+                      self.explicitSeekGeneration == seekIntentGeneration,
+                      self.explicitPauseGeneration == pauseGeneration,
+                      self.engineCallbackGeneration == engineGeneration else {
                     signpostMessage = "mode=\(mode) cancelled"
                     return }
             }
+            guard !Task.isCancelled, !self.isTerminated, self.scrubSeekGeneration == generation,
+                  self.explicitSeekGeneration == seekIntentGeneration,
+                  self.explicitPauseGeneration == pauseGeneration,
+                  self.engineCallbackGeneration == engineGeneration else {
+                signpostMessage = "mode=\(mode) cancelled"
+                return }
             let engineSeekStart = CACurrentMediaTime()
             let seekDuration = resolvedDuration > 0 ? resolvedDuration : self.duration
             var appliedTime = await self.engine.seekAfterUserScrub(toProgress: targetProgress, duration: seekDuration)
             var seekReason = isSliderCommit
                 ? (shouldResumeAfterSeek ? "slider-engine-resume" : "slider-engine") : "scrub-engine"
-            guard !Task.isCancelled, !self.isTerminated, self.scrubSeekGeneration == generation else {
+            guard !Task.isCancelled, !self.isTerminated, self.scrubSeekGeneration == generation,
+                      self.explicitSeekGeneration == seekIntentGeneration,
+                      self.explicitPauseGeneration == pauseGeneration,
+                      self.engineCallbackGeneration == engineGeneration else {
                 signpostMessage = "mode=\(mode) cancelled"
                 return }
             if appliedTime == nil,
@@ -4489,17 +4550,25 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             let totalElapsed = PlayerMetricsLog.elapsedMilliseconds(since: userSeekStart)
             let engineElapsed = PlayerMetricsLog.elapsedMilliseconds(since: engineSeekStart)
-            guard !Task.isCancelled, !self.isTerminated, self.scrubSeekGeneration == generation else {
+            guard !Task.isCancelled, !self.isTerminated, self.scrubSeekGeneration == generation,
+                      self.explicitSeekGeneration == seekIntentGeneration,
+                      self.explicitPauseGeneration == pauseGeneration,
+                      self.engineCallbackGeneration == engineGeneration else {
                 signpostMessage = "mode=\(mode) cancelled"
                 return }
-            if isSliderCommit, appliedTime == nil {
-                signpostMessage = "mode=slider target=\(String(format: "%.3f", targetProgress)) skipped"
+            if appliedTime == nil {
+                signpostMessage = "mode=\(mode) target=\(String(format: "%.3f", targetProgress)) skipped"
                 self.isUserSeeking = false
                 self.isBuffering = false
                 self.shouldResumePlaybackAfterUserScrub = false
+                self.scrubExternalAudioEpoch = nil
                 self.clearPendingUserSeekRevealTarget()
-                self.refreshPlaybackState()
                 self.engine.setTemporaryAudioSuppressed(false)
+                if shouldResumeAfterSeek, self.canResumeCommittedScrub(externalAudioEpoch: externalAudioEpoch) {
+                    self.resumePlaybackAfterUserSeek()
+                } else {
+                    self.refreshPlaybackState()
+                }
                 return }
             if let appliedTime {
                 self.lastExplicitSeekTarget = appliedTime
@@ -4522,17 +4591,19 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 self.playbackRecoveryWatchdogTask = nil
             }
             self.finishCommittedUserSeek(
-                shouldResumeAfterSeek: shouldResumeAfterSeek, clearPendingReveal: isSliderCommit,
+                shouldResumeAfterSeek: shouldResumeAfterSeek, externalAudioEpoch: externalAudioEpoch,
+                clearPendingReveal: isSliderCommit,
                 seekReason: seekReason, appliedTime: appliedTime, targetProgress: targetProgress,
                 startedAt: userSeekStart, engineElapsedMilliseconds: engineElapsed,
                 baselineContext: recoveryBaselineContext)
         }
     }
     private func finishCommittedUserSeek(
-        shouldResumeAfterSeek: Bool, clearPendingReveal: Bool, seekReason: String, appliedTime: TimeInterval?,
-        targetProgress: Double, startedAt: CFTimeInterval, engineElapsedMilliseconds: Double, baselineContext: String) {
+        shouldResumeAfterSeek: Bool, externalAudioEpoch: UInt64?, clearPendingReveal: Bool,
+        seekReason: String, appliedTime: TimeInterval?, targetProgress: Double, startedAt: CFTimeInterval,
+        engineElapsedMilliseconds: Double, baselineContext: String) {
         isPreparing = false
-        if shouldResumeAfterSeek {
+        if shouldResumeAfterSeek, canResumeCommittedScrub(externalAudioEpoch: externalAudioEpoch) {
             if usesNativePlaybackSurfaceController {
                 isUserSeeking = false
                 isBuffering = false
@@ -4542,10 +4613,19 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 isBuffering = true
                 loadingProgress = max(loadingProgress, 0.86)
                 playbackPhase = .seeking
+                if let externalAudioEpoch {
+                    committedSeekRevealAudioPermit = .init(scrubGeneration: scrubSeekGeneration,
+                        seekIntentGeneration: explicitSeekGeneration,
+                        pauseGeneration: explicitPauseGeneration, engineGeneration: engineCallbackGeneration,
+                        externalAudioEpoch: externalAudioEpoch)
+                }
             }
             shouldResumePlaybackAfterUserScrub = false
             resumePlaybackAfterUserSeek()
         } else {
+            committedSeekRevealAudioPermit = nil
+            scrubExternalAudioEpoch = nil
+            cancelSeekRecoveryTracking()
             #if DEBUG
                 if clearPendingReveal {
                     engine.debugRecoveryEvent("uiReveal", fields: ["reason": "pausedSeekOverlayRemoved"])
@@ -4553,7 +4633,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             #endif
             if isUserSeeking { isUserSeeking = false }
             isBuffering = false
-            if clearPendingReveal { shouldResumePlaybackAfterUserScrub = false }
+            shouldResumePlaybackAfterUserScrub = false
             wantsAutoplay = false
             isPlaying = false
             playbackPhase = .paused
@@ -4572,8 +4652,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         markUserSeekIntent()
         cancelSeekRecoveryTracking()
         let initialSnapshot = engine.snapshot(durationHint: durationHint)
-        let shouldResumeAfterSeek =
-            shouldResumePlaybackAfterUserScrub || wantsAutoplay || isPlaying || initialSnapshot.isPlaying
+        let shouldResumeAfterSeek = isUserSeeking
+            ? (shouldResumePlaybackAfterUserScrub || wantsAutoplay)
+            : (wantsAutoplay || (playbackPhase != .paused && (isPlaying || initialSnapshot.isPlaying)))
+        let externalAudioEpoch = isUserSeeking
+            ? (scrubExternalAudioEpoch ?? currentScrubExternalAudioEpoch) : currentScrubExternalAudioEpoch
+        scrubExternalAudioEpoch = externalAudioEpoch
+        committedSeekRevealAudioPermit = nil
         shouldResumePlaybackAfterUserScrub = shouldResumeAfterSeek
         wantsAutoplay = false
         scrubSeekGeneration &+= 1
@@ -4599,6 +4684,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         scheduleCommittedScrubSeekTask(
             isSliderCommit: false, targetProgress: targetProgress, resolvedDuration: resolvedDuration,
             optimisticTargetTime: optimisticTargetTime, shouldResumeAfterSeek: shouldResumeAfterSeek,
+            externalAudioEpoch: externalAudioEpoch,
             recoveryBaselineContext: recoveryBaselineContext, userSeekStart: userSeekStart, generation: generation,
             signpostState: signpostState)
     }
@@ -4614,6 +4700,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
         // A new drag can arrive while an earlier commit is still seeking. Its
         // temporary pause is not a new user pause; retain the original intent.
         let continuingSeekWantsPlayback = isUserSeeking && shouldResumePlaybackAfterUserScrub
+        // A fresh drag owns user intent before its final commit. Retire the
+        // preceding async seek now, preserving its saved playing intent.
+        if let priorCommit = scrubSeekTask {
+            scrubSeekGeneration &+= 1
+            scrubSeekTask = nil
+            priorCommit.cancel()
+        }
+        if !isUserSeeking || scrubExternalAudioEpoch == nil {
+            scrubExternalAudioEpoch = currentScrubExternalAudioEpoch
+        }
+        committedSeekRevealAudioPermit = nil
         shouldResumePlaybackAfterUserScrub =
             continuingSeekWantsPlayback || wantsAutoplay || isPlaying || playbackPhase == .playing
         if activeUserScrubSource == nil {
@@ -4638,6 +4735,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             shouldResumePlaybackAfterUserScrub = false
             return }
         let shouldResume = shouldResumePlaybackAfterUserScrub
+        let externalAudioEpoch = scrubExternalAudioEpoch
         let scrubSource = activeUserScrubSource
         let scrubElapsed = activeUserScrubStartedAt.map { PlayerMetricsLog.elapsedMilliseconds(since: $0) }
         cancelScrubSeekTasks(resetUserSeeking: false)
@@ -4653,7 +4751,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if let scrubSource {
             recordScrubInteraction(source: scrubSource, result: "cancel", elapsedMilliseconds: scrubElapsed)
         }
-        if shouldResume {
+        if shouldResume, canResumeCommittedScrub(externalAudioEpoch: externalAudioEpoch) {
             resumePlaybackAfterUserSeek()
         } else {
             wantsAutoplay = false
@@ -6269,8 +6367,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         onBufferingPressure?(bufferingCount)
     }
     private func handleEnginePlaybackIntentChange(_ wantsPlayback: Bool) {
-        guard !isTerminated, !failedAttemptFenceActive, !isUserSeeking else { return }
-        if !wantsPlayback, isSurfaceMigrating {
+        guard !isTerminated, !failedAttemptFenceActive else { return }
+        let terminalCommittedSeekStop = !wantsPlayback && committedSeekRevealAudioPermit != nil
+        // Ignore the intentional scrub pause, but respect a real terminal
+        // stop after the current committed seek has resumed transport.
+        if isUserSeeking, !terminalCommittedSeekStop { return }
+        if terminalCommittedSeekStop { cancelScrubSeekTasks(resetUserSeeking: true) }
+        if !wantsPlayback, isSurfaceMigrating, !terminalCommittedSeekStop {
             wantsAutoplay = true
             if engine.hasMedia { engine.play() }
             return }
@@ -6341,7 +6444,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     func finishUserSeekVisualReveal() {
         guard !isTerminated, !isUserSeeking else { return }
+        if let permit = committedSeekRevealAudioPermit,
+           permit.engineGeneration == engineCallbackGeneration,
+           currentScrubExternalAudioEpoch != permit.externalAudioEpoch {
+            pause()
+            return
+        }
         engine.setTemporaryAudioSuppressed(false)
+        committedSeekRevealAudioPermit = nil
+        scrubExternalAudioEpoch = nil
     }
     private func markUserSeekIntent() {
         pendingPausedSeekRecoveryMetric = nil

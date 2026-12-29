@@ -372,7 +372,7 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
     private var activePermit: PlaybackAudioSessionPermit?
     private(set) var activationEpoch: UInt64 = 0
     // A later owned deactivation must not erase any external invalidation.
-    private var externalInvalidationEpoch: UInt64 = 0
+    private(set) var externalInvalidationEpoch: UInt64 = 0
     private var lastExternalInvalidation: PlaybackAudioActivationInvalidation = .unknown
     private var isSessionActive: Bool { activePermit != nil }
     var playbackPermit: PlaybackAudioSessionPermit? { isActiveForPlayback ? activePermit : nil }
