@@ -63,9 +63,10 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
     enum PreparedOwner: Equatable,Sendable {case fresh(UUID),compatibility(UUID)}
     private enum Phase { case idle, reserved(token:UUID,attempt:UUID), transferred(UUID), spent }
     private var phase:Phase = .idle
+    private(set) var hasReservedExactRequest=false
     func canStartOrConsume(attempt:UUID)->Bool { switch phase {case .idle:return true;case .reserved(_,let native):return native==attempt;default:return false} }
     mutating func reserve(attempt:UUID)->UUID? {
-        guard case .idle=phase else{return nil};let token=UUID();phase = .reserved(token:token,attempt:attempt);return token
+        guard case .idle=phase else{return nil};let token=UUID();phase = .reserved(token:token,attempt:attempt);hasReservedExactRequest=true;return token
     }
     func owns(_ token:UUID)->Bool {
         switch phase {case .reserved(let id,_),.transferred(let id):return id==token;default:return false}
@@ -77,7 +78,7 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
     // Readiness may arrive on MainActor before an earlier trying callback.
     mutating func settleReady(){switch phase{case .idle,.reserved:phase = .spent;default:break}}
     mutating func finish(_ token:UUID) {if owns(token){phase = .spent}}
-    mutating func reset(){phase = .idle}
+    mutating func reset(){phase = .idle;hasReservedExactRequest=false}
     static func maySupersede(verified:URL?,previous:Set<URL>,admitted:[URL])->Bool {
         guard let verified else{return false}
         return !previous.contains(verified) && admitted.contains(verified) && DASHAudioRecovery.accepts(verified) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(verified)
