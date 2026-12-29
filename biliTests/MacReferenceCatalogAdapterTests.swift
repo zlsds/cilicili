@@ -558,6 +558,20 @@ import XCTest
         XCTAssertNil(listen.videoStream)
         XCTAssertEqual(listen.audioStream, av.audioStream)
         XCTAssertEqual(listen.resumeTime, 17.5)
+        // The actual old presentation's preflight must be side-effect free in
+        // either direction, and reject invalid position/owner before transfer.
+        XCTAssertTrue(oldPlayer.canTransitionReferenceListen(to:.audioOnly,position:17.5))
+        XCTAssertTrue(oldPlayer.canTransitionReferenceListen(to:.video,position:17.5))
+        XCTAssertFalse(oldPlayer.canTransitionReferenceListen(to:.audioOnly,position:.nan))
+        XCTAssertFalse(oldPlayer.canTransitionReferenceListen(to:.video,position:-1))
+        XCTAssertTrue(context.owns(ownerID:oldID))
+        XCTAssertFalse(newPlayer.canTransitionReferenceListen(to:.audioOnly,position:17.5))
+        XCTAssertEqual(MacReferenceHTTPFixture.events(),platformEvents)
+        let declaration=try XCTUnwrap(plan.manualManifest)
+        let expired=plan.retaining(.init(bvid:declaration.bvid,cid:declaration.cid,data:declaration.data,
+            expiresAt:.distantPast,backup:declaration.backup,cellular:declaration.cellular))
+        XCTAssertFalse(context.canAdoptRecoveredPlan(expired))
+        XCTAssertTrue(context.owns(ownerID:oldID))
         #if DEBUG
             // Same native AV engine and prepare generation remain alive. Hold
             // its actual async prepare path, swap only the shared presentation
@@ -582,6 +596,9 @@ import XCTest
         XCTAssertFalse(queued.claim(generation:41),"held native dispatch cannot open after owner transfer")
         XCTAssertFalse(context.ownsNativeSubmission(ownerID:oldID,attempt:.mobile(41)))
         newPlayer.referencePlaybackContext = context
+        XCTAssertFalse(oldPlayer.canTransitionReferenceListen(to:.audioOnly,position:17.5))
+        XCTAssertFalse(oldPlayer.canTransitionReferenceListen(to:.video,position:17.5))
+        XCTAssertTrue(newPlayer.canTransitionReferenceListen(to:.video,position:17.5))
         let currentQueue=try XCTUnwrap(context.issueNativeQueuePermit(ownerID:newID,generation:42,plan:plan,validate:securityOwner))
         XCTAssertTrue(currentQueue.claim(generation:42))
         context.markNativeQueueIssued(currentQueue)
@@ -611,6 +628,8 @@ import XCTest
         XCTAssertNil(context.sourceForAVTransition(base: base, position: 17.5, mode: .video))
         XCTAssertFalse(context.canOfferAVTransition(base:base),"Retired credential cannot advertise standby admission")
         XCTAssertFalse(context.canPrepareRecoveredAVTransition(plan,base:base,position:17.5))
+        XCTAssertFalse(newPlayer.canTransitionReferenceListen(to:.audioOnly,position:17.5))
+        XCTAssertFalse(newPlayer.canTransitionReferenceListen(to:.video,position:17.5))
         newPlayer.stop(reason: .navigation)
         XCTAssertFalse(context.owns(ownerID: newID))
         XCTAssertNil(context.sourceForPlatformTransition(base: base, position: 17.5, mode: .video))
