@@ -479,6 +479,7 @@ nonisolated struct MacRelatedReturnStack {
     }
     private var nativeSession = MacNativeLaunchOwnership<PreparedNativeLaunch>()
     private var referencePreparation:SharedReferenceDASHPreparation?
+    private var referenceRecovery:SharedReferenceDASHRecoveryOwner?
     private var preflightJoinTelemetry: MacPreflightJoinTelemetry?
     private var surfaceWaitTask: Task<Void,Never>?
     private var relayStartTask:Task<Void,Never>?
@@ -1059,11 +1060,13 @@ nonisolated struct MacRelatedReturnStack {
         // One actual shared Mac-reference owner for the initial ordinary
         // signed DASH attempt. Existing transferred recovery prechecks keep
         // their original ownership (never start another producer).
+        if referenceRecovery?.mediaID != mediaID {referenceRecovery?.retire();referenceRecovery=nil}
         if let plan=activePlan,plan.variant.videoStream != nil,plan.expectsExternalAudio,
            createsInitialAudioPrecheck,plan.manualManifest != nil,nativeResumeTime<=0.25,
            plan.networkSelection.isAutomatic,MPVStableVideoRangeRelayPolicy.stored(),!MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled,
-           !nativeResumePaused,current?.isPGC==false,recoveryAttemptCount==0,
-           audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0 {
+           !nativeResumePaused,let movie=current,!movie.isPGC,let cid=currentCID,recoveryAttemptCount==0,
+           (referenceRecovery != nil || (audioRecoveryRefreshAttempts==0 && audioRecoveryCompatibilityAttempts==0)) {
+            if referenceRecovery==nil {referenceRecovery=SharedReferenceDASHRecoveryOwner(mediaID:mediaID,movie:movie,cid:cid,catalog:catalog)}
             referencePreparation=SharedReferenceDASHPreparation(plan:plan,mediaID:mediaID,attempt:attempt,nativeAttempt:.desktop(attempt))
         }else{referencePreparation=nil}
         if let plan=activePlan,plan.expectsExternalAudio,createsInitialAudioPrecheck {
@@ -1149,20 +1152,23 @@ nonisolated struct MacRelatedReturnStack {
                 let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
                 return auth.accountMID==accountMID && auth.version==plan.credentialVersion && auth.isLoggedIn && auth.isPurposeEnabled
             }
-            return .init(networkGeneration:plan.scope.networkGeneration,reusableUntil:manifest.expiresAt,isCurrent:{
-                securityOwner() && MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection) &&
-                    plan.networkSelection == .current()
-            },isSecurityOwnerCurrent:securityOwner)
+            return SharedReferenceDASHPreparation.videoAuthorization(plan:plan,relayScope:scope,preferred:preferred,
+                foregroundProof:true,securityOwner:securityOwner)
         }()
         do{
-            let relay=try MPVStableVideoRangeRelay(scope:scope,httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),metricsID:attempt.uuidString,
-                experimentalVideoAuthorization:videoAuthorization)
+            let relay=try SharedReferenceDASHPreparation.makeRelay(scope:scope,metricsID:attempt.uuidString,authorization:videoAuthorization)
             nativeRelay=relay;relayStage="中继探测"
             if wantsSingleOpen,permitsSingleOpenAudioForeground(),let origin=experimentalOrigin {
-                let openOwners=Array(plan.audioCandidates.prefix(MPVAudioStartupPrecheck.maxConcurrency)).reduce(into:[MPVAudioRelayBindingExperiment.Owner]()){acc,candidate in
-                    guard !acc.contains(where:{$0.relayScope.approvedURLs.first?.absoluteString==candidate.absoluteString}),
-                          let owner=origin.bindingOwner(videoScope:relay.scope,winner:candidate) else{return}
-                    acc.append(owner)
+                let openOwners:[MPVAudioRelayBindingExperiment.Owner]
+                if referencePreparation != nil {
+                    openOwners=SharedReferenceDASHPreparation.openAudioOwners(plan:plan,scope:relay.scope,attempt:.desktop(attempt),
+                        foregroundProof:true,chainClean:true)
+                }else{
+                    openOwners=Array(plan.audioCandidates.prefix(MPVAudioStartupPrecheck.maxConcurrency)).reduce(into:[]){acc,candidate in
+                        guard !acc.contains(where:{$0.relayScope.approvedURLs.first?.absoluteString==candidate.absoluteString}),
+                              let owner=origin.bindingOwner(videoScope:relay.scope,winner:candidate) else{return}
+                        acc.append(owner)
+                    }
                 }
                 if let firstOwner=openOwners.first {
                     let life=HLSVerifiedStartupPrefix.MacWinnerLease(origin:origin)
@@ -1189,6 +1195,12 @@ nonisolated struct MacRelatedReturnStack {
                 startOp=operation
             }else{startOp=SharedRelayStartupExecution.launch(start:{try await relay.start()},stop:{relay.stop()})}
             relayStartOp=startOp
+            if let reference,let recovery=referenceRecovery {
+                launchReferencePreparation(reference,recovery:recovery,initialDirectURL:nil,mediaID:mediaID,attempt:attempt,
+                    deadline:started+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000,
+                    securityOwner:referenceSecurityOwner(plan))
+                return
+            }
             let earlyAudioHandler=createsInitialAudioPrecheck && audioPrecheckTask != nil
                 ? earlyTerminalAudioFirstHandler(plan:plan,relay:relay,mediaID:mediaID,attempt:attempt,
                     deadline:started+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000)
@@ -1376,9 +1388,82 @@ nonisolated struct MacRelatedReturnStack {
             }
             beginInitialAudioPrecheck()
             relayStage="中继不可用 · 直连";pendingNativeURL=declared;selectedRoute = .selected(url:declared)
-            launchNative(url:declared,relay:nil,mediaID:mediaID,attempt:attempt)
+            if let reference=referencePreparation,let recovery=referenceRecovery {
+                launchReferencePreparation(reference,recovery:recovery,initialDirectURL:declared,mediaID:mediaID,attempt:attempt,
+                    deadline:CACurrentMediaTime()+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000,
+                    securityOwner:referenceSecurityOwner(plan))
+            }else{launchNative(url:declared,relay:nil,mediaID:mediaID,attempt:attempt)}
         }
     }
+    private func referenceSecurityOwner(_ plan:MacDeclaredPlaybackPlan)->@Sendable ()->Bool {
+        let account=catalog.account
+        return {
+            let current=SharedDeclaredPlaybackNetworkSelection.current(),selection=plan.networkSelection
+            guard current.mode==selection.mode,current.customHost==selection.customHost,
+                  current.protocolFamily==selection.protocolFamily,current.excludeBiliMCDN==selection.excludeBiliMCDN,
+                  plan.streamSource == .stored() else{return false}
+            let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
+            return auth.accountMID==plan.accountMID && auth.version==plan.credentialVersion && auth.isLoggedIn && auth.isPurposeEnabled
+        }
+    }
+    private func launchReferencePreparation(_ reference:SharedReferenceDASHPreparation,recovery:SharedReferenceDASHRecoveryOwner,
+        initialDirectURL:URL?,mediaID:UUID,attempt:UUID,deadline:Double,securityOwner:@escaping @Sendable ()->Bool) {
+        let loadID=playURLLoadCoordinator.activeLoadID
+        let ownerCurrent:@MainActor @Sendable(MacDeclaredPlaybackPlan)->Bool={[weak self,weak recovery] plan in
+            guard let self,let recovery,self.referenceRecovery===recovery,self.generation==mediaID,
+                  self.nativeSession.ownsPreparation(attempt),self.playURLLoadCoordinator.owns(loadID),
+                  self.current?.bvid==recovery.movie.bvid,self.currentCID==recovery.cid,
+                  let active=self.activePlan,MacEarlyAudioRefreshOwnership.matchesPlanIdentity(active,plan,compatibility:plan.usesAudioCompatibilityFallback),
+                  self.catalog.isCurrentSelection(plan),!self.editingSeek,!self.manualSwitchPending else{return false}
+            return true
+        }
+        relayStartTask=Task{@MainActor [weak self,weak recovery] in
+            guard let self,let recovery else{reference.retire();return}
+            do{
+                let prepared=try await reference.execute(recovery:recovery,initialDirectURL:initialDirectURL,
+                    initialExcludedVideo:self.confirmedUnplayableVideoURLs,relaySessionID:attempt.uuidString,metricsID:attempt.uuidString,
+                    deadline:deadline,ownerCurrent:ownerCurrent,foregroundProof:{
+                        self.startupTapIntent.map{!$0.measurementOnly && $0.matches(bvid:recovery.movie.bvid,cid:recovery.cid,now:CACurrentMediaTime())}==true
+                            && NSApp.isActive && !self.nativeResumePaused && self.nativeResumeTime<=0.25
+                    },securityOwner:securityOwner,nativeOwner:{relay in
+                        self.preNativeAudioRoundOwner(mediaID:mediaID,attempt:attempt,relay:relay)
+                    },onPlanCommit:{old,next in
+                        guard ownerCurrent(old),let url=next.videoCandidates.first else{return false}
+                        self.cancelExperimentalAudioProof()
+                        self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                        self.audioRecoveryRefreshAttempts=recovery.refreshAttempts
+                        self.audioRecoveryCompatibilityHistory=recovery.compatibilityHistory
+                        self.audioRecoveryFailedURLs=recovery.failedURLs
+                        self.audioRefreshHadGenuineExhaustion=recovery.refreshHadGenuineExhaustion
+                        self.nativeStage="共享取流恢复";return true
+                    },onRound:{round in
+                        self.referencePreparation=round;self.preNativeAudioRound=round.roundNumber
+                    },onRelay:{relay in
+                        self.nativeRelay=relay
+                    },onVideoFailures:{failed in self.confirmedUnplayableVideoURLs.formUnion(failed)})
+                guard ownerCurrent(prepared.owner.plan),!Task.isCancelled else{prepared.owner.retire();return}
+                self.relayStartOp=nil;self.referencePreparation=prepared.owner
+                self.nativeRelay=prepared.relay;self.audioPrecheckTask=prepared.owner.audioTask
+                self.preNativeAudioRound=prepared.owner.roundNumber
+                self.relayStage=prepared.relay != nil ? "中继已接管":"直连"
+                self.launchNative(url:prepared.selection.video,relay:prepared.relay,mediaID:mediaID,attempt:attempt,joinedAudio:prepared.audio)
+            }catch{
+                guard !Task.isCancelled,self.generation==mediaID,self.nativeSession.ownsPreparation(attempt) else{return}
+                recovery.retire();self.recordTerminalStartupFailure("referencePreparationFailed")
+                self.ready=false;self.loadingPlayback=false;self.pendingNativeURL=nil
+                if let failure=error as? SharedReferenceDASHPreparation.Failure {
+                    switch failure {
+                    case .videoTerminal(_,let confirmed,let transient,_):
+                        self.playbackIssue=transient ? "当前线路暂不可用，请重试":(confirmed ? "已确认无可用线路":"视频线路校验失败")
+                    case .audioTerminal:self.playbackIssue=DASHAudioRecovery.exhausted
+                    default:self.playbackIssue=CatalogError.changedScope.localizedDescription
+                    }
+                }else{self.playbackIssue=error.localizedDescription}
+                self.stopRelay(next:.terminal)
+            }
+        }
+    }
+
     /// Only the initial, owned audio probe may move its already-bounded fresh
     /// exact recovery ahead of video proof. The ordinary join remains the sole
     /// consumer unless this callback synchronously commits the recovery.
@@ -1480,10 +1565,14 @@ nonisolated struct MacRelatedReturnStack {
             let round=preNativeAudioRound
             audioLaunchTask=Task{@MainActor [weak self] in
                 var result:MacAudioPrecheckResult
-                if let self,let reference=self.referencePreparation,reference.attempt==attempt,round==1 {
+                if let self,let reference=self.referencePreparation,reference.attempt==attempt,reference.roundNumber==round {
                     guard let owned=await reference.awaitOwnedAudio(ownerCurrent:{
                         self.generation==mediaID && self.nativeGeneration==attempt && self.nativeSession.ownsPreparation(attempt) && self.catalog.isCurrentSelection(plan)
-                    }) else{return}
+                    }) else{
+                        guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.nativeSession.ownsPreparation(attempt) else{return}
+                        self.referenceRecovery?.retire();self.loadingPlayback=false
+                        self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return
+                    }
                     result=owned
                 }else if let joinedAudio {result=joinedAudio}
                 else{result=await withTaskCancellationHandler{await precheck.value}onCancel:{precheck.cancel()}}
@@ -1558,7 +1647,7 @@ nonisolated struct MacRelatedReturnStack {
                 let ownerCurrent = !Task.isCancelled && self.generation==mediaID && self.nativeGeneration==attempt
                         && self.preNativeAudioRound==round && self.catalog.isCurrentSelection(plan)
                 let preparation:SharedRelayStartupExecution.PreparationAdmission
-                if let reference=self.referencePreparation,reference.attempt==attempt,round==1 {
+                if let reference=self.referencePreparation,reference.attempt==attempt,reference.roundNumber==round {
                     preparation=reference.prepare(video:url,receipt:audioReceipt,ownerCurrent:ownerCurrent)
                 }else{
                     preparation=SharedRelayStartupExecution.admitPreparation(video:url,ownerCurrent:ownerCurrent,
@@ -2009,7 +2098,12 @@ nonisolated struct MacRelatedReturnStack {
             restartInvalidPreNativeRetention(mediaID:mediaID,attempt:attempt);return
         }
         preNativeRetainedRound=retained
-        referencePreparation=nil
+        if let current=referencePreparation {
+            let owner=preNativeAudioRoundOwner(mediaID:mediaID,attempt:attempt,relay:relay)
+            guard let successor=current.retainedNextRound(plan:plan,receipt:retained,owner:owner,ownerCurrent:true)
+            else{restartInvalidPreNativeRetention(mediaID:mediaID,attempt:attempt);return}
+            referencePreparation=successor
+        }
         // The old C3 audio-track proof cannot authorize the next track, even
         // though it retains the exact same video relay and native attempt.
         cancelExperimentalAudioProof()
@@ -2022,6 +2116,8 @@ nonisolated struct MacRelatedReturnStack {
         let round=preNativeAudioRound
         if let preparedCompatibility {
             audioPrecheckTask=Task{preparedCompatibility}
+        }else if let reference=referencePreparation {
+            audioPrecheckTask=reference.beginAudio(round:round)
         }else{
             audioPrecheckTask=Task.detached(priority:.userInitiated){
                 await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round)
@@ -2032,9 +2128,91 @@ nonisolated struct MacRelatedReturnStack {
         launchNative(url:localURL,relay:relay,mediaID:mediaID,attempt:attempt)
     }
 
+    /// Native Mac adapter: the shared recovery transaction makes every
+    /// stream, compatibility and retained-listener decision. This method only
+    /// owns the WindowState transition, native surface and displayed controls.
+    private func beginReferencePreNativeAudioRecovery(_ reference:SharedReferenceDASHRecoveryOwner,
+        plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,source:String,receipt:SharedAudioAttemptReceipt)->Bool {
+        guard audioRecoveryRefreshTask==nil,generation==mediaID,nativeSession.ownsPreparation(attempt),
+              let current,let cid=currentCID,current.bvid==reference.movie.bvid,cid==reference.cid else{return false}
+        let relay=nativeRelay,videoHost=relay?.currentVerifiedTransferHost ?? relay?.currentVerifiedAnchorHostForAudioPreference
+        let owner=relay.map{preNativeAudioRoundOwner(mediaID:mediaID,attempt:attempt,relay:$0)}
+        guard let ticket=reference.reserve(plan:plan,receipt:receipt,source:source,preferredVideoHost:videoHost,
+            ownerCurrent:catalog.isCurrentSelection(plan),editingSeek:editingSeek || manualSwitchPending) else{return false}
+        let retainedCandidate:Bool
+        switch ticket.action {case .compatible:retainedCandidate=true;default:retainedCandidate=false}
+        let loadID:UInt64?
+        if retainedCandidate {loadID=nil}
+        else {
+            guard let newLoad=playURLLoadCoordinator.begin(entryIntent:.recovery) else{
+                reference.retire();return false
+            }
+            loadID=newLoad
+        }
+        let round=preNativeAudioRound,priorRate=speed,priorVolume=volume
+        cancelEarlyAudioRefresh()
+        audioRecoveryCDNConfiguration=ticket.cdn
+        // Fresh signature and distinct lane never inherit the old video
+        // listener. For compatible same video, keep it until exact receipt.
+        if !retainedCandidate {pendingNativeURL=nil;stopRelay()}
+        ready=false;loadingPlayback=true;playbackIssue=nil
+        nativeStage=retainedCandidate ? "同规格音轨不可用，尝试兼容音轨":"音频线路失败，刷新同画质播放地址"
+        let ownerCurrent:@MainActor @Sendable()->Bool={[weak self,weak reference] in
+            guard let self,let reference,self.referenceRecovery===reference,self.generation==mediaID,
+                  self.current?.bvid==reference.movie.bvid,self.currentCID==cid,
+                  self.activePlan?.variant==plan.variant,!self.editingSeek,!self.manualSwitchPending,
+                  self.catalog.isCurrentSelection(plan) else{return false}
+            if let loadID{return self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery)}
+            return self.nativeSession.ownsPreparation(attempt)
+        }
+        audioRecoveryRefreshTask=Task{@MainActor [weak self,weak reference] in
+            guard let self,let reference else{return}
+            do{
+                let resolved=try await reference.resolve(ticket,relay:retainedCandidate ? relay:nil,
+                    nativeOwner:retainedCandidate ? owner:nil,currentRound:round,ownerCurrent:ownerCurrent)
+                guard ownerCurrent(),!Task.isCancelled,let url=resolved.plan.videoCandidates.first else{return}
+                self.audioRecoveryRefreshTask=nil
+                // Existing legacy/native callback counters read this same
+                // consumed state; no second recovery budget is reserved here.
+                self.audioRecoveryRefreshAttempts=reference.refreshAttempts
+                self.audioRecoveryCompatibilityHistory=reference.compatibilityHistory
+                self.audioRecoveryFailedURLs=reference.failedURLs
+                self.audioRefreshHadGenuineExhaustion=reference.refreshHadGenuineExhaustion
+                self.manualRestoreControls=(rate:priorRate,volume:priorVolume)
+                if resolved.retainedVideo==nil && retainedCandidate{self.pendingNativeURL=nil;self.stopRelay()}
+                self.activePlan=resolved.plan;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                MacPlaybackDiagLogger.write(["event":"referenceAudioRecoveryCommitted","backend":"macReferenceShared",
+                    "bvid":reference.movie.bvid,"cid":cid,"mediaGeneration":mediaID.uuidString,
+                    "previousNativeAttemptID":attempt.uuidString,"action":resolved.action,
+                    "refreshAttempts":reference.refreshAttempts,"compatibilityAttempts":reference.compatibilityHistory.attempts,
+                    "retainedVideo":resolved.retainedVideo != nil])
+                if let retained=resolved.retainedVideo,let relay,self.nativeRelay===relay {
+                    self.launchNextPreNativeAudioRound(plan:resolved.plan,relay:relay,retained:retained,mediaID:mediaID,attempt:attempt)
+                }else{self.startNativeIfReady()}
+            }catch{
+                guard ownerCurrent(),!Task.isCancelled else{return}
+                self.audioRecoveryRefreshTask=nil;reference.retire()
+                self.recordTerminalStartupFailure("referenceAudioRecoveryFailed");self.ready=false;self.loadingPlayback=false
+                self.playbackIssue=DASHAudioRecovery.exhausted;self.pendingNativeURL=nil;self.stopRelay(next:.terminal)
+            }
+        }
+        return true
+    }
+
     private func handleExternalAudioExhaustion(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,source:String,receipt:SharedAudioAttemptReceipt,
         retainedToken:UUID?=nil,hedgePreparation:MacCompatibleHedgePreparation?=nil){
         guard generation==mediaID,nativeGeneration==attempt else{return}
+        if let reference=referenceRecovery,reference.mediaID==mediaID,
+           nativeSession.ownsPreparation(attempt),retainedToken==nil {
+            if beginReferencePreNativeAudioRecovery(reference,plan:plan,mediaID:mediaID,attempt:attempt,source:source,receipt:receipt){return}
+            // A mere rejected early observation never stops a healthy owned
+            // video. The ordinary exact join remains the sole consumer.
+            if source=="earlyConfirmed302"{return}
+            reference.retire();recordTerminalStartupFailure("referenceAudioExhausted")
+            ready=false;loadingPlayback=false;nativeStage="独立音频不可用";playbackIssue=DASHAudioRecovery.exhausted
+            pendingNativeURL=nil;stopRelay(next:.terminal);return
+        }
+
         guard catalog.isCurrentSelection(plan) else{
             if retainedToken != nil{native.stop()}
             invalidateStartupTap("audioReceiptScopeChanged");ready=false;loadingPlayback=false;playbackIssue=CatalogError.changedScope.localizedDescription
