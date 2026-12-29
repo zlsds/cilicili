@@ -262,6 +262,106 @@ import XCTest
         XCTAssertNil(vm.playbackCompletionTask)
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         vm.isPlaybackInvalidatedForNavigation=true
+        // Boundary VM above retired its own receipt. Acquire a distinct real ready
+        // owner for the platform adapter arm; never revive a retired authority.
+        let platformPending = try coordinator.beginCard(video: seed)
+        let platformReceived = try await platformPending.resolve()
+        let plan = try XCTUnwrap(platformReceived.take(bvid: Self.bvid, cid: Self.cid))
+        XCTAssertEqual(platformReceived.trace.cacheDisposition, "ready")
+        XCTAssertEqual(MacReferenceHTTPFixture.events(), events)
+        let authority = platformReceived.referenceOwnerAuthority
+        let settings = library.threadSafeRequestSettings()
+        let securityOwner: @Sendable () -> Bool = {
+            guard authority.isLive else { return false }
+            let current = library.threadSafeRequestSettings()
+            guard !current.guestModeEnabled, current.multiAccountEnabled == settings.multiAccountEnabled,
+                  current.playbackStreamSourcePreference == settings.playbackStreamSourcePreference else { return false }
+            let credential = account.requestAccountScope(for: .playback, multiAccountEnabled: current.multiAccountEnabled,
+                guestModeEnabled: current.guestModeEnabled).credential
+            return credential.isLoggedIn && credential.isPurposeEnabled && credential.accountMID == plan.accountMID
+                && credential.version == plan.credentialVersion
+        }
+        let context = try XCTUnwrap(ReferencePlaybackContext(receipt: platformReceived, plan: plan, securityOwner: securityOwner))
+        let variant = plan.variant
+        let base = PlayerStreamSource(metricsID: Self.bvid, videoURL: variant.videoURL, audioURL: variant.audioURL,
+            videoStream: variant.videoStream, audioStream: variant.audioStream, alternateVideoRenditions: [],
+            referer: "https://www.bilibili.com/", httpHeaders: [:], title: "fixture", durationHint: 120,
+            isLiveStream: false, isLiveHLS: false, liveHLSFormat: nil, resumeTime: 0,
+            dynamicRange: variant.dynamicRange, cdnPreference: .automatic)
+        let avEngine = AVPlayerHLSBridgeEngine(audioSession: PlaybackAudioSession(deactivate: { true }, activate: { true }))
+        let oldPlayer = PlayerStateViewModel(videoURL: variant.videoURL, audioURL: variant.audioURL,
+            videoStream: variant.videoStream, audioStream: variant.audioStream, title: "fixture", referer: base.referer,
+            metricsID: Self.bvid, engine: avEngine)
+        let newPlayer = PlayerStateViewModel(videoURL: variant.videoURL, audioURL: variant.audioURL,
+            videoStream: variant.videoStream, audioStream: variant.audioStream, title: "fixture", referer: base.referer,
+            metricsID: Self.bvid, engine: PlayerLifecycleEngineSpy())
+        defer { oldPlayer.stop(reason: .navigation); newPlayer.stop(reason: .navigation) }
+        let oldID = oldPlayer.referencePlaybackOwnerID, newID = newPlayer.referencePlaybackOwnerID
+        XCTAssertTrue(context.bind(ownerID: oldID))
+        oldPlayer.referencePlaybackContext = context
+        XCTAssertFalse(context.bind(ownerID: newID))
+        let resumed = try XCTUnwrap(context.sourceForPlatformTransition(base: base, position: 17.5, mode: .video))
+        XCTAssertEqual(resumed.resumeTime, 17.5)
+        XCTAssertEqual(resumed.videoURL, variant.videoURL)
+        XCTAssertEqual(resumed.audioURL, variant.audioURL)
+        XCTAssertEqual(resumed.videoStream, variant.videoStream)
+        XCTAssertEqual(resumed.audioStream, variant.audioStream)
+        let av = try XCTUnwrap(context.sourceForAVTransition(base: base, position: 17.5, mode: .video))
+        XCTAssertEqual(av.resumeTime, 17.5)
+        XCTAssertTrue(av.alternateVideoRenditions.isEmpty)
+        XCTAssertEqual(av.advertisedAudio.count, 1)
+        XCTAssertTrue(plan.videoCandidates.contains(try XCTUnwrap(av.videoURL)))
+        XCTAssertTrue(plan.audioCandidates.contains(try XCTUnwrap(av.audioURL)))
+        let listen = try XCTUnwrap(context.sourceForAVTransition(base: base, position: 17.5, mode: .audioOnly))
+        XCTAssertNil(listen.videoURL)
+        XCTAssertNil(listen.videoStream)
+        XCTAssertEqual(listen.audioStream, av.audioStream)
+        XCTAssertEqual(listen.resumeTime, 17.5)
+        #if DEBUG
+            // Same native AV engine and prepare generation remain alive. Hold
+            // its actual async prepare path, swap only the shared presentation
+            // lease, then deliver a genuine thrown fixture error.
+            let gate = ReferencePlatformFailureGate()
+            avEngine.debugReferencePrepareBarrier = {
+                try Task.checkCancellation()
+                await gate.wait()
+                try Task.checkCancellation()
+                throw PlayerEngineError.unsupportedMedia
+            }
+            let pending = Task { @MainActor in try await avEngine.prepare(source: av) }
+            for _ in 0..<100 where !gate.entered { try await Task.sleep(nanoseconds: 1_000_000) }
+            guard gate.entered else {
+                pending.cancel()
+                _ = try? await pending.value
+                XCTFail("reference AV prepare did not reach held failure boundary")
+                return
+            }
+        #endif
+        XCTAssertTrue(context.transfer(from: oldID, to: newID))
+        newPlayer.referencePlaybackContext = context
+        #if DEBUG
+            gate.release()
+            do { try await pending.value; XCTFail("retired AV prepare returned success") }
+            catch is CancellationError { }
+            catch { XCTFail("retired AV failure escaped as a current failure: \(error)") }
+            XCTAssertNil(avEngine.lastFailureReason, "old AV item failure must not mutate the retired engine's error state")
+            avEngine.debugReferencePrepareBarrier = nil
+        #endif
+        oldPlayer.stop(reason: .replacedByAnotherPlayer)
+        XCTAssertFalse(context.owns(ownerID: oldID))
+        XCTAssertTrue(context.owns(ownerID: newID), "actual old VM stop must not revoke the transferred lease")
+        // A real privacy/account scope change invalidates the exact signed plan,
+        // including already transferred presentation capability.
+        library.setGuestModeEnabled(true)
+        XCTAssertFalse(securityOwner())
+        XCTAssertFalse(context.owns(ownerID: newID))
+        XCTAssertNil(context.sourceForAVTransition(base: base, position: 17.5, mode: .video))
+        newPlayer.stop(reason: .navigation)
+        XCTAssertFalse(context.owns(ownerID: newID))
+        XCTAssertNil(context.sourceForPlatformTransition(base: base, position: 17.5, mode: .video))
+        XCTAssertNil(context.sourceForAVTransition(base: base, position: 17.5, mode: .video))
+        XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"surface/decoder transitions must not re-fetch PlayURL")
+        XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         #endif
     }
 
@@ -288,6 +388,22 @@ import XCTest
     }
     #endif
     private final class TraceBox {var trace:DesktopCatalog.ReferenceTrace?}
+    #if os(iOS) && DEBUG
+    @MainActor private final class ReferencePlatformFailureGate {
+        private(set) var entered = false
+        private var continuation: CheckedContinuation<Void, Never>?
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                entered = true
+            }
+        }
+        func release() {
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+    #endif
 }
 
 private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
