@@ -265,6 +265,125 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             selectedAudio:audio,reusableUntil:expiry),videoScope)
     }
 
+    func testSharedInitialRoundBudgetUsesOneDeadlineAndRetainsConservativeLateProofWindow() {
+        let start=ContinuousClock.now
+        let mobile=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:true,isInitialRound:true,
+            allowsAggressiveBudget:false,mediaNow:100,clockNow:start)
+        let desktop=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:true,isInitialRound:true,
+            allowsAggressiveBudget:true,mediaNow:100,clockNow:start)
+        XCTAssertEqual(mobile.seconds,0.42,accuracy:0.0001)
+        XCTAssertEqual(mobile.deadlineAt,100.42,accuracy:0.0001)
+        XCTAssertEqual(mobile.deadline,start.advanced(by:.milliseconds(420)))
+        XCTAssertEqual(desktop.seconds,0.25,accuracy:0.0001)
+        XCTAssertEqual(desktop.deadlineAt,100.25,accuracy:0.0001)
+        XCTAssertEqual(desktop.deadline,start.advanced(by:.milliseconds(250)))
+        // Positive control: a verified local initialization at 365 ms may
+        // still be consumed on mobile. It cannot fit the existing Mac cap.
+        XCTAssertLessThan(start.advanced(by:.milliseconds(365)),mobile.deadline)
+        XCTAssertGreaterThan(start.advanced(by:.milliseconds(365)),desktop.deadline)
+        for (reservation,initial) in [(false,true),(true,false),(false,false)] {
+            let budget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:reservation,isInitialRound:initial,
+                allowsAggressiveBudget:true,mediaNow:100,clockNow:start)
+            XCTAssertEqual(budget.deadline,mobile.deadline)
+            XCTAssertEqual(budget.deadlineAt,mobile.deadlineAt)
+        }
+    }
+
+    func testSharedInitialRoundExpiredBeforeWorkerStartsNeverLaunchesProbe() async {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let count=OSAllocatedUnfairLock(initialState:0)
+        let budget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:true,isInitialRound:true,
+            allowsAggressiveBudget:false,mediaNow:CACurrentMediaTime()-1,clockNow:.now.advanced(by:.seconds(-1)))
+        let result=await MPVAudioStartupPrecheck.run(runnableURLs:[url],knownFailedURLs:[],
+            initialRoundBudget:budget,probe:{_ in count.withLock{$0+=1};return .playable})
+        XCTAssertEqual(count.withLock{$0},0)
+        XCTAssertFalse(result.allConfirmedUnavailable)
+        XCTAssertEqual(result.fallbackAudio,[url.absoluteString])
+        XCTAssertEqual(result.lastFailureReason,"precheckBudgetExpired")
+        XCTAssertNil(result.deferredInitialPrimary)
+        XCTAssertTrue(result.confirmedFailedURLs.isEmpty)
+    }
+
+    func testSharedOpenAudioCandidateExactOwnerParityAndOneProducer() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (desktop,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let mobile=MPVAudioRelayBindingExperiment.Owner(attempt:.mobile(7),seekEpoch:desktop.seekEpoch,
+            mediaBVID:desktop.mediaBVID,cid:desktop.cid,sourceScope:desktop.sourceScope,
+            relayScope:desktop.relayScope,selectedAudio:desktop.selectedAudio,reusableUntil:desktop.reusableUntil)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        for owner in [desktop,mobile] {
+            let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+            let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+            let budget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:true,isInitialRound:true,
+                allowsAggressiveBudget:false)
+            let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:[url],knownFailedURLs:[],
+                initialRoundBudget:budget,firstByteEvidence:.init(),sameTrackBackupURLs:[url],
+                preferDeferredPrimaryForOpenAudio:true,probe:{candidate in
+                    guard candidate==url,let observation=await MPVVideoOpenRangeHandoff.runAudioCandidate(
+                        slot:slot,videoScope:videoScope,requiredBytes:1024,headers:[:],base:fixture,
+                        authorization:auth,deadlineAt:budget.deadlineAt) else{return .unconfirmed}
+                    return observation.disposition
+                })
+            defer{outcome.backupProbeLease?.dispose()}
+            XCTAssertEqual(outcome.deferredInitialPrimary,url.absoluteString)
+            XCTAssertTrue(outcome.audioFiles.isEmpty)
+            XCTAssertTrue(outcome.confirmedFailedURLs.isEmpty)
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+            // Same owner receipt, actual one-time offer and winner freeze.
+            let proof=try XCTUnwrap(slot.freeze(deferredWinner:outcome.deferredInitialPrimary))
+            XCTAssertNil(slot.freeze(deferredWinner:outcome.deferredInitialPrimary))
+            let receipt=SharedAudioAttemptReceipt(admitted:[url],confirmed:outcome.confirmedFailedURLs)
+            let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:receipt))
+            XCTAssertNil(proof.take(currentOwner:owner,deferredWinner:url,receipt:receipt))
+            let repeated=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+0.42)
+            XCTAssertEqual(repeated?.disposition,.unconfirmed)
+            XCTAssertEqual(repeated?.phase,"spentUnconfirmed:duplicateReserve")
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+            lease.cancelUnused()
+            XCTAssertEqual(fixture.cancels,1)
+        }
+    }
+
+    func testSharedOpenAudioCandidateOnlyPermitsOrdinaryWhenUnstartedAndCurrent() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let rejected=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:.weakETag)
+        let spent=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:rejected,authorization:auth,deadlineAt:CACurrentMediaTime()+0.42)
+        XCTAssertEqual(spent?.disposition,.unconfirmed)
+        XCTAssertEqual(spent?.phase,"spentUnconfirmed:invalidIdentityOrETag")
+        XCTAssertNil(spent?.initializerVerifiedMs)
+        XCTAssertEqual(rejected.ranges,["bytes=0-"])
+        XCTAssertEqual(rejected.cancels,1)
+        let negative=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:.negativeStatus)
+        let denied=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:negative,authorization:auth,deadlineAt:CACurrentMediaTime()+0.42)
+        XCTAssertEqual(denied?.disposition,.httpFailure(host:url.host!,statusCode:302))
+        XCTAssertEqual(denied?.phase,"confirmedHTTP")
+        XCTAssertEqual(negative.ranges,["bytes=0-"])
+        let noProducer=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+        let ordinary=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
+            requiredBytes:1,headers:[:],base:noProducer,authorization:auth,deadlineAt:CACurrentMediaTime()+0.42)
+        XCTAssertNil(ordinary)
+        let expired=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:noProducer,authorization:auth,deadlineAt:CACurrentMediaTime()-1)
+        XCTAssertEqual(expired?.disposition,.unconfirmed)
+        XCTAssertEqual(expired?.phase,"notStartedDeadlineExpired")
+        let staleAuth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{false},isSecurityOwnerCurrent:{false})
+        let stale=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:noProducer,authorization:staleAuth,deadlineAt:CACurrentMediaTime()+0.42)
+        XCTAssertEqual(stale?.disposition,.unconfirmed)
+        XCTAssertEqual(stale?.phase,"notStartedOwnerChanged")
+        XCTAssertTrue(noProducer.ranges.isEmpty)
+    }
+
     func testAudioOpenRangeInitializerUsesOneActualProducerAndOneDeferredWinnerClaim() async throws {
         let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
         let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
