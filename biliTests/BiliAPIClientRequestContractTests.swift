@@ -3203,19 +3203,24 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         try await assertForegroundOwnerSingleRequest(arm: .supersede)
     }
 
-    private enum ForegroundOwnerArm: String { case cold, ready, pending, supersede }
+    @MainActor func testCombinedPendingScopeChangeRejectsOldReceiptAndPreservesForeignHTTPFlight() async throws {
+        try await assertForegroundOwnerSingleRequest(arm: .scopeChangePending)
+    }
+
+    private enum ForegroundOwnerArm: String { case cold, ready, pending, supersede, scopeChangePending }
 
     @MainActor private func assertForegroundOwnerSingleRequest(arm: ForegroundOwnerArm) async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let identities: [ForegroundOwnerArm:(String,Int)] = [
             .cold:("BV1Z9a2k6Qf1",98765451), .ready:("BV1Z9a2k6Qf2",98765452),
-            .pending:("BV1Z9a2k6Qf3",98765453), .supersede:("BV1Z9a2k6Qg1",98765454)]
+            .pending:("BV1Z9a2k6Qf3",98765453), .supersede:("BV1Z9a2k6Qg1",98765454),
+            .scopeChangePending:("BV1Z9a2k6Qg2",98765455)]
         let (bvid,cid) = try XCTUnwrap(identities[arm])
         let counter = RequestContractCounter(), recorder = RequestContractRecorder()
         let requestStarted = expectation(description:"actual PlayURL owner \(arm.rawValue)")
         requestStarted.assertForOverFulfill = false
         let responseRelease = DispatchSemaphore(value:0)
-        let holdResponse = arm == .pending || arm == .supersede
+        let holdResponse = arm == .pending || arm == .supersede || arm == .scopeChangePending
         let defaults = UserDefaults.standard, oldCodec = UserDefaults.standard.object(forKey: VideoCodecPreference.storageKey)
         defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
         RequestContractURLProtocol.install { request in
@@ -3259,7 +3264,20 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         api.libraryStore.setVideoDetailAutoplayEnabled(false)
         let seed = try JSONDecoder.bili.decode(VideoItem.self,from:Data(
             #"{"bvid":"\#(bvid)","cid":\#(cid),"title":"foreground owner fixture","pages":[{"cid":\#(cid),"page":1,"part":"P1"}]}"#.utf8))
-        let center = VideoPreloadCenter.shared
+        let observedScopeEnter = XCTestExpectation(description:"combined actor entered with old authoritative scope")
+        let observeNextScope = OSAllocatedUnfairLock(initialState:false)
+        // No test-only production hook: use the existing injectable epoch
+        // provider to observe the actual scope read on the actor, before it
+        // awaits the held producer. Only this arm uses an independent center.
+        let center = arm == .scopeChangePending ? VideoPreloadCenter(networkEpochProvider:{
+            let signal = observeNextScope.withLock { flag in
+                let wasArmed = flag
+                flag = false
+                return wasArmed
+            }
+            if signal { observedScopeEnter.fulfill() }
+            return NetworkPathSnapshot.shared.networkGeneration
+        }) : VideoPreloadCenter.shared
         await center.invalidatePerformanceTestCaches(for:bvid)
         let account = PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)
         _ = await center.bindAuthoritativeAccountScope(account)
@@ -3301,13 +3319,75 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertTrue(model.isPlayablePlayURLData(fixturePayload),
             "mock must pass the exact VM playback selection before testing ownership")
         var foreign: Task<PlayURLData,Error>?
+        if arm == .scopeChangePending {
+            // The independent API caller creates the genuine HTTP owner first.
+            let producer = Task { try await api.fetchStartupPlayURL(bvid:bvid,cid:cid,preferredQuality:80,requestSource:.foreground) }
+            defer { producer.cancel() }
+            await fulfillment(of:[requestStarted],timeout:3)
+            let snapshot = api.requestSnapshot(purpose:.playback)
+            let cacheKey = PlayURLCacheKey(bvid:bvid,cid:cid,requestedQuality:80,audioLanguage:"default",
+                fnval:"4048",fnver:"0",platform:BiliAPIClient.playURLCachePlatform(
+                    snapshot.playbackStreamSourcePreference.cachePlatform,requestedQuality:80,isStartup:true),
+                startupPage:nil)
+            let loginScope = PlayURLCacheLoginScope(isLoggedIn:snapshot.isLoggedIn,userMID:snapshot.currentUserMID,
+                guestModeEnabled:snapshot.guestModeEnabled,credentialVersion:snapshot.playbackCredentialVersion)
+            let key = PendingPlayURLRequestKey(cacheKey:cacheKey,scope:loginScope)
+            let observedOwner = await api.state.pendingPlayURLRequest(for:key)
+            let original = try XCTUnwrap(observedOwner)
+            await center.preloadPlayInfo(bvid:bvid,cid:cid,page:nil,api:api,preferredQuality:80,
+                cdnPreference:cdn,priority:.userInitiated,preloadSource:"scopeChangeFixture",expectedAccountScope:account)
+            for _ in 0..<300 {
+                if original.authority.consumerCount >= 2 { break }
+                try await Task.sleep(for:.milliseconds(5))
+            }
+            XCTAssertGreaterThanOrEqual(original.authority.consumerCount,2,"Speculative consumer must join the original held HTTP owner.")
+            let existing = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,
+                maximumPendingWait:0,scopeToken:scope)
+            XCTAssertNotNil(existing.pendingJoinBeginAt)
+            observeNextScope.withLock { $0 = true }
+            let joint = Task {
+                await center.foregroundStartupCacheAdmission(for:bvid,cid:cid,page:nil,context:context,
+                    cdnPreference:cdn,usesStartupCache:true,maximumPendingWait:2_000_000_000)
+            }
+            defer { joint.cancel() }
+            await fulfillment(of:[observedScopeEnter],timeout:1)
+            // This actor turn can run only when the combined operation awaits
+            // its pending producer. The HTTP mock remains held.
+            let scopeB = await center.bindAuthoritativeAccountScope(account+"-superseded")
+            XCTAssertNotEqual(scopeB,scope)
+            let rejected = await joint.value
+            let lookup = try XCTUnwrap(rejected.lookup)
+            let began = try XCTUnwrap(lookup.pendingJoinBeginAt,"Must prove the nonzero join actually began.")
+            let ended = try XCTUnwrap(lookup.pendingJoinEndAt)
+            XCTAssertGreaterThanOrEqual(ended,began)
+            XCTAssertNil(lookup.pendingOrCached)
+            XCTAssertNil(lookup.pendingReceipt)
+            XCTAssertNil(lookup.playableReceipt)
+            XCTAssertNil(lookup.storedReceipt)
+            for _ in 0..<100 {
+                if original.authority.consumerCount == 1 { break }
+                try await Task.sleep(for:.milliseconds(5))
+            }
+            let retained = await api.state.pendingPlayURLRequest(for:key)
+            XCTAssertEqual(retained?.id,original.id)
+            XCTAssertEqual(original.authority.consumerCount,1)
+            XCTAssertTrue(original.authority.permitsConsumption)
+            responseRelease.signal()
+            let retainedResult = try await producer.value
+            XCTAssertEqual(retainedResult.quality,80)
+            XCTAssertEqual(counter.currentValue,1)
+            await center.invalidatePerformanceTestCaches(for:bvid)
+            return
+        }
         if arm == .ready {
             let data = try await api.fetchStartupPlayURL(bvid:bvid,cid:cid,preferredQuality:80,requestSource:.foreground)
             await fulfillment(of:[requestStarted],timeout:3)
             await center.store(data,bvid:bvid,cid:cid,page:nil,preferredQuality:80,cdnPreference:cdn,
                 warmsMedia:false,scopeToken:scope)
-            let ready = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,
-                maximumPendingWait:0,scopeToken:scope)
+            let admission = await center.foregroundStartupCacheAdmission(for:bvid,cid:cid,page:nil,
+                context:context,cdnPreference:cdn,usesStartupCache:true,maximumPendingWait:0)
+            XCTAssertEqual(admission.scope,scope)
+            let ready = try XCTUnwrap(admission.lookup)
             XCTAssertNotNil(ready.pendingOrCached)
             let receipt = try XCTUnwrap(ready.pendingReceipt)
             let expected = StartupPlayURLLookupIdentity(bvid:bvid,cid:cid,page:model.selectedPageNumber)
@@ -3320,10 +3400,15 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             await center.preloadPlayInfo(bvid:bvid,cid:cid,page:nil,api:api,preferredQuality:80,
                 cdnPreference:cdn,priority:.userInitiated,preloadSource:"foregroundOwnerFixture",expectedAccountScope:account)
             await fulfillment(of:[requestStarted],timeout:3)
-            let pending = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:model.selectedPageNumber,
-                preferredQuality:80,maximumPendingWait:0,scopeToken:scope)
+            let admission = await center.foregroundStartupCacheAdmission(for:bvid,cid:cid,page:model.selectedPageNumber,
+                context:context,cdnPreference:cdn,usesStartupCache:true,maximumPendingWait:0)
+            XCTAssertEqual(admission.scope,scope)
+            let pending = try XCTUnwrap(admission.lookup)
             XCTAssertNil(pending.pendingOrCached)
-            XCTAssertNotNil(pending.pendingJoinBeginAt,"the matching higher preload broker owner must still be pending")
+            let pendingBegin = try XCTUnwrap(pending.pendingJoinBeginAt,
+                "the matching higher preload broker owner must still be pending")
+            XCTAssertLessThanOrEqual(try XCTUnwrap(admission.cacheEnterAt),pendingBegin)
+            XCTAssertLessThanOrEqual(try XCTUnwrap(pending.pendingJoinEndAt),try XCTUnwrap(admission.cacheExitAt))
         } else if arm == .supersede {
             foreign = Task {try await api.fetchStartupPlayURL(bvid:bvid,cid:cid,preferredQuality:80,requestSource:.foreground)}
             await fulfillment(of:[requestStarted],timeout:3)

@@ -768,6 +768,66 @@ final class Build1155iOSAPITraceTests: XCTestCase {
         XCTAssertNil(expiredEvent["apiTraceSource"])
     }
 
+    func testCombinedForegroundCacheAdmissionUsesOneScopeSnapshotAndPreservesReceipts() async throws {
+        let epochReads = OSAllocatedUnfairLock(initialState: 0)
+        let center = VideoPreloadCenter(networkEpochProvider: {
+            epochReads.withLock { $0 += 1 }
+            return 42
+        })
+        let scope = await center.currentScopeToken(accountScope:"fixture-combined-A",cdnPreference:.automatic)
+        let context = VideoDetailCacheApplyContext(
+            playbackScope:.init(accountScope:scope.accountScope,networkGeneration:scope.networkEpoch),
+            preferredQuality:80,targetQuality:80,manuallySelected:false,manuallySelectedQuality:nil,
+            effectiveCDNKey:scope.cdnKey,codecKey:scope.codecKey,networkProtocolKey:scope.networkProtocolKey,
+            prefersBackupAudioURL:scope.prefersBackupAudioURL,loadStartedAt:nil)
+        let bvid = "BV1ScopeCombined", cid = 8081
+        let coldBefore = epochReads.withLock { $0 }
+        let cold = await center.foregroundStartupCacheAdmission(for:bvid,cid:cid,page:nil,context:context,
+            cdnPreference:.automatic,usesStartupCache:true,maximumPendingWait:0)
+        XCTAssertEqual(epochReads.withLock { $0 } - coldBefore,1,
+            "The actual cold broker turn must read network scope once, not once per projection.")
+        XCTAssertEqual(cold.scope,scope)
+        XCTAssertEqual(cold.lookup?.pendingDisposition,"miss")
+        XCTAssertNil(cold.lookup?.pendingReceipt)
+        XCTAssertNil(cold.lookup?.playableReceipt)
+        XCTAssertLessThanOrEqual(cold.scopeEnterAt,cold.scopeExitAt)
+        XCTAssertLessThanOrEqual(cold.scopeExitAt,try XCTUnwrap(cold.cacheEnterAt))
+        XCTAssertLessThanOrEqual(try XCTUnwrap(cold.cacheEnterAt),try XCTUnwrap(cold.cacheExitAt))
+
+        let media = makePlayableData(quality:80,marker:"scope-combined")
+        await center.store(media,bvid:bvid,cid:cid,page:nil,preferredQuality:80,cdnPreference:.automatic,
+            warmsMedia:false,scopeToken:scope)
+        let originalLookup = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,
+            preferredQuality:80,maximumPendingWait:0,scopeToken:scope)
+        let readyBefore = epochReads.withLock { $0 }
+        let ready = await center.foregroundStartupCacheAdmission(for:bvid,cid:cid,page:nil,context:context,
+            cdnPreference:.automatic,usesStartupCache:true,maximumPendingWait:0)
+        XCTAssertEqual(epochReads.withLock { $0 } - readyBefore,1)
+        XCTAssertEqual(ready.lookup?.pendingDisposition,"ready")
+        let receipt = try XCTUnwrap(ready.lookup?.pendingReceipt)
+        XCTAssertEqual(receipt, originalLookup.pendingReceipt)
+        XCTAssertEqual(ready.lookup?.playableReceipt, originalLookup.playableReceipt)
+        XCTAssertEqual(receipt.lookupIdentity,.init(bvid:bvid,cid:cid,page:nil))
+        let reopened = await center.reopenStartupPlayURL(receipt,expected:receipt.lookupIdentity)
+        XCTAssertNotNil(reopened)
+        let wrongCID = await center.foregroundStartupCacheAdmission(for:bvid,cid:cid+1,page:nil,context:context,
+            cdnPreference:.automatic,usesStartupCache:true,maximumPendingWait:0)
+        XCTAssertEqual(wrongCID.lookup?.pendingDisposition,"miss")
+
+        let disabled = await center.foregroundStartupCacheAdmission(for:bvid,cid:cid,page:nil,context:context,
+            cdnPreference:.automatic,usesStartupCache:false,maximumPendingWait:0)
+        XCTAssertEqual(disabled.scope,scope)
+        XCTAssertNil(disabled.lookup)
+        XCTAssertNil(disabled.cacheEnterAt)
+        let scopeB = await center.bindAuthoritativeAccountScope("fixture-combined-B")
+        let stale = await center.foregroundStartupCacheAdmission(for:bvid,cid:cid,page:nil,context:context,
+            cdnPreference:.automatic,usesStartupCache:true,maximumPendingWait:0)
+        XCTAssertEqual(stale.scope,scopeB,"A stale foreground consumer cannot bind the authoritative actor back to A.")
+        XCTAssertNil(stale.lookup)
+        let old = await center.reopenStartupPlayURL(receipt,expected:receipt.lookupIdentity)
+        XCTAssertNil(old)
+    }
+
     func testPreloadCenterLookupCapturesCacheReadyPublishedAtAndRejectsScopeMismatch() async throws {
         let center = VideoPreloadCenter(networkEpochProvider: { 42 })
         let scopeA = await center.currentScopeToken(accountScope: "acct-A")
@@ -997,8 +1057,12 @@ final class Build1155iOSAPITraceTests: XCTestCase {
         XCTAssertEqual(emitted["apiObservedOwnerHTTPCount"], "1")
         for key in [
             "apiScopeAcquiredMs",
-            "apiCacheLookupEnterMs",
-            "apiCacheLookupExitMs",
+            "apiScopeCacheCallMs",
+            "apiScopeActorEnterMs",
+            "apiScopeActorExitMs",
+            "apiCacheActorEnterMs",
+            "apiCacheActorExitMs",
+            "apiScopeCacheReturnedMs",
             "apiObservedOwnerHTTPResumeMs",
             "apiObservedOwnerHTTPFinishMs",
             "apiRawResultMs",
@@ -1008,6 +1072,15 @@ final class Build1155iOSAPITraceTests: XCTestCase {
             let val = try XCTUnwrap(emitted[key], "Missing \(key) in emitted startupTapV1")
             XCTAssertNotEqual(val, "unknown", "\(key) should be measured on real unbound VM->player bind path")
         }
+        XCTAssertEqual(emitted["apiScopeAcquiredBasis"],"combinedActorReturn")
+        let jointMarkers = try ["apiScopeCacheCallMs","apiScopeActorEnterMs","apiScopeActorExitMs",
+            "apiCacheActorEnterMs","apiCacheActorExitMs","apiScopeCacheReturnedMs"].map {
+            try XCTUnwrap(Double(try XCTUnwrap(emitted[$0])), "Expected actual timestamp: "+$0)
+        }
+        XCTAssertEqual(jointMarkers,jointMarkers.sorted(),"Caller/actor timing must use the same monotonic clock.")
+        XCTAssertEqual(emitted["apiScopeAcquiredMs"],emitted["apiScopeCacheReturnedMs"])
+        XCTAssertNil(emitted["apiCacheLookupEnterMs"],"Legacy caller-side interval cannot be reused for actor-local timing.")
+        XCTAssertNil(emitted["apiCacheLookupExitMs"])
         for (k, v) in emitted {
             XCTAssertFalse(v.contains("http"), "Emitted \(k) leaked URL: \(v)")
             XCTAssertFalse(v.contains("SESSDATA"), "Emitted \(k) leaked cookie: \(v)")
@@ -1382,8 +1455,16 @@ final class Build1155iOSAPITraceTests: XCTestCase {
         XCTAssertEqual(emitted["apiObservedOwnerHTTPCount"], "unknown")
         XCTAssertEqual(emitted["playURLSource"], firstLoadSource)
         XCTAssertEqual(emitted["latestRetryPlayURLSource"], "network")
-        XCTAssertNotEqual(emitted["apiCacheLookupEnterMs"], "unknown")
-        XCTAssertNotEqual(emitted["apiAdoptMs"], "unknown")
+        XCTAssertEqual(emitted["apiScopeAcquiredBasis"],"combinedActorReturn")
+        let initialScopeCacheCall = try XCTUnwrap(Double(try XCTUnwrap(emitted["apiScopeCacheCallMs"])))
+        let initialCacheEnter = try XCTUnwrap(Double(try XCTUnwrap(emitted["apiCacheActorEnterMs"])))
+        let initialCacheExit = try XCTUnwrap(Double(try XCTUnwrap(emitted["apiCacheActorExitMs"])))
+        let initialScopeCacheReturn = try XCTUnwrap(Double(try XCTUnwrap(emitted["apiScopeCacheReturnedMs"])))
+        XCTAssertLessThanOrEqual(initialScopeCacheCall,initialCacheEnter)
+        XCTAssertLessThanOrEqual(initialCacheEnter,initialCacheExit)
+        XCTAssertLessThanOrEqual(initialCacheExit,initialScopeCacheReturn)
+        XCTAssertEqual(emitted["apiScopeAcquiredMs"],emitted["apiScopeCacheReturnedMs"])
+        XCTAssertNotNil(Double(try XCTUnwrap(emitted["apiAdoptMs"])))
     }
 }
 
