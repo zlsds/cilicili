@@ -386,6 +386,53 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     })
 }
 
+/// A non-consuming witness that the real common Catalog broker already owns
+/// one reusable response. This authorizes no foreground demand, native
+/// submission, media recovery or second PlayURL request. Store in memory
+/// under the speculative presentation owner only.
+nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringConvertible {
+    let key:DesktopCatalog.StartupWarmKey
+    let producerID:UUID
+    let producerOrder:UInt64
+    let movie:Movie
+    let cid:Int
+    let details:DesktopCatalog.Details
+    let plan:MacDeclaredPlaybackPlan
+    let completedDate:Date
+    let expiresAt:Date
+    let retentionClass:StartupReadyRetentionClass
+    fileprivate let cacheReceipt:SharedPlaybackCacheReceipt<DesktopCatalog.StartupWarmKey>
+    var description:String{"SharedSpeculativePlaybackPlanReceipt(redacted)"}
+
+    func matchesExactSpeculativeReceipt(_ other:SharedSpeculativePlaybackPlanReceipt)->Bool {
+        key==other.key && producerID==other.producerID && producerOrder==other.producerOrder
+            && cacheReceipt==other.cacheReceipt && movie.bvid==other.movie.bvid && cid==other.cid
+            && details.bvid==other.details.bvid && details.cid==other.details.cid && details.aid==other.details.aid
+            && completedDate==other.completedDate && expiresAt==other.expiresAt && retentionClass==other.retentionClass
+            && MacEarlyAudioRefreshOwnership.matchesPlanIdentity(plan,other.plan,compatibility:plan.usesAudioCompatibilityFallback)
+    }
+
+    /// The actual foreground claim may have consumed the unopened READY
+    /// package. Match the original producer and order, not a new same-key
+    /// response, and never synthesize a cold startup capability.
+    fileprivate func matchesForeground(plan candidate:MacDeclaredPlaybackPlan,trace:DesktopCatalog.ReferenceTrace,
+        key currentKey:DesktopCatalog.StartupWarmKey,ownerID:UUID,now:Date=Date())->Bool {
+        guard currentKey==key,trace.ownerID==ownerID,trace.producerOwnerID==producerID,
+              trace.producerOrder==producerOrder,trace.cacheDisposition=="ready" || trace.cacheDisposition=="joined",
+              trace.coldStartupProof==nil,trace.cid==cid,
+              trace.requestedQuality==(key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred),
+              trace.selectedQuality==candidate.variant.quality,
+              trace.networkEpoch==key.scope.network.networkGeneration,
+              candidate.confirmedColdAudioCapability==nil,
+              candidate.manualManifest?.bvid==movie.bvid,candidate.manualManifest?.cid==cid,
+              candidate.manualManifest?.expiresAt==expiresAt,
+              now.timeIntervalSince(completedDate)>=0,now.timeIntervalSince(completedDate)<=StartupSpeculationPolicy.readyTTL,
+              PlayURLMediaExpiration.isReusable(expirationDate:expiresAt,now:now) else{return false}
+        return MacEarlyAudioRefreshOwnership.matchesPlanIdentity(plan,candidate,
+            compatibility:plan.usesAudioCompatibilityFallback)
+    }
+}
+
 @MainActor final class DesktopCatalog {
     #if os(macOS)
     static let shared=DesktopCatalog()
@@ -2277,6 +2324,78 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     func startupSpeculationIdentity(_ movie:Movie)->StartupWarmKey{
         startupKey(movie,auth:snapshot())
     }
+    /// Same literal selection and cached fallback rule used by stream().
+    /// Speculative presentation uses the ready response, never a second API
+    /// request or an independent mobile rendition planner.
+    private func resolveStartupReadyPlan(_ data:StartupData,key:StartupWarmKey,
+        auth:BiliAccountCredentialSnapshot,now:Date=Date())->MacDeclaredPlaybackPlan? {
+        guard PlayURLMediaExpiration.isReusable(expirationDate:data.expiresAt,now:now) else{return nil}
+        let quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
+        return MacDeclaredPlaybackPlan.resolve(data:data.raw,scope:key.scope.network,credentialVersion:auth.version,
+            accountMID:auth.accountMID,codec:key.scope.codec,preferredQuality:quality,
+            requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
+            shouldPreferEfficientVideo:PlaybackEnvironment.current.shouldPreferConservativePlayback,isCellularNetwork:key.scope.isCellularNetwork,
+            networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence())
+    }
+    private func acceptsStartupReadyPlan(_ data:StartupData,plan:MacDeclaredPlaybackPlan,key:StartupWarmKey,movie:Movie)->Bool {
+        let quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
+        if plan.variant.satisfiesPreferredQuality(quality){return true}
+        guard key.scope.networkSelection.isAutomatic else{return false}
+        let projection=data.raw.canonicalVariantProjection(policy:Self.startupProjectionPolicy(for:key))
+        guard !projection.shouldRefetchForPreferredQuality(quality),
+            let proof=data.raw.verifiedStartupFallback,
+            let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:data.cid,
+                authoritativeBVID:data.details.bvid,pages:data.details.pages) else{return false}
+        return proof.permitsCachedFallback(data:data.raw,bvid:movie.bvid,cid:data.cid,page:page.page,
+            requestedQuality:quality,networkGeneration:key.scope.network.networkGeneration,
+            cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
+            prefersBackupAudioURL:key.scope.backupAudio,selected:plan.variant,projection:projection,
+            excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
+    }
+    /// Non-consuming current READY only; the speculative path must neither
+    /// join unknown part pending work nor renew, trim, publish or claim cache.
+    func speculativePlanReceipt(for movie:Movie,expectedCID:Int?=nil,now:Date=Date())->SharedSpeculativePlaybackPlanReceipt? {
+        guard !Task.isCancelled,!movie.isPGC,Self.watchPage(movie) != nil,
+              allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:false,isFocusedOtherPlayback:false) else{return nil}
+        let auth=snapshot(),key=startupKey(movie,auth:auth)
+        guard key.scope.network.isCurrent(),
+              let ready=startupBroker.freshReady(for:key,now:now),ready.retentionClass != .other,
+              let order=ready.admissionOrder,ready.value.cid>0,
+              ready.value.details.bvid==movie.bvid,ready.value.cid==ready.value.details.cid,
+              expectedCID==nil || expectedCID==ready.value.cid,
+              movie.aid==nil || ready.value.details.aid==movie.aid,
+              ready.value.completedDate==ready.date,ready.value.expiresAt==ready.expiresAt,
+              let plan=resolveStartupReadyPlan(ready.value,key:key,auth:auth,now:now),
+              acceptsStartupReadyPlan(ready.value,plan:plan,key:key,movie:movie),
+              startupKey(movie,auth:snapshot())==key,isCurrentSelection(plan) else{return nil}
+        let retained=plan.retaining(.init(bvid:movie.bvid,cid:ready.value.cid,data:ready.value.raw,
+            expiresAt:ready.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork))
+        return .init(key:key,producerID:ready.ownerID,producerOrder:order,movie:movie,cid:ready.value.cid,
+            details:ready.value.details,plan:retained,completedDate:ready.date,expiresAt:ready.expiresAt,
+            retentionClass:ready.retentionClass,cacheReceipt:ready.receipt(key:key))
+    }
+    /// Before any speculative native preparation/publication, require that
+    /// this exact READY and its current selected plan still exist. The native
+    /// presentation owner also supplies its own cancellable eligibility.
+    func isCurrentSpeculativeReceipt(_ receipt:SharedSpeculativePlaybackPlanReceipt,now:Date=Date())->Bool {
+        guard !Task.isCancelled,startupSpeculationIdentity(receipt.movie)==receipt.key,
+              let ready=startupBroker.reopenReady(receipt.cacheReceipt,now:now),
+              ready.ownerID==receipt.producerID,ready.admissionOrder==receipt.producerOrder,
+              ready.retentionClass==receipt.retentionClass,
+              ready.date==receipt.completedDate,ready.expiresAt==receipt.expiresAt,
+              ready.value.cid==receipt.cid,ready.value.details.bvid==receipt.movie.bvid,
+              let current=speculativePlanReceipt(for:receipt.movie,expectedCID:receipt.cid,now:now) else{return false}
+        return receipt.matchesExactSpeculativeReceipt(current)
+    }
+    /// The actual foreground stream already made its exact claim. Its owner
+    /// must still be current; only the adapter may transfer a matching native
+    /// standby object once. No old speculative cache is kept alive here.
+    func matchesForegroundSpeculativeReceipt(_ receipt:SharedSpeculativePlaybackPlanReceipt,
+        plan:MacDeclaredPlaybackPlan,trace:ReferenceTrace,ownerID:UUID,now:Date=Date())->Bool {
+        guard !Task.isCancelled,isCurrentSelection(plan) else{return false}
+        return receipt.matchesForeground(plan:plan,trace:trace,key:startupSpeculationIdentity(receipt.movie),
+            ownerID:ownerID,now:now)
+    }
     /// Settings/credential scope only; empty BVID never authorizes or
     /// issues media work. The actual /view result still binds the real key.
     func referenceStartupScopeIdentity()->StartupWarmKey {
@@ -3397,6 +3516,8 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let ownerID:UUID?
         let coldStartupProof:ReferenceColdStartupProof?
         let producerOrder:UInt64
+        /// Exact original response owner, distinct from the confirmed route.
+        let producerOwnerID:UUID?
         let cacheDisposition:String
         let origin:MacStartupResponseOrigin
         let requestSource:StartupPlayURLRequestSource
@@ -3505,26 +3626,10 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         defer { preloadedSearchWBI?.cancel() }
         let quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
         func resolve(_ data:StartupData)->MacDeclaredPlaybackPlan? {
-            guard PlayURLMediaExpiration.isReusable(expirationDate:data.expiresAt) else{return nil}
-            return MacDeclaredPlaybackPlan.resolve(data:data.raw,scope:key.scope.network,credentialVersion:auth.version,
-                accountMID:auth.accountMID,codec:key.scope.codec,preferredQuality:quality,
-                requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
-                shouldPreferEfficientVideo:PlaybackEnvironment.current.shouldPreferConservativePlayback,isCellularNetwork:key.scope.isCellularNetwork,
-                networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence())
+            resolveStartupReadyPlan(data,key:key,auth:auth)
         }
-        func acceptable(_ data:StartupData,_ plan:MacDeclaredPlaybackPlan)->Bool{
-            if plan.variant.satisfiesPreferredQuality(quality){return true}
-            guard key.scope.networkSelection.isAutomatic else{return false}
-            let projection=data.raw.canonicalVariantProjection(policy:Self.startupProjectionPolicy(for:key))
-            guard !projection.shouldRefetchForPreferredQuality(quality),
-                let proof=data.raw.verifiedStartupFallback,
-                let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:data.cid,
-                    authoritativeBVID:data.details.bvid,pages:data.details.pages) else{return false}
-            return proof.permitsCachedFallback(data:data.raw,bvid:movie.bvid,cid:data.cid,page:page.page,
-                requestedQuality:quality,networkGeneration:key.scope.network.networkGeneration,
-                cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
-                prefersBackupAudioURL:key.scope.backupAudio,selected:plan.variant,projection:projection,
-                excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
+        func acceptable(_ data:StartupData,_ plan:MacDeclaredPlaybackPlan)->Bool {
+            acceptsStartupReadyPlan(data,plan:plan,key:key,movie:movie)
         }
         var value:StartupData,plan:MacDeclaredPlaybackPlan
         if let prepared,let cached=resolve(prepared),acceptable(prepared,cached){
@@ -3628,7 +3733,8 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             }
         }
         let referenceTrace=ReferenceTrace(ownerID:referenceOwnerID ?? startupTapIntent?.id ?? reusedOwner ?? commit?.ownerID,
-            coldStartupProof:referenceProof,producerOrder:responseOrder ?? demandOrder,cacheDisposition:warmUse,origin:value.responseOrigin,
+            coldStartupProof:referenceProof,producerOrder:responseOrder ?? demandOrder,
+            producerOwnerID:reusedOwner ?? commit?.ownerID,cacheDisposition:warmUse,origin:value.responseOrigin,
             requestSource:value.requestSource,cid:value.cid,requestedQuality:quality,selectedQuality:plan.variant.quality,
             networkEpoch:key.scope.network.networkGeneration,joinBudgetNanoseconds:SharedStartupSeedCID.maximumSpeculativeJoinNanoseconds,
             detailsWorkMs:value.detailWorkMs,playURLWorkMs:value.playURLWorkMs,networkClock:value.networkClock,
