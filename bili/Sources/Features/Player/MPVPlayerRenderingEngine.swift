@@ -3218,12 +3218,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 return
             }
             let now = DispatchTime.now()
-            guard let deadline=audioStartup.deadline,audioStartup.active else { return }
-            let mediaMatches=now<deadline && audioStartup.canInspect && Self.stringProperty(handle, "path")==audioStartup.mediaURL
-            let ready=mediaMatches && (audioStartup.expectedURL.map { Self.externalAudioIsReady(handle,expected:$0) } ?? false)
-            let selected=audioStartup.needsFailureSelection(now:now,mediaMatches:mediaMatches,exactReady:ready) && Self.stringProperty(handle,"current-tracks/audio/selected")=="yes"
+            let inspectionState=audioStartup
+            guard let event=inspectionState.inspectOrdinaryAudio(now:now,
+                pathMatches:{ Self.stringProperty(handle,"path")==$0 },
+                exactReady:{ Self.externalAudioIsReady(handle,expected:$0) },
+                audioSelected:{ Self.stringProperty(handle,"current-tracks/audio/selected")=="yes" }) else{return}
             let failedURL:String?,failureReason:String
-            switch audioStartup.reduce(.check(now:now,mediaMatches:mediaMatches,exactReady:ready,selected:selected)) {
+            switch audioStartup.reduce(event) {
             case .exhausted(let url,let reason):
                 finishAudioRecovery(handle,status:.exhausted,audioURL:url,reason:reason,into:&batch);return
             case .ready(let url,let primary):
@@ -3251,16 +3252,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
             directVideoOnlyOpenCandidate = nil // No video-only proof once an audio attach may be submitted.
             var diagnosticSubmitFailures:[String]=[]
             audioStartup.promoteVerifiedBackupAfterFailure(backupProbeLease?.verifiedBackupIfCurrent(),failedURL:failedURL)
-            var candidates=audioStartup.remaining,nextID=audioStartup.nextCommandID
-            let firstCandidate=candidates.first
-            let attachment=MPVSharedCommands.attachNextAudio(handle,candidates:&candidates,nextID:&nextID,onSubmitFailure:{candidate,rc in
+            let queueSnapshot=audioStartup
+            let queued=MPVSharedCommands.attachQueuedAudio(handle,from:queueSnapshot,failedURL:failedURL,onSubmitFailure:{candidate,rc in
                 recordAudioHostFailure(candidate,reason:"err=\(rc)")
                 if audioStartupTrace != nil{diagnosticSubmitFailures.append("candidateHost=\(Self.diagnosticAudioHost(candidate)) rc=\(rc)")}
             })
-            audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
+            audioStartup.commitBackup(remaining:queued.remaining,nextID:queued.nextID,attachedURL:queued.attachment?.url,command:queued.attachment?.id)
             for fields in diagnosticSubmitFailures{logAudioStartup("attachSubmitError",fields:fields,into:&batch)}
-            if let attachment {
-                if !SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:failedURL,firstCandidate:firstCandidate,attachedURL:attachment.url) {
+            if let attachment=queued.attachment {
+                if !queued.keepsBackupProbe {
                     backupProbeLease?.dispose()
                     backupProbeLease = nil
                 }

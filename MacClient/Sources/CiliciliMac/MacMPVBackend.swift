@@ -1507,11 +1507,13 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             return
         }
         let now=DispatchTime.now()
-        guard retainedAudioToken==nil,let deadline=audioStartup.deadline,audioStartup.active else { return }
-        let mediaMatches=now<deadline && audioStartup.canInspect && stringProperty(h,"path")==audioStartup.mediaURL
-        let ready=mediaMatches && (audioStartup.expectedURL.map { MPVSharedCommands.externalAudioIsReady(h,expected:$0) } ?? false)
-        let selected=audioStartup.needsFailureSelection(now:now,mediaMatches:mediaMatches,exactReady:ready) && stringProperty(h,"current-tracks/audio/selected")=="yes"
-        let effect=audioStartup.reduce(.check(now:now,mediaMatches:mediaMatches,exactReady:ready,selected:selected))
+        guard retainedAudioToken==nil else { return }
+        let inspectionState=audioStartup
+        guard let event=inspectionState.inspectOrdinaryAudio(now:now,
+            pathMatches:{ stringProperty(h,"path")==$0 },
+            exactReady:{ MPVSharedCommands.externalAudioIsReady(h,expected:$0) },
+            audioSelected:{ stringProperty(h,"current-tracks/audio/selected")=="yes" }) else{return}
+        let effect=audioStartup.reduce(event)
         let reason: String,failedURL:String?
         switch effect {
         case .ignore: return
@@ -1541,14 +1543,13 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
         directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
         audioStartup.promoteVerifiedBackupAfterFailure(backupProbeLease?.verifiedBackupIfCurrent(),failedURL:failedURL)
-        var candidates=audioStartup.remaining, nextID=audioStartup.nextCommandID
-        let firstCandidate=candidates.first
-        let attachment=MPVSharedCommands.attachNextAudio(h,candidates:&candidates,nextID:&nextID,
+        let queueSnapshot=audioStartup
+        let queued=MPVSharedCommands.attachQueuedAudio(h,from:queueSnapshot,failedURL:failedURL,
             canSubmit:(experimentalStartupFenced || lateDirectAudioAuthorization != nil) ? {self.permitsExperimentalStartup()} : nil,onSubmit:{url,id,rc in self.emitAudioEvidence(.attachSubmitted,raw:url,id:id,rc:rc)},onSubmitFailure:{url,rc in noteAudioFailure(url,reason:"err=\(rc)")})
-        audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
+        audioStartup.commitBackup(remaining:queued.remaining,nextID:queued.nextID,attachedURL:queued.attachment?.url,command:queued.attachment?.id)
         guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
-        if let next=attachment {
-            if !SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:failedURL,firstCandidate:firstCandidate,attachedURL:next.url) {
+        if let next=queued.attachment {
+            if !queued.keepsBackupProbe {
                 backupProbeLease?.dispose();backupProbeLease=nil
             }
             if let host=host(next.url),let generation,let handler{handler(generation,.audioTrying(host,URL(string:next.url)))}
