@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import QuartzCore
 import XCTest
 import os
@@ -166,6 +167,55 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         NotificationCenter.default.post(name:notification,object:nil)
         XCTAssertEqual(retired.withLock{$0},1)
         XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"],"No additional request after logical owner retires")
+    }
+
+    /// Actual common prepare with synthetic upstream only. A valid 206
+    /// response followed by zero body bytes is not an object rejection. Both
+    /// physical native adapters get at most the same exact raw declaration.
+    @MainActor func testReferencePrepareSilentAnchorDoesNotTurnIntoPermanentCDNFailure() async throws {
+        guard NetworkPathSnapshot.shared.networkUnavailable==false else{throw XCTSkip("Requires a known satisfied host path; no network configuration is changed")}
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
+        for nativeAttempt in [MPVDirectVideoOpenReceipt.Attempt.desktop(UUID()),.mobile(177)] {
+            ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+            let session=referenceSessionID(nativeAttempt,bvid:fixture.movie.bvid)
+            let relayScope=try SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:fixture.videoURL,
+                sessionID:session,excluded:[]).get()
+            let upstream=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+                handler:{_,_ in .stallAfter([])})
+            let relay=try MPVStableVideoRangeRelay(scope:relayScope,httpHeaders:[:],transport:upstream)
+            defer{relay.stop()}
+            let owner=SharedReferenceDASHPreparation(plan:plan,mediaID:UUID(),attempt:UUID(),nativeAttempt:nativeAttempt)
+            let recovery=SharedReferenceDASHRecoveryOwner(mediaID:owner.mediaID,movie:fixture.movie,cid:fixture.cid,
+                catalog:fixture.catalog,reconnectNetworkUnavailable:{false})
+            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:fixture.config));XCTAssertNotNil(owner.beginVideo(relay))
+            let started=CACurrentMediaTime()
+            let prepared=try await owner.execute(recovery:recovery,initialDirectURL:nil,initialExcludedVideo:[],
+                relaySessionID:session,metricsID:fixture.movie.bvid,deadline:started+5,
+                ownerCurrent:{fixture.catalog.isCurrentSelection($0)},foregroundProof:{false},securityOwner:{true},
+                nativeOwner:{_ in nil},onPlanCommit:{_,_ in XCTFail("Timed-out preflight is not alternate codec/quality evidence");return false},
+                onRound:{_ in XCTFail("No duplicate producer")},onRelay:{_ in},
+                onVideoFailures:{urls in XCTAssertTrue(urls.isEmpty,"No body is not confirmed object failure")})
+            XCTAssertLessThan(CACurrentMediaTime()-started,5.5)
+            XCTAssertEqual(prepared.selection.video,fixture.videoURL)
+            XCTAssertNil(prepared.anchor);XCTAssertNil(prepared.relay)
+            XCTAssertEqual(prepared.selection.audioFiles,[fixture.audioURL])
+            XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+            let evidence=relay.startCandidateEvidenceSnapshot()[fixture.videoURL]
+            // If the outer deadline beat the inner proof, absent evidence is
+            // honest; no confirmed-unplayable marker is allowed either way.
+            XCTAssertTrue(evidence==nil || evidence?.disposition == .timedOut || evidence?.disposition == .cancelled)
+            XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"])
+            XCTAssertTrue(owner.take(selection:prepared.selection,ownerCurrent:true,actualRelay:nil))
+            XCTAssertFalse(owner.take(selection:prepared.selection,ownerCurrent:true,actualRelay:nil))
+            XCTAssertFalse(recovery.declaredRefreshUsed);XCTAssertEqual(recovery.refreshAttempts,0)
+            let timedOut=HLSBridgeRemoteFailure.midStreamStall(url:fixture.videoURL,
+                range:.init(start:0,endInclusive:0),stallSeconds:4.8).reason
+            // Even a later actual native terminal with this typed reason does
+            // not enter *offline* delayed recovery while path is satisfied.
+            // This is the existing policy gap, not a claimed real native event.
+            XCTAssertNil(recovery.deferTerminalReconnect(plan:plan,reason:timedOut,position:0,wantsPlayback:true,
+                ownerCurrent:true,actualNativeTerminal:true))
+        }
     }
 
     @MainActor func testActualMacReferenceOwnerRunsOneHTTPAudioAndVideoProducerBeforeSingleNativeGrant() async throws {
@@ -2797,6 +2847,58 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(transport.recordedRanges.count, 2)
     }
 
+    /// Real TCP loopback and actual production URLSession transport, only
+    /// original deterministic bytes. No URLProtocol global registration, no
+    /// user/host tc, PF, Surge or NWPath changes; silence is injected server-side.
+    func testStrictActualTransportPathSatisfiedBlackholeThenExplicitRangeRecovery() async throws {
+        guard NetworkPathSnapshot.shared.networkUnavailable==false else{throw XCTSkip("Known satisfied host path required")}
+        let epoch=NetworkPathSnapshot.shared.networkGeneration
+        let payload=makeDeterministicPayload(length:128*1024)
+        let fixture=try PathSatisfiedBlackholeRangeServer(payload:payload)
+        defer{fixture.stop()}
+        try await fixture.start()
+        let primary=fixture.url("primary"),backup=fixture.url("backup")
+        let range=HTTPByteRange(start:0,endInclusive:Int64(payload.count-1))
+        let header=Data("HTTP/1.1 200 OK\r\nContent-Length: \(payload.count)\r\n\r\n".utf8)
+        let policy=HLSRemoteIdentityPolicy(expectedTotalLength:Int64(payload.count),expectedStrongETag:PathSatisfiedBlackholeRangeServer.etag)
+        let failedSink=RecordingRangeSink()
+        let begin=CACurrentMediaTime()
+        var terminal:HLSBridgeFailureReason?
+        do {
+            _=try await HLSRemoteRangeStreamer.streamResilient(range:range,from:primary,fallbackURLs:[backup],headers:[:],
+                responseHeader:header,sink:failedSink,cacheLimit:0,environment:wifiEnv,identityPolicy:policy)
+            XCTFail("A long verified-downstream blackhole must not count as a completed range")
+        }catch{terminal=HLSBridgeRemoteFailure.reason(for:error)}
+        let spent=CACurrentMediaTime()-begin
+        XCTAssertEqual(terminal?.category,.timeout);XCTAssertNil(terminal?.statusCode)
+        // Production strict per-leg and total downstream-silence budgets, no
+        // reduced fixture-only limit. Generous outer bound for CI scheduling.
+        XCTAssertLessThan(spent,8)
+        XCTAssertTrue(failedSink.wasClosed)
+        let held=fixture.snapshot()
+        XCTAssertGreaterThanOrEqual(held.count,1)
+        XCTAssertLessThanOrEqual(held.count,HLSMidStreamResumePolicy.maxMidStreamResumes+1)
+        XCTAssertTrue(held.allSatisfy{["/primary","/backup"].contains($0.path)})
+        XCTAssertEqual(held.first?.range,"bytes=0-\(payload.count-1)")
+        let failedBody=Data(failedSink.collectedData().dropFirst(header.count))
+        XCTAssertEqual(failedBody,Data(payload.prefix(PathSatisfiedBlackholeRangeServer.verifiedPrefix)))
+        // A retry may only start beyond the actually written verified prefix.
+        for leg in held.dropFirst(){XCTAssertEqual(leg.range,"bytes=\(failedBody.count)-\(payload.count-1)")}
+        // Traffic returns without any NWPath change. No previous failed
+        // request gets an unsolicited body; start one explicit fresh range.
+        fixture.restore()
+        let recoveredSink=RecordingRangeSink()
+        let recovered=try await HLSRemoteRangeStreamer.streamResilient(range:range,from:primary,fallbackURLs:[backup],headers:[:],
+            responseHeader:header,sink:recoveredSink,cacheLimit:0,environment:wifiEnv,identityPolicy:policy)
+        XCTAssertEqual(recovered.bytesReceived,payload.count);XCTAssertEqual(recovered.resumedCount,0)
+        XCTAssertEqual(Data(recoveredSink.collectedData().dropFirst(header.count)),payload)
+        XCTAssertEqual(fixture.snapshot().count,held.count+1)
+        XCTAssertEqual(fixture.snapshot().last?.range,held.first?.range)
+        if NetworkPathSnapshot.shared.networkGeneration != epoch || NetworkPathSnapshot.shared.networkUnavailable != false {
+            throw XCTSkip("Host path changed independently during isolated loopback run; not a path-satisfied observation")
+        }
+    }
+
     func testStreamResilientRescuesSilentMidStreamStallViaWatchdog() async throws {
         let totalLength = 128 * 1024
         let payload = makeDeterministicPayload(length: totalLength)
@@ -3288,6 +3390,86 @@ private final class AsyncGate: @unchecked Sendable {
                 return false
             }
             if immediate { continuation.resume() }
+        }
+    }
+}
+
+/// A real read-only loopback Range server, strictly bound to 127.0.0.1
+/// by the production endpoint policy. First blackholed request sends one
+/// verified prefix, later attempts only valid 206 headers; restore affects
+/// new requests only. No DNS, external traffic or host-network mutation.
+nonisolated private final class PathSatisfiedBlackholeRangeServer:@unchecked Sendable {
+    static let etag="\"blackhole-fixture-v1\""
+    static let verifiedPrefix=8192
+    struct Observation:Sendable {let path:String;let range:String}
+    private let listener:NWListener
+    private let payload:Data
+    private let queue=DispatchQueue(label:"cc.bili.tests.path-satisfied-blackhole")
+    private struct State {var healthy=false;var observations=[Observation]();var baseURL:URL?}
+    private let state=OSAllocatedUnfairLock(initialState:State())
+    private var connections:[NWConnection]=[] // serial queue only
+    init(payload:Data)throws {
+        self.payload=payload
+        listener=try NWListener(using:HLSLoopbackEndpointPolicy.tcpListenerParameters(),on:.any)
+    }
+    func start()async throws {
+        try await withCheckedThrowingContinuation{(continuation:CheckedContinuation<Void,Error>) in
+            let completed=OSAllocatedUnfairLock(initialState:false)
+            listener.stateUpdateHandler={[weak self] status in
+                switch status {
+                case .ready:
+                    guard completed.withLock({value in if value{return false};value=true;return true}) else{return}
+                    guard let self,let port=self.listener.port,let base=URL(string:"http://127.0.0.1:\(port.rawValue)") else{
+                        continuation.resume(throwing:URLError(.cannotConnectToHost));return
+                    }
+                    self.state.withLock{$0.baseURL=base};continuation.resume()
+                case .failed(let error):
+                    if completed.withLock({value in if value{return false};value=true;return true}){continuation.resume(throwing:error)}
+                default:break
+                }
+            }
+            listener.newConnectionHandler={[weak self] connection in
+                guard let self else{connection.cancel();return}
+                self.connections.append(connection);connection.start(queue:self.queue)
+                self.receive(connection,accumulated:Data())
+            }
+            listener.start(queue:queue)
+        }
+    }
+    func url(_ path:String)->URL{state.withLock{$0.baseURL!}.appendingPathComponent(path)}
+    func snapshot()->[Observation]{state.withLock{$0.observations}}
+    func restore(){state.withLock{$0.healthy=true}}
+    func stop(){queue.sync{listener.cancel();connections.forEach{$0.cancel()};connections.removeAll()}}
+    private func receive(_ connection:NWConnection,accumulated:Data){
+        connection.receive(minimumIncompleteLength:1,maximumLength:4096){[weak self,weak connection] data,_,complete,error in
+            guard let self,let connection else{return}
+            guard error==nil,!complete || data != nil else{connection.cancel();return}
+            var accumulated=accumulated;accumulated.append(data ?? Data())
+            guard accumulated.count<=16_384 else{connection.cancel();return}
+            guard let end=accumulated.range(of:Data("\r\n\r\n".utf8)) else{self.receive(connection,accumulated:accumulated);return}
+            guard let text=String(data:accumulated[..<end.lowerBound],encoding:.utf8) else{connection.cancel();return}
+            let lines=text.components(separatedBy:"\r\n")
+            let request=lines.first?.split(separator:" ") ?? []
+            guard request.count>=2,request[0]=="GET",
+                  let line=lines.first(where:{$0.lowercased().hasPrefix("range:")}),
+                  let colon=line.firstIndex(of:":") else{connection.cancel();return}
+            let range=String(line[line.index(after:colon)...]).trimmingCharacters(in:.whitespaces)
+            guard range.hasPrefix("bytes="),let separator=range.firstIndex(of:"-"),
+                  let start=Int(range[range.index(range.startIndex,offsetBy:6)..<separator]),
+                  let endByte=Int(range[range.index(after:separator)...]),start>=0,endByte>=start,endByte<self.payload.count else{
+                connection.cancel();return
+            }
+            let admission=self.state.withLock{v -> (healthy:Bool,first:Bool) in
+                let first=v.observations.isEmpty;v.observations.append(.init(path:String(request[1]),range:range));return(v.healthy,first)
+            }
+            let headers="HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(start)-\(endByte)/\(self.payload.count)\r\nContent-Length: \(endByte-start+1)\r\nETag: \(Self.etag)\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+            var response=Data(headers.utf8)
+            if admission.healthy {response.append(self.payload[start...endByte])}
+            else if admission.first {response.append(self.payload[start..<min(endByte+1,start+Self.verifiedPrefix)])}
+            connection.send(content:response,completion:.contentProcessed{error in
+                if admission.healthy || error != nil{connection.cancel()}
+                // Blackholed connections stay silent; client's production watchdog cancels.
+            })
         }
     }
 }
