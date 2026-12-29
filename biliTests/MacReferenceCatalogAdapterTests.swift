@@ -264,8 +264,12 @@ import XCTest
             XCTAssertTrue(partDetails.pages?.contains(where:{$0.cid==222})==true)
             #else
             let partSeed=try JSONDecoder.bili.decode(VideoItem.self,from:Data(#"{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":120},{"cid":222,"page":2,"part":"P2","duration":120}]}"#.utf8))
-            let partPending=try coordinator.beginPart(video:partSeed,cid:222)
+            let decision=SharedPlaybackEntryDecision.resolve(requestedEntry:nil,explicitResume:false,preferredCID:222,
+                previousBVID:Self.bvid,nextBVID:Self.bvid,previousWantsPlayback:false,autoplay:true,playbackIntentOverride:nil)
+            let partPending=try coordinator.beginPart(video:partSeed,cid:222,entryDecision:decision)
+            XCTAssertFalse(partPending.initialWantsPlayback,"paused same-video part must not mint a playing demand")
             let part=try await partPending.resolve()
+            XCTAssertFalse(part.initialWantsPlayback)
             XCTAssertEqual(part.cid,222)
             XCTAssertEqual(part.entryIntent,.manualPage)
             XCTAssertNotNil(part.take(bvid:Self.bvid,cid:222))
@@ -463,6 +467,18 @@ import XCTest
         #endif
     }
 
+    func testSharedMacEntryIntentAndRateRetentionPolicy() {
+        func resolve(_ entry:PlaybackLoadEntryIntent?=nil,resume:Bool=false,cid:Int?=nil,
+            previous:String?="A",next:String="A",playing:Bool=false,autoplay:Bool=true,override:Bool?=nil)->SharedPlaybackEntryDecision {
+            SharedPlaybackEntryDecision.resolve(requestedEntry:entry,explicitResume:resume,preferredCID:cid,
+                previousBVID:previous,nextBVID:next,previousWantsPlayback:playing,autoplay:autoplay,playbackIntentOverride:override)
+        }
+        XCTAssertEqual(resolve(cid:222),.init(entry:.manualPage,readsHistory:false,wantsPlayback:false,retainsRate:false))
+        XCTAssertEqual(resolve(cid:222,next:"B"),.init(entry:.manualPage,readsHistory:false,wantsPlayback:true,retainsRate:false))
+        XCTAssertEqual(resolve(resume:true,cid:222),.init(entry:.historyContinuation,readsHistory:true,wantsPlayback:true,retainsRate:false))
+        XCTAssertEqual(resolve(.recovery,cid:222),.init(entry:.recovery,readsHistory:false,wantsPlayback:false,retainsRate:true))
+        XCTAssertEqual(resolve(next:"B",override:false),.init(entry:.newOpen,readsHistory:false,wantsPlayback:false,retainsRate:true))
+    }
     func testKnownExplicitPartStartsActualWBIWhileAuthoritativeViewHeldThenReadyClaim() async throws {
         try await run(knownCID:true)
     }
