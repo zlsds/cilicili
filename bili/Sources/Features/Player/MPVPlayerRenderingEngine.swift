@@ -4069,10 +4069,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan?
     private var referenceDASHPlan:MacDeclaredPlaybackPlan?
     private var referenceDASHCurrent:(()->Bool)?
-    var usesReferenceDASHPreparation:Bool {referenceDASHPlan != nil}
+    private var referencePlaybackContext:ReferencePlaybackContext?
+    private var referenceBackendRequired=false
+    var usesReferenceDASHPreparation:Bool {referenceBackendRequired}
     func configureReferenceDASHPlan(_ plan:MacDeclaredPlaybackPlan?,isCurrent:(()->Bool)?=nil) {
         referenceDASHPlan=plan;referenceDASHCurrent=isCurrent
+        referenceBackendRequired=true
     }
+    func configureReferencePlaybackContext(_ context:ReferencePlaybackContext,ownerCurrent:@escaping @MainActor ()->Bool) {
+        referencePlaybackContext=context
+        configureReferenceDASHPlan(context.currentPlan,isCurrent:{context.isCurrentScope() && ownerCurrent()})
+    }
+    func requireReferenceBackend(){referenceBackendRequired=true}
+
     private var videoStartupAuthorizationSeed:MPVMobileVideoStartupAuthorizationSeed?
     private var activeForegroundStartupGrant: SharedForegroundStartupGrant?
     private func retireForegroundStartupGrant() {
@@ -4722,16 +4731,23 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         // Capture scope once so prepare, fallback ordering, and retry share the exact same epoch.
         let audioRecoveryScope = PlaybackCDNRouteHealthScope.current()
-        let capturedReferencePlan=referenceDASHPlan
+        let context=referencePlaybackContext
+        var capturedReferencePlan=context?.currentPlan ?? referenceDASHPlan
         let capturedReferenceCurrent=referenceDASHCurrent
-        referenceDASHPlan=nil;referenceDASHCurrent=nil
+        // Never silently re-enter the old mobile planner for a reference
+        // engine. The actual stable provider lends the current plan again on
+        // explicit presentation transitions and same-owner recovery.
+        referenceDASHPlan=nil
+        if referenceBackendRequired,capturedReferencePlan==nil {
+            throw PlayerEngineError.unsupportedMedia
+        }
         if let reference=capturedReferencePlan {
             guard capturedReferenceCurrent?()==true,reference.scope==audioRecoveryScope,
                   reference.networkSelection == .current(),reference.manualManifest?.bvid==source.metricsID,
                   reference.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true,
                   reference.variant.videoStream==source.videoStream,reference.variant.audioStream==source.audioStream,
                   reference.variant.videoURL==source.videoURL,reference.variant.audioURL==source.audioURL,
-                  reference.expectsExternalAudio,!isAudioOnly,!source.isLiveStream,source.resumeTime<=0.25,
+                  reference.expectsExternalAudio,!isAudioOnly,!source.isLiveStream,(context != nil || source.resumeTime<=0.25),
                   source.usesAutomaticCDNSelection else{throw CancellationError()}
         }
         // Only run automatic remote precheck for eligible HTTPS bilivideo DASH audio, or
@@ -4814,8 +4830,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             if let id=tapAttempt{StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"prepareMs",at:tapPrepareStartedAt)}
         }
         #endif
-        let referenceRound=capturedReferencePlan.map {
-            SharedReferenceDASHPreparation(plan:$0,mediaID:source.startupTapIntent?.id ?? UUID(),
+        var referenceRound=capturedReferencePlan.map {
+            SharedReferenceDASHPreparation(plan:$0,mediaID:context?.receipt.id ?? source.startupTapIntent?.id ?? UUID(),
                 attempt:tapAttempt ?? UUID(),nativeAttempt:.mobile(generation))
         }
         cancelAnomalyTelemetryWindow()
@@ -4934,6 +4950,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             var referenceAudioTask:Task<MacAudioPrecheckResult,Never>?
             var referenceAudioResult:MacAudioPrecheckResult?
             var referenceSelection:SharedRelayStartupExecution.PreparedSelection?
+            var referencePrepared:SharedReferenceDASHPreparation.PreparedRound?
+            var referenceEffectiveSource=source
             var openAudioReservation: MPVStableVideoRangeRelay.OpenAudioReservation?
             var openAudioOwnerAuth: SharedForegroundAudioAuthorization?
             let audioRouteAudit = MPVAudioStartupPrecheck.RouteAudit()
@@ -5046,13 +5064,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 return seed
             }()
             let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection>
-            if let plan=capturedReferencePlan,let stream=plan.variant.videoStream {
-                let eligible=SharedReferenceDASHPreparation.orderedVideoCandidates(preferred:primaryURL,plan:plan,excluded:confirmedFailedDirectVideoURLs)
-                guard let preferred=eligible.first,MPVStableVideoRangeRelayPolicy.stored() else{throw PlayerEngineError.unsupportedMedia}
-                relayScopeResult=MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:preferred,
-                    sessionID:"\(source.metricsID)-\(generation)",accountScope:authorizedVideoSeed?.accountScope ?? (plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
-                    cdnPreference:plan.networkSelection.preference,usesAutomaticSelection:plan.networkSelection.isAutomatic,
-                    approvedDeclaredOrder:eligible,excludedFailedURLs:confirmedFailedDirectVideoURLs,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
+            if let plan=capturedReferencePlan {
+                guard MPVStableVideoRangeRelayPolicy.stored() else{throw PlayerEngineError.unsupportedMedia}
+                relayScopeResult=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:primaryURL,
+                    sessionID:"\(source.metricsID)-\(generation)",excluded:confirmedFailedDirectVideoURLs)
             }else{
                 relayScopeResult = MPVStableVideoRangeRelayPolicy.stored()
                 ? MPVStableVideoRangeRelayScope.resolve(
@@ -5074,17 +5089,31 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
                         message: "relayScope state=declaredAnchorRestored selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0)")
                 }
-                let videoAuthorization=authorizedVideoSeed.flatMap{seed -> MPVVideoOpenRangeHandoff.Authorization? in
-                    guard relayScope.approvedURLs.first?.absoluteString==seed.selectedURL.absoluteString,
-                          relayScope.accountScope==seed.accountScope else{return nil}
-                    return seed.authorization
+                let videoAuthorization:MPVVideoOpenRangeHandoff.Authorization?
+                if let plan=capturedReferencePlan,let context {
+                    let foregroundProof=source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized &&
+                        context.receipt.referenceStartupOwnerID==context.receipt.id &&
+                        CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
+                        viewModel.map{ActivePlaybackCoordinator.shared.isActive($0) && $0.wantsAutoplay &&
+                            !$0.isStandbyPrewarm && !$0.isPictureInPictureActive}==true &&
+                        UIApplication.shared.applicationState == .active
+                    videoAuthorization=SharedReferenceDASHPreparation.videoAuthorization(plan:plan,relayScope:relayScope,
+                        preferred:relayScope.approvedURLs.first ?? primaryURL,foregroundProof:foregroundProof,securityOwner:context.securityOwner)
+                }else {
+                    videoAuthorization=authorizedVideoSeed.flatMap{seed -> MPVVideoOpenRangeHandoff.Authorization? in
+                        guard relayScope.approvedURLs.first?.absoluteString==seed.selectedURL.absoluteString,
+                              relayScope.accountScope==seed.accountScope else{return nil}
+                        return seed.authorization
+                    }
                 }
-                if let relay = try? MPVStableVideoRangeRelay(
-                    scope: relayScope, httpHeaders: referenceRound != nil
-                        ? SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil) : source.httpHeaders,
-                    metricsID: source.metricsID,
-                    experimentalVideoAuthorization:videoAuthorization)
-                {
+                let createdRelay:MPVStableVideoRangeRelay?
+                if referenceRound != nil {
+                    createdRelay=try? SharedReferenceDASHPreparation.makeRelay(scope:relayScope,metricsID:source.metricsID,authorization:videoAuthorization)
+                }else{
+                    createdRelay=try? MPVStableVideoRangeRelay(scope:relayScope,httpHeaders:source.httpHeaders,metricsID:source.metricsID,
+                        experimentalVideoAuthorization:videoAuthorization)
+                }
+                if let relay=createdRelay                {
                     if videoAuthorization != nil {admittedVideoSeed=authorizedVideoSeed}
                     startedRelay = relay
                     self.videoRangeRelay = relay
@@ -5143,7 +5172,31 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     else { return nil }
                     return seed
                 }()
-                if MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,
+                if let referenceRound,let referencePlan=capturedReferencePlan,let context,let relay=startedRelay {
+                    let foregroundProof=source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized &&
+                        context.receipt.referenceStartupOwnerID==context.receipt.id &&
+                        CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
+                        UIApplication.shared.applicationState == .active && hostView.window != nil &&
+                        MPVSurfaceResizePolicy.isValidDrawableSize(hostView.currentDrawablePixelSize) &&
+                        viewModel.map{ActivePlaybackCoordinator.shared.isActive($0) && $0.wantsAutoplay &&
+                            !$0.isStandbyPrewarm && !$0.isPictureInPictureActive}==true
+                    let owners=SharedReferenceDASHPreparation.openAudioOwners(plan:referencePlan,scope:relay.scope,
+                        attempt:.mobile(generation),foregroundProof:foregroundProof,chainClean:confirmedFailedDirectVideoURLs.isEmpty)
+                    let securityOwner=context.securityOwner
+                    if !owners.isEmpty,let reserved=relay.reserveOpenAudioInitializations(owners:owners,
+                        isCurrentOwner:securityOwner,isCurrentAdmission:{
+                            securityOwner() && referencePlan.scope.isCurrent() && referencePlan.networkSelection == .current() &&
+                            MPVVideoOpenRangeHandoff.permitsPath(scope:referencePlan.scope,selection:referencePlan.networkSelection) &&
+                            !PlaybackEnvironment.current.isLowPowerModeEnabled && !PlaybackEnvironment.current.isThermallyConstrained
+                        },enabled:true) {
+                        openAudioReservation=reserved
+                        openAudioOwnerAuth = .init(securityOwner:securityOwner,startupAdmission:{
+                            securityOwner() && referencePlan.scope.isCurrent() && referencePlan.networkSelection == .current()
+                        })
+                        openAudioPair=(relay,reserved)
+                        referenceRound.log("openAudioReserved",round:referenceRound.roundNumber,extra:["reservedCount":owners.count])
+                    }
+                }else if MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,
                    let relay = startedRelay, let seed = audioOpenSeed,
                    relay.scope.accountScope == seed.accountScope,
                    audioProbePrefixBytes > 1, let audioStream = source.audioStream,
@@ -5367,14 +5420,88 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 try validateAdmittedVideoSource(declared)
                 return true
             }
-            if let relay = startedRelay, let relayTask = relayStartTask {
+
+            if let initial=referenceRound,let context,let ownerPlayer=viewModel,
+               let fence=ownerPlayer.referenceOwnerFence(for:self) {
+                let initialColdProof=source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized
+                let ownerCurrent:@MainActor @Sendable(MacDeclaredPlaybackPlan)->Bool={[weak self,weak ownerPlayer,weak context] plan in
+                    guard let self,let ownerPlayer,let context,self.referencePlaybackContext===context,
+                          self.isCurrentGeneration(generation),!Task.isCancelled,
+                          ownerPlayer.referenceOwnerFenceIsCurrent(fence,for:self),context.isCurrentScope(),
+                          MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback)
+                    else{return false}
+                    return true
+                }
+                do{
+                    let prepared=try await initial.execute(recovery:context.recoveryOwner,
+                        initialDirectURL:startedRelay==nil ? (constructorDeclaredDirectFallback ?? primaryURL):nil,
+                        initialExcludedVideo:confirmedFailedDirectVideoURLs,relaySessionID:"\(source.metricsID)-\(generation)",metricsID:source.metricsID,
+                        deadline:tapPrepareStartedAt+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000,
+                        ownerCurrent:ownerCurrent,foregroundProof:{
+                            initialColdProof && context.isCurrentScope() && CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
+                                UIApplication.shared.applicationState == .active && ownerPlayer.wantsAutoplay && !ownerPlayer.isPictureInPictureActive
+                        },securityOwner:context.securityOwner,nativeOwner:{relay in
+                            .init(mediaOwnerID:initial.mediaID.uuidString,attempt:.mobile(generation),relayScope:relay.scope,
+                                seekEpoch:self.currentSeekFenceGeneration,resumeTime:referenceEffectiveSource.resumeTime,paused:!ownerPlayer.wantsAutoplay)
+                        },onPlanCommit:{old,next in
+                            guard ownerCurrent(old),let updated=context.commitRecoveredPlan(next,expected:old,
+                                ownerID:ownerPlayer.referencePlaybackOwnerID,base:referenceEffectiveSource,apply:{candidate in
+                                    ownerPlayer.commitReferenceRecoveredSource(expected:referenceEffectiveSource,replacement:candidate,
+                                        fence:fence,engine:self)
+                                }) else{return false}
+                            referenceEffectiveSource=updated;self.source=updated;capturedReferencePlan=next
+                            openAudioReservation=nil;openAudioOwnerAuth=nil;admittedVideoSeed=nil
+                            return true
+                        },onRound:{round in
+                            referenceRound=round
+                        },onRelay:{relay in
+                            startedRelay=relay;self.videoRangeRelay=relay
+                        },onVideoFailures:{failed in
+                            confirmedFailedDirectVideoURLs.formUnion(failed)
+                        })
+                    guard ownerCurrent(prepared.owner.plan),!Task.isCancelled else{prepared.owner.retire();return}
+                    referencePrepared=prepared;referenceRound=prepared.owner
+                    referenceAudioTask=prepared.owner.audioTask;referenceAudioResult=prepared.audio
+                    referenceSelection=prepared.selection
+                    startedRelay=prepared.relay;self.videoRangeRelay=prepared.relay
+                    if let anchor=prepared.anchor{admittedLocalVideo=(prepared.selection.video,anchor);attemptedDirectVideoURL=nil}
+                    else{admittedLocalVideo=nil;attemptedDirectVideoURL=prepared.selection.video}
+                    resolvedPrimaryURLString=prepared.selection.video.absoluteString
+                    prepareRelayPreflightMs=prepared.videoElapsedMs
+                }catch let failure as SharedReferenceDASHPreparation.Failure {
+                    guard isCurrentGeneration(generation),!Task.isCancelled else{return}
+                    switch failure {
+                    case .audioTerminal(let reason,_,let receipt):
+                        try failAudioPreparation(reason,outcome:nil,receipt:receipt)
+                    case .videoTerminal(let reason,_,let transient,let status):
+                        let message=transient ? "当前线路暂不可用，请重试":"当前已声明视频线路不可用"
+                        hasFailedCurrentMedia=true;lastErrorMessage=message
+                        lastPlaybackFailureReason=HLSBridgeFailureReason(layer:.remoteRange,category:.openFailureUnknownTrack,
+                            statusCode:status,urlHost:nil,rangeDescription:nil,underlyingDescription:reason)
+                        publishPlaybackState(.failed(message));throw PlayerEngineError.unsupportedMedia
+                    case .ownerRetired:try failRetiredPreparationOwner("referenceOwnerRetired")
+                    case .noVideoDeclaration:throw PlayerEngineError.unsupportedMedia
+                    }
+                }
+            }else if referenceRound != nil{
+                try failRetiredPreparationOwner("referencePresentationOwnerMissing")
+            }
+            if referenceRound==nil,let relay = startedRelay, let relayTask = relayStartTask {
                 let relayOutcome: (url: URL?, elapsedMs: Double)?
                 let joined:SharedRelayStartupExecution.Joined<MPVAudioStartupPrecheck.Outcome>
                 if let referenceRound {
                     // Exact Mac proof is used by this owner, never the older
                     // mobile blanket cancellation on a no-usable observation.
-                    switch await referenceRound.collect(observeEarlyAudio:false,
-                        ownerCurrent:{preparationOwnerDisposition() == .current},onEarlyAudio:{_ in .wait}) {
+                    switch await referenceRound.collect(observeEarlyAudio:context != nil,
+                        ownerCurrent:{preparationOwnerDisposition() == .current},onEarlyAudio:{ result in
+                            guard let context,let plan=capturedReferencePlan,
+                                  context.recoveryOwner.mayEarlyRecover(plan:plan,result:result,
+                                    ownerCurrent:preparationOwnerDisposition() == .current && context.receipt.referenceColdStartupAuthorized &&
+                                        viewModel.map{$0.wantsAutoplay && ActivePlaybackCoordinator.shared.isActive($0)}==true,
+                                    ordinaryJoinStarted:false,deadline:tapPrepareStartedAt+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000)
+                            else{return .wait}
+                            return .retireOwnedVideo
+                        }) {
                     case .video(let result,let audio):
                         referenceAudioResult=audio;joined = .video(result,audio?.outcome)
                     case .earlyAudio(let audio):
@@ -5545,7 +5672,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         try failRetiredPreparationOwner()
                     }
                 }
-            } else {
+            } else if referenceRound==nil {
                 attemptedDirectVideoURL = constructorDeclaredDirectFallback ?? primaryURL
             }
 
@@ -5602,7 +5729,26 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     code: -1,
                     userInfo: [NSLocalizedDescriptionKey: DASHAudioRecovery.exhausted])
             }
-            if referenceAudioTask != nil || audioPrecheckTask != nil {
+            if let prepared=referencePrepared {
+                let selected=prepared.selection
+                let outcome=prepared.audio.outcome
+                audioAttemptReceipt=prepared.receipt;precheckLease=outcome.backupProbeLease
+                resolvedPrimaryURLString=selected.video.absoluteString
+                resolvedAudioFiles=selected.audioFiles.map(\.absoluteString)
+                fallbackAudioURLStrings=selected.fallbackAudio?.map(\.absoluteString)
+                deferredInitialPrimary=selected.deferredInitialPrimary?.absoluteString
+                if let reservation=prepared.audio.openAudioReservation,let proof=prepared.audio.openAudioProof,
+                   let winner=selected.deferredInitialPrimary,let relay=prepared.relay,self.videoRangeRelay===relay,
+                   let auth=openAudioOwnerAuth,!prepared.receipt.exactFailedURLs.contains(winner),
+                   relay.publishOpenAudioInitialization(reservation,proof:proof,winner:winner,receipt:prepared.receipt) {
+                    mobileLocalAudio=MobileExperimentalAudioAttachment(relay:relay,owner:proof.owner,raw:winner,authorization:auth)
+                }else {
+                    prepared.audio.openAudioProof?.discard()
+                }
+                openAudioReservation=nil
+                PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
+                    message:"referencePreparationAdmission=submit gen=\(generation) audioRound=\(prepared.owner.roundNumber)")
+            }else if audioPrecheckTask != nil {
                 let outcome: MPVAudioStartupPrecheck.Outcome
                 if let referenceRound {
                     guard let result=await referenceRound.awaitOwnedAudio(ownerCurrent:{preparationOwnerDisposition() == .current})
@@ -5756,7 +5902,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 directVideoOpenCandidate: attemptedDirectVideoURL.flatMap { candidate in
                     guard source.usesAutomaticCDNSelection, !source.isLiveStream, !isAudioOnly,
                           candidate.absoluteString == resolvedPrimaryURLString,
-                          SameRepresentationRouteCandidateSelector.declaresExactVideoURL(candidate, stream: source.videoStream)
+                          SameRepresentationRouteCandidateSelector.declaresExactVideoURL(candidate, stream: referenceEffectiveSource.videoStream)
                     else { return nil }
                     return candidate
                 },
@@ -5769,7 +5915,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 audioRecoveryScope: audioRecoveryScope,
                 audioAttemptReceipt:audioAttemptReceipt,
                 recoveryHeaders: Self.buildHTTPHeaderConfiguration(referer: "https://www.bilibili.com/",
-                    httpHeaders: DASHAudioRecovery.mediaHeaders(source.httpHeaders)),
+                    httpHeaders: DASHAudioRecovery.mediaHeaders(referenceEffectiveSource.httpHeaders)),
                 headers: headers,
                 resumeTime: source.resumeTime,
                 isVideoEnabled: !isAudioOnly && !isVideoSurfaceSuspendedForBackgroundPlayback,
@@ -5832,7 +5978,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             stream:plan.variant.audioStream,selection:plan.networkSelection,manifestExpiry:expiry)
                     else{try failRetiredPreparationOwner("referenceRawAudioOwnerRetired")}
                 }
-                guard referenceRound.take(selection:selection,ownerCurrent:preparationOwnerDisposition() == .current,actualRelay:self.videoRangeRelay) else{
+                guard referenceRound.take(selection:selection,ownerCurrent:preparationOwnerDisposition() == .current && (context.map{MacEarlyAudioRefreshOwnership.matchesPlanIdentity($0.currentPlan,referenceRound.plan,compatibility:referenceRound.plan.usesAudioCompatibilityFallback)} ?? false),actualRelay:self.videoRangeRelay) else{
                     try failRetiredPreparationOwner("referenceNativeGrantRetired")
                 }
             }
@@ -5876,19 +6022,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     "prepareDrainMs":prepareDrainMs.map{String(format:"%.1f",$0)} ?? "unknown"])
             }
             let relayLabel = prepareRelayPreflightMs.map { String(format: "%.1f", $0) } ?? "none"
-            let audioOriginLabel = source.audioURL.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host) } ?? "none"
+            let audioOriginLabel = referenceEffectiveSource.audioURL.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host) } ?? "none"
             let audioWinnerLabel = (deferredInitialPrimary ?? resolvedAudioFiles.first).map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none"
             PlayerMetricsLog.record(
                 .manifestStage,
                 metricsID: source.metricsID,
                 title: source.title,
-                message: "mpvLoad video=\(source.videoStream?.codecs ?? "-")"
-                    + " res=\(source.videoStream?.resolutionLabel ?? "-")"
-                    + " audio=\(source.audioStream?.codecs ?? "-")"
-                    + " audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1)"
+                message: "mpvLoad video=\(referenceEffectiveSource.videoStream?.codecs ?? "-")"
+                    + " res=\(referenceEffectiveSource.videoStream?.resolutionLabel ?? "-")"
+                    + " audio=\(referenceEffectiveSource.audioStream?.codecs ?? "-")"
+                    + " audioID=\(referenceEffectiveSource.audioStream?.id ?? -1) audioBandwidth=\(referenceEffectiveSource.audioStream?.bandwidth ?? -1)"
                     + " audioOrigin=\(audioOriginLabel)"
                     + " audioWinner=\(audioWinnerLabel)"
-                    + " dash=\(source.audioURL != nil)"
+                    + " dash=\(referenceEffectiveSource.audioURL != nil)"
                     + " range=\(source.dynamicRange.rawValue)"
                     + " hwdec=\(forceHardwareDecode ? "videotoolbox" : "auto")"
                     + " drainMs=\(drainLabel)"

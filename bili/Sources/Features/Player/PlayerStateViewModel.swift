@@ -808,7 +808,42 @@ enum PlayerScrubInteractionSource: String, Sendable {
     #endif
     let metricsID: String
     private let metricsStartTime = CACurrentMediaTime()
-    private let streamSource: PlayerStreamSource
+    private let originalStreamSource: PlayerStreamSource
+    @ObservationIgnored private var referenceSourceOverride:PlayerStreamSource?
+    private var streamSource:PlayerStreamSource {referenceSourceOverride ?? originalStreamSource}
+    @ObservationIgnored var referencePlaybackContext:ReferencePlaybackContext?
+    let referencePlaybackOwnerID=UUID()
+    struct ReferenceOwnerFence:Equatable {
+        let ownerID:UUID
+        let engineID:ObjectIdentifier
+        let preparationGeneration:Int
+        let callbackGeneration:Int
+        let surfaceGeneration:Int
+        let userSeek:Date?
+        let wantsAutoplay:Bool
+    }
+    func referenceOwnerFence(for candidate:PlayerRenderingEngine)->ReferenceOwnerFence? {
+        guard engine===candidate,!isTerminated,ActivePlaybackCoordinator.shared.isActive(self),
+              referencePlaybackContext?.owns(ownerID:referencePlaybackOwnerID)==true,
+              !isStandbyPrewarm,!isPictureInPictureActive else{return nil}
+        return .init(ownerID:referencePlaybackOwnerID,engineID:ObjectIdentifier(engine),
+            preparationGeneration:mediaPreparationGeneration,callbackGeneration:engineCallbackGeneration,
+            surfaceGeneration:surfaceAttachmentGeneration,userSeek:lastUserSeekAt,wantsAutoplay:wantsAutoplay)
+    }
+    func referenceOwnerFenceIsCurrent(_ fence:ReferenceOwnerFence,for candidate:PlayerRenderingEngine)->Bool {
+        referenceOwnerFence(for:candidate)==fence
+    }
+    func commitReferenceRecoveredSource(expected:PlayerStreamSource,replacement:PlayerStreamSource,
+                                        fence:ReferenceOwnerFence,engine candidate:PlayerRenderingEngine)->Bool {
+        guard referenceOwnerFenceIsCurrent(fence,for:candidate),
+              streamSource.videoURL==expected.videoURL,streamSource.audioURL==expected.audioURL,
+              streamSource.videoStream==expected.videoStream,streamSource.audioStream==expected.audioStream,
+              pendingStartupResume.map({$0.time<=0.25 || $0.time==expected.resumeTime}) ?? true,
+              seamlessPlaybackHandoffSource==nil else{return false}
+        referenceSourceOverride=replacement
+        return true
+    }
+
     var surfaceHostWindowScene: UIWindowScene? { surfaceView?.window?.windowScene }
     private let durationHint: TimeInterval?
     private let resumeTime: TimeInterval
@@ -1049,7 +1084,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         self.authorName = authorName
         self.artworkURL = artworkURL
         self.metricsID = resolvedMetricsID
-        self.streamSource = PlayerStreamSource(
+        self.originalStreamSource = PlayerStreamSource(
             metricsID: resolvedMetricsID, videoURL: videoURL, audioURL: audioURL, videoStream: videoStream,
             audioStream: audioStream, alternateVideoRenditions: alternateVideoRenditions, referer: referer,
             httpHeaders: httpHeaders ?? BiliHLSManifestBuilder.httpHeaders(referer: referer), title: title,
