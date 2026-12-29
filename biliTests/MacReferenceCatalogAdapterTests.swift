@@ -572,6 +572,16 @@ import XCTest
         #endif
     }
 
+    func testSharedStartupDetailSidecarGateRejectsStaleOwnerRelease() {
+        let old=UUID(),current=UUID()
+        var gate=MacStartupSidecarGate()
+        gate.begin(old);gate.begin(current)
+        XCTAssertFalse(gate.release(old));XCTAssertFalse(gate.permits(current,explicit:false))
+        XCTAssertTrue(gate.permits(current,explicit:true))
+        XCTAssertTrue(gate.release(current));XCTAssertFalse(gate.release(current))
+        XCTAssertTrue(gate.permits(current,explicit:false))
+        XCTAssertEqual(MacStartupSidecarGate.deadlineNanoseconds,1_200_000_000)
+    }
     func testSharedMacEntryIntentAndRateRetentionPolicy() {
         func resolve(_ entry:PlaybackLoadEntryIntent?=nil,resume:Bool=false,cid:Int?=nil,
             previous:String?="A",next:String="A",playing:Bool=false,autoplay:Bool=true,override:Bool?=nil)->SharedPlaybackEntryDecision {
