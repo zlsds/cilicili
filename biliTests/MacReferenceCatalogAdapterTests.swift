@@ -90,6 +90,7 @@ import XCTest
             let seed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:nil,
                 pubdate:nil,owner:nil,stat:nil,cid:Self.cid,pages:nil,dimension:nil)
             let movie=Movie(seed),key=catalog.startupSpeculationIdentity(movie)
+            XCTAssertNil(catalog.speculativePlanReceipt(for:movie,expectedCID:Self.cid))
             let viewportOwner=UUID()
             #if os(iOS)
             let accountScope=PlaybackAccountScopeIdentity.make(libraryStore:library,sessionStore:account)
@@ -115,12 +116,27 @@ import XCTest
             let events=MacReferenceHTTPFixture.events()
             XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
             XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
+            let speculative=try XCTUnwrap(catalog.speculativePlanReceipt(for:movie,expectedCID:Self.cid))
+            XCTAssertEqual(speculative.producerID,producer)
+            XCTAssertGreaterThan(speculative.producerOrder,0)
+            XCTAssertEqual(speculative.key,key)
+            XCTAssertEqual(speculative.cid,Self.cid)
+            XCTAssertEqual(speculative.plan.manualManifest?.cid,Self.cid)
+            XCTAssertNil(speculative.plan.confirmedColdAudioCapability)
+            XCTAssertTrue(catalog.isCurrentSpeculativeReceipt(speculative))
+            let secondPeek=try XCTUnwrap(catalog.speculativePlanReceipt(for:movie))
+            XCTAssertTrue(speculative.matchesExactSpeculativeReceipt(secondPeek))
+            XCTAssertNil(catalog.speculativePlanReceipt(for:movie,expectedCID:Self.cid+1))
+            XCTAssertFalse(catalog.isCurrentSpeculativeReceipt(speculative,now:speculative.completedDate.addingTimeInterval(StartupSpeculationPolicy.readyTTL+1)))
+            XCTAssertTrue(catalog.visibleStartupCoverage().ready.contains(Self.bvid),"Speculative receipt never consumes READY")
+            XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"Receipt peeks issue no media/API work")
             #if os(iOS)
             let confirmed=try coordinator.beginCard(video:seed)
             let receipt=try await confirmed.resolve()
             XCTAssertEqual(receipt.trace.cacheDisposition,"ready")
             XCTAssertNil(receipt.trace.coldStartupProof)
-            XCTAssertNotNil(receipt.take(bvid:Self.bvid,cid:Self.cid))
+            let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
+            let trace=receipt.trace,owner=receipt.id
             // This is a genuine confirmed owner. A delayed old related row
             // presenting an obsolete media identity must not inherit its
             // focused-preload permission, even with the same account/scope.
@@ -135,10 +151,27 @@ import XCTest
                 intent:.visibleCandidate,source:"relatedRow",sequential:true),.declined)
             XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
             #else
-            let box=TraceBox()
-            let (_,_,cid,_)=try await catalog.stream(movie,expectedAuth:auth,onReferenceReady:{box.trace=$0})
+            let box=TraceBox(),owner=UUID()
+            let (plan,_,cid,_)=try await catalog.stream(movie,expectedAuth:auth,referenceOwnerID:owner,onReferenceReady:{box.trace=$0})
             XCTAssertEqual(cid,Self.cid);XCTAssertEqual(box.trace?.cacheDisposition,"ready")
+            let trace=try XCTUnwrap(box.trace)
             #endif
+            XCTAssertEqual(trace.producerOwnerID,producer)
+            XCTAssertEqual(trace.producerOrder,speculative.producerOrder)
+            XCTAssertFalse(catalog.isCurrentSpeculativeReceipt(speculative),"Unopened READY was actually claimed; old speculative authority is gone")
+            XCTAssertTrue(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:owner))
+            XCTAssertFalse(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:UUID()))
+            var mismatched=plan
+            let manifest=try XCTUnwrap(plan.manualManifest)
+            mismatched.manualManifest = .init(bvid:manifest.bvid,cid:manifest.cid,data:manifest.data,
+                expiresAt:manifest.expiresAt.addingTimeInterval(1),backup:manifest.backup,cellular:manifest.cellular)
+            XCTAssertFalse(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:mismatched,trace:trace,ownerID:owner),"Same representation with different signed manifest cannot transfer native item")
+            #if os(iOS)
+            library.setPreferredVideoQuality(64)
+            #else
+            defaults.set(64,forKey:SharedPlaybackQualityPreference.preferredKey)
+            #endif
+            XCTAssertFalse(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:owner),"Changed full startup scope cannot promote old media")
             XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"Actual shared speculation is the only HTTP producer")
             return
         }
