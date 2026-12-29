@@ -180,9 +180,13 @@ nonisolated enum MacAudioPrecheckAdapter{
         verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
         compatiblePlan:MacDeclaredPlaybackPlan?=nil,compatibleAuthorization:(@Sendable ()->Bool)?=nil,
         openAudio:(relay:MPVStableVideoRangeRelay,reservation:MPVStableVideoRangeRelay.OpenAudioReservation)?=nil,
-        nativeAttempt:MPVDirectVideoOpenReceipt.Attempt?=nil) async -> MacAudioPrecheckResult{
+        nativeAttempt:MPVDirectVideoOpenReceipt.Attempt?=nil,
+        debugConfigureSession:(@Sendable(URLSessionConfiguration)->Void)?=nil) async -> MacAudioPrecheckResult{
         let config=SharedPlaybackTransport.makeEphemeralConfig(maxConnections:3,serviceType:.responsiveData,requestTimeout:MPVAudioStartupPrecheck.budgetSeconds,resourceTimeout:MPVAudioStartupPrecheck.budgetSeconds)
         config.httpShouldSetCookies=false;config.httpCookieStorage=nil
+        #if DEBUG
+        debugConfigureSession?(config)
+        #endif
         let evidence=MacAudioPrecheckEvidence()
         let session=URLSession(configuration:config,delegate:SharedMediaProbeRedirectFence(onRejectedRedirect:{url,status in
             evidence.recordDeniedRedirect(url,status)
@@ -406,14 +410,14 @@ nonisolated enum MacPlaybackDiagLogger{
 
     func beginAudio(round:Int=1,verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
                     compatiblePlan:MacDeclaredPlaybackPlan?=nil,compatibleAuthorization:(@Sendable ()->Bool)?=nil,
-                    openAudio:OpenAudio?=nil)->Task<MacAudioPrecheckResult,Never>? {
+                    openAudio:OpenAudio?=nil,debugConfigureSession:(@Sendable(URLSessionConfiguration)->Void)?=nil)->Task<MacAudioPrecheckResult,Never>? {
         guard !retired,!spent else{return nil}
         if let audioTask {return audioTask}
         let plan=self.plan,mediaID=self.mediaID,attempt=self.attempt,nativeAttempt=self.nativeAttempt
         let task=Task.detached(priority:.userInitiated) {
             await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round,
                 verifiedWinnerOrigin:verifiedWinnerOrigin,compatiblePlan:compatiblePlan,
-                compatibleAuthorization:compatibleAuthorization,openAudio:openAudio,nativeAttempt:nativeAttempt)
+                compatibleAuthorization:compatibleAuthorization,openAudio:openAudio,nativeAttempt:nativeAttempt,debugConfigureSession:debugConfigureSession)
         }
         audioTask=task
         log("audioProducerStarted",round:round,extra:["budgetMs":Int(1000*(openAudio != nil && round==1 ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds:MPVAudioStartupPrecheck.budgetSeconds))])
