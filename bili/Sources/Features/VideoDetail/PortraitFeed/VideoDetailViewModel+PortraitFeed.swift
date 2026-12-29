@@ -52,7 +52,7 @@ extension VideoDetailViewModel {
     var isPortraitFeedPresentationActive: Bool { portraitFeed?.isPresentationActive == true }
     /// Late pagination can outlive the visible page. Never let it take focus from a newly opened player.
     func canPreloadPortraitNeighbors(for bvid: String) -> Bool {
-        isPortraitFeedPresentationActive && !isExitingVideoDetailRoute && !isPlaybackTerminatedForNavigation
+        !isMacReferenceRoute && isPortraitFeedPresentationActive && !isExitingVideoDetailRoute && !isPlaybackTerminatedForNavigation
             && !isPlaybackStopPending && isCurrentVideoContext(bvid: bvid)
     }
     var allowsPortraitFeedPaging: Bool {
@@ -126,6 +126,9 @@ extension VideoDetailViewModel {
     }
     func preparePortraitFeedCommit(to video: VideoItem) {
         guard allowsPortraitFeedPaging, video.bvid != detail.bvid else { return }
+        // The reference backend accepts only the actual confirmed content switch.
+        // Do not start a second legacy speculative PlayURL/media owner during the swipe.
+        if isMacReferenceRoute { clearPortraitFeedStandby(); return }
         let api = self.api
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
@@ -156,6 +159,8 @@ extension VideoDetailViewModel {
         }
     }
     func preparePortraitFeedStandby(for nextVideo: VideoItem) {
+        // Native AVPlayer standby is not the shared reference MPV preparation.
+        if isMacReferenceRoute { clearPortraitFeedStandby(); return }
         let nextCID = Self.portraitPlaybackCID(for: nextVideo)
         guard isPortraitFeedStandbyEngineEligible,
             PortraitFeedStandbyPolicy.shouldPrewarmStandby(
@@ -241,6 +246,15 @@ extension VideoDetailViewModel {
     /// `startsPlayback` is 播完自动切到下一条: the next video plays although the one before has stopped at its end.
     func switchToPortraitFeedVideo(_ video: VideoItem, startsPlayback: Bool = false) {
         guard allowsPortraitFeedPaging, !VideoListenQueueBuilder.representsSameVideo(video, detail) else { return }
+        if isMacReferenceRoute {
+            clearPortraitFeedStandby()
+            // Confirmed swipe/auto-advance is a content switch, not a separate
+            // playback backend. Let the same Catalog validate the declared part.
+            pendingAutomaticPlaybackIntent = startsPlayback ? true : nil
+            portraitFeedNeedsInlineContentReload = true
+            switchMacReferenceContent(to: video, preferredCID: Self.portraitPlaybackCID(for: video))
+            return
+        }
         playbackCompletionTask?.cancel()
         playbackCompletionTask = nil
         playbackCompletionTaskToken = nil
@@ -365,6 +379,13 @@ extension VideoDetailViewModel {
     }
     func retryPortraitFeedPlayback() async {
         guard allowsPortraitFeedPaging, !playURLState.isLoading else { return }
+        if isMacReferenceRoute {
+            clearPortraitFeedStandby()
+            // A retry is a fresh explicit admission, never a second take of a
+            // spent pending receipt or the independent legacy fetch chain.
+            switchMacReferenceContent(to: detail, preferredCID: selectedCID)
+            return
+        }
         let bvid = detail.bvid
         state = .loaded
         playURLState = .loading
