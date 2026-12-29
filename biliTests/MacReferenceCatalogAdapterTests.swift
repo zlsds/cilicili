@@ -219,7 +219,22 @@ import XCTest
         XCTAssertEqual(retained.plan.variant.quality,result.plan.variant.quality)
         XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"ready claim must issue no new HTTP")
         #if os(iOS)
+        // Real VM actions must reject not-yet-migrated manual pathways
+        // before altering the selected representation/part or issuing old HTTP.
+        let vm=VideoDetailViewModel(seedVideo:received.video,api:api,libraryStore:library,sessionStore:account,
+            sponsorBlockService:.shared,playbackOptions:.init(recordsPlaybackHistory:false,resumesPlaybackHistory:false,
+                usesStartupCaches:false,initialSelectedPageCID:received.cid,macReferenceReceipt:received))
+        XCTAssertTrue(vm.isMacReferenceRoute)
+        vm.selectPlayVariant(retained.plan.variant)
+        XCTAssertNil(vm.selectedPlayVariant)
+        XCTAssertNotNil(vm.transientFeedbackToast)
+        vm.selectPage(VideoPage(cid:222,page:2,part:"P2",duration:10,dimension:nil))
+        XCTAssertEqual(vm.selectedCID,Self.cid)
+        vm.setVideoListenModeEnabled(true)
+        XCTAssertEqual(vm.playbackContentMode,.video)
+        XCTAssertEqual(vm.detail.bvid,Self.bvid)
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+        vm.isPlaybackInvalidatedForNavigation=true
         #endif
     }
 
