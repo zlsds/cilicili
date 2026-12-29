@@ -95,6 +95,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     private var referenceCastPermit:ReferenceCastPermit?
     private var isStagingReferenceCastItem=false
     private var stagedReferenceCastPermit:ReferenceCastPermit?
+    private var stagedReferenceCastOwnerCurrent:(@MainActor @Sendable ()->Bool)?
     var currentReferenceCastPermit:ReferenceCastPermit? {
         guard let permit=referenceCastPermit,let receipt=referenceCastNativeItem,
               matchesReferenceCastItem(permit),
@@ -119,7 +120,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     /// No presentation, audio activation or external route is allowed during
     /// staging. The actual AVPlayerItem is loaded exactly once and retained.
     func stageReferenceCastItem(media:BiliAPIClient.CastResolvedMedia,base:PlayerStreamSource,
-        ownerCurrent:@escaping @MainActor ()->Bool) async throws {
+        ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws {
         guard viewModel==nil,let permit=media.referenceCastPermit,permit.isCurrent(),ownerCurrent(),
               !media.isLive,SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(media.url) else{throw CatalogError.changedScope}
         let source=PlayerStreamSource(metricsID:base.metricsID,videoURL:media.url,audioURL:nil,
@@ -133,16 +134,17 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     // Local generated media only; exercises the actual native candidate boundary
     // without authorizing any remote URL or pretending a cast receipt was fetched.
     func debugStageReferenceCastFixture(_ source:PlayerStreamSource,permit:ReferenceCastPermit,
-        ownerCurrent:@escaping @MainActor ()->Bool) async throws {
+        ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws {
         guard source.videoURL?.isFileURL==true,source.audioURL==nil else{throw PlayerEngineError.unsupportedMedia}
         try await stageReferenceCastSource(source,permit:permit,ownerCurrent:ownerCurrent)
     }
     #endif
     private func stageReferenceCastSource(_ source:PlayerStreamSource,permit:ReferenceCastPermit,
-        ownerCurrent:@escaping @MainActor ()->Bool) async throws {
+        ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws {
         guard viewModel==nil,!isStagingReferenceCastItem,stagedReferenceCastPermit==nil,
               permit.isCurrent(),ownerCurrent(),!Task.isCancelled else{throw CatalogError.changedScope}
         isStagingReferenceCastItem=true;stagedReferenceCastPermit=permit
+        stagedReferenceCastOwnerCurrent=ownerCurrent
         try await prepare(source:source)
         // Actual item readiness, not an asset playable flag or a second HTTP probe.
         let deadline=CACurrentMediaTime()+5
@@ -162,7 +164,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     /// Land the exact target in the already-ready, detached item. The old
     /// player remains available on seek failure, cancellation or expiry.
     func stageReferenceCastPosition(_ position:TimeInterval,permit:ReferenceCastPermit,
-        ownerCurrent:@escaping @MainActor ()->Bool) async throws {
+        ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws {
         guard isStagingReferenceCastItem,stagedReferenceCastPermit===permit,permit.isCurrent(),ownerCurrent(),
               let item=playerItem,isCurrentPlayerItem(item),item.status == .readyToPlay else{throw CatalogError.changedScope}
         guard position.isFinite,position>0.25 else{return}
@@ -195,13 +197,13 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         referenceCastPermit=permit;referenceCastTerminalItem=nil
         referenceCastNativeItem = .init(ownerID:ownerID,planGeneration:planGeneration,
             playbackGeneration:playbackGeneration,itemID:ObjectIdentifier(item),permitID:permit.id)
-        isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil
+        isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil;stagedReferenceCastOwnerCurrent=nil
         return true
     }
     func discardStagedReferenceCastItem() {
         guard viewModel==nil else{return}
         isStopped=true;playbackGeneration &+= 1;prepareRequestGeneration &+= 1
-        clearReferenceCastItem();isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil
+        clearReferenceCastItem();isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil;stagedReferenceCastOwnerCurrent=nil
         tearDownCurrentItemForReplacement()
         source=nil
     }
@@ -856,7 +858,14 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         let referenceContext = viewModel?.referencePlaybackContext
         let referenceOwner = viewModel?.referencePlaybackOwnerID
         let referencePlanGeneration = referenceContext?.planGeneration
+        let stagedCastPermit=isStagingReferenceCastItem ? stagedReferenceCastPermit:nil
+        let stagedCastOwnerCurrent=isStagingReferenceCastItem ? stagedReferenceCastOwnerCurrent:nil
         let referenceIsCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+            if let stagedCastPermit {
+                guard let self,self.isStagingReferenceCastItem,self.stagedReferenceCastPermit===stagedCastPermit,
+                      stagedCastPermit.isCurrent(),stagedCastOwnerCurrent?()==true else{return false}
+                return true
+            }
             guard let referenceContext else { return true }
             guard let self, let referenceOwner else { return false }
             return self.viewModel?.referencePlaybackContext === referenceContext
@@ -920,10 +929,11 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         let prepared: PreparedPlayerItem
         do {
             #if DEBUG
-                if referenceContext != nil, let debugReferencePrepareBarrier {
+                if referenceContext != nil || stagedCastPermit != nil, let debugReferencePrepareBarrier {
                     try await debugReferencePrepareBarrier()
                 }
             #endif
+            guard referenceIsCurrent(),!Task.isCancelled else{throw CancellationError()}
             prepared = try await Self.makePlayerItem(source: source,
                 onRemoteFailure: { [weak self] reason in
                     guard referenceIsCurrent() else { return }
@@ -1213,7 +1223,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         publishPlaybackState(.paused)
     }
     func stop() {
-        referenceNativeItem=nil;referenceTerminalItem=nil;clearReferenceCastItem();isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil
+        referenceNativeItem=nil;referenceTerminalItem=nil;clearReferenceCastItem();isStagingReferenceCastItem=false;stagedReferenceCastPermit=nil;stagedReferenceCastOwnerCurrent=nil
         setCurrentPiPForwardBufferActive(false)
         #if DEBUG
             debugRecoveryEvent("sessionEnded", fields: ["reason": "itemOrSessionTransition"])
@@ -2142,7 +2152,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             && !(allowsStartupFirstFrameSuppression && viewModel?.isSuppressingAudioForStartupFirstFrame == true)
         return PlaybackAudioSessionEligibility(
             isStopped: isStopped,
-            isStandbyPrewarm: isStandbyPrewarmMode || viewModelStandby,
+            isStandbyPrewarm: isStagingReferenceCastItem || isStandbyPrewarmMode || viewModelStandby,
             isTemporaryAudioSuppressed: effectiveAudioSuppressed,
             isViewModelTerminated: viewModelTerminated,
             isCoordinatorActive: coordinatorActive,
