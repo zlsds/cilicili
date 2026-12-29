@@ -275,9 +275,10 @@ import XCTest
             XCTAssertEqual(partEvents.filter{$0=="viewStart"}.count,1)
             XCTAssertEqual(partEvents.filter{$0=="wbiStart"}.count,1)
 
-            MacReferenceHTTPFixture.reset(holdsViewForWBI:true)
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
             #if os(macOS)
-            let (movie,selected,receipt)=try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:nil,cid:222,expectedAuth:auth)
+            let (movie,selected,receipt)=try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:nil,cid:222,
+                expectedAuth:auth,permitsExplicitRawOverlap:false)
             let (resumePlan,_,resumeCID,_)=try await catalog.stream(movie,selectedCID:selected,entryIntent:.historyContinuation,
                 expectedAuth:auth,resolvedSearchReceipt:receipt)
             XCTAssertEqual(resumeCID,222)
@@ -295,7 +296,11 @@ import XCTest
             XCTAssertNotNil(resumedReceipt.take(bvid:Self.bvid,cid:222))
             XCTAssertFalse(resumedReceipt.referenceColdStartupAuthorized)
             #endif
-            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,1)
+            let resumeEvents=MacReferenceHTTPFixture.events()
+            XCTAssertEqual(resumeEvents.filter{$0=="wbiStart"}.count,1)
+            XCTAssertEqual(resumeEvents.filter{$0=="viewStart"}.count,1,"one already-verified /view receipt is enough")
+            XCTAssertLessThan(try XCTUnwrap(resumeEvents.firstIndex(of:"viewBody")),
+                try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),"history continuation forbids early raw WBI")
 
             MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
             #if os(macOS)
