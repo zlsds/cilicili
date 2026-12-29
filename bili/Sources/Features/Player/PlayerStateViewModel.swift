@@ -870,6 +870,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
     /// owner as pre-native preparation. No second mobile URL/quality resolver.
     func recoverReferencePlaybackFailure(reason:HLSBridgeFailureReason?,preservedIntent:Bool)->Bool {
         guard let context=referencePlaybackContext else{return false}
+        if referenceForwardPiPController != nil {
+            // A real current native terminal failure wins over a pending
+            // screen transition. Do not hide it behind an expired-manifest
+            // fetch or admit a second shared recovery request.
+            cancelReferenceNativeRecovery()
+            return false
+        }
         if referenceNativeRecoveryTask != nil{return true}
         if let reason,let av=engine as? AVPlayerHLSBridgeEngine,let item=av.currentReferenceTerminalItem {
             return refreshReferenceAVDeclaration(av:av,context:context,item:item,trigger:.terminal(reason),
@@ -7653,6 +7660,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     /// Actual standby native PiP demand; refresh the current exact signed
     /// declaration with the same Mac recovery owner before replacing MPV.
     /// The temporary standby clip is never treated as an admissible user item.
+    private typealias StandbyPiPNativeHandoff=(player:AVPlayer,layer:AVPlayerLayer,controller:AVPictureInPictureController)
     private func refreshReferenceForwardPiP(candidate:MPVPlayerRenderingEngine,context:ReferencePlaybackContext,
         anchor:MPVStandbyPictureInPictureAnchor,controller:AVPictureInPictureController)->Bool {
         if referenceForwardPiPController===controller,referenceNativeRecoveryTask != nil{return true}
@@ -7682,6 +7690,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         candidate.suspendVideoSurfaceForBackgroundPlayback()
         let bgTaskID=beginStandbyPiPBackgroundTask()
         referenceNativeRecoveryTask=Task{@MainActor [weak self,weak candidate,weak context,weak controller] in
+            defer{recovery.abandonDeclaredRefresh(ticket)}
             guard let self,let candidate,let context,let controller else{return}
             defer{
                 self.endStandbyPiPBackgroundTask(bgTaskID)
@@ -7693,24 +7702,54 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             do{
                 let result=try await recovery.resolveDeclaredRefresh(ticket,ownerCurrent:current)
+                let resumeTime=max(self.currentTime,candidate.snapshot(durationHint:self.durationHint).currentTime ?? 0)
                 guard current(),!Task.isCancelled,
-                      context.canPrepareRecoveredAVTransition(result.plan,base:base,position:self.currentTime),
-                      context.commitRecoveredPlan(result.plan,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,
-                        base:base,apply:{self.commitReferenceRecoveredSource(expected:base,replacement:$0,fence:fence,engine:candidate)}) != nil else{return}
-                // No await between the exact plan commit and real handoff.
+                      context.canPrepareRecoveredAVTransition(result.plan,base:base,position:resumeTime) else{return}
+                // Claim the actual native standby anchor before changing the
+                // selected plan. If the exact source commitment fails, retire
+                // only that temporary placeholder and retain old native media.
+                var handoff:StandbyPiPNativeHandoff?
                 let didStart=self.referenceForwardPiPDidStart
-                self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil
-                self.referenceForwardPiPController=nil;self.referenceForwardPiPDidStart=false
-                self.beginStandbyPictureInPictureHandoffToAVPlayer()
-                if self.isSwappedToAVPlayerForMPVBackgroundPiP,self.pictureInPictureController===controller {
-                    if didStart {self.finishPictureInPictureNativeDidStart()}
-                }else{self.rejectReferenceForwardPiP(controller,reason:"handoffNotAdopted")}
+                guard context.commitRecoveredPlan(result.plan,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,
+                    base:base,apply:{replacement in
+                        guard current(),let actual=anchor.detachAndTakeOwnershipForHandoff() else{return false}
+                        handoff=actual
+                        return self.commitReferenceRecoveredSource(expected:base,replacement:replacement,fence:fence,engine:candidate)
+                    },beforePublish:{
+                        guard let handoff else{return}
+                        self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil
+                        self.referenceForwardPiPController=nil;self.referenceForwardPiPDidStart=false
+                        self.performStandbyPictureInPictureHandoff(source:self.streamSourceForPreparation(),resumeTime:resumeTime,
+                            anchor:anchor,handoff:handoff)
+                        if didStart {self.finishPictureInPictureNativeDidStart()}
+                    }) != nil else{
+                    if let handoff {
+                        self.discardUnadoptedReferencePiPHandoff(anchor:anchor,handoff:handoff,candidate:candidate)
+                    }
+                    return
+                }
             }catch{
                 // The defer performs exact failure cleanup, without a second fetch.
                 return
             }
         }
         return true
+    }
+    private func discardUnadoptedReferencePiPHandoff(anchor:MPVStandbyPictureInPictureAnchor,
+        handoff:StandbyPiPNativeHandoff,candidate:MPVPlayerRenderingEngine) {
+        handoff.controller.delegate=nil
+        handoff.controller.stopPictureInPicture()
+        anchor.disableLooping()
+        handoff.player.pause()
+        handoff.player.replaceCurrentItem(with:nil)
+        handoff.layer.player=nil
+        handoff.layer.removeFromSuperlayer()
+        if standbyPiPAnchor===anchor {standbyPiPAnchor=nil}
+        guard !isTerminated,engine===candidate else{return}
+        didFailStandbyPiPHandoff=true;isCustomPictureInPictureStarting=false
+        if UIApplication.shared.applicationState == .active {candidate.restoreVideoSurfaceAfterBackgroundPlayback()}
+        else if UIApplication.shared.applicationState == .background {pauseForBackgroundPictureInPictureDismissal()}
+        syncPictureInPictureState()
     }
     private func rejectReferenceForwardPiP(_ controller:AVPictureInPictureController,reason:String) {
         guard !isTerminated,!isSwappedToAVPlayerForMPVBackgroundPiP,
@@ -7749,6 +7788,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard let anchor = standbyPiPAnchor,
             let handoff = anchor.detachAndTakeOwnershipForHandoff()
         else { return }
+        performStandbyPictureInPictureHandoff(source:source,resumeTime:resumeTime,anchor:anchor,handoff:handoff)
+    }
+    private func performStandbyPictureInPictureHandoff(source:PlayerStreamSource,resumeTime:TimeInterval,
+        anchor:MPVStandbyPictureInPictureAnchor,handoff:StandbyPiPNativeHandoff) {
         let targetRate = playbackRate
         let targetVolume = volume
         let targetMuted = isMuted

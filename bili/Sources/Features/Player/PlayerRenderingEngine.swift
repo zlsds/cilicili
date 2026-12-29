@@ -181,7 +181,8 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
         return true
     }
     func commitRecoveredPlan(_ candidate:MacDeclaredPlaybackPlan,expected:MacDeclaredPlaybackPlan,ownerID:UUID,
-                             base:PlayerStreamSource,apply:(PlayerStreamSource)->Bool)->PlayerStreamSource? {
+                             base:PlayerStreamSource,apply:(PlayerStreamSource)->Bool,
+                             beforePublish:(()->Void)?=nil)->PlayerStreamSource? {
         guard owns(ownerID:ownerID),MacEarlyAudioRefreshOwnership.matchesPlanIdentity(currentPlan,expected,
                 compatibility:expected.usesAudioCompatibilityFallback),
               canAdoptRecoveredPlan(candidate),
@@ -189,6 +190,7 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
               apply(source) else{return nil}
         retireNativeQueuePermit()
         currentPlan=candidate;planGeneration &+= 1
+        beforePublish?()
         onPlanCommitted?(candidate)
         return source
     }
