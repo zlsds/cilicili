@@ -3,6 +3,7 @@ import XCTest
 #if os(iOS)
 import AVFoundation
 import QuartzCore
+import os
 #endif
 #if os(macOS)
 @testable import CiliciliMac
@@ -124,7 +125,11 @@ import QuartzCore
     func testReferenceCastActualStagedItemAndSeekPreservedAtCommit() async throws {
         let source=try await localStagingFixture()
         defer{if let url=source.videoURL{try? FileManager.default.removeItem(at:url)}}
-        let engine=AVPlayerHLSBridgeEngine(),owner=OwnerState()
+        let activations=OSAllocatedUnfairLock(initialState:0)
+        let audio=PlaybackAudioSession(usesBackgroundActivation:true,deactivate:{true},asyncActivate:{
+            activations.withLockUnchecked{$0+=1};return true
+        })
+        let engine=AVPlayerHLSBridgeEngine(audioSession:audio),owner=OwnerState()
         defer{engine.discardStagedReferenceCastItem()}
         let permit=ReferenceCastPermit(expiresAt:Date().addingTimeInterval(120),ownerIsCurrent:{owner.current})
         XCTAssertFalse(engine.commitStagedReferenceCastItem(permit:permit,ownerID:UUID(),planGeneration:1))
@@ -136,6 +141,8 @@ import QuartzCore
         try await engine.stageReferenceCastPosition(0.5,permit:permit,ownerCurrent:{owner.current})
         XCTAssertTrue(engine.commitStagedReferenceCastItem(permit:permit,ownerID:UUID(),planGeneration:1))
         XCTAssertTrue(item===engine.debugCurrentPlayerItem)
+        XCTAssertEqual(activations.withLockUnchecked{$0},0)
+        XCTAssertFalse(audio.isActiveForPlayback)
         // A detached candidate is not an active native owner until VM binding.
         XCTAssertNil(engine.currentReferenceCastPermit)
     }
@@ -150,6 +157,35 @@ import QuartzCore
         owner.current=false
         XCTAssertFalse(engine.commitStagedReferenceCastItem(permit:permit,ownerID:UUID(),planGeneration:1))
         XCTAssertNil(engine.currentReferenceCastPermit)
+    }
+    @MainActor private final class CastStageGate {
+        var continuation:CheckedContinuation<Void,Never>?
+        func wait() async {await withCheckedContinuation{continuation=$0}}
+        func release(){let c=continuation;continuation=nil;c?.resume()}
+    }
+    func testReferenceCastHeldPrepareRetiresBeforeActualItemInstallAndAudioActivation() async throws {
+        let source=try await localStagingFixture()
+        defer{if let url=source.videoURL{try? FileManager.default.removeItem(at:url)}}
+        let gate=CastStageGate(),owner=OwnerState(),activations=OSAllocatedUnfairLock(initialState:0)
+        let audio=PlaybackAudioSession(usesBackgroundActivation:true,deactivate:{true},asyncActivate:{
+            activations.withLockUnchecked{$0+=1};return true
+        })
+        let engine=AVPlayerHLSBridgeEngine(audioSession:audio)
+        defer{gate.release();engine.discardStagedReferenceCastItem()}
+        let permit=ReferenceCastPermit(expiresAt:Date().addingTimeInterval(120),ownerIsCurrent:{owner.current})
+        engine.debugReferencePrepareBarrier={await gate.wait()}
+        let task=Task {try await engine.debugStageReferenceCastFixture(source,permit:permit,ownerCurrent:{owner.current})}
+        let deadline=CACurrentMediaTime()+2
+        while gate.continuation==nil && CACurrentMediaTime()<deadline{try await Task.sleep(for:.milliseconds(10))}
+        guard gate.continuation != nil else{task.cancel();XCTFail("actual staged prepare did not enter held boundary");return}
+        XCTAssertNil(engine.debugCurrentPlayerItem)
+        XCTAssertEqual(activations.withLockUnchecked{$0},0)
+        owner.current=false;gate.release()
+        do{try await task.value;XCTFail("retired permit installed native item")}catch{}
+        XCTAssertNil(engine.debugCurrentPlayerItem)
+        XCTAssertFalse(engine.commitStagedReferenceCastItem(permit:permit,ownerID:UUID(),planGeneration:1))
+        XCTAssertEqual(activations.withLockUnchecked{$0},0)
+        XCTAssertFalse(audio.isActiveForPlayback)
     }
     #endif
     #endif
