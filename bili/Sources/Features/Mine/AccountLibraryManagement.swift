@@ -818,9 +818,14 @@ private struct ConditionalSearchableModifier: ViewModifier {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var openReferenceHistoryRouteAction: ((VideoItem, Int, Double, CloudHistoryReadRequest) -> Void)? = nil
+}
 struct AccountLibraryManagedVideoRow: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
+    @Environment(\.openReferenceHistoryRouteAction) private var openReferenceHistoryRoute
+    @Environment(\.shouldAllowVideoRouteTap) private var shouldAllowVideoRouteTap
     let item: AccountVideoEntry
     let timestampTitle: String
     let isEditing, canManage: Bool
@@ -828,6 +833,7 @@ struct AccountLibraryManagedVideoRow: View {
     var isHistoryList = false
     var removalActionTitle = "移除"
     var formattedTimestampOverride: String? = nil
+    var referenceHistoryReadRequest: (() -> CloudHistoryReadRequest?)? = nil
     var onActionFeedback: ((Bool, String) -> Void)? = nil
     let remove: () -> Void
     var body: some View {
@@ -855,6 +861,23 @@ struct AccountLibraryManagedVideoRow: View {
                 LibraryVideoRow(
                     item: item, timestampTitle: timestampTitle, badgeText: badgeText,
                     formattedTimestampOverride: formattedTimestampOverride)
+            } else if isHistoryList, MacReferencePlaybackMode.isEnabled, let cid = item.cid, cid > 0,
+                      let target = item.resumeTime, target.isFinite, target > 0.25,
+                      let openReferenceHistoryRoute, let referenceHistoryReadRequest {
+                Button {
+                    guard shouldAllowVideoRouteTap?() ?? true else { return }
+                    guard let request = referenceHistoryReadRequest() else {
+                        onActionFeedback?(false, "观看记录已变化，请刷新")
+                        return
+                    }
+                    let intent = StartupTapMeasurementLedger.shared.begin(bvid: item.bvid, cid: cid, source: "routeButton")
+                    StartupAcceptedActionContext.$intent.withValue(intent) {
+                        openReferenceHistoryRoute(item.videoItem, cid, target, request)
+                    }
+                } label: {
+                    LibraryVideoRow(item: item, timestampTitle: timestampTitle, badgeText: badgeText,
+                                    formattedTimestampOverride: formattedTimestampOverride)
+                }.buttonStyle(.plain)
             } else {
                 VideoRouteLink(item.videoItem) {
                     LibraryVideoRow(
@@ -1432,6 +1455,7 @@ struct AccountLibraryListPage: View {
             isHistoryList: true,
             removalActionTitle: "删除",
             formattedTimestampOverride: timestampOverride,
+            referenceHistoryReadRequest: { viewModel.referenceHistoryRequest(for: item, displayToken: displayToken) },
             onActionFeedback: { isSuccess, message in
                 withAnimation(reduceMotion ? nil : .spring(duration: 0.24)) {
                     rowActionNotice = SearchActionFeedbackNotice(isSuccess: isSuccess, message: message)
