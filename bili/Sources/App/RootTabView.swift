@@ -288,7 +288,9 @@ struct RootTabView: View {
                     hidesHomeIndicator: hidesGlobalHomeIndicator
                 ).frame(width: 0, height: 0).allowsHitTesting(false)
             }
-        }.environment(\.openVideoAction, openVideo).environment(\.openLiveRoomAction, openLiveRoom).environment(
+        }.environment(\.openVideoAction, openVideo)
+            .environment(\.openReferenceHistoryRouteAction,openReferenceHistory)
+            .environment(\.openLiveRoomAction, openLiveRoom).environment(
             \.prewarmVideoRouteAction, beginPlaybackPreload
         ).environment(\.speculateVideoRouteAction, beginSpeculativePlaybackPreload).environment(\.openPgcSeasonRouteAction, openPgcSeasonRoute).environment(
             \.openVideoOwnerRouteAction, openVideoOwnerRoute
@@ -1081,6 +1083,23 @@ struct RootTabView: View {
         withAnimation(.smooth(duration: 0.30)) { appendActiveRootRoute(route) }
     }
     func openVideo(_ video: VideoItem) { openVideoPayload(video: video, route: .video(video), traceSource: "openVideo") }
+    func openReferenceHistory(_ video:VideoItem,_ cid:Int,_ target:Double,_ sourceRequest:CloudHistoryReadRequest) {
+        guard MacReferencePlaybackMode.isEnabled else{openVideo(video);return}
+        guard !InAppMiniPlayerCoordinator.shared.hasRetainedSession(for:video),
+              !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for:video) else{
+            playbackLinkIssue="参考后端当前无法接管已有小窗"
+            return
+        }
+        cancelPlaybackLinkResolution()
+        recentPlaybackPreloadGate.cancelAdmission()
+        do{
+            let pending=try dependencies.api.macReferenceCoordinator.beginHistory(video:video,cid:cid,target:target,sourceRequest:sourceRequest)
+            openVideoPayload(video:video,route:.referenceCard(video,pending),traceSource:"macReferenceHistory",
+                prewarmsStartup:false,acceptsAction:true,confirmedAdmissionOverride:pending.confirmedAt)
+        }catch{
+            playbackLinkIssue="参考后端历史续播请求失败：\(error.localizedDescription)"
+        }
+    }
     /// Taps in the home feed (Issue #78). Only "推荐" honors the home video playback mode; every other entry
     /// point, including "热门", deep links, startup restore and picture-in-picture restore, keeps `openVideo`.
     func openHomeFeedVideo(_ video: VideoItem, mode: HomeFeedMode) {
