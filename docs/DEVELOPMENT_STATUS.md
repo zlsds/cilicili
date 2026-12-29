@@ -2,6 +2,18 @@
 
 更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 下个版本待办：UI 与旧回归断言复核（2026-12-30）
+
+1156 `9e6eef66` 的实际 Mac/iOS 基线与 1158 预备候选 R4 `422b1a98` 的 1313 项真实门禁中，以下 7 个不同测试方法仍失败（Mac 同一方法在 default/native 各出现一次，共 8 项）。本次共享取流/准备改动未引入这些失败；真实设备 UI 结论仍未验证。逐项审查设计是否已变化、夹具是否陈旧，**不得用放宽断言掩盖真实问题**。
+
+- [ ] P1 功能复核：`PortraitFeedContinuationTests.testPortraitFeedStandbyEligibilityBlocksMPVAndCleansUpFailedEntry`（L1244–1245）模拟 AVPlayer 预热后切换 AirPlay，standby entry 未清空、原 player 未终止。验证真实 AirPlay 路由下是否出现错误接管或残留，明确旧播放器所有权后修复或改正夹具。
+- [ ] `PlayerFormalPlaybackConfigurationTests.testAdaptivePlayerControlMetricsScaleAcrossPhoneDuoAndIPad`（L108/114）横屏全屏控制高度实际 36pt，旧期望 iPhone40/iPad44pt。对照当前设计与两端实机，不盲目改回旧高度。
+- [ ] `PlayerFormalPlaybackConfigurationTests.testAppTypographyUsesSemanticVideoTitleRoles`（L838–839）feed/compact 标题 17/15pt vs UIKit 当前参考 16/14pt；`testNativeTypographyUsesPreferredUIKitFontAndResetsRichTextLineSpacing`（L886）动态正文 17 vs 16pt；`testRetiredTypographyKeyDoesNotChangeFormalDynamicBodyTypography`（L899）同 17 vs 16pt。统一明确 content size category 后复核字体角色和无额外行距要求，保留可访问性测试。
+- [ ] `PortraitFeedContinuationTests.testResolvedCoverAspectRatioPrefersVideoDimensionOverMismatchedCoverImage`（L812–813）9:16 视频封面在 440×956 容器中实际 fit 高 782.22、Y=86.89，旧期望填满 956、Y=0。确认产品 fit/fill 约定和封面比例不变，实机复核后决定视觉或夹具修正。
+- [ ] `MacVideoDetailTests.testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry`（L268）仅源码字面量 `CommentHeaderBar(` 缺失；圆形刷新、无 sheet、无加载更多、评论树/相关视频 retry 的同方法其他断言通过。实际 UI 若保持一致，应更新陈旧字符串测试为行为/共享布局合同，而非恢复废弃组件名。
+
+以上仅是后续调查待办；不属于当前共享后端候选的 UI 修改，不把已知断言失败记作已修复或已证实真实 UI 缺陷。
+
 ## Live HLS 独立稳态缓冲（隔离候选）
 
 - 只对已首帧、真实 live HLS（直连/现有 proxy）且 Wi-Fi/wired 同类非保守环境使用 3 秒前向偏好；startup 0.06 秒、VOD、蜂窝/受限/低电/温控和现有 AV 自动等待逻辑不变。可信的单一 seekable 窗口可限制增量，未知或近边缘不视作零前向可用，不做 seek、不搬移播放位置、不承诺实际下载/时延。
