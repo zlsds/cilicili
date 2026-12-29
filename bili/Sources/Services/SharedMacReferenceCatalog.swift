@@ -1026,6 +1026,81 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         Task{await relatedBroker.invalidate()}
         credentialEpochs.invalidateChanged(current:{self.requestScope($0)},retire:{$0.cancelAll()})
     }
+    /// The one existing exact signed request path for manual expiry, audio
+    /// recovery, and a terminal/expired current declared playback plan.
+    private func freshExactDeclaredManifest(movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,
+        key:StartupWarmKey,quality:Int,codec:VideoCodecPreference,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> MacRenditionManifest {
+        let fence:@MainActor @Sendable ()->Bool={[self] in
+            ownerIsCurrent() && isPlayURLRequestCurrent(movie,auth:auth,key:key)
+        }
+        try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+        let raw:PlayURLData
+        if movie.isPGC {
+            raw=try await fetchPGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:quality,
+                codec:codec,exactRendition:true,extraFence:fence)
+        }else{
+            raw=try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:quality,extraFence:fence)
+        }
+        try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+        let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
+        return MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
+    }
+
+    /// Refresh a current declaration, not an audio failure. The exact selected
+    /// video and audio spec (or single integrated DURL) must survive; an expired
+    /// address or an AV/HLS transport terminal cannot authorize a codec/quality/
+    /// audio downgrade. This method does not reserve a budget; its shared owner
+    /// must already have reserved the one exact fresh request.
+    func freshDeclaredRecoveryPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> MacDeclaredPlaybackPlan {
+        try Task.checkCancellation()
+        let requested=MacRenditionKey(original.variant)
+        let progressive=SharedReferenceDASHPreparation.isSingleProgressive(original)
+        guard ownerIsCurrent(),isCurrentSelection(original),NetworkPathSnapshot.shared.networkUnavailable != true,
+              original.manualManifest?.bvid==movie.bvid,original.manualManifest?.cid==cid,
+              requested != nil || progressive else{throw CatalogError.changedScope}
+        let auth=snapshot(),key=startupKey(movie,auth:auth)
+        let codec=requested.map{VideoCodecPreference(codecOrder:[$0.codec])} ?? .automatic
+        let source=try await freshExactDeclaredManifest(movie:movie,cid:cid,auth:auth,key:key,
+            quality:original.variant.quality,codec:codec,ownerIsCurrent:{[self] in
+                ownerIsCurrent() && isCurrentSelection(original) && NetworkPathSnapshot.shared.networkUnavailable != true
+            })
+        try Task.checkCancellation()
+        guard ownerIsCurrent(),isCurrentSelection(original),startupKey(movie,auth:auth)==key,
+              PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) else{throw CatalogError.changedScope}
+        let data:PlayURLData
+        if let requested,let oldVideo=original.variant.videoStream,let oldAudio=original.variant.audioStream,
+           let exact=source.exactData(for:requested,matchingAudio:oldAudio),
+           let same=MacRenditionManifest.withDeclaredVideo((exact.dash?.video ?? []).filter{MacEarlyAudioFreshResult.sameVideoSpec($0,oldVideo)},in:exact) {
+            data=same
+        }else if progressive,source.data.quality==original.variant.quality,source.data.durl?.count==1 {
+            let raw=source.data
+            data=PlayURLData(code:raw.code,message:raw.message,durl:raw.durl,dash:nil,quality:raw.quality,
+                acceptQuality:raw.acceptQuality,acceptDescription:raw.acceptDescription,supportFormats:raw.supportFormats,lastPlayTime:raw.lastPlayTime,lastPlayCID:raw.lastPlayCID)
+        }else{throw CatalogError.unsupported}
+        guard var next=MacDeclaredPlaybackPlan.resolve(data:data,scope:key.scope.network,credentialVersion:auth.version,accountMID:auth.accountMID,
+            codec:codec,preferredQuality:original.variant.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
+            prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested,
+            networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence()),
+            next.variant.quality==original.variant.quality,next.variant.dynamicRange==original.variant.dynamicRange,
+            next.variant.codec==original.variant.codec else{throw CatalogError.unsupported}
+        next=next.retaining(source)
+        if let requested {
+            guard MacRenditionKey(next.variant)==requested,let freshVideo=next.variant.videoStream,let oldVideo=original.variant.videoStream,
+                  MacEarlyAudioFreshResult.sameVideoSpec(freshVideo,oldVideo),let freshAudio=next.variant.audioStream,
+                  let oldAudio=original.variant.audioStream,MPVAudioCompatibilityPolicy.sameSpec(freshAudio,oldAudio) else{throw CatalogError.unsupported}
+            if original.usesAudioCompatibilityFallback {
+                let candidates=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:next.audioCandidates,knownFailedURLs:next.knownFailedAudioCandidates)
+                guard let retained=next.replacingRecoveryAudio(stream:freshAudio,candidates:candidates,excluded:[],
+                    compatibility:true,continuity:original.audioContinuitySettings) else{throw CatalogError.unsupported}
+                next=retained
+            }
+        }else{guard SharedReferenceDASHPreparation.isSingleProgressive(next) else{throw CatalogError.unsupported}}
+        guard ownerIsCurrent(),isCurrentSelection(next),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
+        return next
+    }
+
     func exactManualPlan(movie:Movie, cid:Int, original:MacDeclaredPlaybackPlan, requested:MacRenditionKey,
         retainedAudio:MacAudioContinuityReceipt?=nil,
         ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool={true}) async throws -> MacDeclaredPlaybackPlan {
@@ -1035,19 +1110,8 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         // Use the currently advertised same-CID result, or refresh through the authenticated normal path.
         var source=stored
         if !PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) {
-            if movie.isPGC {
-                // A manual rendition is not the global default: use the exact
-                // selected codec/quality, and revalidate against the fresh manifest.
-                let raw=try await fetchPGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:requested.quality,
-                    codec:VideoCodecPreference(codecOrder:[requested.codec]),exactRendition:true,extraFence:{ownerIsCurrent() && self.isCurrentSelection(original)})
-                let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
-                source=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
-            }else{
-                let raw=try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,
-                    quality:requested.quality,extraFence:{ownerIsCurrent() && self.isCurrentSelection(original)})
-                let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
-                source=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
-            }
+            source=try await freshExactDeclaredManifest(movie:movie,cid:cid,auth:auth,key:key,quality:requested.quality,
+                codec:VideoCodecPreference(codecOrder:[requested.codec]),ownerIsCurrent:{ownerIsCurrent() && self.isCurrentSelection(original)})
         }
         try Task.checkCancellation()
         guard ownerIsCurrent(),source.cid==cid,isCurrentSelection(original),startupKey(movie,auth:auth)==key else { throw CatalogError.changedScope }
@@ -1140,21 +1204,10 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             else{throw CatalogError.changedScope}
             source=prefetched.manifest
         }else{
-            let raw:PlayURLData
-            if movie.isPGC{
-                raw=try await fetchPGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:requested.quality,
-                    codec:VideoCodecPreference(codecOrder:[requested.codec]),exactRendition:true,extraFence:{
-                        ownerIsCurrent() && self.isCurrentSelection(original) && cdnConfiguration.permits(.current(defaults:self.referenceAuthority.defaults))
-                    })
-            }else{
-                raw=try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,
-                    quality:requested.quality,extraFence:{
-                        ownerIsCurrent() && self.isCurrentSelection(original) && cdnConfiguration.permits(.current(defaults:self.referenceAuthority.defaults))
-                    })
-            }
-            let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
-            source=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,
-                backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
+            source=try await freshExactDeclaredManifest(movie:movie,cid:cid,auth:auth,key:key,quality:requested.quality,
+                codec:VideoCodecPreference(codecOrder:[requested.codec]),ownerIsCurrent:{
+                    ownerIsCurrent() && self.isCurrentSelection(original) && cdnConfiguration.permits(.current(defaults:self.referenceAuthority.defaults))
+                })
         }
         try Task.checkCancellation()
         guard ownerIsCurrent(),isCurrentSelection(original),startupKey(movie,auth:auth)==key,cdnConfiguration.permits(.current(defaults:referenceAuthority.defaults)) else{throw CatalogError.changedScope}
