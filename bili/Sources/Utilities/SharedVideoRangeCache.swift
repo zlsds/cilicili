@@ -30,6 +30,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     private var publishedResult: Result<Data, Error>?
     private var isFinishing = false, startWasCalled = false, cancellationRequested = false, isInvalidated = false
     private var publicationEpoch: UInt64 = 0
+    private var activeFinishingEpoch: UInt64?
     private var producerTask: Task<Void, Never>?
     private var completionHandler: Completion?
     init(hasExternalOwner: Bool = false) { self.hasExternalOwner = hasExternalOwner }
@@ -127,6 +128,8 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             let task = producerTask
             producerTask = nil
             if isFinishing {
+                isFinishing = false
+                activeFinishingEpoch = nil
                 let cancelled: Result<Data, Error> = .failure(CancellationError())
                 publishedResult = cancelled
                 registeredLeases.removeAll(keepingCapacity: false)
@@ -154,6 +157,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             let finalResult = (cancellationRequested || isInvalidated) ? .failure(CancellationError()) : proposedResult
             let capturedEpoch = publicationEpoch
             isFinishing = true
+            activeFinishingEpoch = capturedEpoch
             producerTask = nil
             let callback = completionHandler
             completionHandler = nil
@@ -209,9 +213,36 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
         waiters.removeAll(keepingCapacity: false)
         return list
     }
+    fileprivate func publishCompletionResult(_ result: Result<Data, Error>) -> Result<Data, Error> {
+        let (finalResult, continuations): (
+            Result<Data, Error>,
+            [(CheckedContinuation<Data, Error>, Result<Data, Error>)]
+        ) = lock.withLock {
+            isFinishing = false
+            let expectedEpoch = activeFinishingEpoch
+            activeFinishingEpoch = nil
+            if let existing = publishedResult { return (existing, []) }
+            let resolved: Result<Data, Error>
+            if isInvalidated || cancellationRequested
+                || (expectedEpoch != nil && publicationEpoch != expectedEpoch)
+            {
+                resolved = .failure(CancellationError())
+            } else {
+                resolved = result
+            }
+            publishedResult = resolved
+            producerTask = nil
+            completionHandler = nil
+            registeredLeases.removeAll(keepingCapacity: false)
+            return (resolved, resolveAllWaitersLocked(with: resolved))
+        }
+        for (continuation, waiterResult) in continuations { continuation.resume(with: waiterResult) }
+        return finalResult
+    }
     private func publish(_ result: Result<Data, Error>, expectedEpoch: UInt64) {
         let continuations: [(CheckedContinuation<Data, Error>, Result<Data, Error>)] = lock.withLock {
             isFinishing = false
+            activeFinishingEpoch = nil
             guard publishedResult == nil else { return [] }
             let finalResult: Result<Data, Error>
             if isInvalidated || cancellationRequested || publicationEpoch != expectedEpoch {
@@ -547,6 +578,8 @@ actor VideoRangeCache {
     private var trimTask: Task<Void, Never>?
     #if DEBUG
         private var beforeFinishBufferedFetchHook: (@Sendable () async -> Void)?
+        private var afterEnterFinishBufferedFetchHook: (@Sendable () async -> Void)?
+        private var afterAwaitBufferedLeaseHook: (@Sendable () async -> Void)?
     #endif
     init(rootURL: URL? = nil) {
         self.rootURL = rootURL ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -646,19 +679,27 @@ actor VideoRangeCache {
             return (cached, .cache)
         }
         try Task.checkCancellation()
+        let capturedGlobalEpoch = cacheEpoch
+        let capturedMediaGeneration = currentInvalidationGeneration(for: url)
         let key = pendingKey(url: url, range: range)
         if let pendingFetch = pendingFetches[key], let lease = pendingFetch.joinLease() {
             #if DEBUG && os(iOS)
                 recoveryContext?.record("rangeTaskJoined", owner: recoveryTaskOwners[key], url: url, range: range,
                     fields: ["joinKind": "exact"])
             #endif
-            return (try await lease.value, .pending)
+            let data = try await lease.value
+            try await validatePostAwaitBufferedLease(
+                globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
+                url: url, admission: admission)
+            return (data, .pending)
         }
         if let pendingLease = containingPendingFetch(url: url, range: range) {
-            return (try await pendingLease.value, .pending)
+            let data = try await pendingLease.value
+            try await validatePostAwaitBufferedLease(
+                globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
+                url: url, admission: admission)
+            return (data, .pending)
         }
-        let capturedGlobalEpoch = cacheEpoch
-        let capturedMediaGeneration = currentInvalidationGeneration(for: url)
         let pendingFetch = VideoRangeSharedFetch()
         let lease = pendingFetch.makeLease()
         #if DEBUG && os(iOS)
@@ -685,27 +726,76 @@ actor VideoRangeCache {
                     await self.finishBufferedFetch(
                         pendingFetch, url: url, range: range,
                         globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
-                        result: result)
+                        admission: admission, result: result)
                 }
             #else
                 await self.finishBufferedFetch(
                     pendingFetch, url: url, range: range,
                     globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
-                    result: result)
+                    admission: admission, result: result)
             #endif
         }
-        return (try await lease.value, .remote)
+        let data = try await lease.value
+        try await validatePostAwaitBufferedLease(
+            globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
+            url: url, admission: admission)
+        return (data, .remote)
+    }
+    private func validatePostAwaitBufferedLease(
+        globalEpoch: UInt64, mediaGeneration: UInt64,
+        url: URL, admission: VideoRangeCacheAdmissionReceipt?
+    ) async throws {
+        #if DEBUG
+            if let afterAwaitHook = afterAwaitBufferedLeaseHook {
+                await afterAwaitHook()
+            }
+        #endif
+        guard isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url) else {
+            throw CancellationError()
+        }
+        if let admission, !isAdmissionCurrent(admission, for: url) {
+            throw CancellationError()
+        }
     }
     private func finishBufferedFetch(
         _ fetch: VideoRangeSharedFetch, url: URL, range: HTTPByteRange,
         globalEpoch: UInt64, mediaGeneration: UInt64,
+        admission: VideoRangeCacheAdmissionReceipt? = nil,
         result: Result<Data, Error>
-    ) {
+    ) async {
         let key = pendingKey(url: url, range: range)
-        guard pendingFetches[key] === fetch else { return }
+        guard pendingFetches[key] === fetch else {
+            fetch.cancel()
+            return
+        }
+        #if DEBUG
+            if let afterEnterHook = afterEnterFinishBufferedFetchHook {
+                await afterEnterHook()
+                guard pendingFetches[key] === fetch else {
+                    fetch.cancel()
+                    return
+                }
+            }
+        #endif
+        let admissionCurrent = admission.map { isAdmissionCurrent($0, for: url) } ?? true
+        let canPublish = !fetch.isInvalidatedState
+            && isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url)
+            && admissionCurrent
+        let finalResult: Result<Data, Error>
+        if canPublish {
+            finalResult = fetch.publishCompletionResult(result)
+            if case .success(let data) = finalResult {
+                store(
+                    data, url: url, range: range,
+                    expectedGlobalEpoch: globalEpoch, expectedMediaGeneration: mediaGeneration)
+            }
+        } else {
+            fetch.cancel()
+            finalResult = .failure(CancellationError())
+        }
         #if DEBUG && os(iOS)
             let owner = recoveryTaskOwners.removeValue(forKey: key)
-            switch result {
+            switch finalResult {
             case .success(let data):
                 RecoveryRangeTaskContext.current?.record(
                     "rangeTaskCompleted", owner: owner, url: url, range: range, fields: ["bytes": String(data.count)])
@@ -717,14 +807,6 @@ actor VideoRangeCache {
         #endif
         pendingFetches[key] = nil
         removePendingRange(url: url, range: range)
-        guard !fetch.isInvalidatedState,
-            isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url)
-        else { return }
-        if case .success(let data) = result {
-            store(
-                data, url: url, range: range,
-                expectedGlobalEpoch: globalEpoch, expectedMediaGeneration: mediaGeneration)
-        }
     }
     func reserveExternalFetch(
         url: URL,
@@ -800,20 +882,50 @@ actor VideoRangeCache {
         aliasURL: URL? = nil,
         aliasAdmission: VideoRangeCacheAdmissionReceipt? = nil
     ) -> Bool {
-        guard pendingFetches[token.key] === token.completion else { return false }
+        guard pendingFetches[token.key] === token.completion else {
+            token.completion.cancel()
+            return false
+        }
+        let nominalValid = !token.completion.isInvalidatedState
+            && isEpochCurrent(
+                globalEpoch: token.globalEpoch, mediaGeneration: token.mediaGeneration, url: token.url)
+        let responderValid: Bool
+        let admissionValid: Bool
+        if case .success = result {
+            if let aliasURL {
+                responderValid = token.globalEpoch == cacheEpoch
+                    && currentInvalidationGeneration(for: aliasURL) <= token.capturedGeneration
+            } else {
+                responderValid = true
+            }
+            if let aliasAdmission {
+                let actualURL = aliasURL ?? token.url
+                admissionValid = isAdmissionCurrent(aliasAdmission, for: actualURL)
+                    && isAdmissionCurrent(aliasAdmission, for: token.url)
+            } else {
+                admissionValid = true
+            }
+        } else {
+            responderValid = true
+            admissionValid = true
+        }
+        guard nominalValid && responderValid && admissionValid else {
+            #if DEBUG && os(iOS)
+                RecoveryRangeTaskContext.current?.record("rangeTaskCancelled",
+                    owner: recoveryTaskOwners.removeValue(forKey: token.key), url: token.url, range: token.range)
+            #endif
+            token.completion.cancel()
+            pendingFetches[token.key] = nil
+            removePendingRange(url: token.url, range: token.range)
+            return false
+        }
         #if DEBUG && os(iOS)
             RecoveryRangeTaskContext.current?.record(debugEvent,
                 owner: recoveryTaskOwners.removeValue(forKey: token.key), url: token.url, range: token.range)
         #endif
+        token.completion.complete(result)
         pendingFetches[token.key] = nil
         removePendingRange(url: token.url, range: token.range)
-        guard isEpochCurrent(
-            globalEpoch: token.globalEpoch, mediaGeneration: token.mediaGeneration, url: token.url)
-        else {
-            token.completion.complete(.failure(CancellationError()))
-            return false
-        }
-        token.completion.complete(result)
         guard case .success(let data) = result else { return true }
         let storedPrimary = store(
             data, url: token.url, range: token.range,
@@ -825,9 +937,7 @@ actor VideoRangeCache {
             if aliasMediaHash != primaryMediaHash {
                 if let aliasAdmission {
                     _ = store(data, url: aliasURL, range: token.range, admission: aliasAdmission)
-                } else if token.globalEpoch == cacheEpoch,
-                    currentInvalidationGeneration(for: aliasURL) <= token.capturedGeneration
-                {
+                } else {
                     _ = store(
                         data, url: aliasURL, range: token.range,
                         expectedGlobalEpoch: token.globalEpoch,
@@ -968,6 +1078,12 @@ actor VideoRangeCache {
         }
         func _setBeforeFinishBufferedFetchHookForTesting(_ hook: (@Sendable () async -> Void)?) {
             beforeFinishBufferedFetchHook = hook
+        }
+        func _setAfterEnterFinishBufferedFetchHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+            afterEnterFinishBufferedFetchHook = hook
+        }
+        func _setAfterAwaitBufferedLeaseHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+            afterAwaitBufferedLeaseHook = hook
         }
     #endif
     func statistics() -> VideoRangeCacheStatistics {
