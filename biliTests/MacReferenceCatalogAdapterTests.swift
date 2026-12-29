@@ -20,7 +20,7 @@ import XCTest
     }
 
     private enum PendingCase {case dropUnclaimed,supersedeHeld}
-    private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest}
+    private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
         ordinaryMode:OrdinaryMode?=nil) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
@@ -48,7 +48,8 @@ import XCTest
         library.setVideoCodecPreference(.forceH264)
         library.setPreferredVideoQuality(80)
         library.setPlaybackEnginePreference(.mpv)
-        library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused)
+        library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused && ordinaryMode != .manualBase)
+        if ordinaryMode == .manualBase{library.setPlaybackCDNPreference(.baseURL)}
         if ordinaryMode == .guestRecommendation{library.setGuestModeEnabled(true)}
         let account=SessionStore(keychain:.inMemory(service:namespace))
         if ordinaryMode != .guest {
@@ -154,7 +155,12 @@ import XCTest
             let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
             XCTAssertNil(receipt.take(bvid:Self.bvid,cid:Self.cid),"receipt must be one-shot")
             XCTAssertEqual(receipt.referenceColdStartupAuthorized,ordinaryMode==nil)
-            XCTAssertEqual(receipt.initialWantsPlayback,ordinaryMode != .paused)
+            XCTAssertEqual(receipt.initialWantsPlayback,ordinaryMode != .paused && ordinaryMode != .manualBase)
+            if ordinaryMode == .manualBase {
+                XCTAssertEqual(plan.networkSelection.preference,.baseURL)
+                XCTAssertFalse(plan.networkSelection.isAutomatic)
+                XCTAssertEqual(plan.videoCandidates.count,1)
+            }
             XCTAssertEqual(receipt.referenceStartupOwnerID,receipt.id)
             return .init(plan:plan,trace:receipt.trace,commit:{receipt.commitAssignedPlan()},authority:receipt.referenceOwnerAuthority)
             #endif
@@ -489,6 +495,9 @@ import XCTest
         try await run(knownCID:true,additionalRoutes:true)
     }
     #if os(iOS)
+    func testManualBaseURLUsesActualSharedCatalogWithoutAutomaticGrant() async throws {
+        try await run(knownCID:false,ordinaryMode:.manualBase)
+    }
     func testPausedOrdinaryOpenStillUsesSharedCatalogWithoutColdGrant() async throws {
         try await run(knownCID:false,ordinaryMode:.paused)
     }
