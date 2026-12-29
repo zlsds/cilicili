@@ -494,6 +494,7 @@ extension UIApplication {
                             self.activePlayURLLoadProvenance = nil
                             self.pendingStartupAPIReady = nil
                             self.pendingStartupPlayURLTrace = nil
+                            self.committedStartupPlayURLTraceTapID = nil
                             if self.activeDiagnosticsTapID == intent.id,
                                StartupTapMeasurementLedger.shared.snapshot(
                                    ownerID: self.startupDiagnosticsOwnerID,
@@ -594,6 +595,7 @@ extension UIApplication {
     var activePlayURLLoadProvenance: StartupPlayURLLoadProvenance?
     var pendingStartupAPIReady: PendingStartupAPIReadyEvidence?
     var pendingStartupPlayURLTrace: PendingStartupPlayURLTraceEvidence?
+    var committedStartupPlayURLTraceTapID: UUID?
     var recordedStartupAPIReadyKey: RecordedStartupAPIReadyKey?
     var startupTapCacheDisposition = "unknown"
     @Published var lastPlayURLSource: String? {
@@ -611,6 +613,7 @@ extension UIApplication {
         activePlayURLLoadProvenance = nil
         pendingStartupAPIReady = nil
         pendingStartupPlayURLTrace = nil
+        committedStartupPlayURLTraceTapID = nil
         recordedStartupAPIReadyKey = nil
         if clearLedgerSnapshot {
             StartupTapMeasurementLedger.shared.clearSnapshot(ownerID: startupDiagnosticsOwnerID)
@@ -740,6 +743,7 @@ extension UIApplication {
               let cid, cid > 0,
               let loadStartedAt,
               let intent = startupTapIntent,
+              committedStartupPlayURLTraceTapID != intent.id,
               detail.bvid == bvid,
               selectedCID == cid,
               playURLLoadStartTime == loadStartedAt,
@@ -826,17 +830,28 @@ extension UIApplication {
                 candidateGeneration: nil)
         }
     }
-    /// Merges staged passive PlayURL trace fields into the ledger ONLY after
-    /// authoritative player CID `bind(...)` succeeds and resume exclusion has passed.
+    /// Merges staged passive PlayURL trace fields into the ledger ONLY on the
+    /// first authoritative player CID `bind(...)` after resume exclusion passes,
+    /// freezing the first-load trace so subsequent same-tap recovery reloads
+    /// cannot overwrite it into a hybrid with first-load `apiReadyMs`.
     func commitPendingStartupPlayURLTrace(
         for intent: StartupTapIntent,
         bvid: String,
         cid: Int,
         variant: PlayVariant
     ) {
-        guard let pending = pendingStartupPlayURLTrace else { return }
         defer { pendingStartupPlayURLTrace = nil }
         guard !isPlaybackInvalidatedForNavigation,
+              committedStartupPlayURLTraceTapID != intent.id,
+              currentPlayURLData != nil,
+              variant.isPlayable,
+              variant.videoURL?.isFileURL != true,
+              variant.audioURL?.isFileURL != true,
+              lastPlayURLSource != "offline",
+              lastPlayURLSource != "portraitStandby"
+        else { return }
+        committedStartupPlayURLTraceTapID = intent.id
+        guard let pending = pendingStartupPlayURLTrace,
               pending.tapID == intent.id,
               pending.bvid == bvid,
               pending.cid == cid,
@@ -844,13 +859,7 @@ extension UIApplication {
               pending.playbackScope == currentPlaybackSourceContextScope(),
               pending.playURLGeneration == startupPlayURLGeneration,
               (pending.candidateFields.isEmpty || pending.candidateGeneration == startupPlayURLGeneration),
-              (pending.loadID.map { playURLLoadCoordinator.owns($0) } ?? true),
-              currentPlayURLData != nil,
-              variant.isPlayable,
-              variant.videoURL?.isFileURL != true,
-              variant.audioURL?.isFileURL != true,
-              lastPlayURLSource != "offline",
-              lastPlayURLSource != "portraitStandby"
+              (pending.loadID.map { playURLLoadCoordinator.owns($0) } ?? true)
         else { return }
         if !pending.attemptFields.isEmpty {
             StartupTapMeasurementLedger.shared.recordPlayURLTrace(
