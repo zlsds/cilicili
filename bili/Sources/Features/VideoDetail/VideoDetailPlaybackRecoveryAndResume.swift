@@ -836,6 +836,7 @@ extension VideoDetailViewModel {
             liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts(),
                 regionalPreference: libraryStore.currentRegionalCDNPreference)
         guard plan.orderedURLs.contains(url),
+              !(stablePlayerViewModel?.currentStartConfirmedFailedVideoURLs ?? []).contains(url),
               !libraryStore.liveFailedRealProbeHosts().contains(url.host?.lowercased() ?? "") else { return nil }
         return fallback
     }
@@ -1015,7 +1016,7 @@ extension VideoDetailViewModel {
             }
             return
         }
-        let routeTrapShortcut = reason?.underlyingDescription == MPVStableVideoRangeRelay.redirectMCDNTrapReason
+        let routeTrapShortcut = SharedRelayStartupExecution.VideoAlternateProof.matchesRecoveryReason(reason?.underlyingDescription)
         let fallbackVariant = routeTrapShortcut
             ? cleanRedirectTrapAlternative(excluding: failedVariant)
             : playbackFallbackVariant(excluding: failedVariant)

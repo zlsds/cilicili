@@ -204,6 +204,103 @@ nonisolated enum SharedRelayStartupExecution {
         }
     }
 
+
+    enum VideoAlternateProof: String, Sendable {
+        case redirectTrap
+        case confirmedDeclaredExhaustion
+        var recoveryReason: String {
+            switch self {
+            case .redirectTrap: return MPVStableVideoRangeRelay.redirectMCDNTrapReason
+            case .confirmedDeclaredExhaustion: return "confirmedDeclaredVideoExhaustionCleanAlternative"
+            }
+        }
+        static func matchesRecoveryReason(_ reason: String?) -> Bool {
+            reason == Self.redirectTrap.recoveryReason || reason == Self.confirmedDeclaredExhaustion.recoveryReason
+        }
+    }
+    struct VideoAlternateCandidate<Payload> {
+        let payload: Payload
+        let url: URL
+    }
+    struct VideoTerminalEvidence {
+        let primary: URL?
+        let rejection: MPVStableVideoRangeRelay.RelayStartCandidateEvidence?
+        let hasCurrentTransient: Bool
+        let confirmedFailures: Set<URL>
+        let reason: String
+    }
+    enum VideoRouteAdmission<Alternate> {
+        case stale
+        case ready(URL)
+        case direct(URL)
+        case sameQualityAlternate(Alternate, proof: VideoAlternateProof, skippedDirect: URL?)
+        case terminal(VideoTerminalEvidence)
+    }
+
+    /// The only direct candidates are intact declarations from this selected
+    /// representation's current relay scope. A listener result requires its
+    /// exact pinned anchor; a manual rewrite is never resurrected on failure.
+    /// The synchronous alternate provider must prove the actual same-quality
+    /// plan (including its remaining recovery budget) without network I/O.
+    @MainActor static func resolveVideo<Alternate>(
+        localURL: URL?, pinnedAnchor: URL?, approvedURLs: [URL],
+        evidence: [URL: MPVStableVideoRangeRelay.RelayStartCandidateEvidence],
+        excludedURLs: Set<URL>, isAutomaticSelection: Bool, excludeBiliMCDN: Bool,
+        ownerCurrent: Bool,
+        cleanAlternate: () -> VideoAlternateCandidate<Alternate>?
+    ) -> VideoRouteAdmission<Alternate> {
+        guard ownerCurrent else { return .stale }
+        let allowed: (URL) -> Bool = {
+            BiliDeclaredMediaPolicy.acceptsRelay($0)
+                && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN)
+        }
+        let declarations = Set(approvedURLs.map(\.absoluteString))
+        // A mismatched evidence key is not evidence about this signed object.
+        let currentEvidence = evidence.filter { url,value in
+            declarations.contains(url.absoluteString) && url.absoluteString == value.url.absoluteString
+        }
+        let confirmed = Set(currentEvidence.values.filter { $0.disposition == .confirmedUnplayable }.map(\.url))
+        let excluded = excludedURLs.union(confirmed)
+        let primary = approvedURLs.first
+        let transient = approvedURLs.contains { currentEvidence[$0]?.disposition == .transientUnavailable }
+        func terminal(_ reason: String) -> VideoRouteAdmission<Alternate> {
+            .terminal(.init(primary:primary,rejection:primary.flatMap { currentEvidence[$0] },
+                hasCurrentTransient:transient,confirmedFailures:confirmed,reason:reason))
+        }
+        guard let primary, allowed(primary) else { return terminal("noEligibleDeclaredRoute") }
+        if let localURL {
+            guard let pinnedAnchor, declarations.contains(pinnedAnchor.absoluteString), allowed(pinnedAnchor),
+                  currentEvidence[pinnedAnchor]?.disposition.blocksDirectFallbackThisAttempt != true
+            else { return terminal("localRelayAnchorUnverified") }
+            return .ready(localURL)
+        }
+        let direct = MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:primary,
+            approvedURLs:approvedURLs,evidence:currentEvidence,excludedURLs:excluded,
+            isAutomaticSelection:isAutomaticSelection,excludeBiliMCDN:excludeBiliMCDN)
+        let proof: VideoAlternateProof? = {
+            guard isAutomaticSelection else { return nil }
+            if MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(primaryURL:primary,directURL:direct,
+                approvedURLs:approvedURLs,evidence:currentEvidence,excludedURLs:excluded,
+                isAutomaticSelection:true,hasSameQualityCleanAlternative:true,excludeBiliMCDN:excludeBiliMCDN) {
+                return .redirectTrap
+            }
+            // An unprobed/timed-out candidate is not confirmed exhaustion.
+            // Do not turn transport temporaries or auth/expiry/rate decisions
+            // into a speculative codec change. Existing upper recovery owns these.
+            guard direct == nil,!transient,!confirmed.isEmpty,
+                  approvedURLs.filter(allowed).allSatisfy({excluded.contains($0)}),
+                  !currentEvidence.values.contains(where:{[401,403,410,429,451].contains($0.statusCode ?? 0)})
+            else { return nil }
+            return .confirmedDeclaredExhaustion
+        }()
+        if let proof,let alternate=cleanAlternate(),allowed(alternate.url),
+           !alternate.url.isPCDNOrMCDNURL,!excluded.contains(alternate.url) {
+            return .sameQualityAlternate(alternate.payload,proof:proof,skippedDirect:direct)
+        }
+        if let direct { return .direct(direct) }
+        return terminal(currentEvidence[primary]?.reason ?? "noEligibleDeclaredRoute")
+    }
+
     static func launch(
         start: @escaping @Sendable () async throws -> URL,
         stop: @escaping @Sendable () -> Void

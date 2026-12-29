@@ -1847,11 +1847,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         isAutomaticSelection: Bool = true,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     ) -> URL? {
-        let primaryAllowed=SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(primaryURL,excludeBiliMCDN:excludeBiliMCDN)
+        let primaryAllowed=approvedURLs.contains(where:{$0.absoluteString==primaryURL.absoluteString})
+            && BiliDeclaredMediaPolicy.acceptsRelay(primaryURL)
+            && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(primaryURL,excludeBiliMCDN:excludeBiliMCDN)
+            && !excludedURLs.contains(primaryURL)
         if primaryAllowed,evidence[primaryURL]?.disposition.blocksDirectFallbackThisAttempt != true { return primaryURL }
-        guard isAutomaticSelection else { return primaryAllowed ? primaryURL : nil }
+        guard isAutomaticSelection else { return nil }
         let eligible = approvedURLs.filter { url in
-            url != primaryURL && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN)
+            url != primaryURL && BiliDeclaredMediaPolicy.acceptsRelay(url) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN)
                 && !excludedURLs.contains(url)
                 && evidence[url]?.disposition.blocksDirectFallbackThisAttempt != true
         }
@@ -1868,7 +1871,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     static func shouldSkipRedirectMCDNTrap(
         primaryURL: URL, directURL: URL?, approvedURLs: [URL],
         evidence: [URL: RelayStartCandidateEvidence], excludedURLs: Set<URL>,
-        isAutomaticSelection: Bool, hasSameQualityCleanAlternative: Bool
+        isAutomaticSelection: Bool, hasSameQualityCleanAlternative: Bool,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     ) -> Bool {
         guard isAutomaticSelection, hasSameQualityCleanAlternative, approvedURLs.contains(primaryURL),
               let rejected = evidence[primaryURL],
@@ -1884,7 +1888,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         } else {
             // A nil supplied by a caller is not proof of exhaustion by itself.
             guard selectDirectFallbackURL(primaryURL: primaryURL, approvedURLs: approvedURLs,
-                evidence: evidence, excludedURLs: excludedURLs, isAutomaticSelection: isAutomaticSelection) == nil
+                evidence: evidence, excludedURLs: excludedURLs, isAutomaticSelection: isAutomaticSelection,excludeBiliMCDN:excludeBiliMCDN) == nil
             else { return false }
         }
         return !approvedURLs.contains { url in

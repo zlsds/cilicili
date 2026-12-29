@@ -4079,8 +4079,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         retireForegroundStartupGrant()
         videoStartupAuthorizationSeed=seed
     }
-    private var redirectTrapCleanAlternativeProvider: (() -> Bool)?
-    func configureRedirectTrapCleanAlternative(_ provider: @escaping () -> Bool) {
+    private var redirectTrapCleanAlternativeProvider: (() -> PlayVariant?)?
+    func configureRedirectTrapCleanAlternative(_ provider: @escaping () -> PlayVariant?) {
         redirectTrapCleanAlternativeProvider = provider
     }
     private var liveFailedAudioProbeHostsProvider: (() -> Set<String>)?
@@ -5281,114 +5281,79 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             MPVVideoRedirectHostAvoidance.shared.markAvoided(host: entry.url.host, scope: audioRecoveryScope, ttl: 180)
                         }
                     }
-                    if let localRelayURL = relayOutcome.url {
-                        resolvedPrimaryURLString = localRelayURL.absoluteString
-                        attemptedDirectVideoURL = nil
-                    } else {
-                        let evidence = preflightEvidence
-                        let scopeIsCurrent = preflightScopeCurrent
-                        let failedURLs = Set(
-                            evidence.values
-                                .filter { $0.disposition == .confirmedUnplayable }
-                                .map(\.url))
-                        if relay.scope.isAutomaticSelection && scopeIsCurrent {
-                            confirmedFailedDirectVideoURLs.formUnion(failedURLs)
-                            if !audioRecoveryScope.isUnknown, NetworkPathSnapshot.shared.networkUnavailable != true {
-                                for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
-                                    PlaybackCDNRouteHealthStore.shared.record(
-                                        url: entry.url, scope: audioRecoveryScope, succeeded: false, isStartup: true,
-                                        slowStartup: false, startupMilliseconds: entry.elapsedMilliseconds,
-                                        nativeVideoLegToFirstObservedBodyMilliseconds: nil)
-                                }
+                    let evidence=preflightEvidence
+                    let failedURLs=Set(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
+                    if relayOutcome.url==nil,relay.scope.isAutomaticSelection,preflightScopeCurrent {
+                        confirmedFailedDirectVideoURLs.formUnion(failedURLs)
+                        if !audioRecoveryScope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true {
+                            for entry in evidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
+                                PlaybackCDNRouteHealthStore.shared.record(url:entry.url,scope:audioRecoveryScope,succeeded:false,
+                                    isStartup:true,slowStartup:false,startupMilliseconds:entry.elapsedMilliseconds,
+                                    nativeVideoLegToFirstObservedBodyMilliseconds:nil)
                             }
                         }
-                        let approvedOrder = relay.scope.approvedURLs
+                    }
+                    let admission:SharedRelayStartupExecution.VideoRouteAdmission<PlayVariant>=SharedRelayStartupExecution.resolveVideo(
+                        localURL:relayOutcome.url,pinnedAnchor:relayOutcome.url.flatMap{relay.pinnedDeclaredVideoURL(for:$0)},
+                        approvedURLs:relay.scope.approvedURLs,evidence:evidence,excludedURLs:confirmedFailedDirectVideoURLs,
+                        isAutomaticSelection:relay.scope.isAutomaticSelection,
+                        excludeBiliMCDN:SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+                        ownerCurrent:preflightScopeCurrent && !Task.isCancelled && isCurrentGeneration(generation),
+                        cleanAlternate:{
+                            guard let variant=redirectTrapCleanAlternativeProvider?(),let candidate=variant.videoURL else{return nil}
+                            return .init(payload:variant,url:candidate)
+                        })
+                    switch admission {
+                    case .ready(let local):
+                        resolvedPrimaryURLString=local.absoluteString
+                        attemptedDirectVideoURL=nil
+                    case .direct(let candidate):
                         relay.stop()
-                        if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
-                        if relay.scope.isAutomaticSelection,
-                           scopeIsCurrent,
-                           evidence[primaryURL]?.disposition.blocksDirectFallbackThisAttempt == true
-                        {
-                            if let alternateURL = Self.selectDirectFallbackURL(
-                                primaryURL: primaryURL,
-                                approvedURLs: approvedOrder,
-                                evidence: evidence,
-                                excludedURLs: confirmedFailedDirectVideoURLs,
-                                isAutomaticSelection: true)
-                            {
-                                // Probe evidence is current and exact; never drop a usable clean URL or an already verified MCDN.
-                                if MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(
-                                    primaryURL: primaryURL, directURL: alternateURL, approvedURLs: approvedOrder,
-                                    evidence: evidence, excludedURLs: confirmedFailedDirectVideoURLs,
-                                    isAutomaticSelection: source.usesAutomaticCDNSelection,
-                                    hasSameQualityCleanAlternative: true), redirectTrapCleanAlternativeProvider?() == true
-                                {
-                                    let message = "当前首选线路重定向不符合播放策略，尝试同清晰度其他编码"
-                                    hasFailedCurrentMedia = true
-                                    lastErrorMessage = message
-                                    lastPlaybackFailureReason = HLSBridgeFailureReason(
-                                        layer: .remoteRange, category: .openFailureUnknownTrack,
-                                        statusCode: evidence[primaryURL]?.statusCode, urlHost: nil, rangeDescription: nil,
-                                        underlyingDescription: MPVStableVideoRangeRelay.redirectMCDNTrapReason)
-                                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
-                                        message: "relayDirectSkipTrap reason=disallowedRedirect mcdn=unverified decision=sameQualityCleanAlternate failedCount=\(failedURLs.count)")
-                                    publishPlaybackState(.failed(message))
-                                    throw PlayerEngineError.unsupportedMedia
-                                }
-                                resolvedPrimaryURLString = alternateURL.absoluteString
-                                attemptedDirectVideoURL = alternateURL
-                                let fromHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host)
-                                let toHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(alternateURL.host)
-                                relayDirectSkipLabel = "\(fromHost)->\(toHost)"
-                            } else {
-                                // Match macOS: when all clean UPOS routes fail via disallowedRedirect
-                                // and no direct candidate remains (e.g. excludeBiliMCDN=true), switch
-                                // straight to a same-quality clean alternate codec instead of reloading.
-                                if MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(
-                                    primaryURL: primaryURL, directURL: nil, approvedURLs: approvedOrder,
-                                    evidence: evidence, excludedURLs: confirmedFailedDirectVideoURLs,
-                                    isAutomaticSelection: source.usesAutomaticCDNSelection,
-                                    hasSameQualityCleanAlternative: true), redirectTrapCleanAlternativeProvider?() == true
-                                {
-                                    let message = "当前首选线路重定向不符合播放策略，尝试同清晰度其他编码"
-                                    hasFailedCurrentMedia = true
-                                    lastErrorMessage = message
-                                    lastPlaybackFailureReason = HLSBridgeFailureReason(
-                                        layer: .remoteRange, category: .openFailureUnknownTrack,
-                                        statusCode: evidence[primaryURL]?.statusCode, urlHost: nil, rangeDescription: nil,
-                                        underlyingDescription: MPVStableVideoRangeRelay.redirectMCDNTrapReason)
-                                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
-                                        message: "relayDirectSkipTrap reason=disallowedRedirect mcdn=none decision=sameQualityCleanAlternate failedCount=\(failedURLs.count)")
-                                    publishPlaybackState(.failed(message))
-                                    throw PlayerEngineError.unsupportedMedia
-                                }
-                                let fromHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host)
-                                let failureInfo = evidence[primaryURL]
-                                let failureCategory: HLSBridgeRemoteFailureCategory = failureInfo?.statusCode.map {
-                                    HLSBridgeRemoteFailure.httpStatus($0, url: primaryURL, range: nil).reason.category
-                                } ?? .network
-                                let hasTransientRoute = approvedOrder.contains { evidence[$0]?.disposition == .transientUnavailable }
-                                let message = hasTransientRoute ? "当前线路暂不可用，请重试" :
-                                    "首选播放节点不可用（\(failureInfo?.reason ?? "networkError")），已跳过盲重连"
-                                hasFailedCurrentMedia = true
-                                lastErrorMessage = message
-                                lastPlaybackFailureReason = HLSBridgeFailureReason(
-                                    layer: .remoteRange,
-                                    category: failureCategory,
-                                    statusCode: failureInfo?.statusCode,
-                                    urlHost: primaryURL.host,
-                                    rangeDescription: nil,
-                                    underlyingDescription: failureInfo?.reason ?? "confirmedUnplayable")
-                                PlayerMetricsLog.record(
-                                    .manifestStage, metricsID: source.metricsID, title: source.title,
-                                    message: "relayDirectSkip=\(fromHost)->none failedCount=\(failedURLs.count) reason=\(failureInfo?.reason ?? "networkError")"
-                                        + (failureInfo?.statusCode.map { " status=\($0)" } ?? ""))
-                                publishPlaybackState(.failed(message))
-                                throw PlayerEngineError.unsupportedMedia
-                            }
-                        } else {
-                            attemptedDirectVideoURL = primaryURL
+                        if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
+                        try validateAdmittedVideoSource(candidate)
+                        resolvedPrimaryURLString=candidate.absoluteString
+                        attemptedDirectVideoURL=candidate
+                        if candidate != primaryURL {
+                            relayDirectSkipLabel="\(MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host))->\(MPVDeclaredAutoRoutePlan.hostOnlyLabel(candidate.host))"
                         }
+                    case .sameQualityAlternate(_,let proof,let skippedDirect):
+                        relay.stop()
+                        if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
+                        let message=proof == .redirectTrap ? "当前首选线路重定向不符合播放策略，尝试同清晰度其他编码" :
+                            "当前已声明视频线路不可用，尝试同清晰度其他编码"
+                        hasFailedCurrentMedia=true;lastErrorMessage=message
+                        lastPlaybackFailureReason=HLSBridgeFailureReason(layer:.remoteRange,category:.openFailureUnknownTrack,
+                            statusCode:evidence[relay.scope.approvedURLs.first ?? primaryURL]?.statusCode,urlHost:nil,
+                            rangeDescription:nil,underlyingDescription:proof.recoveryReason)
+                        PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
+                            message:"relayDirectSkipTrap reason=\(proof.rawValue) mcdn=\(skippedDirect == nil ? "none" : "unverified") decision=sameQualityCleanAlternate failedCount=\(failedURLs.count)")
+                        publishPlaybackState(.failed(message));throw PlayerEngineError.unsupportedMedia
+                    case .terminal(let terminal):
+                        relay.stop()
+                        if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
+                        let rejectedPrimary=terminal.primary ?? primaryURL
+                        let failureInfo=terminal.rejection
+                        let failureCategory:HLSBridgeRemoteFailureCategory=failureInfo?.statusCode.map{
+                            HLSBridgeRemoteFailure.httpStatus($0,url:rejectedPrimary,range:nil).reason.category
+                        } ?? .network
+                        let message=terminal.hasCurrentTransient ? "当前线路暂不可用，请重试" :
+                            "首选播放节点不可用（\(terminal.reason)），已跳过盲重连"
+                        hasFailedCurrentMedia=true;lastErrorMessage=message
+                        lastPlaybackFailureReason=HLSBridgeFailureReason(layer:.remoteRange,category:failureCategory,
+                            statusCode:failureInfo?.statusCode,urlHost:rejectedPrimary.host,rangeDescription:nil,
+                            underlyingDescription:terminal.reason)
+                        PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
+                            message:"relayDirectSkip=\(MPVDeclaredAutoRoutePlan.hostOnlyLabel(rejectedPrimary.host))->none failedCount=\(terminal.confirmedFailures.count) reason=\(terminal.reason)"
+                                + (failureInfo?.statusCode.map{" status=\($0)"} ?? ""))
+                        publishPlaybackState(.failed(message));throw PlayerEngineError.unsupportedMedia
+                    case .stale:
+                        relay.stop()
+                        if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
+                        guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
+                        let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
+                            rangeDescription:nil,underlyingDescription:"startupSignedOwnerRetired")
+                        lastPlaybackFailureReason=reason;hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
+                        throw CancellationError()
                     }
                 }
             } else {

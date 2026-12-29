@@ -638,7 +638,7 @@ extension VideoDetailViewModel {
                     })
                 mpvEngine.configureOneFreshAudioRecheck(previous:exactFreshAudioRecheck,scope:scope,excluded:exactFailedAudioURLs)
                 mpvEngine.configureRedirectTrapCleanAlternative { [weak self] in
-                    self?.cleanRedirectTrapAlternative(excluding: variant) != nil
+                    self?.cleanRedirectTrapAlternative(excluding: variant)
                 }
                 mpvEngine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
@@ -662,7 +662,7 @@ extension VideoDetailViewModel {
                     })
                 engine.configureOneFreshAudioRecheck(previous:exactFreshAudioRecheck,scope:scope,excluded:exactFailedAudioURLs)
                 engine.configureRedirectTrapCleanAlternative { [weak self] in
-                    self?.cleanRedirectTrapAlternative(excluding: variant) != nil
+                    self?.cleanRedirectTrapAlternative(excluding: variant)
                 }
                 engine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
