@@ -6,6 +6,25 @@ import XCTest
 @testable import bili
 
 final class MPVPlayerRenderingEngineTests: XCTestCase {
+    func testReferenceQueueRouteRetirementWinsBetweenFullValidationAndOneShotClaim() async throws {
+        let authority=SharedReferenceOwnerAuthority(id:UUID())
+        let validated=DispatchSemaphore(value:0),resume=DispatchSemaphore(value:0)
+        let permit=SharedReferenceNativeQueuePermit(ownerID:UUID(),generation:1,routeAuthority:authority,validate:{
+            // A full witness read observed the owner alive, but the user's
+            // route is retired before native queue state transitions to issued.
+            let old=authority.isLive;validated.signal();_ = resume.wait(timeout:.now()+3);return old
+        })
+        let claim=Task.detached{permit.claim(generation:1)}
+        let observed=await Task.detached{validated.wait(timeout:.now()+3) == .success}.value
+        XCTAssertTrue(observed)
+        authority.retire();resume.signal()
+        let issued=await claim.value
+        XCTAssertFalse(issued);XCTAssertFalse(permit.wasIssued)
+        let next=SharedReferenceOwnerAuthority(id:UUID())
+        let valid=SharedReferenceNativeQueuePermit(ownerID:UUID(),generation:1,routeAuthority:next,validate:{next.isLive})
+        XCTAssertTrue(valid.claim(generation:1));XCTAssertTrue(valid.wasIssued)
+        next.retire();XCTAssertFalse(valid.claim(generation:1))
+    }
     @MainActor func testAdmittedBackupAudioPreferenceSurvivesResumeAndMatchesSharedMacPlanner() throws {
         let primary = try XCTUnwrap(URL(string: "https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/audio.m4s"))
         let backup = try XCTUnwrap(URL(string: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/audio.m4s"))
