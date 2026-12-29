@@ -317,58 +317,23 @@ private enum MacAudioPrecheckAdapter{
             })
         }()
         let capturedScope = plan.scope
-        // Cold multi-candidate single-open startup races up to 3 mirrors in parallel;
-        // healthy local hits complete well under 180ms, so capping round 1 at 250ms
-        // eliminates 170ms of dead precheck wait on stalled mirrors while preserving
-        // full 420ms budget for fallback rounds and non-single-open paths.
-        let precheckBudget: TimeInterval = (openAudio != nil && audioRound == 1) ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds : MPVAudioStartupPrecheck.budgetSeconds
-        let openDeadline=CACurrentMediaTime()+precheckBudget
+        let roundBudget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:openAudio != nil,
+            isInitialRound:audioRound==1,allowsAggressiveBudget:true)
         let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:.desktop(attempt),
             admitted:Set(plan.audioCandidates),networkEpoch:capturedScope.networkGeneration)
-        var outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,budgetSeconds:precheckBudget,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+        var outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,initialRoundBudget:openAudio != nil ? roundBudget:nil,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
             verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,
             preferDeferredPrimaryForOpenAudio:openAudio != nil,probe:{url in
             evidence.begin(url)
             let rawDeclared=[plan.variant.audioStream?.baseURL].compactMap{$0}+(plan.variant.audioStream?.backupURL ?? [])
             let index=plan.audioCandidates.firstIndex(of:url) ?? -1
-            if let openAudio,let slot=openAudio.reservation.slot(for:url) {
-                let begin=CACurrentMediaTime()
-                let initial=await openAudio.relay.prepareOpenAudioInitialization(openAudio.reservation,slot:slot,
-                    requiredBytes:plan.audioProbePrefixBytes,deadlineAt:openDeadline)
-                let disposition:MPVAudioStartupPrecheck.ProbeDisposition
-                let detail:MacAudioCandidateDiagnostics.ProbeDetail
-                switch initial {
-                case .notStarted:
-                    // Only no actual parked producer allows this same
-                    // candidate's ordinary bounded GET. Scope loss is not
-                    // a confirmed failure and does not launch another probe.
-                    if !openAudio.relay.permitsOrdinaryProbeAfterOpenMiss(openAudio.reservation,source:url) {
-                        disposition = .unconfirmed
-                        detail = .openInitialization(elapsedMs:(CACurrentMediaTime()-begin)*1000,status:nil,bytes:nil,phase:"notStartedOwnerChanged")
-                        evidence.finish(url,disposition,detail:detail);return disposition
-                    }
-                    // Continue below to the pre-existing bounded probe.
-                case .spentUnconfirmed(let reason):
-                    disposition = .unconfirmed
-                    detail = .openInitialization(elapsedMs:(CACurrentMediaTime()-begin)*1000,status:nil,bytes:nil,phase:"spentUnconfirmed:\(reason)")
-                    evidence.finish(url,disposition,detail:detail);return disposition
-                case .confirmedHTTP(let status):
-                    disposition = .httpFailure(host:url.host?.lowercased() ?? "unknown",statusCode:status)
-                    detail = .openInitialization(elapsedMs:(CACurrentMediaTime()-begin)*1000,status:status,bytes:0,phase:"confirmedHTTP")
-                    evidence.finish(url,disposition,detail:detail);return disposition
-                case .ready(let proof):
-                    // Synchronous one-shot offer BEFORE .playable reaches
-                    // the existing scheduler, whose winner is authoritative.
-                    let accepted=slot.offer(proof)
-                    // If another candidate already won, cancel only the
-                    // parked leg. Its actual strict initializer is still a
-                    // legitimate same-track backup observation, never a new
-                    // local token or a different quality selection.
-                    disposition=Task.isCancelled ? .unconfirmed:.playable
-                    detail = .openInitialization(elapsedMs:(CACurrentMediaTime()-begin)*1000,status:206,
-                        bytes:proof.receivedInitializationBytes,phase:accepted ? "verifiedInitializer":"verifiedBackupDiscarded")
-                    evidence.finish(url,disposition,detail:detail);return disposition
-                }
+            if let openAudio,let observation=await openAudio.relay.runOpenAudioCandidate(
+                openAudio.reservation,source:url,requiredBytes:plan.audioProbePrefixBytes,deadlineAt:roundBudget.deadlineAt) {
+                let detail=MacAudioCandidateDiagnostics.ProbeDetail.openInitialization(
+                    elapsedMs:observation.elapsedMs,status:observation.status,bytes:observation.bytes,phase:observation.phase,
+                    headerMs:observation.headerValidatedMs,initializerMs:observation.initializerVerifiedMs)
+                evidence.finish(url,observation.disposition,detail:detail)
+                return observation.disposition
             }
             let trace=SharedAudioProbeTransportTrace(requested:url,rawDeclared:rawDeclared){[traceBVID=plan.manualManifest?.bvid ?? "local"] fields in
                 var row:[String:Any]=fields

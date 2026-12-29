@@ -777,7 +777,8 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
     /// background prefetch, production caller or second open after a miss.
     static func prepareAudioInitialization(slot:AudioInitializationSlot,videoScope:MPVStableVideoRangeRelayScope,
         requiredBytes:Int,headers:[String:String],base:any HLSRemoteRangeTransport,
-        authorization:Authorization,deadlineAt:CFTimeInterval,enabled:Bool=false) async -> AudioPreparationResult {
+        authorization:Authorization,deadlineAt:CFTimeInterval,enabled:Bool=false,
+        onTiming:(@Sendable (PrepareTiming)->Void)?=nil) async -> AudioPreparationResult {
         // A duplicate call must never masquerade as a new ordinary probe.
         guard slot.reserve() else{return .spentUnconfirmed(reason:"duplicateReserve")}
         let owner=slot.owner,url=slot.source,audioScope=owner.relayScope
@@ -817,7 +818,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     confirmedStatus.withLock{$0=status}
                 }
             },minimumInitialBytes:requiredBytes,maximumParkedBytes:HLSAudioTailHandoffExperiment.maximumParkedBytes,
-            initialOnly:true,onStarted:{started.withLock{$0=true}},onRejection:recordRejection)
+            initialOnly:true,onStarted:{started.withLock{$0=true}},onRejection:recordRejection,onTiming:onTiming)
         if let lease,authorization.permits(url),authorization.canOffer() {
             return .ready(.init(owner:owner,required:requiredBytes,lease:lease))
         }
@@ -833,6 +834,55 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
             return "other"
         }()
         return .spentUnconfirmed(reason:fallbackReason)
+    }
+
+    /// The exact single-open leg is executed by the same worker on both
+    /// platforms. nil means no actual producer started and ordinary probing
+    /// is still authorized. Any spent leg, including an unconfirmed one,
+    /// returns a real disposition: callers must not probe it again.
+    struct OpenAudioCandidateObservation: Sendable {
+        let disposition: MPVAudioStartupPrecheck.ProbeDisposition
+        let elapsedMs: Double
+        let status: Int?
+        let bytes: Int?
+        let phase: String
+        let headerValidatedMs: Int?
+        let initializerVerifiedMs: Int?
+    }
+    static func runAudioCandidate(slot:AudioInitializationSlot,videoScope:MPVStableVideoRangeRelayScope,
+        requiredBytes:Int,headers:[String:String],base:any HLSRemoteRangeTransport,
+        authorization:Authorization,deadlineAt:CFTimeInterval) async -> OpenAudioCandidateObservation? {
+        let begin=CACurrentMediaTime()
+        let timing=OSAllocatedUnfairLock<PrepareTiming?>(initialState:nil)
+        let prepared=await prepareAudioInitialization(slot:slot,videoScope:videoScope,
+            requiredBytes:requiredBytes,headers:headers,base:base,authorization:authorization,
+            deadlineAt:deadlineAt,enabled:true,onTiming:{sample in timing.withLock{$0=sample}})
+        func observed(_ disposition:MPVAudioStartupPrecheck.ProbeDisposition,
+                      status:Int?=nil,bytes:Int?=nil,phase:String) -> OpenAudioCandidateObservation {
+            let sample=timing.withLock{$0}
+            return .init(disposition:disposition,elapsedMs:(CACurrentMediaTime()-begin)*1000,
+                status:status,bytes:bytes,phase:phase,
+                headerValidatedMs:sample.map{Int(max(0,($0.headerValidatedAt-begin)*1000).rounded())},
+                initializerVerifiedMs:sample?.bodyVerifiedAt.map{Int(max(0,($0-begin)*1000).rounded())})
+        }
+        switch prepared {
+        case .notStarted:
+            if CACurrentMediaTime()>=deadlineAt { return observed(.unconfirmed,phase:"notStartedDeadlineExpired") }
+            if !Task.isCancelled,authorization.permits(slot.source),authorization.canOffer() { return nil }
+            return observed(.unconfirmed,phase:"notStartedOwnerChanged")
+        case .spentUnconfirmed(let reason):
+            return observed(.unconfirmed,phase:"spentUnconfirmed:\(reason)")
+        case .confirmedHTTP(let status):
+            return observed(.httpFailure(host:slot.source.host?.lowercased() ?? "unknown",statusCode:status),
+                status:status,bytes:0,phase:"confirmedHTTP")
+        case .ready(let proof):
+            // Offer before returning playable. One scheduler winner consumes
+            // only its own proof; rejected backup offers close their stream.
+            let accepted=slot.offer(proof)
+            return observed(Task.isCancelled ? .unconfirmed:.playable,status:206,
+                bytes:proof.receivedInitializationBytes,
+                phase:accepted ? "verifiedInitializer":"verifiedBackupDiscarded")
+        }
     }
 
     let descriptor: MPVStableVideoRangeRelay.PinnedObjectDescriptor
@@ -1449,6 +1499,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             if let backupReason { parts.append("backupReason=\(backupReason)") }
             if let backupStatusCode { parts.append("backupStatus=\(backupStatusCode)") }
             if let backupURLErrorCode { parts.append("backupURLError=\(backupURLErrorCode)") }
+            for (key,value) in hedgeTelemetry.diagFields.sorted(by:{$0.key<$1.key}) {
+                parts.append("\(key)=\(value)")
+            }
             parts.append("origin=\(selectedCDN != "none" ? selectedCDN : primaryCDN)")
             return parts.joined(separator: " ")
         }
@@ -2074,18 +2127,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return .init(id:id,path:"/mpv-audio/\(token).m4s",
             slots:slots,authorization:authorization)
     }
-    func permitsOrdinaryProbeAfterOpenMiss(_ reservation:OpenAudioReservation,source:URL?=nil)->Bool {
-        let target=source ?? reservation.slot.source
-        return !Task.isCancelled && reservation.authorization.permits(target) &&
-            reservation.authorization.canOffer()
-    }
-    func prepareOpenAudioInitialization(_ reservation:OpenAudioReservation,
-        slot:MPVVideoOpenRangeHandoff.AudioInitializationSlot?=nil,requiredBytes:Int,
-        deadlineAt:CFTimeInterval) async -> MPVVideoOpenRangeHandoff.AudioPreparationResult {
-        await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot ?? reservation.slot,videoScope:scope,
+    func runOpenAudioCandidate(_ reservation:OpenAudioReservation,source:URL,
+        requiredBytes:Int,deadlineAt:CFTimeInterval) async -> MPVVideoOpenRangeHandoff.OpenAudioCandidateObservation? {
+        guard let slot=reservation.slot(for:source) else{return nil}
+        return await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:slot,videoScope:scope,
             requiredBytes:requiredBytes,headers:upstreamHeaders,base:transport.upstream,
-            authorization:reservation.authorization,deadlineAt:deadlineAt,
-            enabled:true)
+            authorization:reservation.authorization,deadlineAt:deadlineAt)
     }
     /// Existing scheduler's exact deferred winner has frozen. Synchronous
     /// publication of the same actual task; never start a second tail.

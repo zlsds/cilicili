@@ -5114,13 +5114,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         openAudioPair = (relay, reserved)
                     }
                 }
-                let openDeadline = CACurrentMediaTime() + MPVAudioStartupPrecheck.budgetSeconds
+                let roundBudget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:openAudioPair != nil,
+                    isInitialRound:true,allowsAggressiveBudget:false)
                 let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:.mobile(generation),
                     admitted:Set(plan.runnableURLs),networkEpoch:capturedScope.networkGeneration)
                 audioPrecheckTask = Task.detached(priority: .userInitiated) {
                     var outcome=await MPVAudioStartupPrecheck.run(
                         runnableURLs: plan.runnableURLs,
                         knownFailedURLs: plan.knownFailedURLs,
+                        initialRoundBudget: openAudioPair != nil ? roundBudget:nil,
                         firstByteEvidence: firstByteEvidence,
                         sameTrackBackupURLs: sameTrackBackupURLs,
                         scopeValidator: { capturedScope.isCurrent() },
@@ -5128,33 +5130,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         probe: { candidateURL in
                             let index=plan.runnableURLs.firstIndex(of:candidateURL) ?? -1
                             let rawDeclared=[source.audioStream?.baseURL].compactMap{$0}+(source.audioStream?.backupURL ?? [])
-                            if let openAudio = openAudioPair, let slot = openAudio.reservation.slot(for: candidateURL) {
-                                let initial = await openAudio.relay.prepareOpenAudioInitialization(
-                                    openAudio.reservation, slot: slot,
-                                    requiredBytes: audioProbePrefixBytes, deadlineAt: openDeadline)
-                                switch initial {
-                                case .notStarted:
-                                    if !openAudio.relay.permitsOrdinaryProbeAfterOpenMiss(openAudio.reservation, source: candidateURL) {
-                                        let disposition: MPVAudioStartupPrecheck.ProbeDisposition = .unconfirmed
-                                        audioRouteAudit.finish(candidateURL, disposition: disposition, prefix: audioProbePrefixBytes)
-                                        return disposition
-                                    }
-                                    // Fall through to ordinary bounded probe when no parked producer started.
-                                case .spentUnconfirmed:
-                                    let disposition: MPVAudioStartupPrecheck.ProbeDisposition = .unconfirmed
-                                    audioRouteAudit.finish(candidateURL, disposition: disposition, prefix: audioProbePrefixBytes)
-                                    return disposition
-                                case .confirmedHTTP(let status):
-                                    let disposition = MPVAudioStartupPrecheck.ProbeDisposition.httpFailure(
-                                        host: candidateURL.host?.lowercased() ?? "unknown", statusCode: status)
-                                    audioRouteAudit.finish(candidateURL, disposition: disposition, prefix: audioProbePrefixBytes)
-                                    return disposition
-                                case .ready(let proof):
-                                    _ = slot.offer(proof)
-                                    let disposition: MPVAudioStartupPrecheck.ProbeDisposition = Task.isCancelled ? .unconfirmed : .playable
-                                    audioRouteAudit.finish(candidateURL, disposition: disposition, bytes: proof.receivedInitializationBytes, prefix: audioProbePrefixBytes)
-                                    return disposition
-                                }
+                            if let openAudio=openAudioPair,
+                               let observation=await openAudio.relay.runOpenAudioCandidate(openAudio.reservation,
+                                    source:candidateURL,requiredBytes:audioProbePrefixBytes,deadlineAt:roundBudget.deadlineAt) {
+                                audioRouteAudit.finish(candidateURL,disposition:observation.disposition,
+                                    prefix:audioProbePrefixBytes,openInitialization:observation)
+                                return observation.disposition
                             }
                             let trace=SharedAudioProbeTransportTrace(requested:candidateURL,rawDeclared:rawDeclared){[traceMetricsID=source.metricsID] fields in
                                 var fields=fields
@@ -5476,7 +5457,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     && currentContextToken == capturedAudioProbeContextToken
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID, title: source.title,
-                    message: "audioPrecheck prefixBytes=\(audioProbePrefixBytes) selection=\(outcome.allConfirmedUnavailable ? "exhausted" : (outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (outcome.audioFiles.isEmpty ? "deferred" : (outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))) elapsedMs=\(String(format: "%.1f", outcome.elapsedMs)) skippedDead=\(outcome.skippedDeadCount) probed=\(outcome.probedCount) winner=\((outcome.deferredInitialPrimary ?? outcome.audioFiles.first).map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none") fallbackCount=\(outcome.fallbackAudio?.count ?? 0) exhausted=\(outcome.allConfirmedUnavailable ? 1 : 0) scopeCurrent=\(precheckScopeIsCurrent ? 1 : 0) earlyShortCircuit=\(didEarlyShortCircuitAudio ? 1 : 0)")
+                    message: "audioPrecheck prefixBytes=\(audioProbePrefixBytes) selection=\(outcome.allConfirmedUnavailable ? "exhausted" : (outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (outcome.audioFiles.isEmpty ? "deferred" : (outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))) elapsedMs=\(String(format: "%.1f", outcome.elapsedMs)) skippedDead=\(outcome.skippedDeadCount) probed=\(outcome.probedCount) winner=\((outcome.deferredInitialPrimary ?? outcome.audioFiles.first).map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none") fallbackCount=\(outcome.fallbackAudio?.count ?? 0) exhausted=\(outcome.allConfirmedUnavailable ? 1 : 0) scopeCurrent=\(precheckScopeIsCurrent ? 1 : 0) earlyShortCircuit=\(didEarlyShortCircuitAudio ? 1 : 0)" + (openAudioReservation != nil ? audioCandidatePlan.map { " openRoutes=\(audioRouteAudit.snapshot(runnable:$0.runnableURLs,knownFailed:$0.knownFailedURLs))" } ?? "" : ""))
                 if !precheckScopeIsCurrent {
                     // Scope changed (account/credential/network/protocol/settings) during precheck:
                     // never apply stale precheck results or spend the new context's refresh budget.
