@@ -193,7 +193,7 @@ nonisolated enum MacReferencePlaybackMode {
     func owns(_ owner:UUID)->Bool {activeOwner==owner && activeAuthority?.id==owner && activeAuthority?.isLive==true}
     func stillSupportsReference(_ owner:UUID)->Bool {
         owns(owner) && api.libraryStore.playbackEnginePreference == .mpv &&
-            api.libraryStore.playbackCDNPreference == .automatic
+            SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(api.libraryStore.playbackCDNPreference)
     }
     func matchesColdScope(_ scope:SharedForegroundLinkScope)->Bool {
         api.foregroundLinkScope()==scope
@@ -260,7 +260,7 @@ nonisolated enum MacReferencePlaybackMode {
         sourceHistoryRequest:CloudHistoryReadRequest?=nil,catalogHistoryRequest:CloudHistoryReadRequest?=nil,
         isCardDemand:Bool=false,entryDecision:SharedPlaybackEntryDecision?=nil) throws->MobileMacReferencePending {
         guard api.libraryStore.playbackEnginePreference == .mpv,
-              api.libraryStore.playbackCDNPreference == .automatic else {
+              SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(api.libraryStore.playbackCDNPreference) else {
             throw CatalogError.unsupported
         }
         // The Mac ordinary Catalog accepts the actual playback credential,
