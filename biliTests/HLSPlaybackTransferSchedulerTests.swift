@@ -10,6 +10,64 @@ import os
 #endif
 
 final class HLSPlaybackTransferSchedulerTests: XCTestCase {
+#if DEBUG
+    @MainActor func testActualMacReferenceOwnerRunsOneHTTPAudioAndVideoProducerBeforeSingleNativeGrant() async throws {
+        let videoURL=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/reference-fixture-video.m4s?deadline=4100000000")!
+        let audioURL=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/reference-fixture-audio.m4s?deadline=4100000000")!
+        func stream(_ obj:[String:Any])throws->DASHStream {
+            try JSONDecoder().decode(DASHStream.self,from:JSONSerialization.data(withJSONObject:obj))
+        }
+        let video=try stream(["id":80,"baseUrl":videoURL.absoluteString,"codecs":"avc1.640028","bandwidth":1000000])
+        let audio=try stream(["id":30280,"baseUrl":audioURL.absoluteString,"codecs":"mp4a.40.2","bandwidth":128000])
+        let variant=PlayVariant(quality:80,title:"reference fixture",videoURL:videoURL,audioURL:audioURL,
+            videoStream:video,audioStream:audio,codec:"AVC",resolution:"1080",frameRate:nil,bandwidth:1000000,isHDR:false,badge:nil)
+        let scope=PlaybackCDNRouteHealthScope.current()
+        let network=SharedDeclaredPlaybackNetworkSelection.current()
+        let plan=MacDeclaredPlaybackPlan(scope:scope,credentialVersion:1,accountMID:17,videoCandidates:[videoURL],
+            audioCandidates:[audioURL],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:true,
+            variant:variant,networkSelection:network)
+        for nativeAttempt in [MPVDirectVideoOpenReceipt.Attempt.desktop(UUID()),.mobile(13)] {
+            ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+            let relayScope=try MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:video,selectedVideoURL:videoURL,
+                sessionID:UUID().uuidString,accountScope:"17|1",cdnPreference:network.preference,
+                usesAutomaticSelection:network.isAutomatic,approvedDeclaredOrder:[videoURL]).get()
+            let upstream=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+                handler:{_,_ in .chunks([Data([65])],terminalError:nil)})
+            let relay=try MPVStableVideoRangeRelay(scope:relayScope,httpHeaders:[:],transport:upstream)
+            defer{relay.stop()}
+            let owner=SharedReferenceDASHPreparation(plan:plan,mediaID:UUID(),attempt:UUID(),nativeAttempt:nativeAttempt)
+            let configure:@Sendable(URLSessionConfiguration)->Void={config in config.protocolClasses=[ReferenceDASHAudioFixtureProtocol.self]}
+            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:configure))
+            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:configure),"Repeated admission cannot start another HTTP")
+            XCTAssertNotNil(owner.beginVideo(relay))
+            XCTAssertNotNil(owner.beginVideo(relay),"Repeated admission cannot start another video preflight")
+            let join=await owner.collect(observeEarlyAudio:false,ownerCurrent:{true},onEarlyAudio:{_ in .wait})
+            guard case .video(let videoResult,_)=join else{return XCTFail("Actual video producer did not complete")}
+            let local=try XCTUnwrap(videoResult.url)
+            guard case .ready(let selectedVideo)=owner.resolveVideo(local:local,excluded:[],ownerCurrent:true,cleanAlternate:{nil})
+            else{return XCTFail("Actual strict local relay was not admitted")}
+            let actualAudio=await owner.awaitOwnedAudio(ownerCurrent:{true})
+            let checked=try XCTUnwrap(actualAudio)
+            XCTAssertEqual(checked.outcome.audioFiles,[audioURL.absoluteString])
+            XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+            XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"])
+            let actualReceipt=SharedReferenceDASHPreparation.audioReceipt(plan,checked)
+            let foreign=SharedAudioAttemptReceipt(admitted:[])
+            guard case .stale=owner.prepare(video:selectedVideo,receipt:foreign,ownerCurrent:true)
+            else{return XCTFail("A foreign receipt cannot stage this owner")}
+            guard case .submit(let grant)=owner.prepare(video:selectedVideo,receipt:actualReceipt,ownerCurrent:true)
+            else{return XCTFail("Exact producer results did not stage a grant")}
+            XCTAssertFalse(owner.take(selection:grant,ownerCurrent:false,actualRelay:relay))
+            XCTAssertFalse(owner.take(selection:grant,ownerCurrent:true,actualRelay:nil))
+            XCTAssertTrue(owner.take(selection:grant,ownerCurrent:true,actualRelay:relay))
+            XCTAssertFalse(owner.take(selection:grant,ownerCurrent:true,actualRelay:relay))
+            XCTAssertNil(owner.beginAudio(debugConfigureSession:configure))
+            XCTAssertNil(owner.beginVideo(relay))
+            owner.retire()
+        }
+    }
+#endif
+
     private let wifiEnv = PlaybackEnvironment(
         networkClass: .wifi, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .nominal)
     private let cellularEnv = PlaybackEnvironment(
@@ -3287,3 +3345,25 @@ private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Senda
         })
     }
 }
+
+
+#if DEBUG
+private nonisolated final class ReferenceDASHAudioFixtureProtocol:URLProtocol,@unchecked Sendable {
+    static let requests=OSAllocatedUnfairLock(initialState:[String]())
+    override class func canInit(with request:URLRequest)->Bool{true}
+    override class func canonicalRequest(for request:URLRequest)->URLRequest{request}
+    override func startLoading(){
+        guard let url=request.url else{return client?.urlProtocol(self,didFailWithError:URLError(.badURL)) ?? ()}
+        let range=request.value(forHTTPHeaderField:"Range") ?? "-"
+        Self.requests.withLock{$0.append("\(request.httpMethod ?? "-") \(range)")}
+        let accepted=url.host=="upos-sz-mirrorbd.bilivideo.com" &&
+            url.path=="/reference-fixture-audio.m4s" && range=="bytes=0-0"
+        let response=HTTPURLResponse(url:url,statusCode:accepted ? 206:404,httpVersion:"HTTP/1.1",
+            headerFields:accepted ? ["Content-Range":"bytes 0-0/8192","Content-Length":"1","ETag":"\"fixture-audio\"","Accept-Ranges":"bytes","Content-Encoding":"identity"]:["Content-Length":"0"])!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        if accepted{client?.urlProtocol(self,didLoad:Data([66]))}
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading(){}
+}
+#endif
