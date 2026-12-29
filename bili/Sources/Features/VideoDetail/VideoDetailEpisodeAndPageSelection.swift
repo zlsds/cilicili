@@ -1425,8 +1425,8 @@ extension VideoDetailViewModel {
     func selectPage(_ page: VideoPage, cancelsCompletionTask: Bool = true) {
         guard !isPlaybackTerminatedForNavigation else { return }
         if isMacReferenceRoute {
-            if selectedCID != page.cid {
-                transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移播放中选集")
+            if selectedCID != page.cid{
+                switchMacReferenceContent(to:detail,preferredCID:page.cid,preservesPlaybackIntent:true)
             }
             return
         }
@@ -1488,8 +1488,10 @@ extension VideoDetailViewModel {
         manuallySelectedPlayVariantQuality = nil
     }
     func selectPgcEpisode(_ video: VideoItem, startsFromBeginning: Bool = false) {
-        guard !isMacReferenceRoute else{
-            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移番剧切集")
+        if isMacReferenceRoute{
+            if video.bvid != detail.bvid || video.cid != selectedCID {
+                switchMacReferenceContent(to:video,preferredCID:video.cid)
+            }
             return
         }
         guard !isPlaybackTerminatedForNavigation, video.isPGCEpisode,
@@ -1498,8 +1500,10 @@ extension VideoDetailViewModel {
         switchEpisodeContent(to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: false)
     }
     func selectUgcSeasonEpisode(_ video: VideoItem, startsFromBeginning: Bool = false) {
-        guard !isMacReferenceRoute else{
-            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移合集切集")
+        if isMacReferenceRoute{
+            if video.bvid != detail.bvid{
+                switchMacReferenceContent(to:video,preferredCID:video.cid)
+            }
             return
         }
         guard !isPlaybackTerminatedForNavigation, video.bvid != detail.bvid else { return }
@@ -1593,6 +1597,12 @@ extension VideoDetailViewModel {
         uploaderProfile = nil
     }
     func saveCurrentPlaybackProgressBeforeContentSwitch() {
+        if isMacReferenceRoute {
+            if let player=stablePlayerViewModel {
+                _=player.saveReferenceHistoryProgress(currentPlaybackResumeTime(),duration:player.duration)
+            }
+            return
+        }
         guard playbackOptions.recordsPlaybackHistory else { return }
         Self.flushPlaybackHistoryProgress(
             video: detail, cid: selectedCID ?? detail.cid, resumeTime: currentPlaybackResumeTime(),
