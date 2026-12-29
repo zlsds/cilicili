@@ -81,6 +81,7 @@ nonisolated enum MineAccountStatPolicy {
     }
     // A row must authorize against the identity that displayed it, never a new current account.
     private(set) var historyDisplayToken = UUID()
+    private var historyDisplayReadRequest: CloudHistoryReadRequest?
     @Published private(set) var deletingHistoryID: String?
     private var lastHistoryValidation: ContinuousClock.Instant?
     private var historyReadID: AccountReadID?
@@ -224,6 +225,7 @@ nonisolated enum MineAccountStatPolicy {
         if clearCache { cachedAccountStatsByMID.removeAll() }
     }
     private func invalidateHistoryDisplay() {
+        historyDisplayReadRequest = nil
         historyDisplayToken = UUID()
         deletingHistoryID = nil
         lastHistoryValidation = nil
@@ -235,6 +237,15 @@ nonisolated enum MineAccountStatPolicy {
             return
         }
         await refreshHistory()
+    }
+    /// A typed resume may only originate from the real displayed row and its
+    /// captured read scope. Never retag an older row with today's credentials.
+    func referenceHistoryRequest(for entry: AccountVideoEntry, displayToken: UUID) -> CloudHistoryReadRequest? {
+        let snapshot = api.requestSnapshot(purpose: .historyRead)
+        guard displayToken == historyDisplayToken, historyReadID == AccountReadID(snapshot),
+              let request = historyDisplayReadRequest, api.cloudHistoryReadRequest() == request,
+              accountHistory.contains(entry) else { return nil }
+        return request
     }
     func deleteHistoryEntry(_ entry: AccountVideoEntry, displayToken: UUID) async -> Result<Void, Error> {
         let snapshot = api.requestSnapshot(purpose: .historyRead)
@@ -263,6 +274,7 @@ nonisolated enum MineAccountStatPolicy {
     }
     func refreshHistory() async {
         let snapshot = api.requestSnapshot(purpose: .historyRead)
+        let sourceRequest = api.cloudHistoryReadRequest()
         let identity = AccountReadID(snapshot)
         synchronizeHistoryIdentity(identity)
         guard snapshot.isLoggedIn, !historyState.isLoading, !historyLoadMoreState.isLoading else { return }
@@ -275,6 +287,7 @@ nonisolated enum MineAccountStatPolicy {
             try Task.checkCancellation()
             guard currentHistoryRead(identity, generation: generation) else { return }
             lastHistoryValidation = .now
+            historyDisplayReadRequest = sourceRequest == api.cloudHistoryReadRequest() ? sourceRequest : nil
             accountHistory = Self.uniqued(page.entries)
             historyCursor = page.nextHistoryCursor
             historyHasMore = page.hasMore
@@ -392,6 +405,7 @@ nonisolated enum MineAccountStatPolicy {
     }
     func loadMoreHistory() async {
         let snapshot = api.requestSnapshot(purpose: .historyRead)
+        let sourceRequest = api.cloudHistoryReadRequest()
         let identity = AccountReadID(snapshot)
         guard historyReadID == identity, snapshot.isLoggedIn, historyHasMore,
             !historyState.isLoading, !historyLoadMoreState.isLoading else {
@@ -405,6 +419,11 @@ nonisolated enum MineAccountStatPolicy {
             try Task.checkCancellation()
             guard currentHistoryRead(identity, generation: generation) else { return }
             let previousCount = accountHistory.count
+            // Never combine rows from different privacy generations into
+            // one authorized display. A fresh full GET can re-establish it.
+            if sourceRequest != historyDisplayReadRequest || sourceRequest != api.cloudHistoryReadRequest() {
+                historyDisplayReadRequest = nil
+            }
             accountHistory = Self.appendingUnique(page.entries, to: accountHistory)
             historyCursor = page.nextHistoryCursor
             historyHasMore = page.hasMore && accountHistory.count > previousCount
