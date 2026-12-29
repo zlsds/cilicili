@@ -1535,7 +1535,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             scheduleSurfaceResize()
             return
         case .retry(let failed,let failure):
-            emitAudioEvidence(.retryDecision,raw:failed,readiness:h)
+            emitAudioEvidence(.retryDecision,raw:failed,readiness:failed == nil ? nil : h)
             noteAudioFailure(failed,reason:failure);reason=failure;failedURL=failed
         default: return
         }
