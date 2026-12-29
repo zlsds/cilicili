@@ -897,6 +897,89 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         _=await video.value
     }
 
+
+    @MainActor func testSharedVideoFirstSlowAudioScopeRetiresWithoutAdmittingReplacement() async {
+        typealias V=SharedRelayStartupExecution
+        let held=AsyncGate(),entered=AsyncGate()
+        defer{held.open()}
+        let token=OSAllocatedUnfairLock(initialState:"account-old")
+        let oldAudio=Task.detached{entered.open();await held.wait();return 206}
+        await entered.wait()
+        let video=Task.detached{V.Result(url:URL(string:"http://127.0.0.1:9/video"),scheduledAt:0,workerDoneAt:1)}
+        let joined=Task{@MainActor in
+            await V.collect(video:video,audio:oldAudio,boundary:.videoAdmissionFirst,stopOwnedVideo:{},onEarlyAudio:{_ in .wait})
+        }
+        let finished=await PendingTaskDeadline.finishes(joined,within:1_000_000_000)
+        XCTAssertTrue(finished)
+        if !finished{held.open()}
+        if case .video(_,nil)=await joined.value{}else{XCTFail("video first")}
+        XCTAssertEqual(V.preparationOwnerDisposition(generationCurrent:true,cancelled:false,scopeCurrent:true,
+            capturedContextToken:"account-old",currentContextToken:token.withLock{$0}),.current)
+        token.withLock{$0="account-new"}
+        held.open();_=await oldAudio.value
+        XCTAssertEqual(V.preparationOwnerDisposition(generationCurrent:true,cancelled:false,scopeCurrent:true,
+            capturedContextToken:"account-old",currentContextToken:token.withLock{$0}),.staleScope)
+        XCTAssertEqual(V.preparationOwnerDisposition(generationCurrent:true,cancelled:false,scopeCurrent:false,
+            capturedContextToken:"account-new",currentContextToken:token.withLock{$0}),.staleScope)
+        XCTAssertEqual(V.preparationOwnerDisposition(generationCurrent:false,cancelled:false,scopeCurrent:true,
+            capturedContextToken:"account-old",currentContextToken:token.withLock{$0}),.superseded)
+        XCTAssertEqual(V.preparationOwnerDisposition(generationCurrent:true,cancelled:true,scopeCurrent:true,
+            capturedContextToken:"account-new",currentContextToken:token.withLock{$0}),.superseded)
+        let url=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/v.m4s")!
+        let old=V.admitPreparation(video:url,ownerCurrent:V.preparationOwnerDisposition(generationCurrent:true,
+            cancelled:false,scopeCurrent:true,capturedContextToken:"account-old",currentContextToken:token.withLock{$0}) == .current,
+            audio:.direct(files:[],fallback:nil,expectsExternalAudio:false))
+        XCTAssertEqual(old.diagnosticLabel,"stale");XCTAssertNil(old.selection)
+        let replacement=V.admitPreparation(video:url,ownerCurrent:V.preparationOwnerDisposition(generationCurrent:true,
+            cancelled:false,scopeCurrent:true,capturedContextToken:"account-new",currentContextToken:token.withLock{$0}) == .current,
+            audio:.direct(files:[],fallback:nil,expectsExternalAudio:false))
+        XCTAssertNotNil(replacement.selection)
+    }
+
+    @MainActor func testSharedVideoFirstLostLocalAnchorAfterSlowAudioUsesOnlyExactRawOrTechnicalFailure() async {
+        typealias V=SharedRelayStartupExecution
+        typealias Relay=MPVStableVideoRangeRelay
+        let held=AsyncGate(),entered=AsyncGate()
+        defer{held.open()}
+        let local=URL(string:"http://127.0.0.1:9/video")!
+        let declared=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/v.m4s?token=exact")!
+        let other=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/v.m4s?token=other")!
+        let audio=Task.detached{entered.open();await held.wait();return 206}
+        await entered.wait()
+        let pinned=OSAllocatedUnfairLock<URL?>(initialState:declared)
+        let video=Task.detached{V.Result(url:local,scheduledAt:0,workerDoneAt:1)}
+        let joined=Task{@MainActor in
+            await V.collect(video:video,audio:audio,boundary:.videoAdmissionFirst,stopOwnedVideo:{},onEarlyAudio:{_ in .wait})
+        }
+        let finished=await PendingTaskDeadline.finishes(joined,within:1_000_000_000)
+        XCTAssertTrue(finished)
+        if !finished{held.open()}
+        if case .video(let result,nil)=await joined.value {
+            let route:V.VideoRouteAdmission<Void>=V.resolveVideo(localURL:result.url,pinnedAnchor:pinned.withLock{$0},
+                approvedURLs:[declared],evidence:[:],excludedURLs:[],isAutomaticSelection:true,excludeBiliMCDN:true,
+                ownerCurrent:true,cleanAlternate:{nil})
+            if case .ready(let chosen)=route{XCTAssertEqual(chosen,local)}
+            else{XCTFail("initial exact live listener should be admitted")}
+        }else{XCTFail("video first")}
+        XCTAssertTrue(V.localVideoAnchorStillCurrent(admitted:declared,current:pinned.withLock{$0},sameRelay:true))
+        pinned.withLock{$0=nil};held.open();_=await audio.value
+        XCTAssertFalse(V.localVideoAnchorStillCurrent(admitted:declared,current:pinned.withLock{$0},sameRelay:true))
+        XCTAssertFalse(V.localVideoAnchorStillCurrent(admitted:declared,current:other,sameRelay:true))
+        XCTAssertFalse(V.localVideoAnchorStillCurrent(admitted:declared,current:declared,sameRelay:false))
+        let fallback:V.VideoRouteAdmission<Void>=V.resolveVideo(localURL:local,pinnedAnchor:nil,
+            approvedURLs:[declared],evidence:[:],excludedURLs:[],isAutomaticSelection:true,excludeBiliMCDN:true,
+            ownerCurrent:true,cleanAlternate:{nil})
+        if case .direct(let chosen)=fallback{XCTAssertEqual(chosen.absoluteString,declared.absoluteString)}
+        else{XCTFail("lost local may only recover current exact raw declaration")}
+        let failed:V.VideoRouteAdmission<Void>=V.resolveVideo(localURL:local,pinnedAnchor:nil,
+            approvedURLs:[declared],evidence:[:],excludedURLs:[declared],isAutomaticSelection:true,excludeBiliMCDN:true,
+            ownerCurrent:true,cleanAlternate:{nil})
+        if case .terminal(let evidence)=failed{
+            XCTAssertEqual(evidence.reason,"localRelayAnchorUnverified")
+            XCTAssertFalse(evidence.hasCurrentConfirmedCoverage);XCTAssertTrue(evidence.confirmedFailures.isEmpty)
+        }else{XCTFail("blocked raw cannot be replayed or converted to hard CDN failure")}
+    }
+
     func testSharedOrdinaryProbeAdmissionRecheckedAfterNoProducerAtAbsoluteDeadline() async throws {
         let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
         let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
