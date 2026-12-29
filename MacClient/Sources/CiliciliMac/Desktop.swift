@@ -424,6 +424,13 @@ nonisolated struct MacRelatedReturnStack {
             viewVisible:!view.isHiddenOrHasHiddenAncestor && view.alphaValue>0.01,
             retirementObserved:view.hasStrictStartupForegroundRetirement)
     }
+    private func permitsReferenceOpenAudioPreflight(_ origin:HLSVerifiedStartupPrefix.MacWinnerOrigin?)->Bool {
+        guard let origin,let reference=referencePreparation,let plan=activePlan,
+              reference.mediaID==generation,reference.attempt==origin.attempt else{return false}
+        return MacReadyAudioHandoffPolicy.permitsReferenceOpenPreflight(confirmed:true,
+            ownerCurrent:nativeSession.ownsPreparation(origin.attempt) && catalog.isCurrentSelection(plan),
+            appActive:NSApp.isActive,wantsPlayback:!nativeResumePaused && nativeResumeTime<=0.25 && !editingSeek && !manualSwitchPending)
+    }
     private var pendingNativeURL:URL?
     private var audioPrecheckTask:Task<MacAudioPrecheckResult,Never>?
     // Optional C1 experiment only. One task and one bound proof on this existing
@@ -675,7 +682,7 @@ nonisolated struct MacRelatedReturnStack {
             record("manifestOrTapIneligible");return nil
         }
         if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled {
-            if MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,!permitsSingleOpenAudioForeground(){
+            if MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,referencePreparation==nil,!permitsSingleOpenAudioForeground(){
                 record("preSurfaceIneligible");return nil
             }
             let auth=catalog.snapshot()
@@ -865,7 +872,9 @@ nonisolated struct MacRelatedReturnStack {
             observedReservation=reservation
             let reservationAllowed=MacReadyAudioHandoffPolicy.permitsReservation(ready:reservation == .ready,pending:reservation == .tailPending,
                 production:production)
-            let ownerAllowed=productionSurfaceAllowed && reservationAllowed && authorization() &&
+            let presentationAllowed=pendingReadyAudioAdmission?.requiresPresentationReady==true
+                ? permitsSingleOpenAudioForeground():true
+            let ownerAllowed=productionSurfaceAllowed && presentationAllowed && reservationAllowed && authorization() &&
                 (!MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled || pendingReadyAudioAdmission?.isCurrent==true)
             if !productionSurfaceAllowed {lateDecline="lateSurfaceOrPinnedIneligible"}
             else if !reservationAllowed {lateDecline="lateReservationIneligible"}
@@ -875,10 +884,11 @@ nonisolated struct MacRelatedReturnStack {
                     ? (MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled ? pendingReadyAudioAdmission:MacReadyAudioHandoffPolicy.PendingForegroundAdmission())
                     : nil
                 pendingReadyAudioAdmission=foreground
+                if foreground?.requiresPresentationReady==true {foreground?.confirmPresentation(eligible:presentationAllowed && productionSurfaceAllowed)}
                 let localAdmission:(@Sendable ()->Bool)?
                 if let foreground {
                     localAdmission={
-                        foreground.isCurrent && !PlaybackEnvironment.current.isLowPowerModeEnabled &&
+                        foreground.permitsConsumption && !PlaybackEnvironment.current.isLowPowerModeEnabled &&
                             !PlaybackEnvironment.current.isThermallyConstrained
                     }
                 }else{localAdmission=nil}
@@ -1098,7 +1108,8 @@ nonisolated struct MacRelatedReturnStack {
             }
         }
         let singleOpenEnabled=MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled
-        let wantsSingleOpen=singleOpenEnabled && experimentalOrigin != nil && permitsSingleOpenAudioForeground()
+        let wantsSingleOpen=singleOpenEnabled && experimentalOrigin != nil && (referencePreparation != nil
+            ? permitsReferenceOpenAudioPreflight(experimentalOrigin):permitsSingleOpenAudioForeground())
         @MainActor func beginInitialAudioPrecheck(openAudio:(relay:MPVStableVideoRangeRelay,reservation:MPVStableVideoRangeRelay.OpenAudioReservation)?=nil) {
             guard let plan=activePlan,plan.expectsExternalAudio,audioPrecheckTask==nil else{return}
             let captured=singleOpenEnabled ? nil:experimentalOrigin
@@ -1177,7 +1188,7 @@ nonisolated struct MacRelatedReturnStack {
         do{
             let relay=try SharedReferenceDASHPreparation.makeRelay(scope:scope,metricsID:attempt.uuidString,authorization:videoAuthorization)
             nativeRelay=relay;relayStage="中继探测"
-            if wantsSingleOpen,permitsSingleOpenAudioForeground(),let origin=experimentalOrigin {
+            if wantsSingleOpen,(referencePreparation != nil ? permitsReferenceOpenAudioPreflight(experimentalOrigin):permitsSingleOpenAudioForeground()),let origin=experimentalOrigin {
                 let openOwners:[MPVAudioRelayBindingExperiment.Owner]
                 if referencePreparation != nil {
                     openOwners=SharedReferenceDASHPreparation.openAudioOwners(plan:plan,scope:relay.scope,attempt:.desktop(attempt),
@@ -1191,7 +1202,8 @@ nonisolated struct MacRelatedReturnStack {
                 }
                 if let firstOwner=openOwners.first {
                     let life=HLSVerifiedStartupPrefix.MacWinnerLease(origin:origin)
-                    let foreground=MacReadyAudioHandoffPolicy.PendingForegroundAdmission()
+                    let foreground=MacReadyAudioHandoffPolicy.PendingForegroundAdmission(requiresPresentationReady:referencePreparation != nil,
+                        retirementNotification:referencePreparation != nil ? NSApplication.didResignActiveNotification:nil)
                     let ownerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:false)
                     let admissionAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:true)
                     if let reserved=relay.reserveOpenAudioInitializations(owners:openOwners,
