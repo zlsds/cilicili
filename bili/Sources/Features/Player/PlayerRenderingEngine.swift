@@ -200,6 +200,25 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
         guard isCurrentScope(),receipt.canAdoptRecoveredPlan(currentPlan) else{return nil}
         return Self.source(plan:currentPlan,base:base,position:position,mode:mode,forAV:true)
     }
+    /// Standby PiP's local placeholder may advertise capability for an expired
+    /// declaration, but only the explicit native handoff may spend the shared
+    /// refresh budget. This never returns an expired stream to AVPlayer.
+    func canOfferAVTransition(base:PlayerStreamSource)->Bool {
+        guard isCurrentScope(),let manifest=currentPlan.manualManifest else{return false}
+        if let source=sourceForAVTransition(base:base,position:base.resumeTime,mode:base.playbackContentMode) {
+            return AVPlayerHLSBridgeEngine.canPrepareStreamSource(source)
+        }
+        guard !PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return false}
+        if SharedReferenceDASHPreparation.isSingleProgressive(currentPlan) {
+            return base.playbackContentMode == .video
+        }
+        return Self.source(plan:currentPlan,base:base,position:base.resumeTime,mode:base.playbackContentMode,forAV:true)
+            .map(AVPlayerHLSBridgeEngine.canPrepareStreamSource)==true
+    }
+    func canPrepareRecoveredAVTransition(_ candidate:MacDeclaredPlaybackPlan,base:PlayerStreamSource,position:TimeInterval)->Bool {
+        canAdoptRecoveredPlan(candidate) && Self.source(plan:candidate,base:base,position:position,mode:base.playbackContentMode,forAV:true)
+            .map(AVPlayerHLSBridgeEngine.canPrepareStreamSource)==true
+    }
     private static func source(plan:MacDeclaredPlaybackPlan,base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode,forAV:Bool)->PlayerStreamSource? {
         if SharedReferenceDASHPreparation.isSingleProgressive(plan) {
             guard mode == .video,position.isFinite,position>=0,let selected=plan.variant.videoURL,

@@ -563,8 +563,11 @@ nonisolated enum MacMPVRecoveryPolicy {
         return .init(id:token,plan:plan,trigger:trigger)
     }
     func resolveDeclaredRefresh(_ ticket:DeclaredRefreshTicket,ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> Resolution {
-        guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()) else{throw CatalogError.changedScope}
+        // A cancellation before the consumer enters can still leave the
+        // exact reserved ticket outstanding. Retire only that token; its
+        // one fresh-request slot remains spent.
         defer{if outstanding==ticket.id{outstanding=nil}}
+        guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()) else{throw CatalogError.changedScope}
         let next=try await catalog.freshDeclaredRecoveryPlan(movie:movie,cid:cid,original:ticket.plan,ownerIsCurrent:ownerCurrent)
         try Task.checkCancellation()
         guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()),catalog.isCurrentSelection(next),
