@@ -5,6 +5,44 @@ import XCTest
 @testable import bili
 
 final class LiveRouteHealthAndSubtitleTests: XCTestCase {
+    @MainActor func testReadTransportProofOnlyActualCoalescerOwner() async throws {
+        defer { LiveAuditMockURLProtocol.reset() }
+        let ownerStamp = OSAllocatedUnfairLock<UInt64?>(initialState:nil)
+        let joinerStamp = OSAllocatedUnfairLock<UInt64?>(initialState:nil)
+        let requests = OSAllocatedUnfairLock(initialState:0)
+        let body = Data("fixture".utf8)
+        LiveAuditMockURLProtocol.install { request in
+            requests.withLock { $0 += 1 }
+            let response = HTTPURLResponse(url:request.url!,statusCode:200,httpVersion:"HTTP/1.1",
+                headerFields:["Content-Type":"application/json"])!
+            return (response,body,1.0)
+        }
+        let (api,cleanup) = makeAPIClient()
+        defer { cleanup() }
+        let request = URLRequest(url:URL(string:"https://api.bilibili.com/x/player/wbi/playurl?bvid=BV1xx411c7mD&cid=342&wts=1&w_rid=a")!,
+            cachePolicy:.reloadIgnoringLocalCacheData)
+        let old = Task {
+            try await api.readData(for:request,priority:URLSessionTask.defaultPriority,
+                onTransportOwnerSuccess:{ stamp in ownerStamp.withLock { $0=stamp } })
+        }
+        for _ in 0..<100 {
+            if requests.withLock({ $0 })>0 { break }
+            try await Task.sleep(for:.milliseconds(5))
+        }
+        XCTAssertEqual(requests.withLock { $0 },1)
+        let joiner = Task {
+            try await api.readData(for:request,priority:URLSessionTask.highPriority,
+                onTransportOwnerSuccess:{ stamp in joinerStamp.withLock { $0=stamp } })
+        }
+        let oldData = try await old.value
+        let joinerData = try await joiner.value
+        XCTAssertEqual(oldData,body)
+        XCTAssertEqual(joinerData,body)
+        XCTAssertEqual(requests.withLock { $0 },1)
+        XCTAssertNotNil(ownerStamp.withLock { $0 })
+        XCTAssertNil(joinerStamp.withLock { $0 })
+    }
+
     // MARK: - Audit #7: Network Epoch Isolation
 
     func testLiveRouteHealthInvalidatedOnNetworkGenerationChange() {

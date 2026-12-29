@@ -301,3 +301,21 @@ final class SharedAudioStartupStateTests: XCTestCase {
         XCTAssertNil(MacNativeAudioEvidence.selectedReceiptIndex(of:first.absoluteString,in:ordered,selected:true,receipt:receipt))
     }
 }
+
+
+final class SharedForegroundStartupAdmissionParityTests: XCTestCase {
+    func testMacColdReadyPendingSupersedeUsesSharedDecision() {
+        let bvid = "BV1xx411c7mD", cid = 342
+        let tap = StartupTapIntent(id:UUID(),bvid:bvid,cid:cid,at:100,source:"macSearchSubmission")
+        for (cache, matches) in [("miss", true), ("ready", true), ("joined", true), ("miss", false)] {
+            let actual = MacReadyAudioHandoffPolicy.coldDemandDisposition(entry:.manualPage,cache:cache,
+                source:.foreground,response:.wbi,completedAt:101,tap:tap,bvid:matches ? bvid : "BV1HkUUzUEdf",cid:cid,
+                requestedCID:cid,consumedSearchReceipt:true)
+            let expected = SharedForegroundStartupAdmission.disposition(entryAllowed:true,cacheMiss:cache == "miss",
+                foreground:true,responseIsWBI:true,identityMatches:matches)
+            XCTAssertEqual(actual,expected)
+        }
+        XCTAssertEqual(MacReadyAudioHandoffPolicy.coldDemandDisposition(entry:.manualPage,cache:"miss",source:.foreground,
+            response:.wbi,completedAt:101,tap:tap,bvid:bvid,cid:cid,requestedCID:cid,consumedSearchReceipt:false),.entryIneligible)
+    }
+}

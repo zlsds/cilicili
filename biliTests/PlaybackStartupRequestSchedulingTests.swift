@@ -4,6 +4,91 @@ import XCTest
 @testable import bili
 
 final class PlaybackStartupRequestSchedulingTests: XCTestCase {
+    func testValidatedForegroundLinkOneShotColdReadyPendingAndSuperseded() throws {
+        let bvid = "BV1xx411c7mD", cid = 342
+        let scope = SharedForegroundLinkScope(accountMID: 17, credentialVersion: 9,
+            networkGeneration: 5, configured: .app)
+        let admission = BiliPlaybackLinkAdmission(bvid:bvid,aid:nil,page:2,cid:cid)
+        let pages = [VideoPage(cid:341,page:1,part:nil,duration:nil,dimension:nil),
+                     VideoPage(cid:cid,page:2,part:nil,duration:nil,dimension:nil)]
+        let owner = UUID(), replacement = UUID(), transportOwnerID = UUID()
+        let origin = try XCTUnwrap(MPVExhaustedAudioLaneRecovery.OriginScope(bvid:bvid,cid:cid,
+            accountMID:17,credentialVersion:9,networkGeneration:5,configured:.app,authenticated:true))
+        let proof = MPVExhaustedAudioLaneRecovery.ForegroundTransportOwnerProof(ownerID:transportOwnerID,startedAt:111)
+        let response = MPVExhaustedAudioLaneRecovery.ResponseOrigin(scope:origin,profile:.piliPlusWBI,
+            requestStartedAt:110,foregroundTransportOwner:proof)
+        func receipt() throws -> SharedForegroundLinkReceipt {
+            try XCTUnwrap(.verified(admission:admission,authoritativeBVID:bvid,authoritativeAID:nil,
+                defaultCID:341,pages:pages,capturedScope:scope,currentScope:scope,now:100))
+        }
+        let cold = try receipt()
+        cold.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
+        let grant = try XCTUnwrap(cold.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+        XCTAssertTrue(grant.permits(bvid:bvid,cid:cid,now:121))
+        XCTAssertFalse(grant.permits(bvid:bvid,cid:341,now:121))
+        XCTAssertNil(cold.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+        let auth = SharedForegroundAudioAuthorization(securityOwner:{ true },
+            startupAdmission:{ grant.permits(bvid:bvid,cid:cid,now:121) })
+        XCTAssertTrue(auth.permitsRawFallback())
+        XCTAssertTrue(auth.permitsLocalStartup())
+        grant.retire()
+        XCTAssertFalse(grant.permits(bvid:bvid,cid:cid,now:121))
+        XCTAssertFalse(auth.permitsLocalStartup())
+        XCTAssertTrue(auth.permitsRawFallback(), "Retired optimization must not retire signed media ownership")
+        let denied = SharedForegroundAudioAuthorization(securityOwner:{ false },startupAdmission:{ true })
+        XCTAssertFalse(denied.permitsRawFallback())
+        XCTAssertFalse(denied.permitsLocalStartup())
+        for foreground in [true,false] {
+            let cached = try receipt()
+            cached.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
+            XCTAssertNil(cached.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+                cacheMiss:false,foreground:foreground,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+            XCTAssertNil(cached.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+                cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+        }
+        let superseded = try receipt()
+        superseded.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
+        superseded.bind(owner:replacement,loadID:2,bvid:bvid,cid:cid,entry:.manualPage)
+        XCTAssertNil(superseded.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+        XCTAssertNil(superseded.take(owner:replacement,loadID:2,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+        let duplicate = [pages[0], pages[1], pages[1]]
+        XCTAssertNil(SharedForegroundLinkReceipt.verified(admission:admission,authoritativeBVID:bvid,authoritativeAID:nil,
+            defaultCID:341,pages:duplicate,capturedScope:scope,currentScope:scope,now:100))
+        XCTAssertNil(SharedForegroundLinkReceipt.verified(admission:admission,authoritativeBVID:"BV1HkUUzUEdf",authoritativeAID:nil,
+            defaultCID:341,pages:pages,capturedScope:scope,currentScope:scope,now:100))
+        let wrongScope = SharedForegroundLinkScope(accountMID:17,credentialVersion:9,networkGeneration:6,configured:.app)
+        XCTAssertNil(SharedForegroundLinkReceipt.verified(admission:admission,authoritativeBVID:bvid,authoritativeAID:nil,
+            defaultCID:341,pages:pages,capturedScope:scope,currentScope:wrongScope,now:100))
+        for rejected in [
+            MPVExhaustedAudioLaneRecovery.ResponseOrigin(scope:origin,profile:.legacy(.app),
+                requestStartedAt:110,foregroundTransportOwner:proof),
+            // Caller timestamps are not authority; a joined speculative or cached
+            // response has either no proof or another owner's proof.
+            .init(scope:origin,profile:.piliPlusWBI,requestStartedAt:110,transportUncoalesced:true),
+            .init(scope:origin,profile:.piliPlusWBI,requestStartedAt:110,
+                foregroundTransportOwner:.init(ownerID:UUID(),startedAt:111)),
+            .init(scope:origin,profile:.piliPlusWBI,requestStartedAt:110,
+                foregroundTransportOwner:.init(ownerID:transportOwnerID,startedAt:99))
+        ] {
+            let fresh = try receipt()
+            fresh.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
+            XCTAssertNil(fresh.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+                cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:rejected,now:120))
+        }
+        let absent = try receipt()
+        absent.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
+        XCTAssertNil(absent.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:nil,response:response,now:120))
+        let expired = try receipt()
+        expired.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
+        XCTAssertNil(expired.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:20_000_000_101))
+    }
+
     @MainActor func testExpectedPlayURLCancellationDoesNotBecomeAPlaybackFailure() {
         XCTAssertTrue(VideoDetailViewModel.isExpectedPlayURLCancellation(CancellationError()))
         XCTAssertTrue(VideoDetailViewModel.isExpectedPlayURLCancellation(URLError(.cancelled)))
