@@ -3230,10 +3230,9 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
                 let n = counter.increment()
                 requestStarted.fulfill()
                 if holdResponse && n == 1 { _ = responseRelease.wait(timeout:.now()+5) }
-                let body = Self.playableDASHResponse(quality:80)
-                    .replacingOccurrences(of:"https://video.example.com/",with:"http://127.0.0.1:9/")
-                    .replacingOccurrences(of:"https://audio.example.com/",with:"http://127.0.0.1:9/")
-                return Self.response(for:request,body:body)
+                // Keep the established routable HTTPS mock. The HTTPS-only
+                // DASH audio selection policy rejects an HTTP loopback rewrite.
+                return Self.response(for:request,body:Self.playableDASHResponse(quality:80))
             }
             return Self.response(for:request,body:#"{"code":-404,"message":"fixture endpoint absent"}"#)
         }
@@ -3247,6 +3246,10 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             webPagePlayInfoStreamFetch:{ request,_ in recorder.record(request); throw BiliAPIError.emptyPlayURL })
         api.libraryStore.setPreferredVideoQuality(80)
         api.libraryStore.setCellularPreferredVideoQuality(80)
+        // Real manifest adoption, but never start a media engine or its
+        // AV/HLS prewarm. CDN auto remains unchanged to exercise its ordinary
+        // scope; this response has no backups and probes wait for first frame.
+        api.libraryStore.setPlaybackEnginePreference(.mpv)
         api.libraryStore.setVideoDetailAutoplayEnabled(false)
         let seed = try JSONDecoder.bili.decode(VideoItem.self,from:Data(
             #"{"bvid":"\#(bvid)","cid":\#(cid),"title":"foreground owner fixture","pages":[{"cid":\#(cid),"page":1,"part":"P1"}]}"#.utf8))
@@ -3259,7 +3262,18 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let model = VideoDetailViewModel(seedVideo:seed,api:api,libraryStore:api.libraryStore,sessionStore:api.sessionStore,
             sponsorBlockService:SponsorBlockService(),playbackOptions:.init(recordsPlaybackHistory:false,
                 resumesPlaybackHistory:false,usesStartupCaches:true))
-        defer {model.stopPlaybackForNavigation()}
+        defer {
+            model.stopPlaybackForNavigation()
+            model.finishPlaybackStopAfterNavigationTransition()
+        }
+        XCTAssertFalse(model.currentPlaybackIntent())
+        XCTAssertFalse(model.currentPrefersLocalHLSWarmup)
+        let fixture = try JSONDecoder.bili.decode(BiliResponse<PlayURLData>.self,
+            from:Data(Self.playableDASHResponse(quality:80).utf8))
+        let fixturePayload = try XCTUnwrap(fixture.data)
+        XCTAssertTrue(fixturePayload.hasPlayableStreamPayload)
+        XCTAssertTrue(model.isPlayablePlayURLData(fixturePayload),
+            "mock must pass the exact VM playback selection before testing ownership")
         var foreign: Task<PlayURLData,Error>?
         if arm == .ready {
             let data = try await api.fetchStartupPlayURL(bvid:bvid,cid:cid,preferredQuality:80,requestSource:.foreground)
@@ -3303,7 +3317,22 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             }
             XCTAssertNotNil(joined,"real VM must observe existing PlayURL HTTP owner before release")
             XCTAssertNotNil(model.startupPlayURLRequest)
-            if arm == .supersede { model.stopPlaybackForNavigation() }
+            if arm == .supersede {
+                let retiring = try XCTUnwrap(model.startupPlayURLRequest)
+                // Match the actual UI route exit, not just its invalidation
+                // marker: retirement follows completed navigation transition.
+                model.stopPlaybackForNavigation()
+                model.finishPlaybackStopAfterNavigationTransition()
+                XCTAssertFalse(retiring.lease.isActive)
+                XCTAssertTrue(retiring.task.isCancelled)
+                XCTAssertNil(model.startupPlayURLRequest)
+                for _ in 0..<100 {
+                    if joined?.authority.consumerCount == 1 { break }
+                    try await Task.sleep(for:.milliseconds(5))
+                }
+                XCTAssertEqual(joined?.authority.consumerCount,1)
+                XCTAssertTrue(joined?.authority.permitsConsumption == true)
+            }
             responseRelease.signal()
             if arm == .supersede {
                 let retained = try await XCTUnwrap(foreign).value
@@ -3317,6 +3346,8 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         } else {
             XCTAssertEqual(model.selectedPlayVariant?.quality,80)
             XCTAssertEqual(model.playURLState,.loaded)
+            XCTAssertFalse(model.stablePlayerViewModel?.wantsAutoplay ?? false)
+            XCTAssertFalse(model.currentPlaybackIntent())
             if arm == .ready { XCTAssertTrue(["pendingCache","playableCache","cache"].contains(model.lastPlayURLSource ?? "")) }
             if arm == .cold { XCTAssertEqual(model.lastPlayURLSource,"network") }
         }
@@ -3325,6 +3356,7 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             Self.queryValue(named:"bvid",in:$0)==bvid && Self.queryValue(named:"cid",in:$0)==String(cid)}
         XCTAssertEqual(playRequests.count,1)
         model.stopPlaybackForNavigation()
+        model.finishPlaybackStopAfterNavigationTransition()
         await center.invalidatePerformanceTestCaches(for:bvid)
     }
 
