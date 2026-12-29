@@ -90,6 +90,9 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     private var audioSessionActivationGeneration = 0
     private var isAwaitingAudioSessionActivation = false
     private var didReportFirstFrame = false
+    // A first-frame report belongs to this exact live AVPlayerItem, not a
+    // replacement item or an adopted player surface.
+    private weak var liveSteadyFrameItem: AVPlayerItem?
     private var lastPlaybackState: PlayerEnginePlaybackState = .idle
     private var videoGravity: AVLayerVideoGravity = .resizeAspect
     private var isDirectLiveHLS = false
@@ -2065,7 +2068,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         if isStandbyPrewarmMode {
             item.preferredForwardBufferDuration = Self.standbyForwardBufferDuration
         } else {
-            item.preferredForwardBufferDuration = preferredForwardBufferDuration(for: source, environment: environment)
+            item.preferredForwardBufferDuration = preferredForwardBufferDuration(for: source, environment: environment, item: item)
         }
         applyRateAwareAudioPitchAlgorithm(to: item)
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = isDirectLiveHLS
@@ -2088,11 +2091,42 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         if let extra, !extra.isEmpty { message += " \(extra)" }
         PlayerMetricsLog.record(.startupBreakdown, metricsID: source.metricsID, title: source.title, message: message)
     }
+    private func canUpdateLiveSteadyBuffer(for item: AVPlayerItem, source: PlayerStreamSource) -> Bool {
+        LiveHLSSteadyBufferPolicy.canUpdate(isLiveHLS: isDirectLiveHLS && source.isLiveStream,
+            hasPresentedFirstFrame: didReportFirstFrame && liveSteadyFrameItem === item,
+            isCurrentItemReady: isCurrentPlayerItem(item) && item.status == .readyToPlay,
+            isStartupFastStartActive: isStartupFastStartActive, isStandbyPrewarm: isStandbyPrewarmMode)
+    }
+
+    private func refreshLiveSteadyBuffer(for item: AVPlayerItem) {
+        guard let source, canUpdateLiveSteadyBuffer(for: item, source: source) else { return }
+        // Re-read the environment at delivery, never use an obsolete notification
+        // payload. A downgrade restores the original VOD-derived live baseline.
+        let target = preferredForwardBufferDuration(for: source, environment: .current, item: item)
+        if abs(item.preferredForwardBufferDuration - target) > 0.001 {
+            item.preferredForwardBufferDuration = target
+        }
+    }
+
     private func preferredForwardBufferDuration(
-        for source: PlayerStreamSource, environment: PlaybackEnvironment = .current) -> TimeInterval {
+        for source: PlayerStreamSource, environment: PlaybackEnvironment = .current,
+        item: AVPlayerItem? = nil) -> TimeInterval {
         if isStartupFastStartActive, currentRate < 1.75 { return environment.startupForwardBufferDuration }
         let baseDuration = source.audioURL == nil
             ? environment.preferredForwardBufferDuration : environment.separatedTrackForwardBufferDuration
+        // Live and VOD startup still use their existing low-latency buffers.
+        if let item = item ?? player.currentItem, canUpdateLiveSteadyBuffer(for: item, source: source),
+            environment.networkClass == .wifi, !environment.shouldPreferConservativePlayback {
+            let span: TimeInterval? = {
+                let ranges = item.seekableTimeRanges
+                guard ranges.count == 1, let range = ranges.first?.timeRangeValue else { return nil }
+                return LiveHLSSteadyBufferPolicy.trustworthyWindowSpan(start: range.start.seconds,
+                    end: range.end.seconds, current: item.currentTime().seconds)
+            }()
+            return LiveHLSSteadyBufferPolicy.target(base: baseDuration, isLiveHLS: true, hasPresentedFirstFrame: true,
+                isCurrentItemReady: true, isStartupFastStartActive: false, isStandbyPrewarm: false,
+                environment: environment, seekableWindowSpan: span)
+        }
         guard currentRate >= 1.75, !isDirectLiveHLS else { return baseDuration }
         let highRateMultiplier: Double = currentRate >= 2.5 ? 1.5 : 1.0
         return max(baseDuration, environment.highRateForwardBufferDuration * highRateMultiplier)
@@ -2365,6 +2399,20 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         }
         observeNotification(.AVPlayerItemNewAccessLogEntry) { engine, _ in
             engine.recordAccessLogEntry(for: item)
+        }
+        // These notifications already capture network class/Low Data Mode,
+        // power and thermal changes. Bind them to the live item lifetime.
+        if isDirectLiveHLS, source?.isLiveStream == true {
+            for name: Notification.Name in [.biliPlaybackNetworkClassDidChange,
+                .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification] {
+                itemNotificationObservers.append(NotificationCenter.default.addObserver(
+                    forName: name, object: nil, queue: nil) { [weak self, weak item] _ in
+                    Task { @MainActor [weak self, weak item] in
+                        guard let self, let item else { return }
+                        self.refreshLiveSteadyBuffer(for: item)
+                    }
+                })
+            }
         }
     }
     private func logPlayerItemFailure(_ item: AVPlayerItem) {
@@ -2658,6 +2706,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         self.periodicTimeObserver = nil
     }
     private func removeCurrentItemObservers() {
+        liveSteadyFrameItem = nil
         itemObservers.removeAll()
         itemNotificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
         itemNotificationObservers.removeAll()
@@ -2995,6 +3044,10 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             resumeFrameObservation=nil
         }
         didReportFirstFrame = true
+        if isDirectLiveHLS, source?.isLiveStream == true,
+           isCurrentPlayerItem(item), item.status == .readyToPlay {
+            liveSteadyFrameItem = item
+        }
         hlsBridge?.endStartupMediaHedge()
         cancelTerminalStallWatchdog()
         cancelFirstFrameWatchdog()
@@ -3014,6 +3067,8 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         let resolvedTime = currentTime ?? displayTime(fromPlayerTime: player.currentTime().seconds)
         onFirstFrame?(resolvedTime.isFinite ? max(resolvedTime, 0) : 0)
         restoreSteadyStateBufferingAfterFirstFrame()
+        // Also covers direct live items for which fast-start was disabled.
+        refreshLiveSteadyBuffer(for: item)
     }
     private func scheduleRecoveryFrameCacheSeed() {
         guard lastVideoFrameImage == nil else {
