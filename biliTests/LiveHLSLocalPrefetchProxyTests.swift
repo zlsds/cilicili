@@ -312,6 +312,243 @@ final class LiveHLSLocalPrefetchProxyTests: XCTestCase {
         _ = try await session.data(from: localPlaylistURL)
         XCTAssertEqual(fetcher.fetchCount(for: playlistURL), 1, "Second playlist GET should fetch live refresh from upstream")
     }
+    func testInvalidatedPrefetchCompletionCannotPublishOrDebitReplacementBudget() async throws {
+        let store = LiveHLSSegmentPrefetchStore(maxPrefetchConcurrency: 1)
+        let url = URL(string: "https://fixture.invalid/live/same.m4s")!
+        let other = URL(string: "https://fixture.invalid/live/other.m4s")!
+        let oldGate = LiveSegmentCompletionGate()
+        let newGate = LiveSegmentCompletionGate()
+        defer { oldGate.release(); newGate.release() }
+
+        let oldObserver = await store.schedulePrefetch(url: url, isInit: false) {
+            await oldGate.wait()
+            return (Data("old".utf8), "video/mp4")
+        }
+        let old = try XCTUnwrap(oldObserver)
+        try await oldGate.waitUntilEntered()
+        let oldJoin = Task {
+            try await store.fetchOrJoin(url: url, isInit: false) { throw URLError(.badURL) }
+        }
+        try await waitForLiveSegmentJoins(store, count: 1)
+        await store.invalidateAll()
+        let newObserver = await store.schedulePrefetch(url: url, isInit: false) {
+            await newGate.wait()
+            return (Data("new".utf8), "video/mp4")
+        }
+        let current = try XCTUnwrap(newObserver)
+        try await newGate.waitUntilEntered()
+
+        // Explicitly complete the canceled, non-cooperative fetch and await
+        // its actual completion observer, not a timing-dependent sleep.
+        oldGate.release()
+        await old.value
+        await assertLiveSegmentScopeCancellation(oldJoin)
+        let stale = await store.metrics(playlistCount: 0, failovers: 0)
+        XCTAssertEqual(stale.prefetchCompleted, 0)
+        XCTAssertEqual(stale.cachedEntryCount, 0)
+        XCTAssertEqual(stale.cachedBytes, 0)
+        let overBudget = await store.schedulePrefetch(url: other, isInit: false) {
+            (Data("unexpected".utf8), "video/mp4")
+        }
+        XCTAssertNil(overBudget, "Old completion must not release the replacement's concurrency slot")
+        // Clean up if a broken implementation admits the unexpected task.
+        await overBudget?.value
+
+        newGate.release()
+        await current.value
+        let ready = await store.metrics(playlistCount: 0, failovers: 0)
+        XCTAssertEqual(ready.prefetchCompleted, 1)
+        XCTAssertEqual(ready.cachedEntryCount, 1)
+        let hit = try await store.fetchOrJoin(url: url, isInit: false) { throw URLError(.badURL) }
+        XCTAssertEqual(hit.data, Data("new".utf8))
+    }
+
+    func testInvalidatedOnDemandAndJoinedWaitersCannotRestoreOldBytes() async throws {
+        let store = LiveHLSSegmentPrefetchStore()
+        let url = URL(string: "https://fixture.invalid/live/same.m4s")!
+        let oldGate = LiveSegmentCompletionGate()
+        let newGate = LiveSegmentCompletionGate()
+        defer { oldGate.release(); newGate.release() }
+        let old = Task {
+            try await store.fetchOrJoin(url: url, isInit: false) {
+                await oldGate.wait()
+                return (Data("old".utf8), "video/mp4")
+            }
+        }
+        try await oldGate.waitUntilEntered()
+        let oldJoin = Task {
+            try await store.fetchOrJoin(url: url, isInit: false) { throw URLError(.badURL) }
+        }
+        try await waitForLiveSegmentJoins(store, count: 1)
+
+        await store.invalidateAll()
+        let current = Task {
+            try await store.fetchOrJoin(url: url, isInit: false) {
+                await newGate.wait()
+                return (Data("new".utf8), "video/mp4")
+            }
+        }
+        try await newGate.waitUntilEntered()
+        oldGate.release()
+        await assertLiveSegmentScopeCancellation(old)
+        await assertLiveSegmentScopeCancellation(oldJoin)
+        let stale = await store.metrics(playlistCount: 0, failovers: 0)
+        XCTAssertEqual(stale.cachedEntryCount, 0)
+        XCTAssertEqual(stale.cachedBytes, 0)
+
+        let currentJoin = Task {
+            try await store.fetchOrJoin(url: url, isInit: false) { throw URLError(.badURL) }
+        }
+        try await waitForLiveSegmentJoins(store, count: 2)
+        newGate.release()
+        let currentValue = try await current.value
+        let joinedValue = try await currentJoin.value
+        XCTAssertEqual(currentValue.data, Data("new".utf8))
+        XCTAssertEqual(joinedValue.data, currentValue.data)
+        let hit = try await store.fetchOrJoin(url: url, isInit: false) { throw URLError(.badURL) }
+        XCTAssertEqual(hit.data, currentValue.data)
+        let metrics = await store.metrics(playlistCount: 0, failovers: 0)
+        XCTAssertEqual(metrics.onDemandMisses, 2)
+        XCTAssertEqual(metrics.coalescedHits, 2)
+        XCTAssertEqual(metrics.cachedEntryCount, 1)
+    }
+
+    func testClosedProxyLifetimeRejectsLateAndNewSegmentAdmissions() async throws {
+        let store = LiveHLSSegmentPrefetchStore()
+        let lifetime = LiveHLSProxyLifetime()
+        let url = URL(string: "https://fixture.invalid/live/held.m4s")!
+        let gate = LiveSegmentCompletionGate()
+        defer { gate.release() }
+        let old = Task {
+            try await store.fetchOrJoin(url: url, isInit: false, lifetime: lifetime) {
+                await gate.wait()
+                return (Data("late".utf8), "video/mp4")
+            }
+        }
+        try await gate.waitUntilEntered()
+        XCTAssertTrue(lifetime.close())
+        // No asynchronous invalidateAll has run yet: the lifetime itself fences
+        // late result delivery and rejects fresh admissions/retries.
+        gate.release()
+        await assertLiveSegmentScopeCancellation(old)
+        let queued = await store.schedulePrefetch(url: url, isInit: false, lifetime: lifetime) {
+            (Data("unexpected".utf8), "video/mp4")
+        }
+        XCTAssertNil(queued)
+        let retry = Task {
+            try await store.fetchOrJoin(url: url, isInit: false, lifetime: lifetime) {
+                (Data("unexpected".utf8), "video/mp4")
+            }
+        }
+        await assertLiveSegmentScopeCancellation(retry)
+        let metrics = await store.metrics(playlistCount: 0, failovers: 0)
+        XCTAssertEqual(metrics.onDemandMisses, 1)
+        XCTAssertEqual(metrics.cachedEntryCount, 0)
+    }
+
+    func testProxyStopRejectsActualLateUpstreamPlaylistResponse() async throws {
+        let url = URL(string: "https://fixture.invalid/live/index.m3u8")!
+        let gate = LiveSegmentCompletionGate()
+        defer { gate.release() }
+        let fetcher = GatedLivePlaylistFetcher(gate: gate)
+        let proxy = try LiveHLSLocalPrefetchProxy(primaryURL: url, headers: [:],
+            metricsID: "live-lifetime-test", fetcher: fetcher)
+        defer { proxy.stop() }
+        let old = Task { try await proxy.fetchPlaylistCandidate(url) }
+        try await gate.waitUntilEntered()
+        proxy.stop()
+        gate.release()
+        do {
+            _ = try await old.value
+            XCTFail("Closed proxy exposed a late playlist to rewrite/prefetch")
+        } catch is CancellationError {} catch { XCTFail("Expected lifetime cancellation, got \(error)") }
+        do {
+            _ = try await proxy.fetchPlaylistCandidate(url)
+            XCTFail("Closed proxy started a new upstream request")
+        } catch is CancellationError {} catch { XCTFail("Expected lifetime cancellation, got \(error)") }
+        XCTAssertEqual(fetcher.fetchCount, 1)
+        let metrics = await proxy.metricsSnapshot()
+        XCTAssertEqual(metrics.onDemandMisses, 0)
+        XCTAssertEqual(metrics.prefetchCompleted, 0)
+    }
+
+    private func waitForLiveSegmentJoins(_ store: LiveHLSSegmentPrefetchStore, count: Int) async throws {
+        for _ in 0..<400 {
+            if await store.metrics(playlistCount: 0, failovers: 0).coalescedHits == count { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Expected join was not admitted")
+        throw URLError(.timedOut)
+    }
+
+    private func assertLiveSegmentScopeCancellation(
+        _ task: Task<LiveHLSSegmentPrefetchStore.CachedSegment, Error>
+    ) async {
+        do {
+            _ = try await task.value
+            XCTFail("Invalidated scope returned stale segment bytes")
+        } catch is CancellationError {
+            // Expected owner retirement, not an arbitrary transport error.
+        } catch {
+            XCTFail("Expected scope cancellation, received \(error)")
+        }
+    }
+}
+
+/// Deliberately cancellation-noncooperative upstream fixture. The test
+/// controls both admission and completion; release is idempotent.
+private final class LiveSegmentCompletionGate: @unchecked Sendable {
+    private struct State {
+        var entered = false
+        var released = false
+        var continuation: CheckedContinuation<Void, Never>?
+    }
+    private let lock = NSLock()
+    private var state = State()
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resumeNow = lock.withLock {
+                state.entered = true
+                if state.released { return true }
+                state.continuation = continuation
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    func waitUntilEntered() async throws {
+        for _ in 0..<400 {
+            if lock.withLock({ state.entered }) { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Expected fetch was not admitted")
+        throw URLError(.timedOut)
+    }
+
+    func release() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            state.released = true
+            let continuation = state.continuation
+            state.continuation = nil
+            return continuation
+        }
+        continuation?.resume()
+    }
+}
+
+private final class GatedLivePlaylistFetcher: LiveHLSUpstreamFetcher, @unchecked Sendable {
+    let gate: LiveSegmentCompletionGate
+    private let count = OSAllocatedUnfairLock(initialState: 0)
+    var fetchCount: Int { count.withLock { $0 } }
+    init(gate: LiveSegmentCompletionGate) { self.gate = gate }
+    func fetch(url: URL, headers: [String: String], timeout: TimeInterval) async throws -> LiveHLSUpstreamResponse {
+        count.withLock { $0 += 1 }
+        await gate.wait()
+        return LiveHLSUpstreamResponse(data: Data("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nsegment.m4s\n".utf8),
+            finalURL: url, statusCode: 200, contentType: "application/vnd.apple.mpegurl")
+    }
 }
 
 private final class MockLiveHLSFetcher: LiveHLSUpstreamFetcher, @unchecked Sendable {
