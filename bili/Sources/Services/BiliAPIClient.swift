@@ -801,7 +801,10 @@ nonisolated extension BiliAPIClient {
             let data = try await readData(for: request, priority: priority, coalesceRead: coalesceRead,
                 onTransportOwnerSuccess: onTransportOwnerSuccess)
             guard !data.isEmpty else { throw BiliAPIError.emptyData }
-            let decoded: T = try await Self.decode(data, priority: priority)
+            let decodeTrace=BiliPlayURLRequestTraceContext.current
+            let decodeObserver=decodeTrace?.ownerDecodeObserver(for:request)
+            let decoded:T=try await Self.decode(data,priority:priority,decodeObserver:decodeObserver)
+            if decodeObserver != nil{decodeTrace?.recordOwnerDecodeReturned(request)}
             if let endpoint = BiliAPIReadEndpointDiagnostics.endpoint(for: request),
                 let code = (decoded as? any BiliCacheableAPIResponse)?.code, code != 0 {
                 BiliAPIReadEndpointDiagnostics.recordAPIRejection(endpoint: endpoint, code: code, stage: .apiResponse)
@@ -1080,17 +1083,26 @@ nonisolated extension BiliAPIClient {
         }
         return (mid ?? "0", hasSession, buvid ?? "-")
     }
-    static func decode<T: Decodable & Sendable>(_ type: T.Type = T.self, from data: Data, priority: Float)
-        async throws -> T {
+    static func decode<T: Decodable & Sendable>(_ type: T.Type = T.self, from data: Data, priority: Float,
+        decodeObserver:(@Sendable (Bool,Double)->Void)?=nil) async throws -> T {
         if data.count < 8_192 {
-            return try JSONDecoder.bili.decode(T.self, from: data)
+            if let decodeObserver{decodeObserver(true,CACurrentMediaTime())}
+            let decoded=try JSONDecoder.bili.decode(T.self,from:data)
+            if let decodeObserver{decodeObserver(false,CACurrentMediaTime())}
+            return decoded
         }
-        let taskPriority: TaskPriority = priority >= URLSessionTask.highPriority
-            ? .userInitiated : (priority <= URLSessionTask.lowPriority ? .background : .utility)
-        return try await Task.detached(priority: taskPriority) { try JSONDecoder.bili.decode(T.self, from: data) }.value
+        let taskPriority:TaskPriority=priority>=URLSessionTask.highPriority
+            ? .userInitiated:(priority<=URLSessionTask.lowPriority ? .background:.utility)
+        return try await Task.detached(priority:taskPriority) {
+            if let decodeObserver{decodeObserver(true,CACurrentMediaTime())}
+            let decoded=try JSONDecoder.bili.decode(T.self,from:data)
+            if let decodeObserver{decodeObserver(false,CACurrentMediaTime())}
+            return decoded
+        }.value
     }
-    static func decode<T: Decodable & Sendable>(_ data: Data, priority: Float) async throws -> T {
-        try await decode(T.self, from: data, priority: priority)
+    static func decode<T:Decodable & Sendable>(_ data:Data,priority:Float,
+        decodeObserver:(@Sendable (Bool,Double)->Void)?=nil) async throws->T {
+        try await decode(T.self,from:data,priority:priority,decodeObserver:decodeObserver)
     }
     private func refreshResponseCacheInBackground<T: Decodable & Sendable>(
         _ request: URLRequest, responseType _: T.Type, cacheKey: String, policy: BiliAPIResponseCachePolicy,

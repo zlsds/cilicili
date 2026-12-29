@@ -2226,14 +2226,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     onNetworkWindow:onNetworkWindow).0
             }
             raw=response
-            if let code=response.code,code != 0 {throw BiliAPIError.api(code:code,message:response.message)}
             let selectionStart=CACurrentMediaTime()
-            let projection=response.canonicalVariantProjection(policy:Self.startupProjectionPolicy(for:key))
-            let data=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,projection:projection)
-            let selected=projection.startupCandidateQuality(requestedQuality:requestedQuality)
+            let prepared=try SharedPlayURLCodecPolicy.preparePiliPlusResponse(response,
+                policy:Self.startupProjectionPolicy(for:key),requestedQuality:requestedQuality)
             selectionElapsed=(CACurrentMediaTime()-selectionStart)*1000
-            let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(data,projection:projection,
-                selectedQuality:selected,requestedQuality:requestedQuality,bvid:movie.bvid,cid:cid)
+            let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(prepared.data,projection:prepared.projection,
+                selectedQuality:prepared.selectedQuality,requestedQuality:requestedQuality,bvid:movie.bvid,cid:cid)
             try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
             var proven=validated.data
             if let scope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,accountMID:auth.accountMID,

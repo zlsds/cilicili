@@ -67,6 +67,12 @@ nonisolated struct StartupPlayURLCandidateTrace: Equatable, Sendable {
             "apiObservedOwnerHTTPFinishMs": StartupTapMeasurementLedger.formatTraceOffset(
                 httpTrace?.singleObservedOwnerHTTPFinishAt, since: tapAt),
             "apiObservedOwnerHTTPCount": httpTrace.map { String($0.matchedRequestCount) } ?? "unknown",
+            "apiObservedOwnerDecodeStartMs":StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleOwnerDecodeStartAt,since:tapAt),
+            "apiObservedOwnerDecodeFinishMs":StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleOwnerDecodeFinishAt,since:tapAt),
+            "apiObservedOwnerDecodeReturnedMs":StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleOwnerDecodeReturnedAt,since:tapAt),
+            "apiObservedOwnerWBISelectionMs":StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleOwnerWBISelectionAt,since:tapAt),
+            "apiObservedOwnerCoordinatorPublishMs":StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleOwnerCoordinatorPublishAt,since:tapAt),
+            "apiObservedOwnerCoordinatorResumeMs":StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleOwnerCoordinatorResumeAt,since:tapAt),
             "apiObservedOwnerHTTPEnvelopeStartMs": (httpTrace?.matchedRequestCount ?? 0) > 1
                 ? StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.envelopeStartAt, since: tapAt)
                 : "unknown",

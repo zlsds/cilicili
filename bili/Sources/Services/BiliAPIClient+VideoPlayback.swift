@@ -560,6 +560,7 @@ extension BiliAPIClient {
                 try Task.checkCancellation()
                 guard authority.permitsConsumption else{throw CancellationError()}
                 await self.state.clearPendingPlayURLRequest(for: pendingKey, id: requestID)
+                BiliPlayURLRequestTraceContext.current?.recordOwnerStage(.coordinatorPublish,bvid:bvid,cid:cid)
                 return data
             } catch {
                 await self.state.clearPendingPlayURLRequest(for: pendingKey, id: requestID)
@@ -602,6 +603,9 @@ extension BiliAPIClient {
         }
         do {
             let data = try await flight.retainedValue()
+            if role=="owner" {
+                BiliPlayURLRequestTraceContext.current?.recordOwnerStage(.coordinatorResume,bvid:bvid,cid:cid)
+            }
             recordResult("success")
             return data
         } catch {
@@ -1799,7 +1803,7 @@ extension BiliAPIClient {
         var keysElapsed: Double?
         var baseAttempt, rescueAttempt: PiliPlusWBIQualityAttempt?
         func recordDiagnostic(result: String, selectedQuality: Int?, availabilityData: PlayURLData?,
-            error: Error? = nil)
+            availabilityProjection:PlayURLData.CanonicalVariantProjection?=nil,error: Error? = nil)
         {
             let overlap = StartupPlayURLAppSuspensionTracker.shared.backgroundOverlap(since: suspensionStart)
             var message = Self.piliPlusStylePlayURLDiagnosticMessage(
@@ -1808,7 +1812,8 @@ extension BiliAPIClient {
                 keysElapsedMilliseconds: keysElapsed, requestElapsedMilliseconds: baseAttempt?.elapsedMilliseconds,
                 selectionElapsedMilliseconds: (rescueAttempt ?? baseAttempt)?.selectionElapsedMilliseconds,
                 totalElapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: stageStart), routeHint: routeHint,
-                availabilityData: availabilityData, targetResponseDiagnostic: baseAttempt?.responseDiagnostic,
+                availabilityData: availabilityData, availabilityProjection:availabilityProjection,
+                targetResponseDiagnostic: baseAttempt?.responseDiagnostic,
                 rescueQueryQuality: rescueAttempt?.queryQuality,
                 rescueRequestElapsedMilliseconds: rescueAttempt?.elapsedMilliseconds,
                 rescueResponseDiagnostic: rescueAttempt?.responseDiagnostic, error: error)
@@ -1840,7 +1845,8 @@ extension BiliAPIClient {
             }
             try Task.checkCancellation()
             stageTracker.set("done")
-            recordDiagnostic(result: "success", selectedQuality: selectedQuality, availabilityData: data)
+            recordDiagnostic(result: "success", selectedQuality: selectedQuality, availabilityData: data,
+                availabilityProjection:selectedAttempt.diagnosticProjection)
             PlayerMetricsLog.logger.info(
                 "piliPlusStyleStartupSelection bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) requested=\(requestedQuality, privacy: .public) query=\(queryQuality, privacy: .public) selected=\(selectedQuality, privacy: .public) requests=1 codec=automatic"
             )
@@ -1897,13 +1903,15 @@ extension BiliAPIClient {
                 hasAccessKey: context.appAccessKey?.isEmpty == false,
                 accountPurposeEnabled: context.isAccountPurposeEnabled)
             diagnosticData = response.payload
-            let data = try requirePlayURLData(response, requirePlayablePayload: true)
-            diagnosticData = data
-            let selectionStart = CACurrentMediaTime()
-            let selected=SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:requestedQuality)
-            selectionElapsed = PlayerMetricsLog.elapsedMilliseconds(since: selectionStart)
-            let validated = try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(data,selectedQuality:selected,
-                requestedQuality:requestedQuality,bvid:bvid,cid:cid)
+            let data=try response.unwrap()
+            diagnosticData=data
+            let selectionStart=CACurrentMediaTime()
+            let prepared=try SharedPlayURLCodecPolicy.preparePiliPlusResponse(data,
+                policy:.currentDefault(),requestedQuality:requestedQuality)
+            selectionElapsed=PlayerMetricsLog.elapsedMilliseconds(since:selectionStart)
+            let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(prepared.data,projection:prepared.projection,
+                selectedQuality:prepared.selectedQuality,requestedQuality:requestedQuality,bvid:bvid,cid:cid)
+            BiliPlayURLRequestTraceContext.current?.recordOwnerStage(.wbiSelection,bvid:bvid,cid:cid)
             var proven=validated.data
             if let proofScope {
                 proven.audioRecoveryLaneOrigin = .init(scope:proofScope,profile:.piliPlusWBI,requestStartedAt:requestStartedAt,
@@ -1911,7 +1919,8 @@ extension BiliAPIClient {
             }
             return PiliPlusWBIQualityAttempt(queryQuality:queryQuality,selectedQuality:validated.quality,data:proven,
                 elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: requestStart),
-                selectionElapsedMilliseconds: selectionElapsed, responseDiagnostic: responseDiagnostic, error: nil)
+                selectionElapsedMilliseconds: selectionElapsed, responseDiagnostic: responseDiagnostic,error:nil,
+                diagnosticProjection:prepared.projection)
         } catch {
             return PiliPlusWBIQualityAttempt(queryQuality: queryQuality, selectedQuality: nil, data: diagnosticData,
                 elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: requestStart),
@@ -1934,7 +1943,7 @@ extension BiliAPIClient {
         result: String, requestedQuality: Int, queryQuality: Int? = nil, selectedQuality: Int?, requests: Int,
         keysElapsedMilliseconds: Double?, requestElapsedMilliseconds: Double?, selectionElapsedMilliseconds: Double?,
         totalElapsedMilliseconds: Double, routeHint: StartupWBIRouteHint? = nil, availabilityData: PlayURLData? = nil,
-        targetResponseDiagnostic: String? = nil, rescueQueryQuality: Int? = nil,
+        availabilityProjection:PlayURLData.CanonicalVariantProjection?=nil,targetResponseDiagnostic: String? = nil, rescueQueryQuality: Int? = nil,
         rescueRequestElapsedMilliseconds: Double? = nil, rescueResponseDiagnostic: String? = nil, error: Error? = nil
     ) -> String {
         let duration = { (ms: Double?) in ms.map { "\(Int($0.rounded()))ms" } ?? "-" }
@@ -1945,7 +1954,8 @@ extension BiliAPIClient {
             "selected=\(selectedQuality.map(String.init) ?? "-")", "requests=\(requests)",
             "keys=\(duration(keysElapsedMilliseconds))", "request=\(duration(requestElapsedMilliseconds))",
             "selection=\(duration(selectionElapsedMilliseconds))", "total=\(duration(totalElapsedMilliseconds))"]
-        if let availabilityData { parts.append(availabilityData.targetQualityAvailabilitySummary(requestedQuality)) }
+        if let availabilityData { parts.append(availabilityData.targetQualityAvailabilitySummary(requestedQuality,
+            responseProjection:availabilityProjection)) }
         if let targetResponseDiagnostic { parts.append("baseResponse=\(targetResponseDiagnostic)") }
         if let rescueQueryQuality {
             parts.append("rescueQ=\(rescueQueryQuality)")
