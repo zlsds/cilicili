@@ -1091,15 +1091,11 @@ struct RootTabView: View {
     func openVideo(_ video: VideoItem) { openVideoPayload(video: video, route: .video(video), traceSource: "openVideo") }
     func openReferenceHistory(_ video:VideoItem,_ cid:Int,_ target:Double,_ sourceRequest:CloudHistoryReadRequest) {
         guard MacReferencePlaybackMode.isEnabled else{openVideo(video);return}
-        guard !InAppMiniPlayerCoordinator.shared.hasRetainedSession(for:video),
-              !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for:video) else{
-            playbackLinkIssue="参考后端当前无法接管已有小窗"
-            return
-        }
         cancelPlaybackLinkResolution()
         recentPlaybackPreloadGate.cancelAdmission()
         do{
-            let pending=try dependencies.api.macReferenceCoordinator.beginHistory(video:video,cid:cid,target:target,sourceRequest:sourceRequest)
+            let pending=try SystemMiniPlayerCoordinator.beginReferenceHistorySuccessor(
+                coordinator:dependencies.api.macReferenceCoordinator,video:video,cid:cid,target:target,sourceRequest:sourceRequest)
             openVideoPayload(video:video,route:.referenceCard(video,pending,nil),traceSource:"macReferenceHistory",
                 prewarmsStartup:false,acceptsAction:true,confirmedAdmissionOverride:pending.confirmedAt)
         }catch{
