@@ -3,6 +3,44 @@ import XCTest
 @testable import bili
 
 final class AVPlayerStartupPathOptimizationExperimentTests: XCTestCase {
+    func testCurrentPiPForwardBufferArmsAndEstimatedBudget() {
+        let cellular = PlaybackEnvironment(networkClass: .cellular, isLowPowerModeEnabled: false,
+            isThermallyConstrained: false, thermalPressure: .nominal)
+        for (arm, seconds) in [(PiPCurrentForwardBufferExperiment.off, 0.6), (.seconds20, 20),
+                               (.seconds40, 40), (.seconds60, 60)] {
+            XCTAssertEqual(arm.target(base: 0.6, environment: cellular, isEligibleActivePiP: true,
+                advertisedAudioVideoBitsPerSecond: 2_000_000), seconds, accuracy: 0.001)
+        }
+        let target = PiPCurrentForwardBufferExperiment.seconds60.target(base: 0.6, environment: cellular,
+            isEligibleActivePiP: true, advertisedAudioVideoBitsPerSecond: 20_000_000)
+        XCTAssertEqual(target, 64 * 1024 * 1024 * 8 / 20_000_000.0, accuracy: 0.001)
+    }
+
+    func testCurrentPiPForwardBufferExclusionsAndUnknownBitrate() {
+        let cellular = PlaybackEnvironment(networkClass: .cellular, isLowPowerModeEnabled: false,
+            isThermallyConstrained: false, thermalPressure: .nominal)
+        let arm = PiPCurrentForwardBufferExperiment.seconds60
+        for rate in [nil, Double.nan, Double.infinity, 0, -1] as [Double?] {
+            XCTAssertEqual(arm.target(base: 0.6, environment: cellular, isEligibleActivePiP: true,
+                advertisedAudioVideoBitsPerSecond: rate), 0.6)
+        }
+        XCTAssertEqual(arm.target(base: 0.14, environment: cellular, isEligibleActivePiP: false,
+            advertisedAudioVideoBitsPerSecond: 2_000_000), 0.14)
+        let excluded: [PlaybackEnvironment] = [
+            .init(networkClass: .wifi, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .nominal),
+            .init(networkClass: .unknown, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .nominal),
+            .init(networkClass: .constrained, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .nominal),
+            .init(networkClass: .cellular, isLowPowerModeEnabled: true, isThermallyConstrained: false, thermalPressure: .nominal),
+            .init(networkClass: .cellular, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .fair),
+            .init(networkClass: .cellular, isLowPowerModeEnabled: false, isThermallyConstrained: true, thermalPressure: .nominal),
+            .init(networkClass: .cellular, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .nominal, isLowDataModeEnabled: true)
+        ]
+        for environment in excluded {
+            XCTAssertEqual(arm.target(base: 0.6, environment: environment, isEligibleActivePiP: true,
+                advertisedAudioVideoBitsPerSecond: 2_000_000), 0.6)
+        }
+    }
+
     @MainActor func testStartupPathAndImmediatePlayerCreationAreAlwaysEnabled() {
         XCTAssertTrue(AVPlayerStartupPathOptimizationExperiment.stored())
         XCTAssertEqual(

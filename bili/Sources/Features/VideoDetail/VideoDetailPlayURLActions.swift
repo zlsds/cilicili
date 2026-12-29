@@ -152,6 +152,31 @@ nonisolated struct VideoDetailCachePlaybackOwner:Sendable {
 }
 private typealias VideoDetailPlayURLFallback = (owner:VideoDetailCachePlaybackOwner,source:String,highestPlayableQuality:Int)
 
+/// Records only a structural target miss within one uninterrupted cache lookup
+/// turn. Route health or options can change a playable projection, but cannot
+/// invent a missing DASH representation. Do not memoize a route-dependent miss,
+/// a proof-bearing fallback, or a candidate that could improve the retained fallback.
+nonisolated struct StartupCacheQualityMissMemo<Receipt: Hashable & Sendable> {
+    private var targetByReceipt: [Receipt: Int] = [:]
+
+    func contains(_ receipt: Receipt, target: Int?, reusable: Bool) -> Bool {
+        guard reusable, let target else { return false }
+        return targetByReceipt[receipt] == target
+    }
+
+    mutating func record(_ receipt: Receipt, target: Int?, data: PlayURLData,
+        reusable: Bool, allowsDeferredFallback: Bool, retainedQuality: Int?) {
+        guard reusable, let target, target > 0, data.verifiedStartupFallback == nil,
+              data.durl?.isEmpty != false, let video = data.dash?.video, !video.isEmpty,
+              video.allSatisfy({ $0.id != nil && $0.id != target }),
+              let highestDeclaredQuality = video.compactMap(\.id).max(),
+              !allowsDeferredFallback || (retainedQuality ?? -1) >= highestDeclaredQuality else { return }
+        targetByReceipt[receipt] = target
+    }
+
+    mutating func clearBeforeSuspension() { targetByReceipt.removeAll() }
+}
+
 struct VideoDetailPlayURLNotice: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @ObservedObject var placeholderStore: VideoDetailPlayerPlaceholderRenderStore
@@ -246,13 +271,9 @@ extension VideoDetailViewModel {
     /// Prove the actual content (/view) and playback API contexts agree. They
     /// remain separate adapters, particularly for guest/multi-account policy.
     func currentMobileAuthoritativeDemandScope() -> MobileAuthoritativeDemandScope? {
-        let content=api.requestSnapshot(purpose:.main)
-        let playback=api.requestSnapshot(purpose:.playback)
-        guard content.isLoggedIn,playback.isLoggedIn,!content.guestModeEnabled,!playback.guestModeEnabled,
-              playback.isAccountPurposeEnabled,let mid=playback.currentUserMID,mid>0,
-              content.currentUserMID==mid,content.playbackCredentialVersion==playback.playbackCredentialVersion else{return nil}
+        guard let version=api.matchingAuthoritativeDemandCredentialVersion() else{return nil}
         return .init(playback:currentPlaybackSourceContextScope(),requestedQuality:adaptiveStartupPreferredQuality,
-            credentialVersion:playback.playbackCredentialVersion)
+            credentialVersion:version)
     }
     private func currentMobilePlaybackDemandScope()->MobileAuthoritativeDemandScope? {
         let playback=api.requestSnapshot(purpose:.playback)
@@ -755,65 +776,72 @@ extension VideoDetailViewModel {
         }
         startupTapCacheDisposition=lookup.pendingOrCached == nil ? "miss" : (
             startupTapIntent.map { StartupTapWarmProvenance.disposition(lookup.warmProvenance,tapAt:$0.at) } ?? "unknown")
-        if let pendingData=lookup.pendingOrCached,let receipt=lookup.pendingReceipt,
-            let msg=await resolveStartupCachedPlayURLCandidate(
-                pendingData,owner:.init(receipt:receipt,context:cacheContext),cid:cid,page:page,cacheKind:"PendingCache",
-                fallbackSource: "pendingCacheFallbackAfterNetworkFailure", loadedSource: "pendingCache",
-                loadedSignpost: "bvid=\(bvid) pending cache", loadOwner: loadOwner,
-                traceSource: lookup.pendingDisposition == "joined" ? .pending : .cacheReady,
-                readyPublishedAt: lookup.pendingPublishedAt, rawResultAt: cacheLookupExitAt,
-                deferredFallback: &deferredFallback)
-        {
-            return msg
-        }
-        guard ownsPlayURLLoad(loadOwner) else{return nil}
-        startupTapCacheDisposition="cacheOther"
-        if let playableData=lookup.playable,let receipt=lookup.playableReceipt,
-            let msg=await resolveStartupCachedPlayURLCandidate(
-                playableData,owner:.init(receipt:receipt,context:cacheContext),cid:cid,page:page,cacheKind:"PlayableCache",
-                fallbackSource: "playableCacheFallbackAfterNetworkFailure", loadedSource: "playableCache",
-                loadedSignpost: "bvid=\(bvid) playable cache", loadOwner: loadOwner,
-                traceSource: .cacheReady,
-                readyPublishedAt: lookup.playablePublishedAt, rawResultAt: cacheLookupExitAt,
-                deferredFallback: &deferredFallback)
-        {
-            return msg
-        }
-        guard ownsPlayURLLoad(loadOwner) else{return nil}
-        startupTapCacheDisposition="cacheOther"
-        if let storedData=lookup.stored,let receipt=lookup.storedReceipt,
-            let msg=await resolveStartupCachedPlayURLCandidate(
-                storedData,owner:.init(receipt:receipt,context:cacheContext),cid:cid,page:page,cacheKind:"Cache",
-                fallbackSource: "cacheFallbackAfterNetworkFailure", loadedSource: "cache",
-                loadedSignpost: "bvid=\(bvid) cached", loadOwner: loadOwner,
-                traceSource: .cacheReady,
-                readyPublishedAt: lookup.storedPublishedAt, rawResultAt: cacheLookupExitAt,
-                deferredFallback: &deferredFallback)
-        {
-            return msg
+        // Keep the existing attempt order, provenance and fallback source. The
+        // synchronous admission turn can reject aliases of the exact same receipt
+        // without rebuilding their variants. An attempted apply is a suspension
+        // boundary, even when it returns discarded, so never carry the memo across it.
+        let candidates: [(data: PlayURLData?, receipt: StartupPlayURLCacheReceipt?, kind: String,
+            fallbackSource: String, loadedSource: String, signpost: String,
+            traceSource: StartupPlayURLTraceSource, publishedAt: Double?)] = [
+            (lookup.pendingOrCached, lookup.pendingReceipt, "PendingCache", "pendingCacheFallbackAfterNetworkFailure",
+                "pendingCache", "bvid=\(bvid) pending cache",
+                lookup.pendingDisposition == "joined" ? .pending : .cacheReady, lookup.pendingPublishedAt),
+            (lookup.playable, lookup.playableReceipt, "PlayableCache", "playableCacheFallbackAfterNetworkFailure",
+                "playableCache", "bvid=\(bvid) playable cache", .cacheReady, lookup.playablePublishedAt),
+            (lookup.stored, lookup.storedReceipt, "Cache", "cacheFallbackAfterNetworkFailure",
+                "cache", "bvid=\(bvid) cached", .cacheReady, lookup.storedPublishedAt),
+        ]
+        var qualityMisses = StartupCacheQualityMissMemo<StartupPlayURLCacheReceipt>()
+        for candidate in candidates {
+            guard ownsPlayURLLoad(loadOwner) else { return nil }
+            if candidate.kind != "PendingCache" { startupTapCacheDisposition = "cacheOther" }
+            guard let data = candidate.data, let receipt = candidate.receipt else { continue }
+            let owner = VideoDetailCachePlaybackOwner(receipt: receipt, context: cacheContext)
+            switch prepareStartupCachedPlayURLCandidate(data, owner: owner, cid: cid, page: page,
+                cacheKind: candidate.kind, fallbackSource: candidate.fallbackSource, loadOwner: loadOwner,
+                traceSource: candidate.traceSource, readyPublishedAt: candidate.publishedAt,
+                rawResultAt: cacheLookupExitAt, deferredFallback: &deferredFallback, qualityMisses: &qualityMisses) {
+            case .rejected:
+                continue
+            case .terminal(let message):
+                return message
+            case .ready(let candidateTrace):
+                qualityMisses.clearBeforeSuspension()
+                if let message = await applyStartupCachedPlayURLCandidate(data, owner: owner, cid: cid, page: page,
+                    loadedSource: candidate.loadedSource, loadedSignpost: candidate.signpost,
+                    loadOwner: loadOwner, candidateTrace: candidateTrace) { return message }
+            }
         }
         guard ownsPlayURLLoad(loadOwner) else{return nil}
         startupTapCacheDisposition="miss"
         return nil
     }
-    private func resolveStartupCachedPlayURLCandidate(
+    private enum StartupCacheCandidateAdmission {
+        case rejected
+        case terminal(String)
+        case ready(StartupPlayURLCandidateTrace)
+    }
+    private func prepareStartupCachedPlayURLCandidate(
         _ data:PlayURLData,owner:VideoDetailCachePlaybackOwner,cid:Int,page:Int?,cacheKind:String,
-        fallbackSource: String, loadedSource: String, loadedSignpost: String,
-        loadOwner: PlayURLLoadOwner,
-        traceSource: StartupPlayURLTraceSource,
-        readyPublishedAt: Double?,
-        rawResultAt: Double,
-        deferredFallback: inout VideoDetailPlayURLFallback?
-    ) async -> String? {
-        guard !isPlaybackInvalidatedForNavigation else { return "bvid=\(detail.bvid) invalidated" }
-        guard ownsPlayURLLoad(loadOwner), owner.context.matches(owner.receipt),currentCacheApplyContext()==owner.context else{return nil}
-        let needsStartupRefetch = shouldRefetchForStartupQuality(data)
+        fallbackSource: String, loadOwner: PlayURLLoadOwner,
+        traceSource: StartupPlayURLTraceSource, readyPublishedAt: Double?, rawResultAt: Double,
+        deferredFallback: inout VideoDetailPlayURLFallback?,
+        qualityMisses: inout StartupCacheQualityMissMemo<StartupPlayURLCacheReceipt>
+    ) -> StartupCacheCandidateAdmission {
+        guard !isPlaybackInvalidatedForNavigation else { return .terminal("bvid=\(detail.bvid) invalidated") }
+        guard ownsPlayURLLoad(loadOwner), owner.context.matches(owner.receipt),currentCacheApplyContext()==owner.context else{return .rejected}
+        let requestedQuality = requestedPlaybackQuality
+        if qualityMisses.contains(owner.receipt, target: requestedQuality, reusable: owner.receipt.isReusable(at: Date())) {
+            return .rejected
+        }
         let variants = playVariants(from: data)
-        let exactTarget = hasRequestedPlayableVariant(in: variants)
+        let hasPlayable = variants.contains(where: \.isPlayable)
+        let needsStartupRefetch = !hasPlayable
+        let exactTarget = requestedQuality.map { target in variants.contains { $0.satisfiesPreferredQuality(target) } } ?? true
         let verifiedFallback: Bool = {
             guard !exactTarget, !didSelectPlayVariantManually, !detail.isPGCEpisode,
                   libraryStore.playbackCDNPreference == .automatic,
-                  let q = requestedPlaybackQuality, let proof = data.verifiedStartupFallback,
+                  let q = requestedQuality, let proof = data.verifiedStartupFallback,
                   owner.receipt.exactVerifiedFallback,
                   owner.receipt.lookupIdentity==StartupPlayURLLookupIdentity(bvid:detail.bvid,cid:cid,page:page),
                   verifiedFallbackPageMatches(data,identity:owner.receipt.lookupIdentity),
@@ -829,24 +857,34 @@ extension VideoDetailViewModel {
         }()
         let verifiedProofPassAt: Double? = verifiedFallback ? CACurrentMediaTime() : nil
         if needsStartupRefetch || (!exactTarget && !verifiedFallback) {
-            if loadOwner.entryIntent.allowsNetworkFailureCacheFallback, isPlayablePlayURLData(data),
-                (deferredFallback?.highestPlayableQuality ?? -1)<data.highestPlayableQuality
-            {
-                deferredFallback=(owner,fallbackSource,data.highestPlayableQuality)
+            let allowsDeferredFallback = loadOwner.entryIntent.allowsNetworkFailureCacheFallback
+            if allowsDeferredFallback, hasPlayable {
+                let highest = data.highestPlayableQuality
+                if (deferredFallback?.highestPlayableQuality ?? -1) < highest {
+                    deferredFallback=(owner,fallbackSource,highest)
+                }
             }
             let bypassKind = needsStartupRefetch ? cacheKind : "\(cacheKind)TargetMiss"
             PlayerMetricsLog.logger.info(
                 "playURL\(bypassKind)Bypass bvid=\(self.detail.bvid, privacy: .public) startupPreferred=\(self.adaptiveStartupPreferredQuality ?? 0, privacy: .public) targetPreferred=\(self.targetPlaybackPreferredQuality ?? 0, privacy: .public) cachedQualities=\(Self.qualitySummary(data.playVariants), privacy: .public)"
             )
-            return nil
+            if !exactTarget, requestedPlaybackQuality == requestedQuality {
+                qualityMisses.record(owner.receipt, target: requestedQuality, data: data,
+                    reusable: owner.receipt.isReusable(at: Date()), allowsDeferredFallback: allowsDeferredFallback,
+                    retainedQuality: deferredFallback?.highestPlayableQuality)
+            }
+            return .rejected
         }
-        guard isCurrentPlaybackContext(bvid:detail.bvid,cid:cid,page:page) else{return "bvid=\(detail.bvid) invalidated"}
-        let candidateTrace = StartupPlayURLCandidateTrace(
-            source: traceSource,
-            rawResultAt: rawResultAt,
-            readyPublishedAt: readyPublishedAt,
-            verifiedProofPassAt: verifiedProofPassAt,
-            httpTrace: nil)
+        guard isCurrentPlaybackContext(bvid:detail.bvid,cid:cid,page:page) else{return .terminal("bvid=\(detail.bvid) invalidated")}
+        return .ready(StartupPlayURLCandidateTrace(
+            source: traceSource, rawResultAt: rawResultAt, readyPublishedAt: readyPublishedAt,
+            verifiedProofPassAt: verifiedProofPassAt, httpTrace: nil))
+    }
+    private func applyStartupCachedPlayURLCandidate(
+        _ data: PlayURLData, owner: VideoDetailCachePlaybackOwner, cid: Int, page: Int?,
+        loadedSource: String, loadedSignpost: String, loadOwner: PlayURLLoadOwner,
+        candidateTrace: StartupPlayURLCandidateTrace
+    ) async -> String? {
         let applyResult = await applyPlayURLDataResult(data, cid: cid, page: page, source: loadedSource,
             cacheOwner: owner, loadOwner: loadOwner, candidateTrace: candidateTrace)
         if applyResult != .redirected {
@@ -877,7 +915,7 @@ extension VideoDetailViewModel {
                 _=await VideoPreloadCenter.shared.markCommittedStartupCache(owner.receipt)
             }
         }
-        if verifiedFallback, let proof = data.verifiedStartupFallback {
+        if candidateTrace.verifiedProofPassAt != nil, let proof = data.verifiedStartupFallback {
             PlayerMetricsLog.record(.manifestStage, metricsID: detail.bvid,
                 message: "startupCacheDecision=verifiedFallbackHit target=\(proof.requestedQuality) selected=\(proof.selectedQuality) source=\(loadedSource)")
         }
@@ -939,12 +977,15 @@ extension VideoDetailViewModel {
                     requiresHardwareDecode:libraryStore.forceHardwareDecodeEnabled,prefersBackupAudioURL:libraryStore.prefersBackupAudioURL,selected:selected){return .openedStartup}
             return .other
         }()
+        // Verified actual application, not the later background actor turn,
+        // establishes this foreground cache write's authority order.
+        let admissionOrder = SharedStartupCacheWriteOrder.next()
         trackBackgroundTask(Task(priority: .utility) { [weak self] in
             guard let self,self.ownsCommittedPlayURL(owner) else{return}
             await VideoPreloadCenter.shared.store(payload.data, bvid: owner.bvid, cid: owner.cid, page: owner.page,
                 preferredQuality: owner.context.preferredQuality, targetPreferredQuality: owner.context.targetQuality,
                 cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: payload.scopeToken,
-                retentionClass:retention)
+                retentionClass:retention,admissionOrder:admissionOrder)
         })
     }
     private func applyNetworkPlayURLData(

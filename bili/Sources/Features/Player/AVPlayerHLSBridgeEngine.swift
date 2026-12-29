@@ -85,6 +85,7 @@ import UIKit
     private var lastPlaybackFailureReason: HLSBridgeFailureReason?
     private var playbackGeneration = 0
     private var prepareRequestGeneration = 0
+    private var resumeFrameObservation: (generation:Int, item:ObjectIdentifier, token:StartupResumeMeasurement)?
     private var playbackIntentResetGeneration = 0
     private var playbackFailureRecoveryAttempts: [String: Int] = [:]
     private var isPlaybackFailureRecoveryInProgress = false
@@ -92,6 +93,14 @@ import UIKit
     private var targetVolume: Float = 1
     private var targetMuted = false
     private var isTemporaryAudioSuppressed = false
+    // Set only by AVKit's didStart callbacks, never by willStart.
+    private let pipCurrentBufferArm = PiPCurrentForwardBufferExperiment.stored()
+    private var pipCurrentBufferDidStart = false
+    private var pipCurrentBufferObservers: [NSObjectProtocol] = []
+    private var pipCurrentBufferAppliedItem: ObjectIdentifier?
+    private var pipCurrentBufferAppliedTarget: TimeInterval?
+    private var pipCurrentBufferObservedItem: ObjectIdentifier?
+    private var pipCurrentBufferLastObservationAt: CFTimeInterval = 0
     private var isPictureInPictureEnabled = false
     private var allowsAutomaticPictureInPictureFromInline = true
     private(set) var isVideoSurfaceSuspendedForBackgroundPlayback = false
@@ -250,6 +259,7 @@ import UIKit
         observePlayerState()
     }
     isolated deinit {
+        pipCurrentBufferObservers.forEach { NotificationCenter.default.removeObserver($0) }
         #if DEBUG
             debugRecoveryFrameTask?.cancel()
             RecoveryTraceStore.shared.event(debugRecoveryTraceID, "sessionEnded", fields: ["reason": "engineDeinit"])
@@ -540,6 +550,30 @@ import UIKit
         installContentOverlayIfPossible()
         removePlayerLayer()
     }
+    // The larger target never creates another request worker, stream or item.
+    // The current AVPlayer remains the sole reader.
+    func setCurrentPiPForwardBufferActive(_ active: Bool) {
+        guard pipCurrentBufferArm != nil else { return }
+        pipCurrentBufferDidStart = active
+        if active, pipCurrentBufferObservers.isEmpty {
+            let names: [Notification.Name] = [
+                .biliPlaybackNetworkClassDidChange, .NSProcessInfoPowerStateDidChange,
+                ProcessInfo.thermalStateDidChangeNotification
+            ]
+            pipCurrentBufferObservers = names.map { name in
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.refreshCurrentPiPForwardBuffer() }
+                }
+            }
+        } else if !active {
+            pipCurrentBufferObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            pipCurrentBufferObservers.removeAll()
+            pipCurrentBufferObservedItem = nil
+            pipCurrentBufferLastObservationAt = 0
+        }
+        refreshCurrentPiPForwardBuffer()
+    }
+
     func setPictureInPictureEnabled(_ isEnabled: Bool) {
         isPictureInPictureEnabled = isEnabled
         if let playerViewController { configureNativePlaybackController(playerViewController) }
@@ -753,6 +787,10 @@ import UIKit
         isStartupFastStartActive = !prepared.isDirectLiveHLS || LiveHLSFastStartPolicy.activatesForDirectLiveHLS(
                 isDirectLiveHLS: prepared.isDirectLiveHLS, isLiveStream: source.isLiveStream)
         let item = prepared.item
+        resumeFrameObservation = nil
+        if let token = source.resumeMeasurement, StartupTapMeasurementLedger.shared.claimResumePreparation(token) {
+            resumeFrameObservation = (targetGeneration, ObjectIdentifier(item), token)
+        }
         configureStartupBuffering(for: item, source: source)
         if !isVideoSurfaceSuspendedForBackgroundPlayback {
             attachVideoOutput(to: item)
@@ -878,6 +916,7 @@ import UIKit
         wantsPlayback = false
         hasObservedActivePlaybackForCurrentIntent = false
         cancelTerminalStallWatchdog()
+        refreshCurrentPiPForwardBuffer()
     }
     private func cancelNavigationItemBuffering() {
         guard let item = player.currentItem else { return }
@@ -930,6 +969,7 @@ import UIKit
         publishPlaybackState(.paused)
     }
     func stop() {
+        setCurrentPiPForwardBufferActive(false)
         #if DEBUG
             debugRecoveryEvent("sessionEnded", fields: ["reason": "itemOrSessionTransition"])
         #endif
@@ -2007,7 +2047,83 @@ import UIKit
             applySeekProtection(to: item, source: source, shouldRecordMetric: false)
             return }
         item.preferredForwardBufferDuration = preferredForwardBufferDuration(for: source)
+        refreshCurrentPiPForwardBuffer()
     }
+
+    private func refreshCurrentPiPForwardBuffer(observeBuffer: Bool = false) {
+        guard let arm = pipCurrentBufferArm,
+              let item = player.currentItem, let source
+        else { return }
+        let itemID = ObjectIdentifier(item)
+        if pipCurrentBufferAppliedItem != itemID {
+            pipCurrentBufferAppliedItem = nil
+            pipCurrentBufferAppliedTarget = nil
+        }
+        if pipCurrentBufferObservedItem != itemID {
+            pipCurrentBufferObservedItem = itemID
+            pipCurrentBufferLastObservationAt = 0
+        }
+        // Use only the known DASH path. Unknown total bitrate, direct/live sources,
+        // unmapped renditions and audio-only sources are not eligible.
+        let protected = isSeekProtectionActive || isPerformingSeek
+        let eligible = pipCurrentBufferDidStart && !isStopped && isServingManagedPlayerItem
+            && didReportFirstFrame && !isStartupFastStartActive && !isStandbyPrewarmMode
+            && !protected && viewModel?.isUserSeeking != true && !source.isLiveStream && !source.isLiveHLS
+            && source.playbackContentMode == .video && hlsBridge != nil
+            && !isExternalPlaybackActive && wantsPlayback
+            && player.timeControlStatus == .playing && abs(player.rate - 1) < 0.001
+            && abs(currentRate - 1) < 0.001
+        let environment = PlaybackEnvironment.current
+        let base = preferredForwardBufferDuration(for: source, environment: environment)
+        let advertisedBitrate = eligible ? pipAdvertisedAudioVideoBitrate(source) : nil
+        let admitted = PiPCurrentForwardBufferExperiment.admits(
+            environment: environment, isEligibleActivePiP: eligible,
+            advertisedAudioVideoBitsPerSecond: advertisedBitrate)
+        let target = arm.target(base: base, environment: environment, isEligibleActivePiP: eligible,
+                                advertisedAudioVideoBitsPerSecond: advertisedBitrate)
+        let changed = target > base && (pipCurrentBufferAppliedTarget != target || pipCurrentBufferAppliedItem != itemID)
+        if target > base {
+            if abs(item.preferredForwardBufferDuration - target) > 0.001 {
+                item.preferredForwardBufferDuration = target
+            }
+            pipCurrentBufferAppliedItem = itemID
+            pipCurrentBufferAppliedTarget = target
+        } else if pipCurrentBufferAppliedItem == itemID {
+            // Never overwrite seek, standby or preparation values. Revert only a
+            // value we own; another existing policy may already have replaced it.
+            if !protected, !isStartupFastStartActive, !isStandbyPrewarmMode,
+               let applied = pipCurrentBufferAppliedTarget,
+               abs(item.preferredForwardBufferDuration - applied) < 0.001 {
+                item.preferredForwardBufferDuration = base
+            }
+            pipCurrentBufferAppliedItem = nil
+            pipCurrentBufferAppliedTarget = nil
+        }
+        // Explicit control and treatment arms use the same observation cadence.
+        // The default unset arm never logs or changes buffer settings.
+        let now = CACurrentMediaTime()
+        if admitted, let advertisedBitrate,
+           changed || pipCurrentBufferLastObservationAt == 0 || (observeBuffer && now - pipCurrentBufferLastObservationAt >= 5) {
+            pipCurrentBufferLastObservationAt = now
+            let actual = bufferAhead(for: item)
+            PlayerMetricsLog.record(.network, metricsID: source.metricsID, title: source.title, message:
+                "pipCurrentBuffer arm=\(arm.rawValue) targetMediaS=\(item.preferredForwardBufferDuration) contiguousMediaS=\(actual) contiguousWallS=\(actual / Double(player.rate)) advertisedBps=\(advertisedBitrate) advertisedRateBudgetOnly=true changed=\(changed)")
+        }
+    }
+
+    private func pipAdvertisedAudioVideoBitrate(_ source: PlayerStreamSource) -> Double? {
+        guard source.audioURL != nil, let video = source.videoStream?.bandwidth, video > 0,
+              let audio = source.audioStream?.bandwidth, audio > 0
+        else { return nil }
+        let alternateVideoRates = source.alternateVideoRenditions.map { $0.videoStream.bandwidth }
+        let alternateAudioRates = source.advertisedAudio.map(\.bandwidth)
+        guard alternateVideoRates.allSatisfy({ ($0 ?? 0) > 0 }),
+              alternateAudioRates.allSatisfy({ ($0 ?? 0) > 0 }) else { return nil }
+        let maxVideo = alternateVideoRates.compactMap { $0 }.reduce(video, max)
+        let maxAudio = alternateAudioRates.compactMap { $0 }.reduce(audio, max)
+        return Double(maxVideo) + Double(maxAudio)
+    }
+
     static func preferredAudioTimePitchAlgorithm(forRate rate: Float) -> AVAudioTimePitchAlgorithm {
         rate > 2.0 ? .varispeed : .timeDomain
     }
@@ -2573,6 +2689,7 @@ import UIKit
             scheduleTerminalStallWatchdog(reason: "buffer-waiting")
         } else if player.rate > 0 || item.isPlaybackLikelyToKeepUp { cancelTerminalStallWatchdog() }
         maybeReleaseSeekProtectionIfReady(for: item, reason: "buffer")
+        refreshCurrentPiPForwardBuffer(observeBuffer: true)
     }
     private func maybeReleaseSeekProtectionIfReady(for item: AVPlayerItem? = nil, reason: String) {
         guard isSeekProtectionActive, !isPerformingSeek else { return }
@@ -2667,6 +2784,7 @@ import UIKit
             maybeReleaseSeekProtectionIfReady(reason: "playing")
         @unknown default: break
         }
+        refreshCurrentPiPForwardBuffer()
     }
     private func handlePausedTimeControlStatus(itemStatus: AVPlayerItem.Status?) {
         if Self.shouldTreatExternalPauseAsPausedIntent(
@@ -2722,6 +2840,11 @@ import UIKit
         let hasFreshBaseVideoFrame =
             sampledRenderedVideoTime(cachesFrameImage: true, prefersAsyncFrameCache: true) != nil
         guard isBaseLayerReady && hasFreshBaseVideoFrame else { return }
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration,
+           observation.item==ObjectIdentifier(item), isCurrentPlayerItem(item) {
+            StartupTapMeasurementLedger.shared.recordResumeFrame(observation.token, source:.avplayerEngine)
+            resumeFrameObservation=nil
+        }
         didReportFirstFrame = true
         hlsBridge?.endStartupMediaHedge()
         cancelTerminalStallWatchdog()

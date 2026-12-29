@@ -11,6 +11,14 @@ final class SharedAuthoritativeDemandOwnerTests:XCTestCase {
         try XCTUnwrap(SharedAuthoritativeDemandOwner(bvid:bvid,authoritativeBVID:bvid,
             defaultCID:22,selectedCID:22,pages:[.init(cid:22,page:1,part:nil,duration:nil,dimension:nil)],scope:7,now:now))
     }
+    func testConfirmedAuthorityFirstOnlyCanonicalUnseededUGC() {
+        XCTAssertTrue(SharedColdForegroundDemandAdmission.allows(bvid:bvid,seedCID:nil,selectedCID:nil,isPGC:false))
+        XCTAssertFalse(SharedColdForegroundDemandAdmission.allows(bvid:bvid,seedCID:22,selectedCID:nil,isPGC:false))
+        XCTAssertFalse(SharedColdForegroundDemandAdmission.allows(bvid:bvid,seedCID:nil,selectedCID:22,isPGC:false))
+        XCTAssertFalse(SharedColdForegroundDemandAdmission.allows(bvid:bvid,seedCID:nil,selectedCID:nil,isPGC:true))
+        XCTAssertFalse(SharedColdForegroundDemandAdmission.allows(bvid:"av123",seedCID:nil,selectedCID:nil,isPGC:false))
+        XCTAssertFalse(SharedColdForegroundDemandAdmission.allows(bvid:"BV1",seedCID:nil,selectedCID:nil,isPGC:false))
+    }
     func testOnlyExactCanonicalDefaultCreatesOwner() {
         XCTAssertNil(SharedAuthoritativeDemandOwner(bvid:bvid,authoritativeBVID:"wrong",defaultCID:22,selectedCID:22,pages:nil,scope:1))
         XCTAssertNil(SharedAuthoritativeDemandOwner(bvid:bvid,authoritativeBVID:bvid,defaultCID:22,selectedCID:33,pages:nil,scope:1))

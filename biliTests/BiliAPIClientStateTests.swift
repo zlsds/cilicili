@@ -63,6 +63,34 @@ final class BiliAPIClientStateTests: XCTestCase {
         XCTAssertTrue(unrelatedRequest.task.isCancelled)
         XCTAssertTrue(unrelatedStage.task.isCancelled)
     }
+    func testRetiredPlayURLFlightCannotOverwriteSuccessorCacheOrClearItsOwner() async throws {
+        let state=BiliAPIClientState(),cache=PlayURLCache()
+        let key=PlayURLCacheKey(bvid:"BV1cacheowner",cid:41,requestedQuality:80,audioLanguage:"default",fnval:"4048",fnver:"0",platform:"fixture")
+        let scope=PlayURLCacheLoginScope(isLoggedIn:true,userMID:17,guestModeEnabled:false,credentialVersion:1,networkGeneration:2)
+        let pendingKey=PendingPlayURLRequestKey(cacheKey:key,scope:scope)
+        let old=PendingPlayURLRequest(task:pendingTask()),new=PendingPlayURLRequest(task:pendingTask())
+        defer{old.retire();new.retire()}
+        _=await state.insertPendingPlayURLRequestIfAbsent(old,for:pendingKey)
+        await state.clearPlayURLFailuresAndTasks(containing:key.bvid,cid:key.cid)
+        XCTAssertFalse(old.authority.permitsConsumption)
+        _=await state.insertPendingPlayURLRequestIfAbsent(new,for:pendingKey)
+        let fresh=try JSONDecoder().decode(PlayURLData.self,from:Data(#"{"quality":80,"accept_quality":[80],"durl":[{"url":"https://fresh.invalid/movie.mp4"}]}"#.utf8))
+        let obsolete=try JSONDecoder().decode(PlayURLData.self,from:Data(#"{"quality":80,"accept_quality":[80],"durl":[{"url":"https://obsolete.invalid/movie.mp4"}]}"#.utf8))
+        await cache.store(fresh,for:key,scope:scope,publicationAuthority:new.authority)
+        // The old task might ignore cancellation and return data late. Both the
+        // API cache commit and the state registry must reject that old owner.
+        await cache.store(obsolete,for:key,scope:scope,publicationAuthority:old.authority)
+        await state.clearPendingPlayURLRequest(for:pendingKey,id:old.id)
+        let retained=await state.pendingPlayURLRequest(for:pendingKey)
+        XCTAssertEqual(retained?.id,new.id)
+        let data=await cache.value(for:key,scope:scope)
+        XCTAssertEqual(data?.durl?.first?.url,"https://fresh.invalid/movie.mp4")
+        await state.clearPendingPlayURLRequest(for:pendingKey,id:new.id)
+        XCTAssertTrue(new.authority.permitsConsumption)
+        await cache.store(obsolete,for:key,scope:scope,publicationAuthority:new.authority)
+        let stillFresh=await cache.value(for:key,scope:scope)
+        XCTAssertEqual(stillFresh?.durl?.first?.url,"https://fresh.invalid/movie.mp4")
+    }
     private func makeRequestKey(bvid: String) -> PendingPlayURLRequestKey {
         PendingPlayURLRequestKey(
             cacheKey: PlayURLCacheKey(

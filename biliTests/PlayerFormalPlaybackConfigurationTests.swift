@@ -1161,6 +1161,202 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertFalse(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
         XCTAssertEqual(engine.backgroundPauseCallCount, 0)
     }
+    @MainActor
+    func testHealthyUserPausedNativeMediaSurvivesBackgroundWithoutSeekOrReprepare() {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.canRetainPausedMediaAcrossAppBackground = true
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/retained-native.m4s"), audioURL: nil,
+            title: "Retained paused native", referer: "", engine: engine)
+        let surface = VideoSurfaceContainerView()
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        coordinator.activate(player)
+        player.setBackgroundPlaybackEnabled(false)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(12)
+        player.pause()
+        defer { player.stop(); coordinator.stopActivePlayback() }
+
+        XCTAssertTrue(player.shouldRetainPausedNativeBackgroundMedia)
+        let seekBefore = engine.seekCallCount
+        let prepareBefore = engine.prepareCallCount
+        let warmBefore = engine.pausedPlaybackWarmCallCount
+        let playBefore = engine.playCallCount
+
+        player.debugApplicationStateOverride = .background
+        XCTAssertTrue(player.pauseForAppBackground()) // retain frame transition, not stopped recovery
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertEqual(engine.backgroundPauseCallCount, 1)
+        XCTAssertTrue(player.pauseForAppBackground())
+        XCTAssertEqual(engine.backgroundPauseCallCount, 1)
+        XCTAssertFalse(player.isAwaitingAppBackgroundSurfaceRecovery)
+        player.debugApplicationStateOverride = .active
+        player.restoreVideoSurfaceForAppForegroundIfNeeded()
+        XCTAssertTrue(player.hasRetainedPausedNativeBackgroundSurface)
+        XCTAssertFalse(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        // Session restored surface, but no view-host recovery yet. Another
+        // background must suspend output again without opening media.
+        player.debugApplicationStateOverride = .background
+        XCTAssertTrue(player.pauseForAppBackground())
+        XCTAssertEqual(engine.backgroundPauseCallCount, 2)
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        player.debugApplicationStateOverride = .active
+        player.restoreVideoSurfaceForAppForegroundIfNeeded()
+        XCTAssertTrue(player.hasRetainedPausedNativeBackgroundSurface)
+        XCTAssertFalse(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertFalse(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        XCTAssertFalse(player.resumePlaybackAfterAppBackgroundIfNeeded())
+        player.recoverPlaybackAfterAppResume()
+
+        XCTAssertTrue(player.shouldRetainPausedNativeBackgroundMedia)
+        XCTAssertFalse(player.hasRetainedPausedNativeBackgroundSurface)
+        XCTAssertFalse(player.wantsAutoplay)
+        XCTAssertEqual(engine.seekCallCount, seekBefore)
+        XCTAssertEqual(engine.prepareCallCount, prepareBefore)
+        XCTAssertEqual(engine.pausedPlaybackWarmCallCount, warmBefore)
+        XCTAssertEqual(engine.playCallCount, playBefore)
+
+        player.play()
+        XCTAssertTrue(player.wantsAutoplay)
+        XCTAssertEqual(engine.seekCallCount, seekBefore)
+        XCTAssertEqual(engine.prepareCallCount, prepareBefore)
+    }
+
+    @MainActor
+    func testPausedNativeMediaGenuineFailureStillAllowsForegroundMediaRecovery() async throws {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.canRetainPausedMediaAcrossAppBackground = true
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/lost-native.m4s"), audioURL: nil,
+            title: "Lost paused native", referer: "", engine: engine)
+        let surface = VideoSurfaceContainerView()
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        coordinator.activate(player)
+        player.setBackgroundPlaybackEnabled(false)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(12)
+        player.pause()
+        defer { player.stop(); coordinator.stopActivePlayback() }
+
+        XCTAssertTrue(player.shouldRetainPausedNativeBackgroundMedia)
+        player.debugApplicationStateOverride = .background
+        XCTAssertTrue(player.pauseForAppBackground())
+        // Actual failure callback can arrive after surface restore but before
+        // the lifecycle host makes the asynchronous stopped-recovery decision.
+        let prepareBefore = engine.prepareCallCount
+        let playBefore = engine.playCallCount
+        player.debugApplicationStateOverride = .active
+        player.restoreVideoSurfaceForAppForegroundIfNeeded()
+        engine.needsMediaRecovery = true
+        engine.onPlaybackStateChange?(.failed("remote range failed"))
+        XCTAssertEqual(player.errorMessage, "remote range failed")
+        XCTAssertFalse(player.shouldRetainPausedNativeBackgroundMedia)
+        XCTAssertTrue(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        try await waitForSeekDeadlineCondition { engine.prepareCallCount > prepareBefore }
+        XCTAssertFalse(player.wantsAutoplay)
+        XCTAssertEqual(engine.playCallCount, playBefore)
+    }
+
+    @MainActor
+    func testPausedNativeMediaDisappearanceRestoresOriginalTargetWithoutAutoplay() async throws {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.canRetainPausedMediaAcrossAppBackground = true
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/missing-native.m4s"), audioURL: nil,
+            title: "Missing paused native", referer: "", engine: engine)
+        let surface = VideoSurfaceContainerView()
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        coordinator.activate(player)
+        player.setBackgroundPlaybackEnabled(false)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(12)
+        player.pause()
+        defer { player.stop(); coordinator.stopActivePlayback() }
+
+        player.debugApplicationStateOverride = .background
+        XCTAssertTrue(player.pauseForAppBackground())
+        engine.hasMedia = false
+        engine.snapshotTime = 99
+        let prepareBefore = engine.prepareCallCount
+        let playBefore = engine.playCallCount
+        player.debugApplicationStateOverride = .active
+        player.restoreVideoSurfaceForAppForegroundIfNeeded()
+        XCTAssertTrue(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        try await waitForSeekDeadlineCondition { engine.prepareCallCount > prepareBefore && engine.lastSeekTime == 12 }
+        XCTAssertFalse(player.wantsAutoplay)
+        XCTAssertEqual(engine.playCallCount, playBefore)
+    }
+
+    @MainActor
+    func testRetainedPausedNativeDoesNotRecoverReplacedOwner() {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.canRetainPausedMediaAcrossAppBackground = true
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/previous-native.m4s"), audioURL: nil,
+            title: "Previous paused native", referer: "", engine: engine)
+        let surface = VideoSurfaceContainerView()
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        coordinator.activate(player)
+        player.setBackgroundPlaybackEnabled(false)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(12)
+        player.pause()
+        defer { player.stop(); coordinator.stopActivePlayback() }
+
+        player.debugApplicationStateOverride = .background
+        XCTAssertTrue(player.pauseForAppBackground())
+        engine.needsMediaRecovery = true
+        let replacement = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/new-native.m4s"), audioURL: nil,
+            title: "Replacement native", referer: "", engine: PlayerLifecycleEngineSpy(isPlaying: false))
+        defer { replacement.stop() }
+        coordinator.activate(replacement)
+        let prepareBefore = engine.prepareCallCount
+        let seekBefore = engine.seekCallCount
+        player.debugApplicationStateOverride = .active
+        player.restoreVideoSurfaceForAppForegroundIfNeeded()
+        XCTAssertFalse(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        player.recoverPlaybackAfterAppResume()
+        XCTAssertFalse(player.hasRetainedPausedNativeBackgroundSurface)
+        XCTAssertEqual(engine.prepareCallCount, prepareBefore)
+        XCTAssertEqual(engine.seekCallCount, seekBefore)
+    }
+
+    @MainActor
+    func testNativePlayingBeforeBackgroundKeepsExistingManualResumeRecovery() {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.canRetainPausedMediaAcrossAppBackground = true
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/interrupted-native.m4s"), audioURL: nil,
+            title: "Interrupted native", referer: "", engine: engine)
+        let surface = VideoSurfaceContainerView()
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        coordinator.activate(player)
+        player.setBackgroundPlaybackEnabled(false)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(12)
+        defer { player.stop(); coordinator.stopActivePlayback() }
+
+        XCTAssertFalse(player.shouldRetainPausedNativeBackgroundMedia)
+        let seekBefore = engine.seekCallCount
+        player.debugApplicationStateOverride = .background
+        XCTAssertTrue(player.pauseForAppBackground())
+        player.debugApplicationStateOverride = .active
+        XCTAssertTrue(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        XCTAssertGreaterThan(engine.seekCallCount, seekBefore)
+        XCTAssertFalse(player.wantsAutoplay) // recorded-video background playback disabled
+    }
+
     @MainActor func testFullscreenBackgroundPauseIgnoresOnlyActiveAppAndRebuildsDeadMediaWithLoadingState() {
         XCTAssertTrue(
             PlayerStateViewModel.shouldIgnoreNativeFullscreenBackgroundPause(
@@ -3317,6 +3513,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
 @MainActor final class PlayerLifecycleEngineSpy: PlayerRenderingEngine {
     var hasMedia = true
     var needsMediaRecovery = false
+    var canRetainPausedMediaAcrossAppBackground = false
     var isVideoSurfaceSuspendedForBackgroundPlayback = false
     var isCurrentVideoSurfaceHealthyForDisplay = true
     var playbackErrorMessage: String?
@@ -3462,6 +3659,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     }
     func pauseForAppBackground() {
         backgroundPauseCallCount += 1
+        if canRetainPausedMediaAcrossAppBackground { isVideoSurfaceSuspendedForBackgroundPlayback = true }
         isPlaying = false
         onPlaybackIntentChange?(false)
         onPlaybackStateChange?(.paused)

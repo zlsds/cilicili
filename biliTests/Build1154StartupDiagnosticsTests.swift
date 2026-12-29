@@ -122,7 +122,7 @@ final class Build1154StartupDiagnosticsTests: XCTestCase {
         ledger.evidence(resumeTap, values: ["cohort": "resume"])
         ledger.invalidate(resumeTap, reason: "startupResumeExcluded")
         let resumePres = ledger.presentation(ownerID: owner2, tapID: resumeTap.id, bvid: "BV1iosres", cid: 303)
-        XCTAssertEqual(resumePres.totalText, "续播不计冷启动")
+        XCTAssertEqual(resumePres.totalText, "旧版未记录续播耗时")
         XCTAssertTrue(resumePres.stageRows.allSatisfy { $0.value == "未记录" })
 
         // AVPlayer engine marker distinguishes itself from qualifiedDrawable.

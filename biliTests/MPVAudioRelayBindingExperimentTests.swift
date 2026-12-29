@@ -9,6 +9,67 @@ import XCTest
 final class MPVAudioRelayBindingExperimentTests:XCTestCase {
     private typealias Binding=MPVAudioRelayBindingExperiment
     private typealias State=SharedAudioStartupState
+
+    func testOrdinaryAudioInspectionPreservesNativeGetterOrderAndReducerEffects() {
+        let load = DispatchTime(uptimeNanoseconds: 10_000_000_000)
+        let now = load + 1
+        let readyState: State = {
+            var state = State()
+            state.begin(mediaURL: "video", primary: "a", deferred: nil,
+                fallback: ["b"], outerBudget: 6.7, isPrimary: true)
+            state.loadStart = load
+            _ = state.reduce(.fileLoaded(selected: true, now: now))
+            return state
+        }()
+        func check(_ input: State, time: DispatchTime, path: Bool, ready: Bool, selected: Bool,
+            expectedReads: [String], expectedEffect: State.Effect?,
+            file: StaticString = #filePath, line: UInt = #line) {
+            var reads = [String]()
+            var liveState = input
+            let snapshot = liveState
+            let event = snapshot.inspectOrdinaryAudio(now: time,
+                pathMatches: { media in
+                    // Exercise a callback which reads the live owner as in native adapters,
+                    // without passing an inout reference to that owner.
+                    XCTAssertEqual(media, liveState.mediaURL, file: file, line: line)
+                    reads.append("path"); return path
+                },
+                exactReady: { url in
+                    XCTAssertEqual(url, liveState.expectedURL, file: file, line: line)
+                    reads.append("exact"); return ready
+                },
+                audioSelected: { reads.append("selected"); return selected })
+            let effect = event.map { liveState.reduce($0) }
+            XCTAssertEqual(effect, expectedEffect, file: file, line: line)
+            XCTAssertEqual(reads, expectedReads, file: file, line: line)
+        }
+        check(State(), time: now, path: true, ready: true, selected: true,
+            expectedReads: [], expectedEffect: nil)
+        check(readyState, time: now, path: false, ready: true, selected: true,
+            expectedReads: ["path"], expectedEffect: .wait)
+        check(readyState, time: now, path: true, ready: false, selected: false,
+            expectedReads: ["path", "exact"], expectedEffect: .wait)
+        check(readyState, time: now, path: true, ready: true, selected: false,
+            expectedReads: ["path", "exact"], expectedEffect: .ready(url: "a", primary: true))
+        check(readyState, time: now + 1, path: true, ready: false, selected: false,
+            expectedReads: ["path", "exact", "selected"], expectedEffect: .retry(url: "a", reason: "noTrack"))
+        check(readyState, time: now + 1, path: true, ready: false, selected: true,
+            expectedReads: ["path", "exact", "selected"], expectedEffect: .retry(url: "a", reason: "noSampleRate"))
+        guard let deadline = readyState.deadline else { return XCTFail("missing deadline") }
+        check(readyState, time: deadline, path: true, ready: true, selected: true,
+            expectedReads: [], expectedEffect: .exhausted(url: "a", reason: "timeout"))
+
+        var pending = State()
+        pending.begin(mediaURL: "video", primary: nil, deferred: "a", fallback: ["b"],
+            outerBudget: 6.7, isPrimary: true)
+        pending.loadStart = load
+        _ = pending.reduce(.fileLoaded(selected: false, now: now))
+        let command = pending.nextCommand()
+        _ = pending.reduce(.deferredSubmit(id: command, status: 0, now: now, verifiedBackup: nil))
+        check(pending, time: now + 0.1, path: true, ready: true, selected: true,
+            expectedReads: [], expectedEffect: .wait)
+    }
+
     private struct Fixture {
         let upstream:String
         let backup:String

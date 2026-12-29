@@ -1,8 +1,10 @@
 import XCTest
 @testable import CiliciliMac
 
-/// Expected traces reproduce the pre-refactor branch outcomes and deadline
-/// arithmetic for native 1111. No SDK handles, sockets, or user media.
+/// Expected traces preserve native readiness/ACK/deadline invariants. The
+/// 1155 reducer already waits on a pending ACK and may abort the exact owned
+/// initial command even without a verified backup; both cases are asserted
+/// separately below. No SDK handles, sockets, or user media.
 func sharedAudioStartupTraceFixtures(_ check: (Bool, String) -> Void) {
     typealias State = SharedAudioStartupState
     let t=DispatchTime(uptimeNanoseconds:10_000_000_000)
@@ -52,20 +54,36 @@ func sharedAudioStartupTraceFixtures(_ check: (Bool, String) -> Void) {
     let command=s.nextCommand()
     expect(s.reduce(.deferredSubmit(id:command,status:0,now:t+1,verifiedBackup:nil)),.wait,"deferred receipt waits for reply")
     check(!s.needsFailureSelection(now:t+1.1,mediaMatches:true,exactReady:false),"pending ACK skips read")
-    expect(s.reduce(.check(now:t+1.1,mediaMatches:true,exactReady:true,selected:true)),.ignore,"pending cannot ready")
+    expect(s.reduce(.check(now:t+1.1,mediaMatches:true,exactReady:true,selected:true)),.wait,"pending cannot ready before exact ACK")
     expect(s.reduce(.commandReply(id:command+1,status:0,now:t+1.2,verifiedBackup:nil,policy:.preserveTimeoutOnly)),.ignore,"stale command")
-    expect(s.reduce(.initialTimeout(id:command,now:t+2.7,verifiedBackup:nil)),.ignore,"no verified backup no abort")
     let timeout=t+2.7
-    let floor=timeout+MPVAudioRecoveryTiming.attachCommandTimeout+MPVAudioRecoveryTiming.backupVerification
-    expect(s.reduce(.initialTimeout(id:command,now:timeout,verifiedBackup:"b")),.abort(id:command,deadline:legacyDeadline(t,timeout,true,floor),failedURL:nil),"abort verified backup without failure")
+    let originalDeadline=s.deadline
+    check(originalDeadline==legacyDeadline(t,t+1,true,t+1+MPVAudioRecoveryTiming.attachCommandTimeout),"initial submit established original bounded deadline")
+    expect(s.reduce(.initialTimeout(id:command,now:timeout,verifiedBackup:nil)),.abort(id:command,deadline:nil,failedURL:nil),"timeout without verified backup requests abort without failure")
+    check(s.deadline==originalDeadline,"abort does not extend established deadline")
+    check(s.remaining==["c","b"],"unverified backup order unchanged")
+    expect(s.reduce(.initialTimeout(id:command,now:timeout,verifiedBackup:"b")),.ignore,"duplicate abort cannot reorder pending candidates")
+    check(s.remaining==["c","b"],"duplicate abort leaves original backup order")
+    expect(s.reduce(.commandReply(id:command,status:0,now:timeout+0.01,verifiedBackup:nil,policy:.preserveTimeoutOnly)),.receipt(failedURL:nil,reason:nil,disposeLease:false,deadline:nil),"successful reply wins no-backup abort race")
+    // A fresh initial timeout may promote a verified backup before aborting;
+    // this is a separate command, not a second abort of the previous owner.
+    s.begin(mediaURL:"video",primary:nil,deferred:"a",fallback:["c","b"],outerBudget:6.7,isPrimary:true)
+    s.loadStart=t
+    expect(s.reduce(.fileLoaded(selected:false,now:t+1)),.attachDeferred("a"),"verified backup fixture starts fresh command")
+    let verifiedCommand=s.nextCommand()
+    check(verifiedCommand>command,"fresh command has new ownership")
+    expect(s.reduce(.deferredSubmit(id:verifiedCommand,status:0,now:t+1,verifiedBackup:nil)),.wait,"verified backup fixture waits for ACK")
+    let verifiedDeadline=s.deadline
+    expect(s.reduce(.initialTimeout(id:verifiedCommand,now:timeout,verifiedBackup:"b")),.abort(id:verifiedCommand,deadline:nil,failedURL:nil),"abort verified backup without failure")
+    check(s.deadline==verifiedDeadline && verifiedDeadline != nil,"verified-backup abort retains existing deadline")
     check(s.remaining==["b","c"],"promote verified backup")
-    expect(s.reduce(.commandReply(id:command,status:0,now:timeout+0.01,verifiedBackup:nil,policy:.preserveTimeoutOnly)),.receipt(failedURL:nil,reason:nil,disposeLease:false,deadline:nil),"successful reply wins abort race")
+    expect(s.reduce(.commandReply(id:verifiedCommand,status:0,now:timeout+0.01,verifiedBackup:nil,policy:.preserveTimeoutOnly)),.receipt(failedURL:nil,reason:nil,disposeLease:false,deadline:nil),"successful reply wins abort race")
     expect(s.reduce(.check(now:timeout+0.02,mediaMatches:true,exactReady:true,selected:true)),.ready(url:"a",primary:true),"success retained primary")
     s.begin(mediaURL:"video",primary:nil,deferred:"a",fallback:["c","b"],outerBudget:6.7,isPrimary:true)
     s.loadStart=t
     _=s.reduce(.fileLoaded(selected:false,now:t+1))
     let cmd2=s.nextCommand()
-    check(cmd2>command,"command IDs monotonic across media")
+    check(cmd2>verifiedCommand,"command IDs monotonic across media")
     _=s.reduce(.deferredSubmit(id:cmd2,status:0,now:t+1,verifiedBackup:nil))
     _=s.reduce(.initialTimeout(id:cmd2,now:timeout,verifiedBackup:"b"))
     expect(s.reduce(.commandReply(id:cmd2,status:-1,now:timeout+0.01,verifiedBackup:"b",policy:.preserveRecordedReason)),.receipt(failedURL:"a",reason:"timeout",disposeLease:true,deadline:nil),"negative reply after abort records exact primary")

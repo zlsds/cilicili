@@ -1143,14 +1143,42 @@ final class Build1155iOSAPITraceTests: XCTestCase {
 
             vm.updateStablePlayerViewModelIfNeeded(resumeTimeOverride: 42.0, shouldResumePlayback: false)
 
-            XCTAssertNil(vm.pendingStartupPlayURLTrace, "Resume exclusion must discard staged trace")
-            XCTAssertNil(vm.startupTapIntent)
-            let excluded = try XCTUnwrap(
-                Self.parseLatestStartupTapEvent(bvid: bvid, tapID: claimed.id, phase: "unknown"))
-            XCTAssertEqual(excluded["cohort"], "resume")
-            XCTAssertEqual(excluded["reason"], "startupResumeExcluded")
-            XCTAssertNil(excluded["apiTraceSource"])
-            XCTAssertNil(excluded["apiAdoptMs"])
+            // The same authoritative staged trace is consumed into a passive resume
+            // attempt, not discarded or represented as a cold qualified drawable.
+            XCTAssertNil(vm.pendingStartupPlayURLTrace)
+            XCTAssertEqual(vm.startupTapIntent?.id, claimed.id)
+            let pendingResume = try XCTUnwrap(
+                ledger.snapshot(ownerID: vm.startupDiagnosticsOwnerID, tapID: claimed.id, bvid: bvid, cid: cid))
+            let attemptID = try XCTUnwrap(pendingResume.attemptID)
+            XCTAssertEqual(pendingResume.initialTargetSeconds, 42)
+            XCTAssertEqual(pendingResume.attemptTargetSeconds, 42)
+            XCTAssertNil(pendingResume.qualifiedDrawableMs)
+            XCTAssertNil(pendingResume.resumeFrameMs)
+            XCTAssertNil(Self.parseLatestStartupTapEvent(bvid: bvid, tapID: claimed.id, phase: "qualifiedDrawable"))
+            XCTAssertNil(Self.parseLatestStartupTapEvent(bvid: bvid, tapID: claimed.id, phase: "unknown"))
+
+            // Exercise the actual passive native frame recorder with the existing
+            // attempt identity; do not create or qualify a second attempt.
+            ledger.recordResumeFrame(
+                StartupResumeMeasurement(tap: claimed, owner: vm.startupDiagnosticsOwnerID,
+                    cid: cid, attempt: attemptID, target: 42),
+                source: .mpvEngine)
+            let measuredResume = try XCTUnwrap(
+                ledger.snapshot(ownerID: vm.startupDiagnosticsOwnerID, tapID: claimed.id, bvid: bvid, cid: cid,
+                    attemptID: attemptID))
+            XCTAssertEqual(measuredResume.totalEvidenceKind, .resumeUnqualifiedFrame)
+            XCTAssertEqual(measuredResume.resumeFrameSource, .mpvEngine)
+            XCTAssertNotNil(measuredResume.totalMs)
+            XCTAssertNil(measuredResume.qualifiedDrawableMs)
+            XCTAssertFalse(measuredResume.isResumeExcluded)
+            let raw = try XCTUnwrap(
+                Self.parseLatestStartupTapEvent(bvid: bvid, tapID: claimed.id, phase: "resumeUnqualifiedFrame"))
+            XCTAssertEqual(raw["cohort"], "resume")
+            XCTAssertEqual(raw["attemptID"], attemptID.uuidString)
+            XCTAssertEqual(raw["targetLandingVerified"], "false")
+            XCTAssertEqual(raw["apiTraceSource"], "foreground")
+            XCTAssertEqual(raw["apiAdoptMs"], "123.0")
+            XCTAssertNil(Self.parseLatestStartupTapEvent(bvid: bvid, tapID: claimed.id, phase: "qualifiedDrawable"))
         }
     }
 

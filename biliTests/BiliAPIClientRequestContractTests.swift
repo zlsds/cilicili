@@ -7,6 +7,74 @@ import XCTest
 @testable import bili
 
 final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
+    @MainActor func testExistingCacheWarmupDoesNotMintNewReceiptOrPublication() async throws {
+        let api = try makeAPI(cookieHeader: "", playURLCache: PlayURLCache(),
+            webPagePlayInfoStreamFetch: { _, _ in throw URLError(.notConnectedToInternet) })
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            throw URLError(.notConnectedToInternet)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let center = VideoPreloadCenter(networkEpochProvider: { 42 })
+        let bvid = "BVCacheWarmFixture", cid = 9001
+        let scope = await center.currentScopeToken(accountScope: "warm-fixture", cdnPreference: .automatic)
+        let data = try JSONDecoder().decode(PlayURLData.self, from: Data(#"{"quality":80,"accept_quality":[80],"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/fixture.mp4"}]}"#.utf8))
+        let seed = try JSONDecoder.bili.decode(VideoItem.self, from: Data(#"{"bvid":"BVCacheWarmFixture","cid":9001,"title":"warm fixture"}"#.utf8))
+        await center.store(data, bvid: bvid, cid: cid, page: nil, preferredQuality: 80, warmsMedia: false, scopeToken: scope, retentionClass: .other)
+        let before = await center.startupPlayURLCacheLookup(for: bvid, cid: cid, page: nil, preferredQuality: 80, maximumPendingWait: 0, scopeToken: scope)
+        let receipt = try XCTUnwrap(before.pendingReceipt)
+        XCTAssertNotNil(before.pendingPublishedAt)
+        // This is the real passive cache-hit branch; a delayed media warmup
+        // cannot issue an actual media request during the fixture.
+        await center.preloadPlayInfo(seed, api: api, preferredQuality: 80, priority: .utility,
+            warmsMedia: true, mediaWarmupDelay: 30, expectedAccountScope: scope.accountScope)
+        let afterwards = await center.startupPlayURLCacheLookup(for: bvid, cid: cid, page: nil, preferredQuality: 80, maximumPendingWait: 0, scopeToken: scope)
+        await center.cancelAll()
+        XCTAssertEqual(afterwards.pendingReceipt, receipt)
+        XCTAssertEqual(afterwards.playableReceipt, before.playableReceipt)
+        XCTAssertEqual(afterwards.storedReceipt, before.storedReceipt)
+        XCTAssertEqual(afterwards.pendingPublishedAt, before.pendingPublishedAt)
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
+
+    @MainActor func testBaseOnlyWarmHitPreservesExactQualityAfterNewerBasePublication() async throws {
+        let api = try makeAPI(cookieHeader: "", playURLCache: PlayURLCache(),
+            webPagePlayInfoStreamFetch: { _, _ in throw URLError(.notConnectedToInternet) })
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request); throw URLError(.notConnectedToInternet)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let center = VideoPreloadCenter(networkEpochProvider: { 42 })
+        let bvid = "BVCacheAliasFixture", cid = 9002
+        let scope = await center.currentScopeToken(accountScope: "alias-fixture", cdnPreference: .automatic)
+        func media(_ q:Int) throws -> PlayURLData {
+            try JSONDecoder().decode(PlayURLData.self, from: Data(#"{"quality":\#(q),"accept_quality":[\#(q)],"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/q\#(q).mp4"}]}"#.utf8))
+        }
+        let seed = try JSONDecoder.bili.decode(VideoItem.self, from: Data(#"{"bvid":"BVCacheAliasFixture","cid":9002,"title":"alias fixture"}"#.utf8))
+        await center.store(try media(80), bvid:bvid, cid:cid, page:nil, warmsMedia:false, scopeToken:scope)
+        let before = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,maximumPendingWait:0,scopeToken:scope)
+        let baseReceipt = try XCTUnwrap(before.pendingReceipt)
+        await center.preloadPlayInfo(seed,api:api,preferredQuality:80,priority:.utility,warmsMedia:true,
+            mediaWarmupDelay:30,expectedAccountScope:scope.accountScope)
+        let after = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,maximumPendingWait:0,scopeToken:scope)
+        let aliasReceipt = try XCTUnwrap(after.pendingReceipt)
+        XCTAssertNotEqual(aliasReceipt,baseReceipt) // different key, same retained response
+        XCTAssertEqual(after.pendingPublishedAt,before.pendingPublishedAt)
+        let stillBase = await center.reopenStartupPlayURL(baseReceipt,expected:.init(bvid:bvid,cid:cid,page:nil))
+        XCTAssertEqual(stillBase?.quality,80) // warming did not replace the original owner
+        await center.store(try media(112),bvid:bvid,cid:cid,page:nil,preferredQuality:112,warmsMedia:false,scopeToken:scope)
+        let retainedExact = await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,maximumPendingWait:0,scopeToken:scope)
+        let latestBase = await center.cachedPlayURL(for:bvid,cid:cid,page:nil,scopeToken:scope)
+        await center.cancelAll()
+        XCTAssertEqual(retainedExact.pendingReceipt,aliasReceipt)
+        XCTAssertEqual(retainedExact.pendingPublishedAt,before.pendingPublishedAt)
+        XCTAssertEqual(retainedExact.pendingOrCached?.quality,80)
+        XCTAssertEqual(latestBase?.quality,112)
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
+
     @MainActor func testPopularFeedScopeDoesNotChangeWithRecommendationSource() async throws {
         let api = try makeAPI(cookieHeader: "", recommendSource: .app)
         let model = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore, initialMode: .popular)
@@ -3116,7 +3184,11 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         async let second = api.fetchPlayURL(bvid: "BV1videoPending", cid: 24_682, preferredQuality: 80)
         let results = try await [first, second]
         XCTAssertEqual(results.map(\.quality), [80, 80])
-        XCTAssertEqual(recorder.requests.filter { $0.url?.path == "/x/player/wbi/playurl" }.count, 1)
+        XCTAssertEqual(recorder.requests.filter {
+            $0.url?.path == "/x/player/wbi/playurl" &&
+                Self.queryValue(named:"bvid",in:$0)=="BV1videoPending" &&
+                Self.queryValue(named:"cid",in:$0)=="24682"
+        }.count, 1)
     }
     @MainActor func testFetchPlayURLDoesNotCoalesceDifferentPreferredQualityKeys() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
@@ -3164,6 +3236,299 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertEqual(data.quality, 80)
         XCTAssertEqual(data.dash?.video?.first?.id, 80)
     }
+    @MainActor func testConfirmedUnknownCIDRootAndDetailUseOneAuthoritativeViewBeforeForegroundPlayURL() async throws {
+        try await assertConfirmedUnknownCIDRootAndDetail(pendingDetail:false)
+    }
+    @MainActor func testConfirmedUnknownCIDDetailJoinsPendingRootViewBeforeForegroundPlayURL() async throws {
+        try await assertConfirmedUnknownCIDRootAndDetail(pendingDetail:true)
+    }
+    @MainActor private func assertConfirmedUnknownCIDRootAndDetail(pendingDetail:Bool) async throws {
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let bvid=pendingDetail ? "BV1Z9a2k6Qf7":"BV1Z9a2k6Qf8",cid=pendingDetail ? 98765430:98765431
+        let recorder=RequestContractRecorder()
+        let viewStarted=expectation(description:"confirmed root admits actual /view before VM exists")
+        viewStarted.assertForOverFulfill=false
+        let wbiStarted=expectation(description:"VM admits PlayURL after authoritative CID")
+        wbiStarted.assertForOverFulfill=false
+        let wbiRelease=DispatchSemaphore(value:0)
+        let viewRelease=DispatchSemaphore(value:0)
+        let wbiCounter=RequestContractCounter()
+        let viewCounter=RequestContractCounter()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            switch request.url?.path {
+            case "/x/web-interface/view":
+                viewStarted.fulfill()
+                if pendingDetail,viewCounter.increment()==1 {_=viewRelease.wait(timeout:.now()+5)}
+                return Self.response(for:request,body:#"{"code":0,"data":{"bvid":"\#(bvid)","cid":\#(cid),"aid":919191,"title":"authority fixture","pages":[{"cid":\#(cid),"page":1,"part":"P1"}]}}"#)
+            case "/x/web-interface/nav":
+                return Self.response(for:request,body:#"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#)
+            case "/x/player/wbi/playurl":
+                wbiStarted.fulfill()
+                if wbiCounter.increment()==1 {_=wbiRelease.wait(timeout:.now()+5)}
+                // Stop at the real API path; no media URL or native player can open.
+                return Self.response(for:request,body:#"{"code":-352,"message":"fixture risk denial","data":null}"#)
+            default:
+                return Self.response(for:request,body:#"{"code":-404,"message":"fixture endpoint intentionally absent"}"#)
+            }
+        }
+        let api=try makeAPI(cookieHeader:"SESSDATA=test; DedeUserID=1001; bili_jct=csrf",playURLCache:PlayURLCache(),
+            webPagePlayInfoStreamFetch:{ request,_ in recorder.record(request);throw BiliAPIError.emptyPlayURL })
+        defer {viewRelease.signal();wbiRelease.signal();RequestContractURLProtocol.reset()}
+        api.libraryStore.setPreferredVideoQuality(80)
+        api.libraryStore.setCellularPreferredVideoQuality(80)
+        api.libraryStore.setVideoDetailAutoplayEnabled(false)
+        XCTAssertNotNil(api.matchingAuthoritativeDemandCredentialVersion())
+        let seed=try JSONDecoder.bili.decode(VideoItem.self,from:Data(#"{"bvid":"\#(bvid)","title":"no CID yet"}"#.utf8))
+        let center=VideoPreloadCenter.shared
+        await center.invalidatePerformanceTestCaches(for:bvid)
+        let account=PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)
+        _=await center.bindAuthoritativeAccountScope(account)
+        let cdn=api.libraryStore.effectivePlaybackCDNPreference
+        let fence=RootPlaybackDemandFence()
+        let lease=fence.begin(.init(bvid:bvid,cid:nil,accountScope:account,quality:80,cdnKey:cdn.cacheKey)).lease
+        // This actor entry is called by both actual RootTabView and HomeFeedPreload.
+        await center.admitRootPlaybackDemand(seed,api:api,preferredQuality:80,cdnPreference:cdn,historyRequest:nil,
+            accountScope:account,lease:lease)
+        await fulfillment(of:[viewStarted],timeout:3)
+        if pendingDetail {
+            let notReady=await center.cachedDetail(for:bvid)
+            XCTAssertNil(notReady,"root /view must remain in flight before the VM starts")
+        } else {
+            let detail=try await center.detail(for:bvid,api:api)
+            XCTAssertEqual(detail.cid,cid)
+        }
+        let settled=await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,maximumPendingWait:100_000_000)
+        XCTAssertNil(settled.pendingJoinBeginAt,"confirmed root must not start a speculative PlayURL owner")
+        XCTAssertNil(settled.pendingOrCached)
+        XCTAssertFalse(recorder.requests.contains{$0.url?.path=="/x/player/wbi/playurl" || $0.url?.host=="www.bilibili.com"})
+        let model=VideoDetailViewModel(seedVideo:seed,api:api,libraryStore:api.libraryStore,sessionStore:api.sessionStore,
+            sponsorBlockService:SponsorBlockService(),playbackOptions:.init(recordsPlaybackHistory:false,resumesPlaybackHistory:false,usesStartupCaches:true))
+        defer {model.stopPlaybackForNavigation();fence.invalidate()}
+        let loading=Task {await model.load()}
+        if pendingDetail {
+            for _ in 0..<200 where model.state != .loading {try await Task.sleep(for:.milliseconds(10))}
+            XCTAssertEqual(model.state,.loading,"VM must enter actual full-detail loading while /view is blocked")
+            XCTAssertNil(model.selectedCID)
+            let stillNotReady=await center.cachedDetail(for:bvid)
+            XCTAssertNil(stillNotReady)
+            XCTAssertEqual(recorder.requests.filter{$0.url?.path=="/x/web-interface/view"}.count,1)
+            XCTAssertFalse(recorder.requests.contains{$0.url?.path=="/x/player/wbi/playurl" || $0.url?.host=="www.bilibili.com"})
+            viewRelease.signal()
+        }
+        await fulfillment(of:[wbiStarted],timeout:3)
+        let during=await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,maximumPendingWait:0)
+        XCTAssertNil(during.pendingJoinBeginAt,"VM must start its foreground API owner, not a second preload broker owner")
+        wbiRelease.signal();await loading.value
+        for _ in 0..<300 where model.playURLState.isLoading {try await Task.sleep(for:.milliseconds(10))}
+        XCTAssertEqual(model.selectedCID,cid)
+        let requests=recorder.requests
+        XCTAssertEqual(requests.filter{$0.url?.path=="/x/web-interface/view"}.count,1)
+        let wbi=requests.filter{$0.url?.path=="/x/player/wbi/playurl"}
+        XCTAssertFalse(wbi.isEmpty)
+        XCTAssertTrue(wbi.allSatisfy{Self.queryValue(named:"cid",in:$0)==String(cid)})
+        XCTAssertTrue(wbi.allSatisfy{Self.queryValue(named:"qn",in:$0)=="80"})
+        guard case .failed = model.playURLState else{return XCTFail("fixture terminal denial should not produce playable media")}
+        XCTAssertNil(model.selectedPlayVariant)
+        await center.invalidatePerformanceTestCaches(for:bvid)
+    }
+    @MainActor func testConfirmedUnknownCIDCancelledVMNeverStartsPlayURLAfterRootViewCompletes() async throws {
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let bvid="BV1Z9a2k6Qf6",cid=98765429
+        let recorder=RequestContractRecorder(),viewStarted=expectation(description:"root detail is in flight")
+        viewStarted.assertForOverFulfill=false
+        let viewRelease=DispatchSemaphore(value:0),viewCounter=RequestContractCounter()
+        RequestContractURLProtocol.install {request in
+            recorder.record(request)
+            if request.url?.path=="/x/web-interface/view" {
+                viewStarted.fulfill()
+                if viewCounter.increment()==1 {_=viewRelease.wait(timeout:.now()+5)}
+                return Self.response(for:request,body:#"{"code":0,"data":{"bvid":"\#(bvid)","cid":\#(cid),"aid":919192,"title":"cancel fixture","pages":[{"cid":\#(cid),"page":1,"part":"P1"}]}}"#)
+            }
+            return Self.response(for:request,body:#"{"code":-352,"message":"fixture terminal rejection","data":null}"#)
+        }
+        defer {viewRelease.signal();RequestContractURLProtocol.reset()}
+        let api=try makeAPI(cookieHeader:"SESSDATA=test; DedeUserID=1001",playURLCache:PlayURLCache(),
+            webPagePlayInfoStreamFetch:{request,_ in recorder.record(request);throw BiliAPIError.emptyPlayURL})
+        XCTAssertNotNil(api.matchingAuthoritativeDemandCredentialVersion())
+        api.libraryStore.setPreferredVideoQuality(80)
+        api.libraryStore.setCellularPreferredVideoQuality(80)
+        api.libraryStore.setVideoDetailAutoplayEnabled(false)
+        let seed=try JSONDecoder.bili.decode(VideoItem.self,from:Data(#"{"bvid":"\#(bvid)","title":"no CID yet"}"#.utf8))
+        let center=VideoPreloadCenter.shared,account=PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)
+        await center.invalidatePerformanceTestCaches(for:bvid)
+        _=await center.bindAuthoritativeAccountScope(account)
+        let fence=RootPlaybackDemandFence(),cdn=api.libraryStore.effectivePlaybackCDNPreference
+        let lease=fence.begin(.init(bvid:bvid,cid:nil,accountScope:account,quality:80,cdnKey:cdn.cacheKey)).lease
+        await center.admitRootPlaybackDemand(seed,api:api,preferredQuality:80,cdnPreference:cdn,historyRequest:nil,accountScope:account,lease:lease)
+        await fulfillment(of:[viewStarted],timeout:3)
+        let model=VideoDetailViewModel(seedVideo:seed,api:api,libraryStore:api.libraryStore,sessionStore:api.sessionStore,
+            sponsorBlockService:SponsorBlockService(),playbackOptions:.init(recordsPlaybackHistory:false,resumesPlaybackHistory:false,usesStartupCaches:true))
+        defer {model.stopPlaybackForNavigation();fence.invalidate()}
+        let loading=Task {await model.load()}
+        for _ in 0..<200 where model.state != .loading {try await Task.sleep(for:.milliseconds(10))}
+        XCTAssertEqual(model.state,.loading);XCTAssertNil(model.selectedCID)
+        model.stopPlaybackForNavigation();fence.invalidate()
+        XCTAssertTrue(model.isPlaybackInvalidatedForNavigation)
+        viewRelease.signal();await loading.value
+        // Detail completion may still be useful to another observer; it cannot authorize a PlayURL for this retired route.
+        _=try? await center.detail(for:bvid,api:api)
+        let lookup=await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,maximumPendingWait:0)
+        XCTAssertNil(lookup.pendingJoinBeginAt);XCTAssertNil(lookup.pendingOrCached)
+        XCTAssertNil(model.selectedCID);XCTAssertNil(model.selectedPlayVariant)
+        XCTAssertFalse(recorder.requests.contains{$0.url?.path.contains("playurl")==true || $0.url?.host=="www.bilibili.com"})
+        await center.invalidatePerformanceTestCaches(for:bvid)
+    }
+    @MainActor func testConfirmedUnknownCIDRootNetworkAndPlaybackAccountChangeCannotAuthorizeStalePlayURL() async throws {
+        for accountChange in [false,true] {
+            await BiliAPIResponseMemoryCache.shared.clear()
+            let bvid=accountChange ? "BV1Z9a2k6Qf5":"BV1Z9a2k6Qf4",cid=accountChange ? 98765428:98765427
+            let recorder=RequestContractRecorder(),viewStarted=expectation(description:"root detail in flight \(accountChange)")
+            viewStarted.assertForOverFulfill=false
+            let viewRelease=DispatchSemaphore(value:0),viewCounter=RequestContractCounter(),networkEpoch=RequestContractCounter()
+            RequestContractURLProtocol.install {request in
+                recorder.record(request)
+                if request.url?.path=="/x/web-interface/view" {
+                    viewStarted.fulfill()
+                    if viewCounter.increment()==1 {_=viewRelease.wait(timeout:.now()+5)}
+                    return Self.response(for:request,body:#"{"code":0,"data":{"bvid":"\#(bvid)","cid":\#(cid),"title":"scope fixture"}}"#)
+                }
+                return Self.response(for:request,body:#"{"code":-352,"message":"fixture terminal rejection","data":null}"#)
+            }
+            defer {viewRelease.signal();RequestContractURLProtocol.reset()}
+            let api=try makeAPI(cookieHeader:"SESSDATA=test; DedeUserID=1001",playURLCache:PlayURLCache(),
+                configure:{session,_ in _=try session.saveAdditionalAccount([
+                    Self.makeCookie(name:"DedeUserID",value:"2002"),Self.makeCookie(name:"SESSDATA",value:"other-fixture"),
+                    Self.makeCookie(name:"buvid3",value:"other-device")])},
+                webPagePlayInfoStreamFetch:{request,_ in recorder.record(request);throw BiliAPIError.emptyPlayURL})
+            XCTAssertNotNil(api.matchingAuthoritativeDemandCredentialVersion())
+            let seed=try JSONDecoder.bili.decode(VideoItem.self,from:Data(#"{"bvid":"\#(bvid)","title":"no CID yet"}"#.utf8))
+            let center=VideoPreloadCenter(networkEpochProvider:{UInt64(networkEpoch.currentValue)})
+            let account=PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore),cdn=api.libraryStore.effectivePlaybackCDNPreference
+            let captured=await center.bindAuthoritativeAccountScope(account)
+            let fence=RootPlaybackDemandFence(),lease=fence.begin(.init(bvid:bvid,cid:nil,accountScope:account,quality:80,cdnKey:cdn.cacheKey)).lease
+            await center.admitRootPlaybackDemand(seed,api:api,preferredQuality:80,cdnPreference:cdn,historyRequest:nil,accountScope:account,lease:lease)
+            await fulfillment(of:[viewStarted],timeout:3)
+            // Join the held metadata before changing its authority. Regardless of whether a fresh metadata read is later needed,
+            // only the actual current VM (not this root /view owner) may admit a subsequent PlayURL.
+            let observer=Task {try? await center.detail(for:bvid,api:api)}
+            await Task.yield()
+            let notReady=await center.cachedDetail(for:bvid);XCTAssertNil(notReady)
+            if accountChange {
+                try api.sessionStore.selectPlaybackAccount(mid:2002)
+                XCTAssertNil(api.matchingAuthoritativeDemandCredentialVersion())
+            } else {
+                _=networkEpoch.increment()
+                let changed=await center.currentScopeToken()
+                XCTAssertNotEqual(changed.networkEpoch,captured.networkEpoch)
+            }
+            viewRelease.signal();_=await observer.value
+            let lookup=await center.startupPlayURLCacheLookup(for:bvid,cid:cid,page:nil,preferredQuality:80,maximumPendingWait:0)
+            XCTAssertNil(lookup.pendingJoinBeginAt);XCTAssertNil(lookup.pendingOrCached)
+            XCTAssertFalse(recorder.requests.contains{$0.url?.path.contains("playurl")==true || $0.url?.host=="www.bilibili.com"})
+            fence.invalidate();await center.invalidatePerformanceTestCaches(for:bvid)
+        }
+    }
+    @MainActor func testConfirmedUnknownCIDPreservesPreClickDetailOwnerAndRejectsRetiredAdmission() async throws {
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let bvid="BV1Z9a2k6Qf9",cid=98765432
+        let recorder=RequestContractRecorder()
+        let entered=expectation(description:"pre-click detail already in flight")
+        entered.assertForOverFulfill=false
+        let gate=DispatchSemaphore(value:0)
+        let wbiGate=DispatchSemaphore(value:0)
+        let wbiEntered=expectation(description:"existing pre-click owner still runs its own PlayURL")
+        wbiEntered.assertForOverFulfill=false
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            switch request.url?.path {
+            case "/x/web-interface/view":
+                entered.fulfill();_ = gate.wait(timeout:.now()+3)
+                return Self.response(for:request,body:#"{"code":0,"data":{"bvid":"\#(bvid)","cid":\#(cid),"title":"fixture detail"}}"#)
+            case "/x/web-interface/nav":
+                return Self.response(for:request,body:#"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#)
+            case "/x/player/wbi/playurl":
+                guard Self.queryValue(named:"bvid",in:request)==bvid,
+                      Self.queryValue(named:"cid",in:request)==String(cid) else {
+                    return Self.response(for:request,body:#"{"code":-404,"message":"foreign fixture"}"#)
+                }
+                wbiEntered.fulfill()
+                _=wbiGate.wait(timeout:.now()+5)
+                return Self.response(for:request,body:Self.playableDASHResponse(quality:80))
+            default:return Self.response(for:request,body:#"{"code":-404,"message":"fixture absent"}"#)
+            }
+        }
+        defer {gate.signal();wbiGate.signal();RequestContractURLProtocol.reset()}
+        let api=try makeAPI(cookieHeader:"SESSDATA=test; DedeUserID=1001",playURLCache:PlayURLCache(),
+            webPagePlayInfoStreamFetch:{request,_ in recorder.record(request);throw BiliAPIError.emptyPlayURL})
+        XCTAssertNotNil(api.matchingAuthoritativeDemandCredentialVersion())
+        let video=try JSONDecoder.bili.decode(VideoItem.self,from:Data(#"{"bvid":"\#(bvid)","title":"pre-click fixture"}"#.utf8))
+        let center=VideoPreloadCenter()
+        let account=PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)
+        let cdn=api.libraryStore.effectivePlaybackCDNPreference
+        _=await center.bindAuthoritativeAccountScope(account)
+        let fence=RootPlaybackDemandFence()
+        let old=fence.begin(.init(bvid:bvid,cid:nil,accountScope:"retired-account",quality:80,cdnKey:cdn.cacheKey)).lease
+        fence.invalidate()
+        await center.admitRootPlaybackDemand(video,api:api,preferredQuality:80,cdnPreference:cdn,historyRequest:nil,
+            accountScope:"retired-account",lease:old)
+        XCTAssertTrue(recorder.requests.isEmpty)
+        let staleCenter=VideoPreloadCenter()
+        let stillOpenStaleLease=fence.begin(.init(bvid:bvid,cid:nil,accountScope:"retired-account",quality:80,cdnKey:cdn.cacheKey)).lease
+        await staleCenter.admitRootPlaybackDemand(video,api:api,preferredQuality:80,cdnPreference:cdn,historyRequest:nil,
+            accountScope:"retired-account",lease:stillOpenStaleLease)
+        let unbound=await staleCenter.currentScopeToken()
+        XCTAssertEqual(unbound.accountScope,"")
+        XCTAssertTrue(recorder.requests.isEmpty)
+        fence.invalidate()
+        await center.preloadDetailAndPlayback(video,api:api,preferredQuality:80,cdnPreference:cdn,warmsMedia:false,
+            priority:.utility,preloadSource:"homeVisible",expectedAccountScope:account)
+        await fulfillment(of:[entered],timeout:3)
+        let current=fence.begin(.init(bvid:bvid,cid:nil,accountScope:account,quality:80,cdnKey:cdn.cacheKey)).lease
+        await center.admitRootPlaybackDemand(video,api:api,preferredQuality:80,cdnPreference:cdn,historyRequest:nil,
+            accountScope:account,lease:current)
+        gate.signal()
+        let detail=try await center.detail(for:bvid,api:api)
+        XCTAssertEqual(detail.cid,cid)
+        await fulfillment(of:[wbiEntered],timeout:3)
+        // Hold the actual transport until its precise retained owner can be captured.
+        // Cancelling VideoPreloadCenter alone intentionally does not cancel that owner.
+        let context=await api.playbackAPIRequestContext()
+        let key=PlayURLCacheKey(bvid:bvid,cid:cid,requestedQuality:80,audioLanguage:"default",fnval:"4048",fnver:"0",
+            platform:BiliAPIClient.playURLCachePlatform(context.playbackStreamSourcePreference.cachePlatform,requestedQuality:80,isStartup:true))
+        let scope=PlayURLCacheLoginScope(isLoggedIn:context.isLoggedIn,userMID:context.currentUserMID,
+            guestModeEnabled:context.guestModeEnabled,credentialVersion:context.playbackCredentialVersion)
+        let retained=await api.state.pendingPlayURLRequest(for:.init(cacheKey:key,scope:scope))
+        let owner=try XCTUnwrap(retained)
+        wbiGate.signal()
+        let completed=try await owner.task.value
+        XCTAssertEqual(completed.quality,80)
+        let noPending=await api.state.pendingPlayURLRequest(for:.init(cacheKey:key,scope:scope))
+        XCTAssertNil(noPending)
+        XCTAssertEqual(recorder.requests.filter{$0.url?.path=="/x/web-interface/view"}.count,1)
+        XCTAssertEqual(recorder.requests.filter{$0.url?.path=="/x/player/wbi/playurl" &&
+            Self.queryValue(named:"bvid",in:$0)==bvid && Self.queryValue(named:"cid",in:$0)==String(cid)}.count,1)
+        XCTAssertTrue(recorder.requests.filter{$0.url?.path=="/x/player/wbi/playurl"}.allSatisfy{Self.queryValue(named:"cid",in:$0)==String(cid)})
+        fence.invalidate();await center.invalidatePerformanceTestCaches(for:bvid)
+    }
+    @MainActor func testConfirmedAuthorityCredentialRejectsGuestAndDifferentPlaybackAccount() async throws {
+        let guest=try makeAPI(cookieHeader:"SESSDATA=test; DedeUserID=1001",guestModeEnabled:true)
+        XCTAssertNil(guest.matchingAuthoritativeDemandCredentialVersion())
+        let normal=try makeAPI(cookieHeader:"SESSDATA=test; DedeUserID=1001")
+        XCTAssertNotNil(normal.matchingAuthoritativeDemandCredentialVersion())
+        let separate=try makeAPI(cookieHeader:"SESSDATA=main-fixture; DedeUserID=1001",configure:{session,_ in
+            _=try session.saveAdditionalAccount([
+                Self.makeCookie(name:"DedeUserID",value:"2002"),
+                Self.makeCookie(name:"SESSDATA",value:"playback-fixture"),
+                Self.makeCookie(name:"buvid3",value:"playback-device")])
+            try session.selectPlaybackAccount(mid:2002)
+        })
+        XCTAssertEqual(separate.requestSnapshot(purpose:.main).currentUserMID,1001)
+        XCTAssertEqual(separate.requestSnapshot(purpose:.playback).currentUserMID,2002)
+        XCTAssertNil(separate.matchingAuthoritativeDemandCredentialVersion())
+        let anonymous=try makeAPI(cookieHeader:"")
+        XCTAssertNil(anonymous.matchingAuthoritativeDemandCredentialVersion())
+    }
     @MainActor func testMissingCIDPreloadDoesNotFetchHTMLBeforeDetailThenPlaysThroughWBI() async throws {
         try await assertMissingCIDPreload(startupRoute: .wbi)
     }
@@ -3178,7 +3543,7 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
     }
     @MainActor private func assertMissingCIDPreload(startupRoute: MissingCIDStartupRoute) async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
-        let bvid = "BV1detailFirst\(UUID().uuidString.prefix(8))"
+        let bvid = "BV1" + String(UUID().uuidString.replacingOccurrences(of:"0",with:"A").prefix(8)) + "A"
         let cid = 26_123
         let viewStarted = expectation(description: "view request traps CID behind the fixture gate")
         let earlyHTML = expectation(description: "no HTML bootstrap while CID is unknown")
@@ -3188,21 +3553,28 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let recorder = RequestContractRecorder()
         let wbiJSON = Self.playableDASHResponse(quality: 80)
         let webpageJSON = wbiJSON.replacingOccurrences(of: "video.example.com", with: "fallback.example.com")
-        let wbiWorks = startupRoute == .wbi
+        let wbiWorks = startupRoute != .wbiFailure
         RequestContractURLProtocol.install { request in
             recorder.record(request)
             switch request.url?.path {
             case "/x/web-interface/view":
+                guard Self.queryValue(named:"bvid",in:request)==bvid else {
+                    return Self.response(for:request,body:#"{"code":-404,"message":"foreign fixture"}"#)
+                }
                 viewStarted.fulfill()
                 _ = detailGate.wait(timeout: .now() + 5)
                 return Self.response(
-                    for: request, body: #"{"code":0,"data":{"bvid":"\#(bvid)","aid":98765,"cid":\#(cid),"title":"metadata first"}}"#)
+                    for: request, body: #"{"code":0,"data":{"bvid":"\#(bvid)","aid":98765,"cid":\#(cid),"title":"metadata first","pages":[{"cid":\#(cid),"page":1}]}}"#)
             case "/x/web-interface/nav":
                 return Self.response(
                     for: request, body: #"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#)
             case "/x/player/wbi/playurl":
+                guard Self.queryValue(named:"bvid",in:request)==bvid,
+                      Self.queryValue(named:"cid",in:request)==String(cid) else {
+                    return Self.response(for:request,body:#"{"code":-404,"message":"foreign fixture"}"#)
+                }
                 return Self.response(
-                    for: request, body: wbiWorks ? wbiJSON : #"{"code":-352,"message":"risk control","data":null}"#)
+                    for: request, body: wbiWorks ? wbiJSON : #"{"code":-404,"message":"fixture WBI unavailable","data":null}"#)
             default:
                 return Self.response(for: request, body: #"{"code":-404,"message":"unexpected"}"#)
             }
@@ -3215,6 +3587,7 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             cookieHeader: "SESSDATA=session-value; DedeUserID=1001", playURLCache: PlayURLCache(),
             webPagePlayInfoStreamFetch: { request, _ in
                 recorder.record(request)
+                guard request.url?.path.contains(bvid)==true else{throw BiliAPIError.emptyPlayURL}
                 if detailReleased.currentValue == 0 { earlyHTML.fulfill() }
                 return BiliWebPagePlayInfoStreamResult(
                     json: webpageJSON, fullPageData: nil, receivedByteCount: webpageJSON.utf8.count,
@@ -3235,7 +3608,8 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         await preloadCenter.preloadPlayInfo(
             seed, api: api, preferredQuality: 80, priority: .userInitiated, preloadSource: "dynamic")
         await fulfillment(of: [viewStarted, earlyHTML], timeout: 0.5)
-        XCTAssertEqual(recorder.requests.compactMap(\.url?.path), ["/x/web-interface/view"])
+        XCTAssertEqual(recorder.requests.filter { Self.queryValue(named:"bvid",in:$0)==bvid || $0.url?.path.contains(bvid)==true }.compactMap(\.url?.path),
+            ["/x/web-interface/view"])
 
         _ = detailReleased.increment()
         detailGate.signal()
@@ -3244,24 +3618,46 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let cached = await preloadCenter.cachedOrPendingPlayURL(
             for: bvid, cid: cid, page: nil, waitsForPending: true, preferredQuality: 80,
             maximumPendingWait: 3_000_000_000)
-        let expectedHost = startupRoute == .wbi ? "video.example.com" : "fallback.example.com"
-        XCTAssertEqual(cached?.dash?.video?.first?.baseURL, "https://\(expectedHost)/video.m4s")
-
-        let wbi = recorder.requests.filter { $0.url?.path == "/x/player/wbi/playurl" }
-        if startupRoute == .webpageOnly {
-            XCTAssertTrue(wbi.isEmpty)
+        // The missing-CID preloader deliberately passes page:nil even after /view.
+        // A remembered webpage-only hint cannot authorize that unknown page.
+        let ownWBI = { recorder.requests.filter { $0.url?.path == "/x/player/wbi/playurl" &&
+            Self.queryValue(named:"bvid",in:$0)==bvid && Self.queryValue(named:"cid",in:$0)==String(cid) } }
+        let ownHTML = { recorder.requests.filter { $0.url?.host=="www.bilibili.com" && $0.url?.path.contains(bvid)==true } }
+        XCTAssertFalse(ownWBI().isEmpty)
+        XCTAssertTrue(ownHTML().isEmpty)
+        if wbiWorks {
+            XCTAssertEqual(cached?.dash?.video?.first?.baseURL,"https://video.example.com/video.m4s")
         } else {
-            XCTAssertFalse(wbi.isEmpty)
-            XCTAssertTrue(wbi.allSatisfy { Self.queryValue(named: "cid", in: $0) == String(cid) })
+            XCTAssertNil(cached)
         }
+        await preloadCenter.invalidatePerformanceTestCaches(for:bvid)
+
         if startupRoute != .wbi {
-            XCTAssertTrue(recorder.requests.contains { $0.url?.host == "www.bilibili.com" })
+            // Explicit CID-to-page authority is independently proven by the /view payload.
+            // The direct race bypasses the existing exact cache and exercises real routing.
+            let authority=try XCTUnwrap(SharedStartupWebpageIdentity.resolve(bvid:bvid,cid:cid,
+                authoritativeBVID:detail.bvid,pages:detail.pages))
+            let countBefore=ownWBI().count
+            if startupRoute == .webpageOnly {
+                let snapshot=api.requestSnapshot(purpose:.playback)
+                let key=BiliAPIClient.startupWBIRouteHintKey(bvid:bvid,cid:cid,requestedQuality:80,
+                    accountMID:snapshot.currentUserMID,credentialVersion:snapshot.playbackCredentialVersion)
+                await api.state.storeStartupWBIRouteHint(.webpageOnly,for:key)
+            }
+            let authorized=try await api.fetchRacedStartupPlayURL(bvid:authority.bvid,cid:authority.cid,page:authority.page,
+                requestedQuality:80,requestLease:nil,requestSource:.preload,allowsWebpageFallback:true)
+            XCTAssertEqual(authorized?.data.dash?.video?.first?.baseURL,"https://fallback.example.com/video.m4s")
+            XCTAssertEqual(ownHTML().count,1)
+            if startupRoute == .webpageOnly {XCTAssertEqual(ownWBI().count,countBefore)}
         }
     }
     @MainActor func testStartupRaceWaitsForWBIFailureBeforeReturningWebpageFallback() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let wbiStarted = expectation(description: "WBI request started")
-        let webpageFinished = expectation(description: "webpage hedge finished")
+        let webpageFinished = expectation(description: "authorized webpage fallback finished")
+        let bvid="BV1A2b3C4d5E", cid=24_684
+        let webpageCounter=RequestContractCounter()
+        let wbiCounter=RequestContractCounter()
         let releaseWBI = DispatchSemaphore(value: 0)
         let completion = RequestContractCompletionFlag()
         let recorder = RequestContractRecorder()
@@ -3275,10 +3671,11 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
                         #"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#
                 )
             }
-            if request.url?.path == "/x/player/wbi/playurl" {
-                wbiStarted.fulfill()
-                _ = releaseWBI.wait(timeout: .now() + 3)
-                return Self.response(for: request, body: #"{"code":-352,"message":"risk control","data":null}"#)
+            if request.url?.path == "/x/player/wbi/playurl",
+               Self.queryValue(named:"bvid",in:request)==bvid,Self.queryValue(named:"cid",in:request)==String(cid) {
+                if wbiCounter.increment()==1 {wbiStarted.fulfill()}
+                _ = releaseWBI.wait(timeout: .now() + 5)
+                return Self.response(for: request, body: #"{"code":-404,"message":"non-risk WBI unavailable","data":null}"#)
             }
             return Self.response(for: request, body: #"{"code":-404,"message":"unexpected"}"#)
         }
@@ -3288,8 +3685,9 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         }
         let api = try makeAPI(
             cookieHeader: "SESSDATA=session-value; DedeUserID=1001", playURLCache: PlayURLCache(),
-            webPagePlayInfoStreamFetch: { _, _ in
-                webpageFinished.fulfill()
+            webPagePlayInfoStreamFetch: { request, _ in
+                guard request.url?.path.contains(bvid)==true else{throw BiliAPIError.emptyPlayURL}
+                if webpageCounter.increment()==1 {webpageFinished.fulfill()}
                 return BiliWebPagePlayInfoStreamResult(
                     json: webpageJSON, fullPageData: nil, receivedByteCount: 128, expectedByteCount: 128,
                     elapsedMilliseconds: 1)
@@ -3297,7 +3695,7 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let resultTask = Task {
             do {
                 let result = try await api.fetchRacedStartupPlayURL(
-                    bvid: "BV1startupDeferredFallback", cid: 24_684, page: nil, requestedQuality: 80, requestLease: nil,
+                    bvid:bvid,cid:cid,page:1,requestedQuality:80,requestLease:nil,
                     requestSource: .preload)
                 await completion.markCompleted()
                 return result
@@ -3306,19 +3704,24 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
                 throw error
             }
         }
-        await fulfillment(of: [wbiStarted, webpageFinished], timeout: 2)
-        let completedBeforeWBIFailure = await completion.didComplete
+        await fulfillment(of:[wbiStarted],timeout:3)
+        // Preload is intentionally serial; no speculative webpage may race WBI.
+        let completedBeforeWBIFailure=await completion.didComplete
         XCTAssertFalse(completedBeforeWBIFailure)
+        XCTAssertEqual(webpageCounter.currentValue,0)
         releaseWBI.signal()
+        await fulfillment(of:[webpageFinished],timeout:3)
         let result = try await resultTask.value
         XCTAssertEqual(result?.data.quality, 80)
         let completedAfterWBIFailure = await completion.didComplete
         XCTAssertTrue(completedAfterWBIFailure)
-        XCTAssertEqual(recorder.requests.filter { $0.url?.path == "/x/player/wbi/playurl" }.count, 1)
+        XCTAssertEqual(wbiCounter.currentValue,1)
+        XCTAssertEqual(webpageCounter.currentValue,1)
     }
     @MainActor func testStartupPlayableFallbackDeadlineReturnsRaceCandidateWithoutCancellingSharedStage() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
-        let bvid = "BV1deadline\(UUID().uuidString)"
+        let bvid = "BV1" + String(UUID().uuidString.replacingOccurrences(of:"0",with:"A").prefix(8)) + "B"
+        let cid=24_685
         let playURLRequestCounter = RequestContractCounter()
         let webpageRequestCounter = RequestContractCounter()
         let slowWebpageGate = RequestContractAsyncGate()
@@ -3331,7 +3734,8 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
                         #"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#
                 )
             }
-            guard request.url?.path == "/x/player/wbi/playurl" else {
+            guard request.url?.path == "/x/player/wbi/playurl",
+                  Self.queryValue(named:"bvid",in:request)==bvid,Self.queryValue(named:"cid",in:request)==String(cid) else {
                 return Self.response(for: request, body: #"{"code":-404,"message":"unexpected"}"#)
             }
             guard playURLRequestCounter.increment() > 2 else {
@@ -3339,10 +3743,11 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             }
             return Self.response(for: request, body: #"{"code":-404,"message":"full fallback unavailable"}"#)
         }
-        defer { RequestContractURLProtocol.reset() }
+        defer { Task {await slowWebpageGate.release()};RequestContractURLProtocol.reset() }
         let api = try makeAPI(
             cookieHeader: "SESSDATA=session-value; DedeUserID=1001", playURLCache: PlayURLCache(),
-            webPagePlayInfoStreamFetch: { _, _ in
+            webPagePlayInfoStreamFetch: { request, _ in
+                guard request.url?.path.contains(bvid)==true else{throw BiliAPIError.emptyPlayURL}
                 if webpageRequestCounter.increment() == 1 {
                     try await Task.sleep(nanoseconds: 50_000_000)
                     return BiliWebPagePlayInfoStreamResult(
@@ -3356,19 +3761,20 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         api.libraryStore.setPlaybackPlayableFallbackDeadlineExperimentEnabled(true)
         let start = CFAbsoluteTimeGetCurrent()
         let data = try await api.fetchStartupPlayURL(
-            bvid: bvid, cid: 24_685, preferredQuality: 112, requestSource: StartupPlayURLRequestSource.preload)
+            bvid:bvid,cid:cid,page:1,preferredQuality:112,requestSource:.preload)
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         XCTAssertEqual(data.quality, 80)
         XCTAssertEqual(data.dash?.video?.first?.id, 80)
+        XCTAssertNil(data.verifiedStartupFallback) // 112 is advertised; the deadline is not unavailability proof.
         XCTAssertGreaterThanOrEqual(elapsed, 0.55)
         XCTAssertGreaterThanOrEqual(playURLRequestCounter.currentValue, 3)
         XCTAssertGreaterThanOrEqual(webpageRequestCounter.currentValue, 2)
         let sharedStageRemainedInFlight = await slowWebpageGate.isWaiting
         let context = await api.playbackAPIRequestContext()
         let sharedStageKey = BiliAPIClient.playURLFailureCacheKey(
-            stage: "webpagePlayInfo", bvid: bvid, cid: 24_685, qn: 112,
+            stage:"webpagePlayInfo",bvid:bvid,cid:cid,qn:112,
             cookieMode: "auth-webpage-\(context.playbackStreamSourcePreference.cachePlatform)",
-            credentialVersion: context.playbackCredentialVersion)
+            credentialVersion: context.playbackCredentialVersion) + "|net=\(NetworkPathSnapshot.shared.networkGeneration)"
         let pendingSharedStageTask = await api.state.playURLStageTask(for: sharedStageKey)?.task
         let sharedStageTask = try XCTUnwrap(pendingSharedStageTask)
         await slowWebpageGate.release()

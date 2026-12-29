@@ -458,15 +458,7 @@ extension VideoDetailViewModel {
                   !isAudioOnly, !isOffline,
                   StartupTapMeasurementLedger.shared.bind(intent, bvid: detail.bvid, cid: cid)
             else { return nil }
-            if resumeTime > 0.25 {
-                StartupTapMeasurementLedger.shared.evidence(intent, values: ["cohort": "resume"])
-                StartupTapMeasurementLedger.shared.invalidate(intent, reason: "startupResumeExcluded")
-                startupTapIntent = nil
-                activePlayURLLoadProvenance = nil
-                pendingStartupAPIReady = nil
-                pendingStartupPlayURLTrace = nil
-                return nil
-            }
+            StartupTapMeasurementLedger.shared.recordPosition(resumeTime, for: intent, owner: startupDiagnosticsOwnerID, cid: cid)
             commitPendingStartupAPIReady(for: intent, bvid: detail.bvid, cid: cid, variant: variant)
             commitPendingStartupPlayURLTrace(for: intent, bvid: detail.bvid, cid: cid, variant: variant)
             StartupTapMeasurementLedger.shared.evidence(intent, values: [
@@ -474,6 +466,13 @@ extension VideoDetailViewModel {
                 "playURLElapsedMs": playURLElapsedMilliseconds.map(String.init) ?? "unknown"
             ])
             return intent
+        }()
+        // A resumed player keeps a passive diagnostic identity, never the cold-start
+        // token consumed by decoder wakeups, speculative media and relay handoff.
+        let coldTap = resumeTime <= 0.25 ? measuredTap : nil
+        let resumeMeasurement: StartupResumeMeasurement? = {
+            guard let tap=measuredTap, let cid=selectedCID, resumeTime > 0.25 else { return nil }
+            return StartupTapMeasurementLedger.shared.beginResumeMeasurement(tap, owner:startupDiagnosticsOwnerID, cid:cid, target:resumeTime)
         }()
         let offlineCoverURL: URL? = isOffline
             ? OfflineVideoCacheStore.shared
@@ -642,7 +641,7 @@ extension VideoDetailViewModel {
                 mpvEngine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
-                if let tap=measuredTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                if let tap=coldTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
                    !isAudioOnly {
                     mpvEngine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
                         tap:tap,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
@@ -666,7 +665,7 @@ extension VideoDetailViewModel {
                 engine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
-                if let tap=measuredTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                if let tap=coldTap,let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
                    !isAudioOnly {
                     engine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
                         tap:tap,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
@@ -690,7 +689,7 @@ extension VideoDetailViewModel {
                 httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                     referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
                 artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
-                playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap,
+                playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: coldTap, resumeMeasurement: resumeMeasurement,
                 prefersBackupAudioURL: capturedBackupAudioPreference)
             let provenance: StartupPlayerLaunchProvenance? = {
                 guard let measuredTap, let cid = selectedCID, cid > 0 else { return nil }
@@ -733,7 +732,7 @@ extension VideoDetailViewModel {
             httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
-            playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap,
+            playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: coldTap, resumeMeasurement: resumeMeasurement,
             prefersBackupAudioURL: capturedBackupAudioPreference)
         let provenance: StartupPlayerLaunchProvenance? = {
             guard let measuredTap, let cid = selectedCID, cid > 0 else { return nil }

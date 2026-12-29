@@ -1760,8 +1760,15 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         case confirmedPlayable
         case validatorIncompatible
         case confirmedUnplayable
+        case transientUnavailable
         case timedOut
         case cancelled
+
+        /// Both terminal and transient failures skip this attempt's direct
+        /// open. Only confirmedUnplayable is carried across attempts.
+        var blocksDirectFallbackThisAttempt: Bool {
+            self == .confirmedUnplayable || self == .transientUnavailable
+        }
     }
 
     struct RelayStartCandidateEvidence: Sendable, Equatable {
@@ -1788,12 +1795,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     ) -> URL? {
         let primaryAllowed=SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(primaryURL,excludeBiliMCDN:excludeBiliMCDN)
-        if primaryAllowed,evidence[primaryURL]?.disposition != .confirmedUnplayable { return primaryURL }
+        if primaryAllowed,evidence[primaryURL]?.disposition.blocksDirectFallbackThisAttempt != true { return primaryURL }
         guard isAutomaticSelection else { return primaryAllowed ? primaryURL : nil }
         let eligible = approvedURLs.filter { url in
             url != primaryURL && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN)
                 && !excludedURLs.contains(url)
-                && evidence[url]?.disposition != .confirmedUnplayable
+                && evidence[url]?.disposition.blocksDirectFallbackThisAttempt != true
         }
         guard !eligible.isEmpty else { return nil }
         let clean = eligible.filter { !$0.isPCDNOrMCDNURL }
@@ -2258,10 +2265,16 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 return (.validatorIncompatible, reason, failure.statusCode)
             }
             if let code = failure.statusCode {
+                if !failure.isPolicyExclusion, PlaybackTransientRouteEvidence.isTemporaryHTTPStatus(code) {
+                    return (.transientUnavailable, reason, code)
+                }
                 if (400...599).contains(code) {
                     return (.confirmedUnplayable, reason, code)
                 }
                 return (.validatorIncompatible, reason, code)
+            }
+            if !failure.isPolicyExclusion, failure.isTransientTransportFailure {
+                return (.transientUnavailable, reason, nil)
             }
             switch failure.category {
             case .timeout:
@@ -2281,8 +2294,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 return (.cancelled, "cancelled", nil)
             case .timedOut:
                 return (.timedOut, "timeout", nil)
-            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .networkConnectionLost,
-                 .notConnectedToInternet, .resourceUnavailable, .internationalRoamingOff,
+            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet:
+                return (.transientUnavailable, "networkError", nil)
+            case .resourceUnavailable, .internationalRoamingOff,
                  .dataNotAllowed, .badServerResponse, .zeroByteResource,
                  .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
                  .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,

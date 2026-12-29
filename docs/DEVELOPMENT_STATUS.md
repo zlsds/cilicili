@@ -2,6 +2,17 @@
 
 更新于 2026-12-27（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 三端共用 transport flight 所有权（隔离未发布）
+
+- `SharedPlaybackTransportFlight` 统一真实 HTTP Task 所有权、consumer 和退休状态。移动端现有 PlayURL pipeline 与 stage 两级 registry 都采用 retained consumer：取消单个等待者不取消共享HTTP，既有 soft deadline/风险、路由、请求键和画质选择不变。显式撤销 owner 才标记退休并取消原 Task；正常完成封存 publication 但已持有的 waiter 可消费结果。API 的 PlayURLCache 在自身 actor 同步写入时核验原 owner publication authority，退休后晚返回不能写入。
+- Mac off-main WBI 的真实 HTTP Task 自创建起接入同一 flight 类型，search receipt/原 scope/优先级保持，独占等待取消仍取消并 drain 实际 Task。无新增 actor、HTTP、hedge、retry 或自动 timeout replacement；不能确认 transport cancellation ACK 时不引入新HTTP重启。其他直接 Mac get 路径和上下层前台/cache策略仍待后续统一。
+- Wi-Fi/蜂窝既有 180/80 ms、未知网络 140 ms、Mac 350 ms join 参数与保守网络禁 delayed hedge/预热边界不变；不打开 MCDN、不降低目标画质。弱网实际行为待地铁日志/配对实测。待真实应用门禁，未装机未推送。
+
+## 普通无 CID 确认点击：共享权威详情优先准入（隔离未发布）
+
+- Mac 与 iOS/iPadOS 对 canonical BV、没有 seed/已选 CID、非 PGC 的普通需求共用 `SharedColdForegroundDemandAdmission`。Mac 原权威详情→单次 `SharedAuthoritativeDemandOwner` 保持；移动端仅在主账号/播放账号同一已认证 MID/credential 时接入。Root/Home 确认点击仍绑定 scope、提高优先级、读取历史；只启动/加入原 detailBroker 的 `/view`，不再从点击新建 `.preload` PlayURL。VM 无 CID 入口不再新建相同详情→preload 链，仍会查找/加入真实预点击 ready/pending，且在未命中时走原真实 foreground 请求。
+- 知道 CID、显式/历史 CID、非 BV/PGC、访客、不同账号用途以及普通缓存命中、历史重定向、画质/CDN/风险、取消恢复全部保留原策略；已存在的 detail/PlayURL preloader 不移除。未提前重用跨账号/无来源证明的缓存。当前阶段待实际 Root/VM fixture 和构建验证；未装机、未推送、无提速估计结论。
+
 ## 共用取流 race 的重复观察器等待（隔离未发布）
 
 - WBI 不可接受导致真实网页回退已经接管同一个 hedge 时，网页成功结果的重复观察器不会被采用。现在在原 220 ms promotion grace 前后各核验一次已接管状态；仅提前返回已有 cancelled 占位，不取消共享 hedge 或实际回退。未接管时仍完整等待原 grace，终止性错误仍经原 catch/真实路由处理。取流次数、目标画质、编码、风险/凭证、CDN 与 fallback deadline 均不变。

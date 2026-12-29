@@ -30,13 +30,14 @@ nonisolated struct MacAudioProofObservation:Sendable {
 /// Counts cover all unique candidate URLs; emitted detail is capped.
 nonisolated enum MacAudioCandidateDiagnostics {
     enum ProbeState: String, Sendable {
-        case pendingAtSnapshot, playable, transportFailure, httpFailure, unconfirmed
+        case pendingAtSnapshot, playable, transportFailure, httpFailure, transientUnavailable, unconfirmed
     }
     static func state(_ result: MPVAudioStartupPrecheck.ProbeDisposition) -> ProbeState {
         switch result {
         case .playable: .playable
         case .transportFailure: .transportFailure
         case .httpFailure: .httpFailure
+        case .transientUnavailable: .transientUnavailable
         case .unconfirmed: .unconfirmed
         }
     }

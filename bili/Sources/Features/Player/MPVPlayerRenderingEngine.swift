@@ -3218,12 +3218,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 return
             }
             let now = DispatchTime.now()
-            guard let deadline=audioStartup.deadline,audioStartup.active else { return }
-            let mediaMatches=now<deadline && audioStartup.canInspect && Self.stringProperty(handle, "path")==audioStartup.mediaURL
-            let ready=mediaMatches && (audioStartup.expectedURL.map { Self.externalAudioIsReady(handle,expected:$0) } ?? false)
-            let selected=audioStartup.needsFailureSelection(now:now,mediaMatches:mediaMatches,exactReady:ready) && Self.stringProperty(handle,"current-tracks/audio/selected")=="yes"
+            let inspectionState=audioStartup
+            guard let event=inspectionState.inspectOrdinaryAudio(now:now,
+                pathMatches:{ Self.stringProperty(handle,"path")==$0 },
+                exactReady:{ Self.externalAudioIsReady(handle,expected:$0) },
+                audioSelected:{ Self.stringProperty(handle,"current-tracks/audio/selected")=="yes" }) else{return}
             let failedURL:String?,failureReason:String
-            switch audioStartup.reduce(.check(now:now,mediaMatches:mediaMatches,exactReady:ready,selected:selected)) {
+            switch audioStartup.reduce(event) {
             case .exhausted(let url,let reason):
                 finishAudioRecovery(handle,status:.exhausted,audioURL:url,reason:reason,into:&batch);return
             case .ready(let url,let primary):
@@ -3251,16 +3252,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
             directVideoOnlyOpenCandidate = nil // No video-only proof once an audio attach may be submitted.
             var diagnosticSubmitFailures:[String]=[]
             audioStartup.promoteVerifiedBackupAfterFailure(backupProbeLease?.verifiedBackupIfCurrent(),failedURL:failedURL)
-            var candidates=audioStartup.remaining,nextID=audioStartup.nextCommandID
-            let firstCandidate=candidates.first
-            let attachment=MPVSharedCommands.attachNextAudio(handle,candidates:&candidates,nextID:&nextID,onSubmitFailure:{candidate,rc in
+            let queueSnapshot=audioStartup
+            let queued=MPVSharedCommands.attachQueuedAudio(handle,from:queueSnapshot,failedURL:failedURL,onSubmitFailure:{candidate,rc in
                 recordAudioHostFailure(candidate,reason:"err=\(rc)")
                 if audioStartupTrace != nil{diagnosticSubmitFailures.append("candidateHost=\(Self.diagnosticAudioHost(candidate)) rc=\(rc)")}
             })
-            audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
+            audioStartup.commitBackup(remaining:queued.remaining,nextID:queued.nextID,attachedURL:queued.attachment?.url,command:queued.attachment?.id)
             for fields in diagnosticSubmitFailures{logAudioStartup("attachSubmitError",fields:fields,into:&batch)}
-            if let attachment {
-                if !SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:failedURL,firstCandidate:firstCandidate,attachedURL:attachment.url) {
+            if let attachment=queued.attachment {
+                if !queued.keepsBackupProbe {
                     backupProbeLease?.dispose()
                     backupProbeLease = nil
                 }
@@ -3994,6 +3994,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     private var source: PlayerStreamSource?
     private var playbackGeneration = 0
+    private var resumeFrameObservation: (generation:Int, token:StartupResumeMeasurement)?
     private var tapAttempt:UUID?
     private var tapQualification=StartupDrawableQualification()
     private var tapPositionFence=StartupTapPositionFence()
@@ -4132,6 +4133,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     var hasMedia: Bool { !isStopped && hasLoadedOrLoadingMedia }
     var needsMediaRecovery: Bool { !isStopped && hasFailedCurrentMedia }
+    var canRetainPausedMediaAcrossAppBackground: Bool { true }
     var playbackErrorMessage: String? { lastErrorMessage }
     var lastFailureReason: HLSBridgeFailureReason? { lastPlaybackFailureReason }
     var supportsPictureInPicture: Bool { false }
@@ -4750,9 +4752,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         playbackGeneration &+= 1
         let generation = playbackGeneration
         #if !targetEnvironment(simulator)
-        if let intent=source.startupTapIntent,source.resumeTime>0.25{
-            StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"resume"])
-            StartupTapMeasurementLedger.shared.invalidate(intent,reason:"startupResumeExcluded")
+        resumeFrameObservation = nil
+        if let token=source.resumeMeasurement, StartupTapMeasurementLedger.shared.claimResumePreparation(token) {
+            resumeFrameObservation = (generation, token)
+            StartupTapMeasurementLedger.shared.stage(token.tap, attempt:token.attempt,name:"prepareMs",at:tapPrepareStartedAt)
         }
         if let intent=source.startupTapIntent, MPVStartupTapPositionSignal.allowsTapMeasurement(
             resumeTime:source.resumeTime,isAudioOnly:isAudioOnly,isLive:source.isLiveStream,isFile:primaryURL.isFileURL) {
@@ -5242,7 +5245,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                         gotRelay = (url, elapsedMs)
                                     case let .audio(outcome):
                                         gotAudio = outcome
-                                        if gotRelay == nil && outcome.allConfirmedUnavailable {
+                                        if gotRelay == nil && outcome.noUsableAudioThisAttempt {
                                             shortCircuited = true
                                             relayTask.cancel()
                                             relay.stop()
@@ -5312,7 +5315,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
                         if relay.scope.isAutomaticSelection,
                            scopeIsCurrent,
-                           evidence[primaryURL]?.disposition == .confirmedUnplayable
+                           evidence[primaryURL]?.disposition.blocksDirectFallbackThisAttempt == true
                         {
                             if let alternateURL = Self.selectDirectFallbackURL(
                                 primaryURL: primaryURL,
@@ -5372,7 +5375,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 let failureCategory: HLSBridgeRemoteFailureCategory = failureInfo?.statusCode.map {
                                     HLSBridgeRemoteFailure.httpStatus($0, url: primaryURL, range: nil).reason.category
                                 } ?? .network
-                                let message = "首选播放节点不可用（\(failureInfo?.reason ?? "networkError")），已跳过盲重连"
+                                let hasTransientRoute = approvedOrder.contains { evidence[$0]?.disposition == .transientUnavailable }
+                                let message = hasTransientRoute ? "当前线路暂不可用，请重试" :
+                                    "首选播放节点不可用（\(failureInfo?.reason ?? "networkError")），已跳过盲重连"
                                 hasFailedCurrentMedia = true
                                 lastErrorMessage = message
                                 lastPlaybackFailureReason = HLSBridgeFailureReason(
@@ -5463,10 +5468,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         }
                     }
                 }
-                if outcome.allConfirmedUnavailable {
+                if outcome.noUsableAudioThisAttempt {
                     if let plan=audioCandidatePlan {
                         PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
-                            message:"audioPrecheckExhausted gen=\(generation) audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1) routes=\(audioRouteAudit.snapshot(runnable:plan.runnableURLs,knownFailed:plan.knownFailedURLs))")
+                            message:"audioPrecheckExhausted gen=\(generation) transientCount=\(outcome.transientUnavailableURLs.count) audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1) routes=\(audioRouteAudit.snapshot(runnable:plan.runnableURLs,knownFailed:plan.knownFailedURLs))")
                     }
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
@@ -5499,7 +5504,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         statusCode: outcome.lastFailedStatusCode,
                         urlHost: outcome.lastFailedAudioHost,
                         rangeDescription: nil,
-                        underlyingDescription: outcome.probedCount>0 ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioExhausted",
+                        underlyingDescription: !outcome.transientUnavailableURLs.isEmpty ? "externalAudioPrecheckTransientUnavailable" :
+                            (outcome.probedCount>0 ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioExhausted"),
                         audioAttemptReceipt:audioAttemptReceipt)
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
                     throw NSError(
@@ -6866,8 +6872,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     // acquired after current-generation video track + playback progression.
     // Exact frame pixels/PTS and obscuring SwiftUI overlays remain unknown.
     private func recordTapStage(_ name:String,at:Double=CACurrentMediaTime()){
-        guard let intent=source?.startupTapIntent,let attempt=tapAttempt else{return}
-        StartupTapMeasurementLedger.shared.stage(intent,attempt:attempt,name:name,at:at)
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            StartupTapMeasurementLedger.shared.stage(token.tap,attempt:token.attempt,name:name,at:at)
+        } else if let intent=source?.startupTapIntent, let attempt=tapAttempt {
+            StartupTapMeasurementLedger.shared.stage(intent,attempt:attempt,name:name,at:at)
+        }
     }
     private func clearTapDrawableMeasurement(){
         hostView.metalLayer.setPresentationHandler(slot:.startupTap,owner:ObjectIdentifier(self),handler:nil)
@@ -6879,6 +6889,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         tapVideoReconfigured=false;tapDrawableArmed=false;tapLastGate="awaitingPositionCache"
     }
     private func invalidateTapMeasurement(reason:String){
+        // An automatic initial seek is part of a history start. Explicit user seek is
+        // fenced in the view model; ordinary pause/background/navigation are not startup.
+        if reason != "seek", let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            if StartupTapMeasurementLedger.shared.active(token.tap,attempt:token.attempt) {
+                StartupTapMeasurementLedger.shared.invalidate(token.tap,reason:reason)
+            }
+            resumeFrameObservation=nil
+        }
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
         videoStartupAuthorizationSeed=nil
@@ -6889,6 +6908,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         clearTapDrawableMeasurement()
     }
     private func recordTapAttemptFailure(reason:String){
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            StartupTapMeasurementLedger.shared.recordAttemptFailure(token.tap,bvid:token.tap.bvid,cid:token.cid,attempt:token.attempt,reason:reason)
+        }
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
         videoStartupAuthorizationSeed=nil
@@ -7027,6 +7050,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             runtime?.markFirstFrameReported(generation: playbackGeneration)
         #endif
         let frameAt = CACurrentMediaTime()
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            StartupTapMeasurementLedger.shared.recordResumeFrame(token, source:.mpvEngine, at:frameAt)
+        }
         let sawPlaybackRestart = hasObservedPlaybackRestart
         let audioWaiting = isWaitingForExternalAudio
         // Snapshot reflects engine restart + external-audio gate only — NOT physical display presentation

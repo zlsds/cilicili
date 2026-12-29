@@ -45,6 +45,66 @@ private actor PlayURLFetchGate<Value: Sendable> {
             loadStartedAt: start)
     }
 
+    // The actual iOS memo uses the complete StartupPlayURLCacheReceipt; the
+    // broker stamp below exercises its exact key/owner/expiry hash boundary.
+    private func cachedQualityFixture(video: String = #"[{"id":80,"baseUrl":"https://upos-sz-estgoss.bilivideo.com/v.m4s","codecs":"avc1.640028"}]"#,
+        durl: String = "[]") throws -> PlayURLData {
+        let json = """
+        {"quality":80,"accept_quality":[80,112],"durl":\(durl),"dash":{"video":\(video),
+        "audio":[{"id":30280,"baseUrl":"https://upos-sz-estgoss.bilivideo.com/a.m4s","codecs":"mp4a.40.2"}]}}
+        """
+        return try JSONDecoder().decode(PlayURLData.self, from: Data(json.utf8))
+    }
+
+    func testExactStructuralQualityMissMemoDoesNotCrossOwnerExpiryQualityOrApply() throws {
+        let data = try cachedQualityFixture()
+        let owner = UUID(), expiry = Date(timeIntervalSince1970: 100)
+        let receipt = SharedPlaybackCacheReceipt(key: "bv-cid-account", ownerID: owner, expiresAt: expiry)
+        var memo = StartupCacheQualityMissMemo<SharedPlaybackCacheReceipt<String>>()
+        memo.record(receipt, target: 112, data: data, reusable: true, allowsDeferredFallback: true, retainedQuality: 80)
+        XCTAssertTrue(memo.contains(receipt, target: 112, reusable: true))
+        XCTAssertFalse(memo.contains(receipt, target: 116, reusable: true))
+        XCTAssertFalse(memo.contains(receipt, target: nil, reusable: true))
+        XCTAssertFalse(memo.contains(receipt, target: 112, reusable: false))
+        XCTAssertFalse(memo.contains(.init(key: "other-cid-account", ownerID: owner, expiresAt: expiry), target: 112, reusable: true))
+        XCTAssertFalse(memo.contains(.init(key: receipt.key, ownerID: UUID(), expiresAt: expiry), target: 112, reusable: true))
+        XCTAssertFalse(memo.contains(.init(key: receipt.key, ownerID: owner, expiresAt: expiry.addingTimeInterval(1)), target: 112, reusable: true))
+        memo.clearBeforeSuspension()
+        XCTAssertFalse(memo.contains(receipt, target: 112, reusable: true))
+    }
+
+    func testCacheMissMemoDoesNotSkipRouteDependentTargetOrDURLOrProof() throws {
+        var memo = StartupCacheQualityMissMemo<String>()
+        let target = try cachedQualityFixture(video: #"[{"id":112,"baseUrl":"https://upos-sz-estgoss.bilivideo.com/target.m4s","codecs":"avc1.640028"}]"#)
+        let progressive = try cachedQualityFixture(durl: #"[{"url":"https://upos-sz-estgoss.bilivideo.com/v.mp4"}]"#)
+        let unknown = try cachedQualityFixture(video: #"[{"baseUrl":"https://upos-sz-estgoss.bilivideo.com/unclassified.m4s"}]"#)
+        var proven = try cachedQualityFixture()
+        proven.verifiedStartupFallback = .init(bvid: "BVfixture", cid: 42, page: nil, requestedQuality: 112,
+            selectedQuality: 80, networkGeneration: 1, cachePlatform: "fixture", requiresHardwareDecode: true,
+            prefersBackupAudioURL: false, verifiedVideoStream: try XCTUnwrap(proven.dash?.video?.first),
+            verifiedAudioStream: try XCTUnwrap(proven.dash?.audio?.first), isCIDBound: true, excludeBiliMCDN: true)
+        for (index, data) in [target, progressive, unknown, proven].enumerated() {
+            let receipt = "receipt-\(index)"
+            memo.record(receipt, target: 112, data: data, reusable: true, allowsDeferredFallback: false, retainedQuality: nil)
+            XCTAssertFalse(memo.contains(receipt, target: 112, reusable: true))
+        }
+    }
+
+    func testCacheMissMemoRequiresFallbackUpperBoundOrDisabledFallback() throws {
+        let data = try cachedQualityFixture(video: #"[{"id":80,"baseUrl":"https://upos-sz-estgoss.bilivideo.com/lo.m4s"},{"id":116,"baseUrl":"https://upos-sz-estgoss.bilivideo.com/hi.m4s"}]"#)
+        var memo = StartupCacheQualityMissMemo<String>()
+        memo.record("unretained", target: 112, data: data, reusable: true, allowsDeferredFallback: true, retainedQuality: nil)
+        XCTAssertFalse(memo.contains("unretained", target: 112, reusable: true))
+        memo.record("roomToImprove", target: 112, data: data, reusable: true, allowsDeferredFallback: true, retainedQuality: 80)
+        XCTAssertFalse(memo.contains("roomToImprove", target: 112, reusable: true))
+        memo.record("fullBound", target: 112, data: data, reusable: true, allowsDeferredFallback: true, retainedQuality: 116)
+        XCTAssertTrue(memo.contains("fullBound", target: 112, reusable: true))
+        memo.record("blockedFallback", target: 112, data: data, reusable: true, allowsDeferredFallback: false, retainedQuality: nil)
+        XCTAssertTrue(memo.contains("blockedFallback", target: 112, reusable: true))
+        memo.record("expired", target: 112, data: data, reusable: false, allowsDeferredFallback: false, retainedQuality: nil)
+        XCTAssertFalse(memo.contains("expired", target: 112, reusable: true))
+    }
+
     func testVisiblePreloadRollingBudgetRetriesWithoutUnboundedAdmission() {
         var budget = StableVisiblePreloadBudget()
         XCTAssertTrue(budget.record("a", now: 0))

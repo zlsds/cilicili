@@ -267,6 +267,18 @@ nonisolated struct SharedAudioStartupState {
     /// The deferred primary takes no track snapshot; only initial synchronous
     /// FILE_LOADED establishes the selection-dependent verification grace.
     var needsFileLoadedSelection: Bool { active && !initialPending && deadline == nil }
+    /// Produce one ordinary readiness event from a queue-owned value snapshot.
+    /// Preserve the native getter order and short-circuiting; the caller reduces
+    /// against its live state after these synchronous reads have completed.
+    func inspectOrdinaryAudio(now: DispatchTime, pathMatches: (String?) -> Bool,
+        exactReady: (String) -> Bool, audioSelected: () -> Bool) -> Event? {
+        guard let deadline, active else { return nil }
+        let mediaMatches = now < deadline && canInspect && pathMatches(mediaURL)
+        let ready = mediaMatches && (expectedURL.map(exactReady) ?? false)
+        let selected = needsFailureSelection(now: now, mediaMatches: mediaMatches, exactReady: ready) && audioSelected()
+        return .check(now: now, mediaMatches: mediaMatches, exactReady: ready, selected: selected)
+    }
+
     /// Only distinguish noTrack from noSampleRate once the exact gate can
     /// actually fail. Do not request an extra native property read while it waits.
     func needsFailureSelection(now: DispatchTime, mediaMatches: Bool, exactReady: Bool) -> Bool {

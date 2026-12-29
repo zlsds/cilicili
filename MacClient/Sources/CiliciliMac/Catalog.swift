@@ -3,15 +3,6 @@ import QuartzCore
 import Combine
 import os
 
-// A default-key speculative package is claimable for an explicit part only
-// after authoritative identity has resolved; a miss leaves ownership intact.
-extension SharedStartupRequestBroker {
-    mutating func claimMatchingReadyPart(_ key:Key,now:Date,matches:(Value)->Bool)->Claim {
-        guard case .ready(let ready)=eligible(key,now:now),matches(ready.value) else{return .miss}
-        return claim(key,now:now)
-    }
-}
-
 // A persisted presentation snapshot, not a second service model. Older v3 history remains decodable.
 struct Movie: Codable, Identifiable, Hashable, Sendable {
     let bvid: String
@@ -443,8 +434,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     typealias StartupWarmKey = PlaybackRequestIdentity<StartupWarmScope>
     nonisolated final class PreloadedSearchWBI: @unchecked Sendable {
         typealias OffMainWBIHTTPOutcome = (result:Result<PlayURLData,Error>,requestStartedAt:UInt64,networkWindow:(start:Double,end:Double)?)
+        typealias OffMainWBIFlight = SharedPlaybackTransportFlight<OffMainWBIHTTPOutcome,Never>
         typealias PreflightResult = (suppression:StartupWBISuppressionStatus?,hint:StartupWBIRouteHint?,decision:StartupPlayURLSchedulingDecision,
-            inFlight:(startedAt:CFTimeInterval,task:Task<OffMainWBIHTTPOutcome,Never>)?)
+            inFlight:(startedAt:CFTimeInterval,task:OffMainWBIFlight)?)
         let cid:Int
         let queryQuality:Int
         let keys:WBIKeys
@@ -462,19 +454,20 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             if shouldCancel{task.cancel()}
         }
-        func attachHTTP(_ task:Task<OffMainWBIHTTPOutcome,Never>) {
+        func attachHTTP(_ flight:OffMainWBIFlight) {
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
-                s.httpCancel={task.cancel()};return false
+                s.httpCancel={flight.retire()};return false
             }
-            if shouldCancel{task.cancel()}
+            if shouldCancel{flight.retire()}
         }
         func attachHTTP(_ task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>) {
+            let flight=SharedPlaybackTransportFlight(task:task)
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
-                s.httpCancel={task.cancel()};return false
+                s.httpCancel={flight.retire()};return false
             }
-            if shouldCancel{task.cancel()}
+            if shouldCancel{flight.retire()}
         }
         func awaitPreflight() async -> PreflightResult? {
             let task=state.withLock{s in s.cancelled ? nil : s.preflight}
@@ -483,7 +476,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 await task.value
             } onCancel: { self.cancel() }
             if state.withLock({$0.cancelled}) {
-                value.inFlight?.task.cancel()
+                value.inFlight?.task.retire()
                 return nil
             }
             return value
@@ -568,6 +561,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         fileprivate let key:StartupWarmKey
         fileprivate let data:StartupData
         fileprivate let ownerID:UUID
+        fileprivate let admissionOrder:UInt64
     }
     /// Detail belongs to one pending broker owner, not another global cache.
     /// A detached claim alone may consume the completed authoritative default
@@ -2085,7 +2079,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:cid,authoritativeBVID:details.bvid,pages:details.pages)
                 let authority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?
                 if let page{authority={page}}else{authority=nil}
-                if hintedCID==nil,selectedCID==nil,resolvedSearchDetails==nil,requestSource == .foreground,
+                if resolvedSearchDetails==nil,requestSource == .foreground,
+                    SharedColdForegroundDemandAdmission.allows(bvid:movie.bvid,seedCID:hintedCID,
+                        selectedCID:selectedCID,isPGC:movie.isPGC),
                     let sharedOwner=SharedAuthoritativeDemandOwner(bvid:movie.bvid,authoritativeBVID:details.bvid,
                         defaultCID:details.cid,selectedCID:cid,pages:details.pages,scope:key) {
                     do {
@@ -2200,7 +2196,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchPiliPlusWBIQualityAttempt(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,queryQuality:Int,requestedQuality:Int,keys:WBIKeys,
-        preloaded:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>?=nil,
+        preloaded:PreloadedSearchWBI.OffMainWBIFlight?=nil,
         preloadedStartedAt:CFTimeInterval?=nil,
         onNetworkWindow:(@Sendable (Double,Double)->Void)?=nil) async -> PiliPlusWBIQualityAttempt {
         let started=preloadedStartedAt ?? CACurrentMediaTime()
@@ -2214,10 +2210,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let requestStartedAt:UInt64
             let response:PlayURLData
             if let preloaded {
-                let completed=await withTaskCancellationHandler {
-                    await preloaded.value
-                } onCancel: { preloaded.cancel() }
-                try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+                let completed=await preloaded.exclusiveValue()
+                try Task.checkCancellation();guard fence(),preloaded.authority.permitsConsumption else{throw CatalogError.changedScope}
                 if let window=completed.networkWindow {
                     onNetworkWindow?(window.start,window.end)
                 }
@@ -2258,7 +2252,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchWBIStartupRaceAttempt(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,quality:Int,
-        preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)?=nil,
+        preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:PreloadedSearchWBI.OffMainWBIFlight)?=nil,
         onAttemptWindow:(@Sendable (Double,Double)->Void)?=nil,
         onWinningAttemptWindow:(@Sendable (Double,Double)->Void)?=nil) async -> StartupPlayURLAttempt {
         let started=preloadedInitial?.startedAt ?? CACurrentMediaTime()
@@ -2278,7 +2272,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let attemptWindows=OSAllocatedUnfairLock<(initial:(start:Double,end:Double)?,rescue:(start:Double,end:Double)?)>(initialState:(nil,nil))
             let outcome=try await SharedPiliPlusWBIStartupPolicy.run(requestedQuality:quality,keys:keys,
                 request:{[self] q,activeKeys in
-                    let preloaded:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>?
+                    let preloaded:PreloadedSearchWBI.OffMainWBIFlight?
                     let preloadedStartedAt:CFTimeInterval?
                     if let initial=preloadedInitial,initial.queryQuality==q,
                        consumedPreload.withLock({used in guard !used else{return false};used=true;return true}) {
@@ -2408,7 +2402,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         routeOwner:StartupRouteOwner,hintKey:StartupWBIRouteHintKey,canSuppressWBI:Bool,
         networkClass:PlaybackEnvironment.NetworkClass,
         initialRequest:OffMainStartupWBIRequest?,
-        onHTTPTask:(@Sendable (Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)->Void)?=nil
+        onHTTPTask:(@Sendable (PreloadedSearchWBI.OffMainWBIFlight)->Void)?=nil
     ) async -> PreloadedSearchWBI.PreflightResult {
         let suppression=await routeOwner.health.suppressionStatus()
         let hint=await routeOwner.hints.hint(for:hintKey)
@@ -2483,8 +2477,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             return (result,requestStartedAt,networkWindowBox.withLock{$0})
         }
-        onHTTPTask?(task)
-        return (suppression,hint,decision,(startedAt,task))
+        let flight=PreloadedSearchWBI.OffMainWBIFlight(task:task)
+        onHTTPTask?(flight)
+        return (suppression,hint,decision,(startedAt,flight))
     }
 
     private func fetchStartupRaw(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,
@@ -2529,12 +2524,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 await offMainTask.value
             } onCancel: { offMainTask.cancel() }
         }
-        defer { preflight.inFlight?.task.cancel() }
+        defer { preflight.inFlight?.task.retire() }
         let suppression=preflight.suppression
         let hint=preflight.hint
         let shouldRaceWBI = !canSuppressWBI || (suppression==nil && hint != .webpageOnly)
         let decision=preflight.decision
-        let preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:Task<PreloadedSearchWBI.OffMainWBIHTTPOutcome,Never>)? =
+        let preloadedInitial:(queryQuality:Int,keys:WBIKeys,startedAt:CFTimeInterval,task:PreloadedSearchWBI.OffMainWBIFlight)? =
             preflight.inFlight.flatMap { live in cachedWBIKeys.map { (initialQueryQuality,$0,live.startedAt,live.task) } }
         let routing=StartupPlayURLRoutingPlan(schedulingDecision:decision,shouldRaceWBI:shouldRaceWBI,piliPlusStyleEnabled:true,
             allowsWebpage:foreground && pageAuthority != nil,allowsDelayedHedge:foreground && !environment.shouldPreferConservativePlayback)
@@ -2965,6 +2960,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         var reclaimedDetail:(Details,Double)?
         var warmUse="miss"
         var reusedOwner:UUID?,predictionAtClaim=false
+        // Capture authority before any pending join or network suspension. A
+        // claimed warm response retains its earlier request order instead.
+        let demandOrder = SharedStartupCacheWriteOrder.next()
+        var responseOrder:UInt64?
         // Consume exactly this package; all other speculative owners become cancellable.
         trimReadyStartupPackages()
         let claimed: StartupBroker.Claim
@@ -2982,6 +2981,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         cancelPendingStartupWarmup()
         switch claimed {
         case .ready(let ready): prepared=ready.value;warmUse="ready";reusedOwner=ready.ownerID
+            responseOrder=ready.admissionOrder
             predictionAtClaim=ready.retentionClass == .unopenedPrediction
         case .pending(let entry):
             do{
@@ -2991,7 +2991,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 if finished {
                     try Task.checkCancellation()
                     let value=try await entry.task.value
-                    if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){prepared=value;warmUse="joined";reusedOwner=entry.ownerID;predictionAtClaim = !entry.demand}
+                    if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){
+                        prepared=value;warmUse="joined";reusedOwner=entry.ownerID
+                        responseOrder=entry.admissionOrder;predictionAtClaim = !entry.demand
+                    }
                 } else {
                     // Claim already detached this exact pending owner, so viewport
                     // cancellation cannot kill it. Retain only completed detail,
@@ -3064,11 +3067,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     onDetailRequestStarted:onDetailRequestStarted,
                     reusedDetailWorkMs:resolvedDetails == nil ? reclaimedDetail?.1 ?? 0:0,immediateAdmission:immediateAdmission,
                     demandDetailObserver:demandDetailObserver)
-                reusedOwner=nil;predictionAtClaim=false
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
                 guard let resolved=resolve(value) else{throw CatalogError.unsupported}
                 plan=resolved
+                reusedOwner=nil;responseOrder=demandOrder;predictionAtClaim=false
             }catch{
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key,
@@ -3085,8 +3088,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             (selectedCID==nil || selectedCID==value.details.cid)
         // Only the current WindowState owner may commit this capability after
         // native drain and exact plan assignment. A cancelled open never promotes.
-        let commit:StartupCacheCommit? = canCache && acceptable(value,plan) && Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL
-            ? .init(key:key,data:value,ownerID:reusedOwner ?? UUID()):nil
+        let commit:StartupCacheCommit?
+        if canCache, acceptable(value,plan), Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL,
+            let responseOrder {
+            commit = .init(key:key,data:value,ownerID:reusedOwner ?? UUID(),admissionOrder:responseOrder)
+        } else { commit = nil }
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
         let measuredCache:String
         if let intent=startupTapIntent,warmUse=="ready" || warmUse=="joined"{
@@ -3115,12 +3121,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid,commit)
     }
     func commitOpenedStartup(_ commit:StartupCacheCommit?,movie:Movie,cid:Int){
-        guard !Task.isCancelled,let commit,commit.data.cid==cid,startupSpeculationIdentity(movie)==commit.key,
-            Date().timeIntervalSince(commit.data.completedDate)<=StartupSpeculationPolicy.readyTTL,
-            PlayURLMediaExpiration.isReusable(expirationDate:commit.data.expiresAt) else{return}
-        if let newer=startupBroker.ready(for:commit.key),newer.date>commit.data.completedDate{return}
-        startupBroker.store(.init(ownerID:commit.ownerID,value:commit.data,date:commit.data.completedDate,
-            expiresAt:commit.data.expiresAt,retentionClass:.openedStartup,openedAt:Date()),for:commit.key)
+        guard !Task.isCancelled,let commit,commit.data.cid==cid,startupSpeculationIdentity(movie)==commit.key else{return}
+        let now = Date()
+        guard startupBroker.commitOpened(.init(ownerID:commit.ownerID,value:commit.data,date:commit.data.completedDate,
+            expiresAt:commit.data.expiresAt,admissionOrder:commit.admissionOrder),for:[commit.key],now:now) else{return}
         logStartupCandidate(movie.bvid,event:"retained",reason:"committedOpen",retentionClass:.openedStartup)
         trimReadyStartupPackages()
     }

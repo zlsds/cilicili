@@ -446,6 +446,30 @@ nonisolated enum MPVSharedCommands {
         }
 
     struct AudioAttachment {let url:String;let id:UInt64}
+    struct QueuedAudioAttachment {
+        let remaining: [String]
+        let nextID: UInt64
+        let attachment: AudioAttachment?
+        let keepsBackupProbe: Bool
+    }
+    /// Consume a value snapshot, not an inout reference to the owner's reducer.
+    /// Native callbacks retain their original access to the live audio state;
+    /// the owner commits these updated queue values after the callbacks return.
+    static func attachQueuedAudio(_ mpv: OpaquePointer, from snapshot: SharedAudioStartupState,
+        failedURL: String?, canSubmit: (() -> Bool)? = nil,
+        onSubmit: ((String, UInt64, Int32) -> Void)? = nil,
+        onSubmitFailure: (String, Int32) -> Void) -> QueuedAudioAttachment {
+        var candidates = snapshot.remaining, nextID = snapshot.nextCommandID
+        let firstCandidate = candidates.first
+        let attachment = attachNextAudio(mpv, candidates: &candidates, nextID: &nextID,
+            canSubmit: canSubmit, onSubmit: onSubmit, onSubmitFailure: onSubmitFailure)
+        let keepsBackupProbe = attachment.map {
+            SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL: failedURL,
+                firstCandidate: firstCandidate, attachedURL: $0.url)
+        } ?? false
+        return .init(remaining: candidates, nextID: nextID, attachment: attachment, keepsBackupProbe: keepsBackupProbe)
+    }
+
     /// One in-flight audio-add; consume only exact approved candidates. Shared by mobile and desktop.
     static func attachNextAudio(_ mpv:OpaquePointer,candidates:inout [String],nextID:inout UInt64,canSubmit:(()->Bool)?=nil,onSubmit:((String,UInt64,Int32)->Void)?=nil,onSubmitFailure:(String,Int32)->Void)->AudioAttachment?{
         while !candidates.isEmpty{

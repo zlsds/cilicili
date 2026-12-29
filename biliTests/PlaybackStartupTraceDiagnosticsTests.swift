@@ -206,3 +206,138 @@ final class PlaybackStartupTraceDiagnosticsTests: XCTestCase {
         XCTAssertTrue(exported.contains("audioMediaFirstByte source=memoryCache ttfbMs=-"))
     }
 }
+
+// Phase 1 measures an actual callback, not a validated landing at the requested PTS.
+private struct ResumeFixtureError: Error, CustomStringConvertible { let description: String }
+@MainActor private func verifyResumeDiagnosticsLedger() throws {
+    var now = 10.0
+    var events: [[String:String]] = []
+    let db = StartupTapMeasurementLedger(clock:{now},eventSink:{events.append($0)})
+    let owner = UUID()
+    let cid = 97
+    let bv = "BV-resume-fixture"
+    func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+        if !condition() { throw ResumeFixtureError(description:message) }
+    }
+    func near(_ value: Double?, _ expected: Double) -> Bool {
+        value.map { abs($0-expected)<0.0001 } ?? false
+    }
+    func begin() throws -> StartupTapIntent {
+        guard let t=db.begin(bvid:bv,cid:cid,source:"fixture",at:now,ownerID:owner),
+              db.claim(bvid:bv,cid:cid,at:now,ownerID:owner)?.id==t.id,
+              db.bind(t,bvid:bv,cid:cid) else { throw ResumeFixtureError(description:"bind") }
+        return t
+    }
+    func resume(_ t:StartupTapIntent,_ pos:Double=28) throws -> StartupResumeMeasurement {
+        guard let k=db.beginResumeMeasurement(t,owner:owner,cid:cid,target:pos) else {
+            throw ResumeFixtureError(description:"beginResume")
+        }
+        return k
+    }
+    func snapshot(_ t:StartupTapIntent)->StartupLaunchDiagnosticsSnapshot? {
+        db.snapshot(ownerID:owner,tapID:t.id,bvid:bv,cid:cid)
+    }
+    for source in [StartupResumeFrameSource.mpvEngine, .avplayerEngine, .metalDrawable] {
+        let t=try begin(), k=try resume(t)
+        try check(db.claimResumePreparation(k) && !db.claimResumePreparation(k),"one native prepare per attempt")
+        db.evidence(t,values:["apiReadyMs":"100","cache":"ready"])
+        db.stage(t,attempt:k.attempt,name:"loadSubmittedMs",at:now+0.2)
+        db.stage(t,attempt:k.attempt,name:"fileLoadedMs",at:now+0.35)
+        db.stage(t,attempt:k.attempt,name:"audioReadyMs",at:now+0.45)
+        if source == .metalDrawable {
+            db.stage(t,attempt:k.attempt,name:"videoAdvanceMs",at:now+0.5)
+            db.complete(t,attempt:k.attempt,presentedAt:now+0.7,armedAt:now+0.6,observedAt:now+0.71)
+        } else {
+            db.recordResumeFrame(k,source:source,at:now+0.7)
+        }
+        db.recordResumeFrame(k,source:.mpvEngine,at:now+0.91)
+        guard let s=snapshot(t) else { throw ResumeFixtureError(description:"completed snapshot") }
+        try check(s.totalEvidenceKind == .resumeUnqualifiedFrame && near(s.totalMs,700),"700ms raw")
+        try check(s.initialTargetSeconds==28 && s.attemptTargetSeconds==28 && s.resumeFrameSource==source,"target and source")
+        try check(s.qualifiedDrawableMs==nil && !s.isResumeExcluded && db.cacheOutcomeSnapshot().total==0,"cold separation")
+        try check(near(s.apiReadyMs,100) && near(s.loadSubmittedMs,200) && near(s.fileLoadedMs,350) && near(s.audioReadyMs,450),"phases retained")
+        let presentation=StartupDiagnosticsPresentation.make(snapshot:s,isResume:true)
+        try check(presentation.totalMs==s.totalMs && presentation.totalText.contains("目标位置未验证"),"UI raw label")
+        try check(presentation.stageRows[5].state == .unrecorded,"no fabricated target landing or qualified stage")
+        now+=2
+    }
+    let t=try begin(), first=try resume(t)
+    let invalids=[
+        StartupResumeMeasurement(tap:t,owner:UUID(),cid:cid,attempt:first.attempt,target:28),
+        StartupResumeMeasurement(tap:t,owner:owner,cid:cid+1,attempt:first.attempt,target:28),
+        StartupResumeMeasurement(tap:t,owner:owner,cid:cid,attempt:UUID(),target:28),
+        StartupResumeMeasurement(tap:t,owner:owner,cid:cid,attempt:first.attempt,target:29)]
+    for k in invalids { db.recordResumeFrame(k,source:.mpvEngine,at:now+0.7) }
+    try check(snapshot(t)?.totalMs==nil && !events.contains(where:{$0["tapID"]==t.id.uuidString && $0["phase"]=="resumeUnqualifiedFrame"}),"reject wrong identity")
+    db.stage(t,attempt:first.attempt,name:"fileLoadedMs",at:now+0.25)
+    db.recordAttemptFailure(t,bvid:bv,cid:cid,attempt:first.attempt,reason:"connectionTimeout")
+    try check(near(snapshot(t)?.fileLoadedMs,250),"failed-attempt timeline survives")
+    let second=try resume(t,45)
+    db.recordResumeFrame(first,source:.avplayerEngine,at:now+0.8)
+    try check(snapshot(t)?.totalMs==nil && snapshot(t)?.initialTargetSeconds==28 && snapshot(t)?.attemptTargetSeconds==45,"retry cannot replace first target")
+    db.stage(t,attempt:second.attempt,name:"loadSubmittedMs",at:now+0.5)
+    db.recordLaunchFailure(t,bvid:bv,cid:cid,attempt:second.attempt,reason:"audioUnavailable")
+    try check(snapshot(t)?.totalEvidenceKind == .failed && near(snapshot(t)?.loadSubmittedMs,500),"terminal failure keeps stages")
+    now+=2
+    let replaced=try begin(), stale=try resume(replaced)
+    let expired=try begin(), old=try resume(expired)
+    db.recordResumeFrame(stale,source:.avplayerEngine,at:now+0.4)
+    try check(snapshot(replaced)==nil && snapshot(expired)?.totalMs==nil,"owner supersession")
+    db.stage(expired,attempt:old.attempt,name:"fileLoadedMs",at:now+0.2)
+    now+=31
+    db.recordResumeFrame(old,source:.mpvEngine,at:now)
+    try check(snapshot(expired)?.totalMs==nil && near(snapshot(expired)?.fileLoadedMs,200),"late evidence refused; partial retained")
+    // The native receipt is already marked, but its MainActor callback has not
+    // run: completion still observes the seek and cannot count it as cold.
+    let late=try begin()
+    guard let lateAttempt=db.beginAttempt(late,bvid:bv) else { throw ResumeFixtureError(description:"late attempt") }
+    db.recordPosition(0,for:late,owner:owner,cid:cid,attempt:lateAttempt)
+    let receipt=StartupLateHistorySeekReceipt(target:28)
+    try check(!db.registerLateHistorySeek(late,owner:owner,cid:cid+1,attempt:lateAttempt,receipt:receipt),"reject unrelated CID")
+    try check(db.registerLateHistorySeek(late,owner:owner,cid:cid,attempt:lateAttempt,receipt:receipt),"register native receipt")
+    receipt.markIssued(at:now+0.4)
+    now+=0.71
+    db.complete(late,attempt:lateAttempt,presentedAt:now-0.01,armedAt:now-0.11,observedAt:now)
+    db.recordLateHistorySeekIssued(receipt,tapID:late.id,bvid:bv,cid:cid,nativeAttemptID:lateAttempt)
+    try check(snapshot(late)?.initialTargetSeconds==0 && snapshot(late)?.attemptTargetSeconds==0 &&
+        snapshot(late)?.lateHistoryTargetSeconds==28 && near(snapshot(late)?.lateHistorySeekIssuedMs,400),"keep initial zero and separate late history target")
+    try check(snapshot(late)?.totalEvidenceKind == .resumeUnqualifiedFrame && near(snapshot(late)?.totalMs,700) &&
+        db.cacheOutcomeSnapshot().total==0,"late history raw only")
+    now+=2
+    let cold=try begin()
+    guard let attempt=db.beginAttempt(cold,bvid:bv) else { throw ResumeFixtureError(description:"cold attempt") }
+    db.recordPosition(0,for:cold,owner:owner,cid:cid,attempt:attempt)
+    db.evidence(cold,values:["cache":"miss"])
+    db.complete(cold,attempt:attempt,presentedAt:now+0.7,armedAt:now+0.6,observedAt:now+0.71)
+    try check(snapshot(cold)?.totalEvidenceKind == .qualifiedDrawable && near(snapshot(cold)?.totalMs,700) && db.cacheOutcomeSnapshot().miss==1,"cold qualified unchanged")
+    let completedSnapshot=snapshot(cold)
+    let afterCold=StartupLateHistorySeekReceipt(target:28)
+    try check(!db.registerLateHistorySeek(cold,owner:owner,cid:cid,attempt:attempt,receipt:afterCold),"completed cold not reopened")
+    afterCold.markIssued(at:now+1)
+    db.recordLateHistorySeekIssued(afterCold,tapID:cold.id,bvid:bv,cid:cid,nativeAttemptID:attempt)
+    try check(snapshot(cold)==completedSnapshot && db.cacheOutcomeSnapshot().total==1,"late seek after completion does not rewrite cold")
+    try check(events.contains(where:{$0["event"]=="lateHistorySeekIssued" && $0["tapID"]==cold.id.uuidString}),"independent late event even after terminal snapshot")
+    // Actual drawable 100.3 is older than native seek issuance 100.4, but the
+    // independent issued notification runs on MainActor before the queued
+    // drawable callback. Qualification follows the physical clock, not arrival.
+    now=100
+    let reverse=try begin()
+    guard let reverseAttempt=db.beginAttempt(reverse,bvid:bv) else { throw ResumeFixtureError(description:"reverse attempt") }
+    db.recordPosition(0,for:reverse,owner:owner,cid:cid,attempt:reverseAttempt)
+    db.evidence(reverse,values:["cache":"miss"])
+    let reverseReceipt=StartupLateHistorySeekReceipt(target:28)
+    try check(db.registerLateHistorySeek(reverse,owner:owner,cid:cid,attempt:reverseAttempt,receipt:reverseReceipt),"reverse receipt")
+    reverseReceipt.markIssued(at:100.4)
+    now=100.5
+    db.recordLateHistorySeekIssued(reverseReceipt,tapID:reverse.id,bvid:bv,cid:cid,nativeAttemptID:reverseAttempt)
+    try check(snapshot(reverse)?.lateHistoryTargetSeconds==nil,"notification alone cannot commit cohort")
+    db.complete(reverse,attempt:reverseAttempt,presentedAt:100.3,armedAt:100.2,observedAt:100.31)
+    try check(snapshot(reverse)?.totalEvidenceKind == .qualifiedDrawable && near(snapshot(reverse)?.totalMs,300) &&
+        snapshot(reverse)?.lateHistoryTargetSeconds==nil && db.cacheOutcomeSnapshot().total==2,
+        "earlier actual drawable remains cold despite notification delivery order")
+    try check(events.contains(where:{$0["event"]=="lateHistorySeekIssued" && $0["tapID"]==reverse.id.uuidString}),"reversed callback late event preserved")
+}
+
+extension PlaybackStartupTraceDiagnosticsTests {
+    @MainActor func testResumeDiagnosticsKeepRawFramesSeparateFromQualifiedColdStarts() throws { try verifyResumeDiagnosticsLedger() }
+}

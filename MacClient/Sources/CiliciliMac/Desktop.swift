@@ -1626,7 +1626,7 @@ nonisolated struct MacRelatedReturnStack {
                             nativeVideoLegToFirstObservedBodyMilliseconds: nil)
                     }
                 }
-                let candidate=(!scope.isAutomaticSelection && evidence[preferred]?.disposition == .confirmedUnplayable) ? nil : MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
+                let candidate=(!scope.isAutomaticSelection && evidence[preferred]?.disposition.blocksDirectFallbackThisAttempt == true) ? nil : MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
                     approvedURLs:scope.approvedURLs,evidence:evidence,excludedURLs:self.confirmedUnplayableVideoURLs,isAutomaticSelection:scope.isAutomaticSelection)
                 relay.stop();self.nativeRelay=nil
                 // Same exact trap policy as mobile. Never speculatively switch for a
@@ -1671,7 +1671,8 @@ nonisolated struct MacRelatedReturnStack {
                 guard let candidate else{
                     // Before declaring preflight exhaustion, allow automatic mode to try
                     // a clean same-quality alternate codec (bounded to maxAlternates = 2).
-                    if !self.ready, self.catalog.isCurrentSelection(plan), plan.networkSelection.isAutomatic {
+                    if !self.ready, self.catalog.isCurrentSelection(plan), plan.networkSelection.isAutomatic,
+                       !evidence.values.contains(where: { $0.disposition == .transientUnavailable }) {
                         for failedURL in scope.approvedURLs where evidence[failedURL]?.disposition == .confirmedUnplayable {
                             self.confirmedUnplayableVideoURLs.insert(failedURL)
                         }
@@ -1716,7 +1717,9 @@ nonisolated struct MacRelatedReturnStack {
                     MacPlaybackDiagLogger.write(fields)
                     self.recordTerminalStartupFailure("videoPreflightRejected: \(rejected?.reason ?? "noEligibleDeclaredRoute")")
                     self.pendingNativeURL=nil;self.stopRelay(next:.terminal)
-                    self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
+                    let hasTransientRoute=scope.approvedURLs.contains{evidence[$0]?.disposition == .transientUnavailable}
+                    self.relayStage=hasTransientRoute ? "节点暂不可用":"确认节点不可用"
+                    self.playbackIssue=hasTransientRoute ? "当前线路暂不可用，请重试":"已确认不可播放的线路，未盲目重连。"
                     self.ready=false;self.loadingPlayback=false;return
                 }
                 self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
@@ -1972,10 +1975,10 @@ nonisolated struct MacRelatedReturnStack {
                 let deferredPrimary=result.outcome.deferredInitialPrimary.flatMap(URL.init(string:))
                 let audio=result.outcome.audioFiles.first.flatMap(URL.init(string:))
                 let fallback=(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))
-                guard !result.outcome.allConfirmedUnavailable,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
+                guard !result.outcome.noUsableAudioThisAttempt,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
                     emitAudioPrecheckDiags()
                     result.outcome.backupProbeLease?.dispose()
-                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"precheck",receipt:audioReceipt,
+                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:result.outcome.transientUnavailableURLs.isEmpty ? "precheck":"precheckTransientUnavailable",receipt:audioReceipt,
                         hedgePreparation:result.compatiblePrepared)
                     return
                 }
@@ -2762,6 +2765,10 @@ nonisolated struct MacRelatedReturnStack {
         if let receipt=initialCloudResume{
             if !receipt.lease.isActive || catalog.cloudHistoryReadRequest() != receipt.request {nativeResumeTime=0}
             initialCloudResume=nil
+        }
+        // Snapshot what this load will actually submit after validating the history lease.
+        if let tap=startupTapIntent, let measurement=startupTapAttempt, let cid=currentCID {
+            StartupTapMeasurementLedger.shared.recordPosition(nativeResumeTime, for:tap, owner:startupMeasurementOwner, cid:cid, attempt:measurement)
         }
         // A history/seek intent arriving during preparation cannot claim a
         // speculative from-zero body. Keep the existing pinned video route.
@@ -4860,8 +4867,25 @@ nonisolated struct MacRelatedReturnStack {
             let authorization=catalog.cloudHistoryNativeAuthorization(resume.request) else{return false}
         guard let target=SharedCloudHistoryResumePolicy.eligibleTime(resume.time,duration:duration,
             minimumProgress:Double(catalog.historySyncThreshold)) else{return false}
+        let receipt=StartupLateHistorySeekReceipt(target:target)
+        let tap=startupTapIntent, measurement=startupTapAttempt
+        let diagnosticsTapID=activeDiagnosticsTapID
+        let bvid=current?.bvid ?? "-"
+        if let tap, let measurement {
+            _ = StartupTapMeasurementLedger.shared.registerLateHistorySeek(tap,owner:startupMeasurementOwner,
+                cid:resume.cid,attempt:measurement,receipt:receipt)
+        }
+        let cid=resume.cid
         native.command(["seek",String(target),"absolute+exact"],expected:attempt,
-            authorization:{resume.lease.isActive && authorization()})
+            authorization:{resume.lease.isActive && authorization()},
+            onNativeCommandIssued:{ at in
+                receipt.markIssued(at:at)
+                Task { @MainActor in
+                    // Event only: do not classify a pending tap at delivery time.
+                    StartupTapMeasurementLedger.shared.recordLateHistorySeekIssued(receipt,
+                        tapID:diagnosticsTapID,bvid:bvid,cid:cid,nativeAttemptID:attempt)
+                }
+            })
         return true
     }
 #endif

@@ -99,6 +99,48 @@ nonisolated struct PlaybackEnvironment: Sendable {
     }
 }
 
+// Debug-only arms for the current, already-playing VOD item. This is an
+// AVPlayer preference estimated from advertised bandwidth, not a cache quota.
+nonisolated enum PiPCurrentForwardBufferExperiment: Int, Sendable {
+    case off = 0
+    case seconds20 = 20
+    case seconds40 = 40
+    case seconds60 = 60
+
+    static let defaultsKey = "debug.pipCurrentForwardBufferSeconds"
+    static let nominalByteBudget = 64.0 * 1024 * 1024
+
+    static func stored() -> Self? {
+        #if DEBUG
+            // Explicit 0 is the instrumented control arm. No key = no experiment.
+            guard UserDefaults.standard.object(forKey: defaultsKey) != nil else { return nil }
+            return Self(rawValue: UserDefaults.standard.integer(forKey: defaultsKey))
+        #else
+            return nil
+        #endif
+    }
+
+    static func admits(environment: PlaybackEnvironment, isEligibleActivePiP: Bool,
+                       advertisedAudioVideoBitsPerSecond: Double?) -> Bool {
+        isEligibleActivePiP && environment.networkClass == .cellular
+            && !environment.isLowDataModeEnabled && !environment.isLowPowerModeEnabled
+            && !environment.isThermallyElevated && !environment.isThermallyConstrained
+            && (advertisedAudioVideoBitsPerSecond.map { $0.isFinite && $0 > 0 } ?? false)
+    }
+
+    func target(
+        base: TimeInterval, environment: PlaybackEnvironment,
+        isEligibleActivePiP: Bool, advertisedAudioVideoBitsPerSecond: Double?
+    ) -> TimeInterval {
+        guard self != .off, Self.admits(environment: environment, isEligibleActivePiP: isEligibleActivePiP,
+                                        advertisedAudioVideoBitsPerSecond: advertisedAudioVideoBitsPerSecond),
+              let bitrate = advertisedAudioVideoBitsPerSecond
+        else { return base }
+        let estimatedSeconds = Self.nominalByteBudget * 8 / bitrate
+        return max(base, min(Double(rawValue), estimatedSeconds))
+    }
+}
+
 extension PlaybackEnvironment.NetworkClass {
     nonisolated var performanceSampleKey: String { rawValue }
 }

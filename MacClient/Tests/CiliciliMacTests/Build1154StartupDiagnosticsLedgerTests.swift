@@ -376,7 +376,9 @@ final class Build1154StartupDiagnosticsLedgerTests: XCTestCase {
 
         let resumePresentation = ledger.presentation(ownerID: resumeOwner, tapID: resumeTap.id, bvid: "BV1resume", cid: 6001)
         XCTAssertEqual(resumePresentation.totalEvidenceKind, .excludedResume)
-        XCTAssertEqual(resumePresentation.totalText, "续播不计冷启动")
+        // A legacy exclusion has no resume timing snapshot. The new explicit
+        // resume series reports raw evidence independently of cold qualification.
+        XCTAssertEqual(resumePresentation.totalText, "旧版未记录续播耗时")
         XCTAssertTrue(resumePresentation.stageRows.allSatisfy { $0.value == "未记录" })
         XCTAssertFalse(resumePresentation.stageRows.contains { $0.value == "0 ms" })
 

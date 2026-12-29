@@ -45,6 +45,9 @@ nonisolated enum StartupMediaWarmupGatePolicy {
 nonisolated struct StartupPlayURLCacheReceipt: Hashable, Sendable {
     fileprivate let stamp: SharedPlaybackCacheReceipt<PlaybackRequestIdentity<VideoPreloadCenter.ScopeToken>>
     var scope: VideoPreloadCenter.ScopeToken { stamp.key.scope }
+    func isReusable(at now: Date) -> Bool {
+        PlayURLMediaExpiration.isReusable(expirationDate: stamp.expiresAt, now: now)
+    }
     let exactVerifiedFallback: Bool
     let entryIdentity, lookupIdentity: StartupPlayURLLookupIdentity
 }
@@ -81,6 +84,11 @@ nonisolated enum PlaybackAccountScopeIdentity {
         "\(guestModeEnabled ? "guest" : "acct")-\(playbackCredentialVersion)-\(playbackAccountCredentialVersion)-\(accountConfigurationVersion)-\(multiAccountEnabled ? 1 : 0)"
     }
 
+    static func currentRequestKey(libraryStore:LibraryStore,sessionStore:SessionStore)->String {
+        let settings=libraryStore.threadSafeRequestSettings()
+        return sessionStore.threadSafePlaybackAccountScopeKey(multiAccountEnabled:settings.multiAccountEnabled,
+            guestModeEnabled:settings.guestModeEnabled)
+    }
     @MainActor
     static func make(libraryStore: LibraryStore, sessionStore: SessionStore) -> String {
         make(
@@ -271,6 +279,12 @@ actor VideoPreloadCenter {
         accountScope: String, lease: RootPlaybackDemandFence.Lease, source: String = "manual") {
         let intent = PlaybackEntryIntent.confirmedDemand
         lease.performIfCurrent {
+            let authorityFirst=SharedColdForegroundDemandAdmission.allows(bvid:video.bvid,
+                seedCID:video.cid ?? video.pages?.first?.cid,selectedCID:video.historyCID,isPGC:video.isPGCEpisode)
+            // A stale click must not bind the center or admit work for a new account,
+            // even before the asynchronous actor-scope reset reaches this center.
+            if authorityFirst,PlaybackAccountScopeIdentity.currentRequestKey(libraryStore:api.libraryStore,
+                sessionStore:api.sessionStore) != accountScope{return}
             guard lease.issuedUptime >= latestPlaybackPriorityUptime,
                   admissionScope(for: accountScope, cdnPreference: cdnPreference) != nil else { return }
             updatePlaybackPreferences(preferredQuality: preferredQuality, cdnPreference: cdnPreference,
@@ -278,6 +292,21 @@ actor VideoPreloadCenter {
             prioritizePlayback(for: video, expectedAccountScope: accountScope, rootDemandLease: lease, requestedAt: lease.issuedUptime)
             if let historyRequest, let aid = video.aid, aid > 0 {
                 prefetchCloudHistoryProgress(aid: aid, request: historyRequest, api: api)
+            }
+            if authorityFirst,api.matchingAuthoritativeDemandCredentialVersion() != nil {
+                // The click is demand, not a new speculative PlayURL. Start or
+                // join the existing scoped detail owner only, while navigation
+                // proceeds. VideoDetailViewModel owns the subsequent PlayURL.
+                // A pre-click prediction may still complete and publish normally.
+                if let cached=cachedDetail(for:video.bvid) {
+                    promoteStartupWarmupIfPossible(for:cached,rootDemandLease:lease,requestedAt:lease.issuedUptime)
+                } else if detailBroker.pending(for:video.bvid) != nil {
+                    detailBroker.promote(video.bvid)
+                } else {
+                    _=startDetailRequest(for:video.bvid,api:api,priority:intent.priority,
+                        expectedForegroundAccount:accountScope)
+                }
+                return
             }
             preloadPlayInfo(video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                 priority: intent.priority, warmsMedia: intent.warmsMedia, mediaWarmupMode: .full, mediaWarmupDelay: 0,
@@ -692,8 +721,9 @@ actor VideoPreloadCenter {
             )
             return
         }
-        if let cachedData = cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality),
-            !cachedDataMissesPreferredQuality {
+        if let owned = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:effectivePreferredQuality,
+            scopeToken:scope,playableOnly:false), !cachedDataMissesPreferredQuality {
+            let cachedData = owned.data
             #if DEBUG
                 if let relatedAttempt {
                     updateRelatedRowPlayURLPrefetchAttempt(id: relatedAttempt.id, state: "cacheAlreadyPresent",
@@ -704,22 +734,26 @@ actor VideoPreloadCenter {
             PlayerMetricsLog.logger.info(
                 "playInfoPreloadCacheHit bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public) playable=\(playableCount, privacy: .public) warmsMedia=\(warmsMedia, privacy: .public)"
             )
-            let owned=ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:effectivePreferredQuality,
-                scopeToken:scope,playableOnly:false)
-            if warmsMedia,let owned,
-                owned.receipt.exactVerifiedFallback || priority == .userInitiated
-                || startupBroker.ready(for:owned.receipt.stamp.key)?.retentionClass != .other {
-                // A verified fallback is already owned by the correct request. Do not
-                // refresh its TTL or replace its receipt merely to warm its media.
+            if warmsMedia {
+                // Warming an existing response is not a new PlayURL publication.
+                // Keep its owner, original timestamps, retention class and receipt.
+                // If the original passive warm hit came from a base-only raw
+                // response, keep its useful exact quality alias without creating
+                // any new proof or rebinding page/scope/codec policy.
+                if priority != .userInitiated, let q = effectivePreferredQuality,
+                    owned.receipt.lookupIdentity == owned.receipt.entryIdentity,
+                    owned.receipt.stamp.key.preferredQuality == nil,
+                    startupBroker.ready(for:owned.receipt.stamp.key)?.retentionClass == .other,
+                    cachedData.verifiedStartupFallback == nil,cachedData.hasPlayableQuality(q) {
+                    _ = startupBroker.addReadyAlias(key,from:owned.receipt.stamp,now:Date(),otherTTL:cachedPlayURLTTL) { source, alias in
+                        source.scope == alias.scope && source.bvid == alias.bvid && source.cid == alias.cid
+                            && source.page == alias.page && source.codecPolicy == alias.codecPolicy
+                            && source.preferredQuality == nil && alias.preferredQuality == q
+                    }
+                }
                 scheduleStartupPackageWarmup(cachedData, bvid: bvid, cid: cid, preferredQuality: effectivePreferredQuality,
                     targetPreferredQuality: effectiveTargetPreferredQuality, page: page,
                     cdnPreference: effectiveCDNPreference, mediaWarmupMode: mediaWarmupMode, delay: mediaWarmupDelay)
-            } else if warmsMedia {
-                store(cachedData, bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality,
-                    targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: effectiveCDNPreference,
-                    warmsMedia: true, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                    scopeToken: scope, warmProvenance:selectedWarmProvenance(
-                        bvid:bvid,cid:cid,page:page,preferredQuality:effectivePreferredQuality,scope:scope))
             }
             return
         }
@@ -762,7 +796,8 @@ actor VideoPreloadCenter {
                     cdnPreference: pendingReq?.cdnPreference ?? effectiveCDNPreference,
                     warmsMedia: warmsMedia || pendingReq != nil,
                     mediaWarmupMode: pendingReq?.mediaWarmupMode ?? mediaWarmupMode,
-                    mediaWarmupDelay: pendingReq?.mediaWarmupDelay ?? mediaWarmupDelay, scopeToken: scope, warmProvenance:provenance,retentionClass:storedRetention)
+                    mediaWarmupDelay: pendingReq?.mediaWarmupDelay ?? mediaWarmupDelay, scopeToken: scope,
+                    warmProvenance:provenance,retentionClass:storedRetention,pendingOwner:ownerID)
                 #if DEBUG
                     if let relatedAttempt {
                         let variants = data.playVariants.filter(\.isPlayable)
@@ -961,13 +996,21 @@ actor VideoPreloadCenter {
         }
         return try await startDetailRequest(for:bvid,api:api,priority:priority).value
     }
-    private func startDetailRequest(for bvid:String,api:BiliAPIClient,priority:TaskPriority)->Task<VideoItem,Error>{
+    private func startDetailRequest(for bvid:String,api:BiliAPIClient,priority:TaskPriority,
+        expectedForegroundAccount:String?=nil)->Task<VideoItem,Error>{
         let boundAccount = currentScopeToken().accountScope, ownerID = UUID()
         let task = Task(priority: priority) { [bvid] in
             defer { self.detailBroker.finish(bvid, owner: ownerID) }
+            func foregroundAccountMatches()->Bool {
+                expectedForegroundAccount.map { $0==boundAccount && $0==PlaybackAccountScopeIdentity.currentRequestKey(
+                    libraryStore:api.libraryStore,sessionStore:api.sessionStore) } ?? true
+            }
+            try Task.checkCancellation()
+            guard foregroundAccountMatches() else{throw CancellationError()}
             let detail = try await api.fetchVideoDetail(bvid: bvid)
             try Task.checkCancellation()
-            guard self.detailBroker.owns(bvid, owner: ownerID), (self.accountScope ?? "") == boundAccount else {
+            guard self.detailBroker.owns(bvid, owner: ownerID), (self.accountScope ?? "") == boundAccount,
+                foregroundAccountMatches() else {
                 throw CancellationError()
             }
             self.storeDetail(detail)
@@ -1023,9 +1066,11 @@ actor VideoPreloadCenter {
     }
     private func ownedCachedPlayURL(for bvid:String,cid:Int,page:Int?,preferredQuality:Int?,scopeToken:ScopeToken?,playableOnly:Bool)->StartupOwnedPlayURL?{
         guard let scope=validatedScope(scopeToken) else{return nil}
-        trimExpiredPlayURLs(allowStalePlayable:playableOnly)
+        let now = Date()
+        let otherTTL = playableOnly ? stalePlayablePlayURLTTL : cachedPlayURLTTL
+        trimStartupRetention(otherTTL:otherTTL,now:now)
         for key in pendingRequestKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality,scope:scope){
-            guard let entry=startupBroker.ready(for: key) else{continue}
+            guard let entry=startupBroker.freshReady(for:key,now:now,otherTTL:otherTTL) else{continue}
             let lookupIdentity=StartupPlayURLLookupIdentity(bvid:bvid,cid:cid,page:page)
             // An ordinary WBI response can prove its CID even when its cache entry has no page.
             guard entry.value.identity.allowsLookup(lookupIdentity,
@@ -1066,8 +1111,7 @@ actor VideoPreloadCenter {
         let now=Date()
         guard receipt.lookupIdentity==expected,
               validatedScope(receipt.scope) != nil,
-              let entry=startupBroker.ready(for: receipt.stamp.key),
-              entry.retentionClass == .other || (now.timeIntervalSince(entry.date)>=0 && now.timeIntervalSince(entry.date)<=StartupSpeculationPolicy.readyTTL),
+              let entry=startupBroker.reopenReady(receipt.stamp,now:now),
               entry.value.identity == receipt.entryIdentity,
               entry.value.identity.allowsLookup(expected,
                   verifiedFallback: entry.value.data.verifiedStartupFallback.map {
@@ -1075,9 +1119,6 @@ actor VideoPreloadCenter {
                   },
                   hasCIDBoundProof: entry.value.data.startupCIDBoundIdentity?.matches(bvid: expected.bvid, cid: expected.cid) == true,
                   exactVerifiedFallback: receipt.exactVerifiedFallback),
-              receipt.stamp.canReopen(
-                  current: entry.receipt(key: receipt.stamp.key),
-                  expected: receipt.stamp.key, now: now),
               entry.value.data.hasPlayableStreamPayload else { return nil }
         return entry.value.data
     }
@@ -1142,8 +1183,6 @@ actor VideoPreloadCenter {
     @discardableResult func markCommittedStartupCache(_ receipt:StartupPlayURLCacheReceipt)->Bool{
         guard !Task.isCancelled,validatedScope(receipt.scope) != nil,
             receipt.lookupIdentity.page==nil,receipt.lookupIdentity==receipt.entryIdentity,
-            let entry=startupBroker.ready(for:receipt.stamp.key),
-            Date().timeIntervalSince(entry.date)<=StartupSpeculationPolicy.readyTTL,
             reopenStartupPlayURL(receipt,expected:receipt.lookupIdentity) != nil else{return false}
         let key=receipt.stamp.key
         let marked=startupBroker.markReadyOpened(receipt.stamp,now:Date()) { alias in
@@ -1151,14 +1190,6 @@ actor VideoPreloadCenter {
         }
         if marked{trimPlayURLCacheIfNeeded()}
         return marked
-    }
-    private func selectedWarmProvenance(bvid:String,cid:Int,page:Int?,preferredQuality:Int?,scope:ScopeToken)->StartupTapWarmProvenance?{
-        for key in pendingRequestKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality,scope:scope){
-            guard let entry=startupBroker.ready(for: key) else{continue}
-            if let preferredQuality,entry.value.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
-            return entry.value.warmProvenance
-        }
-        return nil
     }
     func pendingPlayURL(for bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
         maximumPendingWait: UInt64, scopeToken: ScopeToken? = nil) async -> PlayURLData? {
@@ -1182,7 +1213,7 @@ actor VideoPreloadCenter {
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, warmsMedia: Bool = true,
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 0,
         scopeToken: ScopeToken? = nil, warmProvenance: StartupTapWarmProvenance? = nil,
-        retentionClass:StartupReadyRetentionClass = .other) {
+        retentionClass:StartupReadyRetentionClass = .other,pendingOwner:UUID? = nil,admissionOrder:UInt64? = nil) {
         // A legacy writer cannot prove its origin after the first scope invalidation.
         guard !Task.isCancelled, let scope = validatedScope(scopeToken),
             scopeToken != nil || scope.scopeGeneration == 0, data.hasPlayableStreamPayload else { return }
@@ -1196,15 +1227,25 @@ actor VideoPreloadCenter {
         let expiresAt = PlayURLMediaExpiration.expirationDate(for: data, storedAt: now, fallbackTTL: ttl)
         guard PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now) else { return }
         guard !Task.isCancelled else { return }
-        let entry = StartupBroker.Ready(value: .init(identity:.init(bvid:bvid,cid:cid,page:effectivePage),
-            data: data, warmProvenance: warmProvenance, publishedAt: CACurrentMediaTime()), date: now, expiresAt: expiresAt,retentionClass:retentionClass)
+        let entry = StartupBroker.Ready(ownerID:pendingOwner ?? UUID(),value: .init(identity:.init(bvid:bvid,cid:cid,page:effectivePage),
+            data: data, warmProvenance: warmProvenance, publishedAt: CACurrentMediaTime()), date: now, expiresAt: expiresAt,
+            retentionClass:retentionClass,admissionOrder:admissionOrder)
         let baseKey = requestKey(bvid: bvid, cid: cid, page: effectivePage, scope: scope)
         guard baseKey.isAdmissible else { return }
-        startupBroker.store(entry, for: baseKey)
-        if let preferredQuality {
-            let key = requestKey(bvid: bvid, cid: cid, page: effectivePage, preferredQuality: preferredQuality, scope: scope)
-            startupBroker.store(entry, for: key)
+        let key = requestKey(bvid:bvid,cid:cid,page:effectivePage,preferredQuality:preferredQuality,scope:scope)
+        let aliases = baseKey == key ? [] : [baseKey]
+        let stored: Bool
+        if let pendingOwner {
+            // Same exact owner transaction as DesktopCatalog; publication of
+            // the quality-scoped and base aliases is decided in one turn;
+            // an older completion cannot overwrite a newer base alias.
+            stored = startupBroker.publish(entry,for:key,owner:pendingOwner,now:now,aliases:aliases,otherTTL:ttl)
+        } else if retentionClass == .openedStartup {
+            stored = startupBroker.commitOpened(entry,for:[key]+aliases,now:now)
+        } else {
+            stored = startupBroker.storeFreshReady(entry,for:[key]+aliases,now:now,otherTTL:ttl)
         }
+        guard stored else { return }
         if warmsMedia {
             scheduleStartupPackageWarmup(data, bvid: bvid, cid: cid, preferredQuality: preferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, page: effectivePage,
@@ -1745,14 +1786,11 @@ actor VideoPreloadCenter {
         }
         mediaWarmupBroker.start(key: key, owner: owner, task: task, demand: priority == .userInitiated, context: record)
     }
-    private func trimExpiredPlayURLs(allowStalePlayable: Bool = false) {
-        trimStartupRetention(otherTTL:allowStalePlayable ? stalePlayablePlayURLTTL:cachedPlayURLTTL)
-    }
     private func trimPlayURLCacheIfNeeded() {
         trimStartupRetention(otherTTL:cachedPlayURLTTL,capacity:maxCachedPlayURLCount)
     }
-    private func trimStartupRetention(otherTTL:TimeInterval,capacity:Int?=nil){
-        for eviction in startupBroker.trimStartupReady(now:Date(),otherTTL:otherTTL,absoluteCapacity:capacity)
+    private func trimStartupRetention(otherTTL:TimeInterval,capacity:Int?=nil,now:Date=Date()){
+        for eviction in startupBroker.trimStartupReady(now:now,otherTTL:otherTTL,absoluteCapacity:capacity)
             where eviction.retentionClass != .other {
             PlayerMetricsLog.logger.info("startupRetentionEvicted bvid=\(eviction.key.bvid,privacy:.public) lane=\(eviction.retentionClass.rawValue,privacy:.public) reason=\(eviction.reason.rawValue,privacy:.public)")
         }

@@ -1217,7 +1217,19 @@ extension UIApplication {
                 return
             }
         }
-        scheduleDetailAndPlaybackPreloadIfMissingCID(priority: .userInitiated)
+        if playbackOptions.usesStartupCaches,
+            SharedColdForegroundDemandAdmission.allows(bvid:detail.bvid,
+                seedCID:detail.cid ?? detail.pages?.first?.cid,selectedCID:selectedCID,isPGC:detail.isPGCEpisode),
+            currentMobileAuthoritativeDemandScope() != nil {
+            // Root demand may have primed /view or a real pre-click prediction
+            // may already exist. Keep those broker owners and cache lookups;
+            // do not start a second detail-to-speculative-PlayURL chain here.
+            trackBackgroundTask(Task(priority:.userInitiated){[weak self] in
+                await self?.prioritizeCurrentPlaybackForStartup()
+            })
+        } else {
+            scheduleDetailAndPlaybackPreloadIfMissingCID(priority: .userInitiated)
+        }
         if playbackOptions.usesStartupCaches, !detail.isPGCEpisode,
             let cached = await VideoPreloadCenter.shared.cachedDetail(for: detail.bvid)
         {
@@ -1356,8 +1368,10 @@ extension UIApplication {
     func loadFullDetailAndMetadata(priority: TaskPriority = .userInitiated) async {
         guard !isPlaybackInvalidatedForNavigation else { return }
         let detailIdentity = detailLoadIdentity
-        let coldDemandScope:MobileAuthoritativeDemandScope? = selectedCID==nil && isInitialLoadInFlight
-            && !detail.isPGCEpisode && priority == .userInitiated ? currentMobileAuthoritativeDemandScope():nil
+        let coldDemandScope:MobileAuthoritativeDemandScope? = isInitialLoadInFlight && priority == .userInitiated
+            && SharedColdForegroundDemandAdmission.allows(bvid:detail.bvid,
+                seedCID:detail.cid ?? detail.pages?.first?.cid,selectedCID:selectedCID,isPGC:detail.isPGCEpisode)
+            ? currentMobileAuthoritativeDemandScope():nil
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
             "VideoDetailDetailLoad",
             message: "\(detailIdentity.metricsMessage) priority=\(String(describing: priority))")

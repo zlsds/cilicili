@@ -513,6 +513,102 @@ nonisolated enum SharedRelayMetrics {
     }
 }
 
+/// Request authority is independent of its waiting consumers. A retained HTTP
+/// owner may finish after one waiter exits; an explicit retired owner cannot
+/// publish even if its transport observes cancellation late.
+nonisolated final class SharedPlaybackFlightAuthority: @unchecked Sendable {
+    private enum Phase {case running,completed,retired}
+    let id:UUID
+    private let lock=NSLock()
+    private var phase:Phase = .running
+    private var consumers=Set<UUID>()
+    init(id:UUID=UUID()){self.id=id}
+    var permitsConsumption:Bool{lock.withLock{phase != .retired}}
+    var consumerCount:Int{lock.withLock{consumers.count}}
+    func beginConsumer()->UUID?{
+        lock.withLock{guard phase != .retired else{return nil};let token=UUID();consumers.insert(token);return token}
+    }
+    func endConsumer(_ token:UUID){lock.withLock{_ = consumers.remove(token)}}
+    /// Normal completion seals further publication, but existing waiters still
+    /// receive the completed result. No caller may revive a retired owner.
+    func complete(){lock.withLock{if phase == .running{phase = .completed}}}
+    func retire(){lock.withLock{phase = .retired}}
+    /// Run only synchronous owner-local cache mutation under this fence. Never
+    /// suspend, invoke transport, or enter another actor while holding it.
+    @discardableResult func performPublication(_ body:()->Void)->Bool{
+        lock.withLock{guard phase == .running else{return false};body();return true}
+    }
+}
+
+/// A real existing transport Task, with explicit owner lifetime instead of
+/// equating waiter cancellation with HTTP cancellation. The registry remains
+/// in the caller's existing actor. This does not add another transport, timer,
+/// retry, or speculative request, and never auto-retires the last waiter.
+nonisolated final class SharedPlaybackTransportFlight<Value:Sendable,Failure:Error>: @unchecked Sendable {
+    let authority:SharedPlaybackFlightAuthority
+    let task:Task<Value,Failure>
+    var id:UUID{authority.id}
+    init(authority:SharedPlaybackFlightAuthority,task:Task<Value,Failure>){self.authority=authority;self.task=task}
+    convenience init(id:UUID=UUID(),task:Task<Value,Failure>){self.init(authority:.init(id:id),task:task)}
+    func complete(){authority.complete()}
+    func retire(){authority.retire();task.cancel()}
+    /// Retained/coalesced mobile flight: exit this consumer promptly without
+    /// cancelling the shared HTTP owner or any child stage.
+    func retainedValue() async throws->Value {
+        try Task.checkCancellation()
+        guard let consumer=authority.beginConsumer() else{throw CancellationError()}
+        defer{authority.endConsumer(consumer)}
+        let waiter=PendingTaskWaiter<Value>()
+        Task {switch await task.result{case .success(let value):waiter.succeed(value);case .failure(let error):waiter.fail(error)}}
+        let value=try await withTaskCancellationHandler {
+            try await waiter.value()
+        } onCancel:{waiter.fail(CancellationError())}
+        try Task.checkCancellation()
+        guard authority.permitsConsumption else{throw CancellationError()}
+        return value
+    }
+    /// Existing desktop exclusive ownership: cancel the actual task and drain
+    /// its completion. The caller still checks its captured scope afterwards.
+    func exclusiveResult() async->Result<Value,Failure>{
+        let consumer=authority.beginConsumer()
+        defer{if let consumer{authority.endConsumer(consumer)}}
+        return await withTaskCancellationHandler{await task.result}onCancel:{self.retire()}
+    }
+}
+
+nonisolated extension SharedPlaybackTransportFlight where Failure == Never {
+    func exclusiveValue() async->Value {
+        switch await exclusiveResult(){case .success(let value):return value;case .failure(let impossible):switch impossible{}}
+    }
+}
+
+nonisolated final class PendingTaskWaiter<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var result: Result<Value, Error>?
+    func value() async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            let existing: Result<Value, Error>? = lock.withLock {
+                if let result { return result }
+                self.continuation = continuation
+                return nil
+            }
+            if let existing { continuation.resume(with: existing) }
+        }
+    }
+    func succeed(_ value: Value) { complete(.success(value)) }
+    func fail(_ error: Error) { complete(.failure(error)) }
+    private func complete(_ result: Result<Value, Error>) {
+        let continuation: CheckedContinuation<Value, Error>? = lock.withLock {
+            guard self.result == nil else { return nil }
+            self.result = result
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        continuation?.resume(with: result)
+    }
+}
+
 nonisolated enum PendingTaskDeadline {
     static func finishes<Value: Sendable, Failure: Error>(_ task: Task<Value, Failure>, within nanoseconds: UInt64)
         async -> Bool {
@@ -1033,6 +1129,7 @@ nonisolated enum StartupLaunchTotalEvidenceKind: String, Equatable, Sendable {
     case engineFirstFrameMarker
     case pending
     case failed
+    case resumeUnqualifiedFrame
     case excludedResume
     case unrecorded
 
@@ -1042,7 +1139,8 @@ nonisolated enum StartupLaunchTotalEvidenceKind: String, Equatable, Sendable {
         case .engineFirstFrameMarker: return "引擎首帧标记"
         case .pending: return "等待首帧"
         case .failed: return "未成功起播"
-        case .excludedResume: return "续播不计冷启动"
+        case .resumeUnqualifiedFrame: return "续播首帧信号（目标位置未验证）"
+        case .excludedResume: return "旧版未记录续播耗时"
         case .unrecorded: return "未记录"
         }
     }
@@ -1058,6 +1156,40 @@ nonisolated enum StartupSubmitCaliber: String, Equatable, Sendable {
         case .nativeLoadfile: return "底层 loadfile"
         case .enqueued: return "入队（非底层 loadfile）"
         case .unrecorded: return "未记录"
+        }
+    }
+}
+
+nonisolated struct StartupResumeMeasurement: Equatable, Sendable {
+    let tap: StartupTapIntent
+    let owner: UUID
+    let cid: Int
+    let attempt: UUID
+    let target: Double
+}
+// Written synchronously by the native command queue at the authorized seek call.
+// A pending MainActor notification must not let a newer presentation count as cold.
+nonisolated final class StartupLateHistorySeekReceipt: @unchecked Sendable {
+    let target: Double
+    private let lock = NSLock()
+    private var issuedAt: Double?
+    init(target: Double) { self.target = target }
+    func markIssued(at: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if issuedAt == nil { issuedAt = at }
+    }
+    func issuedTime() -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        return issuedAt
+    }
+}
+nonisolated enum StartupResumeFrameSource: String, Equatable, Sendable {
+    case mpvEngine, avplayerEngine, metalDrawable
+    var title: String {
+        switch self {
+        case .mpvEngine: return "MPV 引擎回调"
+        case .avplayerEngine: return "AVPlayer 首帧回调"
+        case .metalDrawable: return "Metal drawable 已呈现"
         }
     }
 }
@@ -1091,6 +1223,12 @@ nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
     let rawCacheDisposition: String?
     let playURLSource: String?
     let engineMarker: StartupLaunchEngineMarker
+    var initialTargetSeconds: Double? = nil
+    var attemptTargetSeconds: Double? = nil
+    var lateHistoryTargetSeconds: Double? = nil
+    var lateHistorySeekIssuedMs: Double? = nil
+    var resumeFrameSource: StartupResumeFrameSource? = nil
+    var resumeFrameMs: Double? = nil
     let isResumeExcluded: Bool
     let failureReason: String?
     let lastAttemptFailureReason: String?
@@ -1353,18 +1491,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         isResume: Bool = false,
         playURLSourceFormatter: ((String?) -> String)? = nil
     ) -> Self {
-        let excluded: Bool = {
-            if let snapshot {
-                if snapshot.isResumeExcluded { return true }
-                if snapshot.qualifiedDrawableMs != nil
-                    || (snapshot.engineFirstFrameMarkerMs != nil && snapshot.engineMarker != .mpv)
-                {
-                    return false
-                }
-                return isResume
-            }
-            return isResume
-        }()
+        let excluded = snapshot?.isResumeExcluded == true
         let totalKind: StartupLaunchTotalEvidenceKind
         let totalMs: Double?
         let totalText: String
@@ -1374,6 +1501,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 totalKind = .excludedResume
                 totalMs = nil
                 totalText = totalKind.displayTitle
+            } else if let ms = snapshot.resumeFrameMs, ms.isFinite, ms >= 0,
+                      snapshot.resumeFrameSource != nil {
+                totalKind = .resumeUnqualifiedFrame
+                totalMs = ms
+                totalText = "\(formatMilliseconds(ms))（\(totalKind.displayTitle)）"
             } else if let qualified = snapshot.qualifiedDrawableMs, qualified.isFinite, qualified >= 0 {
                 totalKind = .qualifiedDrawable
                 totalMs = qualified
@@ -1403,11 +1535,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 totalText = totalKind.displayTitle
             }
         } else {
-            if isResume {
-                totalKind = .excludedResume
-                totalMs = nil
-                totalText = totalKind.displayTitle
-            } else if didFail {
+            if didFail {
                 totalKind = .failed
                 totalMs = nil
                 totalText = totalKind.displayTitle
@@ -1470,6 +1598,19 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 value: sourceText),
             StartupDiagnosticsRow(title: "引擎与口径", value: "\(effectiveEngine.displayTitle) · \(totalKind.displayTitle)"),
         ]
+        if let target = snapshot?.initialTargetSeconds, target > 0.25 {
+            contextRows.append(.init(title: "首次续播目标", value: String(format: "%.2f s", target)))
+        }
+        if let target = snapshot?.lateHistoryTargetSeconds {
+            contextRows.append(.init(title:"迟到历史续播目标", value:String(format:"%.2f s",target)))
+            contextRows.append(.init(title:"历史 seek 提交", value:formatOffsetMilliseconds(snapshot?.lateHistorySeekIssuedMs)))
+        }
+        if isRetryLaunch, let target = snapshot?.attemptTargetSeconds {
+            contextRows.append(.init(title: "本次尝试起点", value: String(format: "%.2f s", target)))
+        }
+        if let source = snapshot?.resumeFrameSource {
+            contextRows.append(.init(title: "续播计时终点", value: source.title))
+        }
         if isRetryLaunch {
             let attemptLabel = attemptCount > 1 ? "第 \(attemptCount) 次尝试" : "第 2 次取流"
             contextRows.append(StartupDiagnosticsRow(title: retryAttemptTitle, value: attemptLabel))
@@ -1564,6 +1705,17 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         var rawCacheDisposition: String?
         var playURLSource: String?
         var engineMarker: StartupLaunchEngineMarker = .unknown
+        var initialTargetSeconds: Double?
+        var attemptTargetSeconds: Double?
+        var lateHistorySeek: StartupLateHistorySeekReceipt?
+        var lateHistoryTargetSeconds: Double?
+        var lateHistorySeekIssuedMs: Double?
+        var resumeFrameSource: StartupResumeFrameSource?
+        var resumeFrameMs: Double?
+        var resumePreparationClaimed = false
+        var hasResumePosition: Bool {
+            (initialTargetSeconds ?? 0) > 0.25 || (attemptTargetSeconds ?? 0) > 0.25 || lateHistoryTargetSeconds != nil
+        }
         var isResumeExcluded = false
         var failureReason: String?
         var lastAttemptFailureReason: String?
@@ -1639,13 +1791,14 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         guard let tapID else { return nil }
         if let activeRecord = records[tapID], isExpired(activeRecord, at: clock()) {
             retire(activeRecord, reason: "measurementExpired")
-            return nil
         }
         guard let snapshot = latestSnapshotsByOwner[ownerID],
               snapshot.matches(ownerID: ownerID, tapID: tapID, bvid: bvid, cid: cid, attemptID: attemptID)
         else { return nil }
         if snapshot.invalidationReason != nil,
            !snapshot.isResumeExcluded,
+           (snapshot.initialTargetSeconds ?? 0) <= 0.25, (snapshot.attemptTargetSeconds ?? 0) <= 0.25,
+           snapshot.lateHistoryTargetSeconds == nil,
            snapshot.failureReason == nil,
            snapshot.qualifiedDrawableMs == nil,
            !(snapshot.engineFirstFrameMarkerMs != nil && snapshot.engineMarker != .mpv)
@@ -1747,6 +1900,93 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         storeSnapshot(for:record)
         return true
     }
+    // Initial tap and actual attempt targets are independent: a retry restoring progress
+    // must never rewrite the initial cohort. Identity comes from the active bound owner.
+    func recordPosition(_ target: Double, for intent: StartupTapIntent, owner: UUID, cid: Int, attempt: UUID? = nil) {
+        guard target.isFinite, target >= 0, cid > 0, var r = records[intent.id], r.claimed,
+              activeByOwner[owner] == intent.id, r.owner == owner, r.boundCID == cid,
+              matches(intent, bvid: intent.bvid, cid: cid), attempt == nil || r.attempt == attempt else { return }
+        if r.initialTargetSeconds == nil && r.attemptIndex <= 1 {
+            r.initialTargetSeconds = target
+            r.data["cohort"] = target > 0.25 ? "resume" : "coldStartPosition"
+            r.data["initialTargetSeconds"] = String(format: "%.3f", target)
+        }
+        if attempt != nil, r.attemptTargetSeconds == nil {
+            r.attemptTargetSeconds = target
+            r.data["attemptTargetSeconds"] = String(format: "%.3f", target)
+        }
+        records[intent.id] = r
+        storeSnapshot(for: r)
+    }
+    func registerLateHistorySeek(_ intent: StartupTapIntent, owner: UUID, cid: Int, attempt: UUID, receipt: StartupLateHistorySeekReceipt) -> Bool {
+        guard receipt.target.isFinite, receipt.target > 0.25, cid > 0, var r=records[intent.id],
+              r.owner==owner, activeByOwner[owner]==intent.id, r.boundCID==cid,
+              r.intent.bvid==intent.bvid, r.lateHistorySeek==nil,
+              active(intent,attempt:attempt) else { return false }
+        r.lateHistorySeek=receipt
+        records[intent.id]=r
+        return true
+    }
+    private func captureIssuedLateHistory(_ receipt: StartupLateHistorySeekReceipt, in r: inout Record, by time: Double) {
+        guard r.lateHistorySeek === receipt, let at=receipt.issuedTime(), at<=time, !isExpired(r,at:at) else { return }
+        if r.lateHistoryTargetSeconds==nil {
+            r.lateHistoryTargetSeconds=receipt.target
+            r.lateHistorySeekIssuedMs=(at-r.intent.at)*1000
+            r.data["cohort"]="lateHistoryResume"
+            r.data["lateHistoryTargetSeconds"]=String(format:"%.3f",receipt.target)
+            r.data["lateHistorySeekIssuedMs"]=String(format:"%.1f",(at-r.intent.at)*1000)
+        }
+    }
+    // Issue telemetry is an independent event, not a final cohort decision.
+    // The physical drawable may have occurred before this seek even when its
+    // MainActor callback has not yet arrived. Only completion/retirement may
+    // commit a cohort transition, against their own monotonic boundary.
+    func recordLateHistorySeekIssued(_ receipt: StartupLateHistorySeekReceipt,
+                                    tapID: UUID?, bvid: String, cid: Int, nativeAttemptID: UUID) {
+        guard let at=receipt.issuedTime() else { return }
+        let fields:[String:String] = [
+            "event":"lateHistorySeekIssued","tapID":tapID?.uuidString ?? "-",
+            "bvid":bvid,"cid":String(cid),"nativeAttemptID":nativeAttemptID.uuidString,
+            "targetSeconds":String(format:"%.3f",receipt.target),
+            "issuedMonotonic":String(format:"%.6f",at)]
+        if let eventSink { eventSink(fields); return }
+        #if os(macOS)
+        MacPlaybackDiagLogger.write(fields.reduce(into:[String:Any]()){$0[$1.key]=$1.value})
+        #endif
+    }
+    func beginResumeMeasurement(_ intent: StartupTapIntent, owner: UUID, cid: Int, target: Double) -> StartupResumeMeasurement? {
+        guard target.isFinite, target > 0.25, cid > 0,
+              let r = records[intent.id], r.claimed, r.owner == owner, activeByOwner[owner] == intent.id,
+              r.boundCID == cid, let attempt = beginAttempt(intent,bvid:intent.bvid) else { return nil }
+        recordPosition(target, for: intent, owner: owner, cid: cid, attempt: attempt)
+        return .init(tap: intent, owner: owner, cid: cid, attempt: attempt, target: target)
+    }
+    // A route rebuild or a repeated native prepare using the same source cannot
+    // borrow the first prepare's identity, even if its target is identical.
+    func claimResumePreparation(_ token: StartupResumeMeasurement) -> Bool {
+        guard var r=records[token.tap.id], r.owner==token.owner, activeByOwner[token.owner]==token.tap.id,
+              r.boundCID==token.cid, r.intent.bvid==token.tap.bvid, r.attemptTargetSeconds==token.target,
+              !r.resumePreparationClaimed, active(token.tap,attempt:token.attempt) else { return false }
+        r.resumePreparationClaimed=true
+        records[token.tap.id]=r
+        return true
+    }
+    func recordResumeFrame(_ token: StartupResumeMeasurement, source: StartupResumeFrameSource,
+                           at: Double = CACurrentMediaTime()) {
+        guard var r = records[token.tap.id], r.claimed, r.owner == token.owner,
+              activeByOwner[token.owner] == token.tap.id, r.intent.bvid == token.tap.bvid,
+              r.boundCID == token.cid, token.cid > 0, r.attempt == token.attempt,
+              r.attemptTargetSeconds == token.target, r.hasResumePosition,
+              !r.isResumeExcluded, r.resumeFrameMs == nil,
+              !isExpired(r, at: clock()), !isExpired(r, at: at) else { return }
+        r.resumeFrameSource = source
+        r.resumeFrameMs = (at - r.intent.at) * 1000
+        emit(r, phase: "resumeUnqualifiedFrame", extra: [
+            "resumeUnqualifiedFrameMs": String(format:"%.1f", (at-r.intent.at)*1000),
+            "presentationEvidence": source.rawValue, "targetLandingVerified":"false"])
+        storeSnapshot(for:r)
+        remove(r)
+    }
     private func clearAttemptMarkers(on record: inout Record) {
         for key in ["prepareMs","prepareWorkMs","relayPreflightMs","loadSubmittedMs","fileLoadedMs","restartMarkerMs",
                     "audioReadyMs","videoAdvanceMs","rawFirstDrawableMs","rawAfterReadyDrawableMs","nativeRawDrawableArmedMs",
@@ -1763,6 +2003,13 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                     "nativeExpectsExternalAudio","nativeDeclaredCandidateIndex"] {
             record.data[key]=nil
         }
+        if let receipt=record.lateHistorySeek {
+            captureIssuedLateHistory(receipt,in:&record,by:clock())
+        }
+        record.lateHistorySeek = nil
+        record.resumePreparationClaimed = false
+        record.attemptTargetSeconds = nil
+        record.data["attemptTargetSeconds"] = nil
         record.loadSubmittedMs = nil
         record.nativeLoadfileCallMs = nil
         record.fileLoadedMs = nil
@@ -1777,6 +2024,9 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
               matches(intent,bvid:bvid,cid:cid,at:clock()) else{return nil}
         // Keep the original tap clock and capture the previous attempt's last
         // observed stages before replacing its measurement identity.
+        if let receipt=record.lateHistorySeek {
+            captureIssuedLateHistory(receipt,in:&record,by:clock())
+        }
         if record.attempt != nil{emit(record,phase:"attemptEnded",extra:["reason":"supersededByRetry"])}
         let id=UUID();record.attempt=id;record.attemptIndex+=1
         clearAttemptMarkers(on: &record)
@@ -1961,7 +2211,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         let effectiveEngine = (engine != nil && engine != .unknown) ? engine! : record.engineMarker
         // MPV must never promote an un-qualified engine callback or restart marker as headline first frame.
-        guard effectiveEngine != .mpv else { return }
+        guard effectiveEngine != .mpv, !record.hasResumePosition else { return }
         guard record.engineFirstFrameMarkerMs == nil else { return }
         if effectiveEngine != .unknown {
             record.engineMarker = effectiveEngine
@@ -1993,8 +2243,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         }
         guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         let boundedReason = Self.boundedRedactedFailureReason(reason)
+        if let receipt=record.lateHistorySeek {
+            captureIssuedLateHistory(receipt,in:&record,by:clock())
+        }
         emit(record, phase: "attemptEnded", extra: ["reason": boundedReason])
-        clearAttemptMarkers(on: &record)
+        if !record.hasResumePosition { clearAttemptMarkers(on: &record) }
         record.attempt = nil
         record.lastAttemptFailureReason = boundedReason
         records[intent.id] = record
@@ -2017,6 +2270,9 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         }
         guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
         let boundedReason = Self.boundedRedactedFailureReason(reason)
+        if let receipt=record.lateHistorySeek {
+            captureIssuedLateHistory(receipt,in:&record,by:clock())
+        }
         record.failureReason = boundedReason
         record.lastAttemptFailureReason = nil
         emit(record, phase: "unknown", extra: ["reason": boundedReason])
@@ -2086,6 +2342,16 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         guard active(intent,attempt:id),var record=records[intent.id],
             StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt),
             presentedAt>=record.intent.at,presentedAt-record.intent.at<=30 else{return}
+        if let receipt=record.lateHistorySeek {
+            captureIssuedLateHistory(receipt,in:&record,by:presentedAt)
+            records[intent.id]=record
+        }
+        if record.hasResumePosition {
+            guard let cid=record.boundCID, let target=record.attemptTargetSeconds else { return }
+            recordResumeFrame(.init(tap:intent, owner:record.owner, cid:cid, attempt:id, target:target),
+                              source:.metalDrawable, at:presentedAt)
+            return
+        }
         let qualifiedMs = (presentedAt - record.intent.at) * 1000
         record.qualifiedDrawableMs = qualifiedMs
         qualifiedCacheOutcomes.record(record.data["cache"])
@@ -2101,8 +2367,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     }
     private func retire(_ record:Record,reason:String){
         var retired = record
+        if let receipt=retired.lateHistorySeek {
+            captureIssuedLateHistory(receipt,in:&retired,by:clock())
+        }
         retired.invalidationReason = reason
-        let isExplicitResumeExclusion = reason == "startupResumeExcluded" || retired.data["cohort"] == "resume"
+        let isExplicitResumeExclusion = reason == "startupResumeExcluded"
         let isExplicitLaunchFailure = reason == "launchFailed"
         if isExplicitResumeExclusion {
             retired.isResumeExcluded = true
@@ -2110,7 +2379,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             retired.failureReason = reason
         }
         emit(retired,phase:"unknown",extra:["reason":reason])
-        if isExplicitResumeExclusion || isExplicitLaunchFailure {
+        if isExplicitResumeExclusion || isExplicitLaunchFailure || (retired.hasResumePosition && reason != "superseded") {
             storeSnapshot(for:retired)
         } else {
             clearSnapshot(ownerID: retired.owner, matchingTapID: retired.intent.id)
@@ -2149,7 +2418,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             let parsed = StartupLaunchEngineMarker.from(rawValue: engine)
             if parsed != .unknown { record.engineMarker = parsed }
         }
-        if values["cohort"] == "resume" { record.isResumeExcluded = true }
+        if record.lateHistoryTargetSeconds != nil {
+            record.data["cohort"]="lateHistoryResume"
+        } else if let first = record.initialTargetSeconds {
+            record.data["cohort"] = first > 0.25 ? "resume" : "coldStartPosition"
+        }
         // Prefer authoritative selected-plan ready time (`apiReadyMs` / `tapToAPIReadyMs`) over raw receive time
         // (`macAPIResultReceivedMs`). Only use `macAPIResultReceivedMs` when authoritative ready time is absent.
         if let ms = parseNonNegativeDouble(values["apiReadyMs"] ?? values["tapToAPIReadyMs"]) {
@@ -2226,6 +2499,9 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         if record.isResumeExcluded {
             totalKind = .excludedResume
             totalMs = nil
+        } else if let ms = record.resumeFrameMs, record.resumeFrameSource != nil {
+            totalKind = .resumeUnqualifiedFrame
+            totalMs = ms
         } else if let qualified = record.qualifiedDrawableMs {
             totalKind = .qualifiedDrawable
             totalMs = qualified
@@ -2242,7 +2518,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             totalKind = .pending
             totalMs = nil
         }
-        return StartupLaunchDiagnosticsSnapshot(
+        var snapshot = StartupLaunchDiagnosticsSnapshot(
             ownerID: record.owner,
             tapID: record.intent.id,
             bvid: record.intent.bvid,
@@ -2275,6 +2551,13 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             failureReason: record.failureReason,
             lastAttemptFailureReason: record.lastAttemptFailureReason,
             invalidationReason: record.invalidationReason)
+        snapshot.initialTargetSeconds = record.initialTargetSeconds
+        snapshot.attemptTargetSeconds = record.attemptTargetSeconds
+        snapshot.lateHistoryTargetSeconds = record.lateHistoryTargetSeconds
+        snapshot.lateHistorySeekIssuedMs = record.lateHistorySeekIssuedMs
+        snapshot.resumeFrameSource = record.resumeFrameSource
+        snapshot.resumeFrameMs = record.resumeFrameMs
+        return snapshot
     }
     private func storeSnapshot(for record: Record) {
         let snapshot = makeSnapshot(from: record)
