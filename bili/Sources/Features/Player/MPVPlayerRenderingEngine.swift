@@ -4930,6 +4930,25 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
             }
 
+            func preparationOwnerDisposition()->SharedRelayStartupExecution.PreparationOwnerDisposition {
+                SharedRelayStartupExecution.preparationOwnerDisposition(
+                    generationCurrent:isCurrentGeneration(generation),cancelled:Task.isCancelled,
+                    scopeCurrent:audioRecoveryScope.isCurrent(),capturedContextToken:capturedAudioProbeContextToken,
+                    currentContextToken:liveAudioProbeContextTokenProvider?() ?? "")
+            }
+            func retireUnsubmittedAudioPreparation(){
+                audioPrecheckTask?.cancel()
+                precheckLease?.dispose();precheckLease=nil
+                _=openAudioReservation?.freeze(deferredWinner:nil)
+            }
+            func failRetiredPreparationOwner(_ underlying:String="startupSignedOwnerRetired") throws -> Never {
+                retireUnsubmittedAudioPreparation()
+                let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
+                    rangeDescription:nil,underlyingDescription:underlying)
+                lastPlaybackFailureReason=reason;hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
+                isWaitingForExternalAudio=false;isWaitingForInitialExternalAudioOpen=false;externalAudioWaitDeadline=nil
+                throw CancellationError()
+            }
             let relayRouteSummary = resolvedAutoPlan.map {
                 MPVStableVideoRangeRelayScope.RouteSummary(
                     preferredHostMissing: $0.preferredHostMissing,
@@ -5037,9 +5056,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         localURL:nil,pinnedAnchor:nil,approvedURLs:relayScope.approvedURLs,evidence:[:],
                         excludedURLs:confirmedFailedDirectVideoURLs,isAutomaticSelection:relayScope.isAutomaticSelection,
                         excludeBiliMCDN:SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
-                        ownerCurrent:audioRecoveryScope.isCurrent()
-                            && (liveAudioProbeContextTokenProvider?() ?? "") == capturedAudioProbeContextToken
-                            && !Task.isCancelled && isCurrentGeneration(generation),
+                        ownerCurrent:preparationOwnerDisposition() == .current,
                         cleanAlternate:{nil})
                     guard case .direct(let declared)=directAdmission else {
                         let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
@@ -5269,6 +5286,33 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             var relayDirectSkipLabel: String?
             var preloadedAudioOutcome: MPVAudioStartupPrecheck.Outcome?
             var didEarlyShortCircuitAudio = false
+            var admittedLocalVideo:(url:URL,anchor:URL)?
+            func revalidateLocalVideoBeforeAudioAdmission() throws -> Bool {
+                guard let local=admittedLocalVideo,let oldRelay=startedRelay else{return true}
+                let sameRelay=self.videoRangeRelay === oldRelay
+                if SharedRelayStartupExecution.localVideoAnchorStillCurrent(admitted:local.anchor,
+                    current:oldRelay.pinnedDeclaredVideoURL(for:local.url),sameRelay:sameRelay){return true}
+                // Never touch a new relay attached by a replacement owner.
+                guard sameRelay || self.videoRangeRelay==nil else{return false}
+                let admission:SharedRelayStartupExecution.VideoRouteAdmission<Void>=SharedRelayStartupExecution.resolveVideo(
+                    localURL:local.url,pinnedAnchor:nil,approvedURLs:oldRelay.scope.approvedURLs,
+                    evidence:oldRelay.startCandidateEvidenceSnapshot(),excludedURLs:confirmedFailedDirectVideoURLs,
+                    isAutomaticSelection:oldRelay.scope.isAutomaticSelection,
+                    excludeBiliMCDN:SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+                    ownerCurrent:preparationOwnerDisposition() == .current,cleanAlternate:{nil})
+                guard case .direct(let declared)=admission else{try failRetiredPreparationOwner("startupLocalRelayRetired")}
+                // A relay-bound initialization cannot authorize raw direct.
+                // The exact ordinary audio URLs and their independent backup
+                // probe lease still belong to this same precheck.
+                _=openAudioReservation?.freeze(deferredWinner:nil)
+                openAudioReservation=nil;openAudioOwnerAuth=nil
+                oldRelay.stop()
+                if self.videoRangeRelay === oldRelay{self.videoRangeRelay=nil}
+                admittedLocalVideo=nil
+                resolvedPrimaryURLString=declared.absoluteString;attemptedDirectVideoURL=declared
+                try validateAdmittedVideoSource(declared)
+                return true
+            }
             if let relay = startedRelay, let relayTask = relayStartTask {
                 let relayOutcome: (url: URL?, elapsedMs: Double)?
                 let joined=await SharedRelayStartupExecution.collect(video:relayTask,audio:audioPrecheckTask,
@@ -5300,8 +5344,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     // current signed routes. An obsolete account/media cannot.
                     try validateAdmittedVideoSource(relayOutcome.url.flatMap{relay.pinnedDeclaredVideoURL(for:$0)} ?? primaryURL)
                     let preflightEvidence = relay.startCandidateEvidenceSnapshot()
-                    let preflightScopeCurrent = audioRecoveryScope.isCurrent()
-                        && (liveAudioProbeContextTokenProvider?() ?? "") == capturedAudioProbeContextToken
+                    let preflightScopeCurrent = preparationOwnerDisposition() == .current
                     if relay.scope.isAutomaticSelection && preflightScopeCurrent && !audioRecoveryScope.isUnknown,
                        NetworkPathSnapshot.shared.networkUnavailable != true {
                         for entry in preflightEvidence.values where entry.disposition == .confirmedUnplayable && entry.reason == "disallowedRedirect" {
@@ -5320,8 +5363,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             }
                         }
                     }
+                    let pinnedVideoAnchor=relayOutcome.url.flatMap{relay.pinnedDeclaredVideoURL(for:$0)}
                     let admission:SharedRelayStartupExecution.VideoRouteAdmission<PlayVariant>=SharedRelayStartupExecution.resolveVideo(
-                        localURL:relayOutcome.url,pinnedAnchor:relayOutcome.url.flatMap{relay.pinnedDeclaredVideoURL(for:$0)},
+                        localURL:relayOutcome.url,pinnedAnchor:pinnedVideoAnchor,
                         approvedURLs:relay.scope.approvedURLs,evidence:evidence,excludedURLs:confirmedFailedDirectVideoURLs,
                         isAutomaticSelection:relay.scope.isAutomaticSelection,
                         excludeBiliMCDN:SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
@@ -5334,13 +5378,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     // audio. Retire only the owned current audio round before
                     // publishing the failure (which may start a replacement
                     // owner synchronously). The later defer is idempotent.
-                    func retireUnsubmittedAudioPreparation(){
-                        audioPrecheckTask?.cancel()
-                        precheckLease?.dispose();precheckLease=nil
-                        _=openAudioReservation?.freeze(deferredWinner:nil)
-                    }
                     switch admission {
                     case .ready(let local):
+                        guard let pinnedVideoAnchor else{try failRetiredPreparationOwner()}
+                        admittedLocalVideo=(local,pinnedVideoAnchor)
                         resolvedPrimaryURLString=local.absoluteString
                         attemptedDirectVideoURL=nil
                     case .direct(let candidate):
@@ -5351,14 +5392,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         if openAudioReservation != nil,preloadedAudioOutcome==nil,let ownedAudio=audioPrecheckTask {
                             let outcome=await withTaskCancellationHandler{await ownedAudio.value}onCancel:{ownedAudio.cancel()}
                             preloadedAudioOutcome=outcome;precheckLease=outcome.backupProbeLease
-                            guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
-                            guard audioRecoveryScope.isCurrent(),
-                                  (liveAudioProbeContextTokenProvider?() ?? "")==capturedAudioProbeContextToken else{
-                                retireUnsubmittedAudioPreparation()
-                                let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
-                                    rangeDescription:nil,underlyingDescription:"startupSignedOwnerRetired")
-                                lastPlaybackFailureReason=reason;hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
-                                throw CancellationError()
+                            switch preparationOwnerDisposition(){
+                            case .current:break
+                            case .superseded:return
+                            case .staleScope:try failRetiredPreparationOwner()
                             }
                         }
                         relay.stop()
@@ -5407,10 +5444,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         relay.stop()
                         if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
                         guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
-                        let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
-                            rangeDescription:nil,underlyingDescription:"startupSignedOwnerRetired")
-                        lastPlaybackFailureReason=reason;hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
-                        throw CancellationError()
+                        try failRetiredPreparationOwner()
                     }
                 }
             } else {
@@ -5482,57 +5516,40 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     }
                 }
                 precheckLease = outcome.backupProbeLease
-                guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
-                let currentContextToken = liveAudioProbeContextTokenProvider?() ?? ""
-                // Do not reject `.unknown` networkClass (cold launch, VPN/TUN `.other`, simulator) as changed;
-                // keep `!capturedScope.isUnknown` strictly on the avoidance write guard inside `onTransportFailure`.
-                let precheckScopeIsCurrent = audioRecoveryScope.isCurrent()
-                    && currentContextToken == capturedAudioProbeContextToken
+                switch preparationOwnerDisposition(){
+                case .current:break
+                case .superseded:return
+                case .staleScope:try failRetiredPreparationOwner()
+                }
+                guard try revalidateLocalVideoBeforeAudioAdmission() else{return}
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID, title: source.title,
-                    message: "audioPrecheck prefixBytes=\(audioProbePrefixBytes) selection=\(outcome.allConfirmedUnavailable ? "exhausted" : (outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (outcome.audioFiles.isEmpty ? "deferred" : (outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))) elapsedMs=\(String(format: "%.1f", outcome.elapsedMs)) skippedDead=\(outcome.skippedDeadCount) probed=\(outcome.probedCount) winner=\((outcome.deferredInitialPrimary ?? outcome.audioFiles.first).map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none") fallbackCount=\(outcome.fallbackAudio?.count ?? 0) exhausted=\(outcome.allConfirmedUnavailable ? 1 : 0) scopeCurrent=\(precheckScopeIsCurrent ? 1 : 0) earlyShortCircuit=\(didEarlyShortCircuitAudio ? 1 : 0)" + (openAudioReservation != nil ? audioCandidatePlan.map { " openRoutes=\(audioRouteAudit.snapshot(runnable:$0.runnableURLs,knownFailed:$0.knownFailedURLs))" } ?? "" : ""))
-                if !precheckScopeIsCurrent {
-                    // Scope changed (account/credential/network/protocol/settings) during precheck:
-                    // never apply stale precheck results or spend the new context's refresh budget.
-                    let message = "网络或账号上下文已变更，正在重新准备播放"
-                    hasFailedCurrentMedia = true
-                    isWaitingForExternalAudio = false
-                    isWaitingForInitialExternalAudioOpen = false
-                    externalAudioWaitDeadline = nil
-                    lastErrorMessage = message
-                    lastPlaybackFailureReason = HLSBridgeFailureReason(
-                        layer: .local,
-                        category: .network,
-                        statusCode: nil,
-                        urlHost: nil,
-                        rangeDescription: nil,
-                        underlyingDescription: "audioPrecheckScopeChanged")
-                    publishPlaybackState(.failed(message))
-                    throw NSError(
-                        domain: "cc.bili.mpv.audio",
-                        code: NSURLErrorNetworkConnectionLost,
-                        userInfo: [NSLocalizedDescriptionKey: message])
-                }
+                    message: "audioPrecheck prefixBytes=\(audioProbePrefixBytes) selection=\(outcome.allConfirmedUnavailable ? "exhausted" : (outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (outcome.audioFiles.isEmpty ? "deferred" : (outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))) elapsedMs=\(String(format: "%.1f", outcome.elapsedMs)) skippedDead=\(outcome.skippedDeadCount) probed=\(outcome.probedCount) winner=\((outcome.deferredInitialPrimary ?? outcome.audioFiles.first).map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none") fallbackCount=\(outcome.fallbackAudio?.count ?? 0) exhausted=\(outcome.allConfirmedUnavailable ? 1 : 0) scopeCurrent=1 earlyShortCircuit=\(didEarlyShortCircuitAudio ? 1 : 0)" + (openAudioReservation != nil ? audioCandidatePlan.map { " openRoutes=\(audioRouteAudit.snapshot(runnable:$0.runnableURLs,knownFailed:$0.knownFailedURLs))" } ?? "" : ""))
                 if let plan=audioCandidatePlan {
                     let prior=previousExactAudioFailures.intersection(plan.knownFailedURLs)
                     audioAttemptReceipt = .init(admitted:plan.runnableURLs,scopedExcluded:plan.knownFailedURLs,
                         confirmed:outcome.confirmedFailedURLs.union(prior),redirects:outcome.confirmedRedirectFailures,
                         unconfirmed:outcome.unconfirmedProbeURLs,diagnosticProbePlan:outcome.diagnosticProbePlan)
-                    if !audioRecoveryScope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true {
-                        for redirected in outcome.confirmedRedirectFailures {
-                            MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:audioRecoveryScope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
-                        }
-                    }
                 }
                 guard let selectedVideo=URL(string:resolvedPrimaryURLString) else{throw PlayerEngineError.unsupportedMedia}
                 let preparation=SharedRelayStartupExecution.admitPreparation(video:selectedVideo,
-                    ownerCurrent:precheckScopeIsCurrent && !Task.isCancelled && isCurrentGeneration(generation),
+                    ownerCurrent:preparationOwnerDisposition() == .current,
                     audio:.prechecked(outcome,receipt:audioAttemptReceipt))
                 PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
                     message:"preparationAdmission=\(preparation.diagnosticLabel) gen=\(generation)")
                 if case .stale=preparation {
                     guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
-                    throw PlayerEngineError.unsupportedMedia
+                    try failRetiredPreparationOwner()
+                }
+                switch preparationOwnerDisposition(){
+                case .superseded:return
+                case .staleScope:try failRetiredPreparationOwner()
+                case .current:break
+                }
+                if audioCandidatePlan != nil,!audioRecoveryScope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true {
+                    for redirected in outcome.confirmedRedirectFailures {
+                        MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:audioRecoveryScope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
+                    }
                 }
                 if case .recoverAudio(let recoveryReason)=preparation {
                     if let plan=audioCandidatePlan {
@@ -5571,6 +5588,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     openAudioReservation = nil
                 }
             } else {
+                if admittedLocalVideo != nil {
+                    switch preparationOwnerDisposition(){
+                    case .current:break
+                    case .superseded:return
+                    case .staleScope:try failRetiredPreparationOwner()
+                    }
+                    guard try revalidateLocalVideoBeforeAudioAdmission() else{return}
+                }
                 // Manual CDN, local/offline file://, or non-eligible audio URL:
                 // preserve exact original `audioFiles` and non-nil `fallbackAudio` sentinel so
                 // `EngineRuntime` verifies the exact track instead of hanging on `isWaitingForExternalAudio`.
@@ -5596,6 +5621,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 resolvedPrimaryURLString=selected.video.absoluteString
                 resolvedAudioFiles=selected.audioFiles.map(\.absoluteString)
                 fallbackAudioURLStrings=selected.fallbackAudio?.map(\.absoluteString)
+            }
+            if startedRelay != nil || constructorDeclaredDirectFallback != nil || audioPrecheckTask != nil {
+                switch preparationOwnerDisposition(){
+                case .current:break
+                case .superseded:return
+                case .staleScope:try failRetiredPreparationOwner()
+                }
             }
             // Final URL admission: a policy change while awaiting precheck must not start blocked routes.
             let submittedURLs=[resolvedPrimaryURLString]+resolvedAudioFiles+(fallbackAudioURLStrings ?? [])+[deferredInitialPrimary].compactMap{$0}
@@ -5658,6 +5690,21 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     prepareRelayPreflightMs: prepareRelayPreflightMs)
             }
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+                        if startedRelay != nil || constructorDeclaredDirectFallback != nil || audioPrecheckTask != nil {
+                switch preparationOwnerDisposition(){
+                case .current:break
+                case .superseded:return
+                case .staleScope:try failRetiredPreparationOwner()
+                }
+            }
+            // Native request is already built. A listener that died again
+            // cannot be changed underneath it or submitted as dead localhost.
+            if let local=admittedLocalVideo,let relay=startedRelay,
+               !SharedRelayStartupExecution.localVideoAnchorStillCurrent(admitted:local.anchor,
+                 current:relay.pinnedDeclaredVideoURL(for:local.url),sameRelay:self.videoRangeRelay===relay){
+                guard self.videoRangeRelay===relay || self.videoRangeRelay==nil else{return}
+                try failRetiredPreparationOwner("startupLocalRelayRetired")
+            }
             // Audio precheck awaited; validate the actual selected signed video
             // again (including an ordinary fallback anchor), not the loopback URL.
             if admittedVideoSeed != nil {
