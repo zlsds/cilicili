@@ -466,11 +466,19 @@ extension VideoDetailViewModel {
             }
             return
         }
-        foregroundTiming.scopeBegin = CACurrentMediaTime()
-        let preloadScopeToken = await VideoPreloadCenter.shared.foregroundScopeSnapshot(
-            accountScope: cacheContext.playbackScope.accountScope, cdnPreference: cdnPreference)
-        let scopeAcquiredAt = CACurrentMediaTime()
-        foregroundTiming.scopeEnd = scopeAcquiredAt
+        let usesStartupCache = playbackOptions.usesStartupCaches && rootOwner.entryIntent.allowsStartupCache
+        let pendingGrace = PlaybackEnvironment.current.preferredPlayURLStartupGrace
+        let scopeCacheCallAt = CACurrentMediaTime()
+        let admission = await VideoPreloadCenter.shared.foregroundStartupCacheAdmission(for:loadBVID,cid:cid,page:pageNumber,
+            context:cacheContext,cdnPreference:cdnPreference,usesStartupCache:usesStartupCache,maximumPendingWait:pendingGrace)
+        let scopeCacheReturnedAt = CACurrentMediaTime()
+        let preloadScopeToken = admission.scope
+        foregroundTiming.scopeBegin = admission.scopeEnterAt
+        foregroundTiming.scopeEnd = admission.scopeExitAt
+        foregroundTiming.cacheBegin = admission.cacheEnterAt
+        foregroundTiming.cacheEnd = admission.cacheExitAt
+        foregroundTiming.pendingBegin = admission.lookup?.pendingJoinBeginAt
+        foregroundTiming.pendingEnd = admission.lookup?.pendingJoinEndAt
         guard ownsPlayURLLoad(rootOwner) else {
             if !(await restartIfPageHydrated(cacheLookupGeneration)) {
                 _ = await discardIfScopeChanged(cacheContext.playbackScope, generation: cacheLookupGeneration)
@@ -486,7 +494,23 @@ extension VideoDetailViewModel {
             playbackScope: rootOwner.context.playbackScope,
             isCandidateCommit: false
         ) { tapAt in
-            ["apiScopeAcquiredMs": StartupTapMeasurementLedger.formatTraceOffset(scopeAcquiredAt, since: tapAt)]
+            // The caller now resumes once for both phases, not twice. The
+            // actor-local timestamps are not the old caller-side intervals.
+            func offset(_ at: Double?) -> String {
+                StartupTapMeasurementLedger.formatTraceOffset(at, since: tapAt)
+            }
+            return [
+                "apiScopeAcquiredMs": offset(scopeCacheReturnedAt),
+                "apiScopeAcquiredBasis": "combinedActorReturn",
+                "apiScopeCacheCallMs": offset(scopeCacheCallAt),
+                "apiScopeActorEnterMs": offset(admission.scopeEnterAt),
+                "apiScopeActorExitMs": offset(admission.scopeExitAt),
+                "apiCacheActorEnterMs": offset(admission.cacheEnterAt),
+                "apiCacheActorExitMs": offset(admission.cacheExitAt),
+                "apiScopeCacheReturnedMs": offset(scopeCacheReturnedAt),
+                "apiPreloadPendingJoinBeginMs": offset(admission.lookup?.pendingJoinBeginAt),
+                "apiPreloadPendingJoinEndMs": offset(admission.lookup?.pendingJoinEndAt),
+            ]
         }
         do {
             trackBackgroundTask(
@@ -496,9 +520,11 @@ extension VideoDetailViewModel {
                         preferredQuality: preferredQuality, targetPreferredQuality: targetPreferredQuality,
                         scopeToken: preloadScopeToken)
                 })
-            if let cachedMessage = await resolveCachedPlayURLForStartup(
+            if let lookup = admission.lookup,
+               let cachedMessage = await resolveCachedPlayURLForStartup(
                 cid:cid,page:pageNumber,scopeToken:preloadScopeToken,cacheContext:cacheContext,
-                loadOwner: rootOwner, deferredFallback:&deferredPlayableFallback, timing:&foregroundTiming)
+                loadOwner:rootOwner,deferredFallback:&deferredPlayableFallback,lookup:lookup,
+                cacheLookupExitAt:scopeCacheReturnedAt)
             {
                 if entryIntent == .newOpen {
                     let readyAt = CACurrentMediaTime()
@@ -775,40 +801,13 @@ extension VideoDetailViewModel {
     private func resolveCachedPlayURLForStartup(
         cid:Int,page:Int?,scopeToken:VideoPreloadCenter.ScopeToken,cacheContext:VideoDetailCacheApplyContext,
         loadOwner: PlayURLLoadOwner, deferredFallback:inout VideoDetailPlayURLFallback?,
-        timing: inout SharedForegroundPlayURLTiming
+        lookup: StartupPlayURLCacheLookup, cacheLookupExitAt: Double
     ) async -> String? {
-        guard ownsPlayURLLoad(loadOwner), cacheContext.matches(scopeToken),
-              playbackOptions.usesStartupCaches, loadOwner.entryIntent.allowsStartupCache else { return nil }
+        // The joint actor result is only a candidate; do not adopt an old
+        // owner's cache receipt following navigation, scope or part changes.
+        guard ownsPlayURLLoad(loadOwner),cacheContext.matches(scopeToken),
+              playbackOptions.usesStartupCaches,loadOwner.entryIntent.allowsStartupCache else{return nil}
         let bvid = detail.bvid
-        let quality = adaptiveStartupPreferredQuality
-        let cacheLookupEnterAt = CACurrentMediaTime()
-        let lookup = await VideoPreloadCenter.shared.startupPlayURLCacheLookup(
-            for: bvid, cid: cid, page: page, preferredQuality: quality,
-            maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace,
-            scopeToken: scopeToken)
-        let cacheLookupExitAt = CACurrentMediaTime()
-        timing.cacheBegin = cacheLookupEnterAt
-        timing.cacheEnd = cacheLookupExitAt
-        timing.pendingBegin = lookup.pendingJoinBeginAt
-        timing.pendingEnd = lookup.pendingJoinEndAt
-        guard ownsPlayURLLoad(loadOwner) else{return nil}
-        // Attempt-level cache lookup observation; kept separate from the eventually committed candidate.
-        stagePendingStartupPlayURLTrace(
-            bvid: loadOwner.bvid,
-            cid: loadOwner.cid,
-            loadID: loadOwner.loadID,
-            loadStartedAt: loadOwner.context.loadStartedAt,
-            playURLGeneration: loadOwner.generation,
-            playbackScope: loadOwner.context.playbackScope,
-            isCandidateCommit: false
-        ) { tapAt in
-            [
-                "apiCacheLookupEnterMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupEnterAt, since: tapAt),
-                "apiCacheLookupExitMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupExitAt, since: tapAt),
-                "apiPreloadPendingJoinBeginMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinBeginAt, since: tapAt),
-                "apiPreloadPendingJoinEndMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinEndAt, since: tapAt),
-            ]
-        }
         startupTapCacheDisposition=lookup.pendingOrCached == nil ? "miss" : (
             startupTapIntent.map { StartupTapWarmProvenance.disposition(lookup.warmProvenance,tapAt:$0.at) } ?? "unknown")
         // Keep the existing attempt order, provenance and fallback source. The

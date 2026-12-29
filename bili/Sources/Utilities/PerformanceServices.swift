@@ -1066,10 +1066,18 @@ actor VideoPreloadCenter {
     }
     private func ownedCachedPlayURL(for bvid:String,cid:Int,page:Int?,preferredQuality:Int?,scopeToken:ScopeToken?,playableOnly:Bool)->StartupOwnedPlayURL?{
         guard let scope=validatedScope(scopeToken) else{return nil}
+        return ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,
+            validatedScope:scope,keys:pendingRequestKeys(bvid:bvid,cid:cid,page:normalizedPage(page),
+                preferredQuality:preferredQuality,scope:scope),playableOnly:playableOnly)
+    }
+    // Only call from an uninterrupted actor turn after validating the immutable
+    // scope. Both cache projections use the same exact alias key order.
+    private func ownedCachedPlayURL(for bvid:String,cid:Int,page:Int?,preferredQuality:Int?,
+        validatedScope scope:ScopeToken,keys:[RequestKey],playableOnly:Bool)->StartupOwnedPlayURL?{
         let now = Date()
         let otherTTL = playableOnly ? stalePlayablePlayURLTTL : cachedPlayURLTTL
         trimStartupRetention(otherTTL:otherTTL,now:now)
-        for key in pendingRequestKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality,scope:scope){
+        for key in keys{
             guard let entry=startupBroker.freshReady(for:key,now:now,otherTTL:otherTTL) else{continue}
             let lookupIdentity=StartupPlayURLLookupIdentity(bvid:bvid,cid:cid,page:page)
             // An ordinary WBI response can prove its CID even when its cache entry has no page.
@@ -1083,7 +1091,7 @@ actor VideoPreloadCenter {
             else if let preferredQuality,entry.value.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
             let exactVerifiedFallback = preferredQuality.map { q in
                 entry.value.identity==lookupIdentity
-                    && key == requestKey(bvid: bvid, cid: cid, page: normalizedPage(page), preferredQuality: q, scope: scope)
+                    && keys.first == key // exact requested-quality, normalized-page key is first
                     && entry.value.data.verifiedStartupFallback?.matches(bvid: bvid, cid: cid, page: page,
                         requestedQuality: q, networkGeneration: scope.networkEpoch) == true
             } ?? false
@@ -1142,38 +1150,89 @@ actor VideoPreloadCenter {
         _ = await task.value
         return cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: preferredQuality, scopeToken: scope)
     }
+    nonisolated struct ForegroundStartupCacheAdmission: Sendable {
+        let scope: ScopeToken
+        let scopeEnterAt, scopeExitAt: Double
+        let cacheEnterAt, cacheExitAt: Double?
+        let lookup: StartupPlayURLCacheLookup?
+    }
+    /// Match desktop's single owner-turn scope + cache admission. No network
+    /// request, media warmup or new ownership is created here. The UI must
+    /// revalidate its exact logical owner after this await before applying any
+    /// receipt. Account binding remains the existing foreground consumer rule.
+    func foregroundStartupCacheAdmission(for bvid: String, cid: Int, page: Int?,
+        context: VideoDetailCacheApplyContext, cdnPreference: PlaybackCDNPreference,
+        usesStartupCache: Bool, maximumPendingWait: UInt64?) async -> ForegroundStartupCacheAdmission {
+        let scopeEnterAt = CACurrentMediaTime()
+        let scope = foregroundScopeSnapshot(accountScope:context.playbackScope.accountScope,cdnPreference:cdnPreference)
+        let scopeExitAt = CACurrentMediaTime()
+        guard !Task.isCancelled, usesStartupCache, context.matches(scope) else {
+            return .init(scope:scope,scopeEnterAt:scopeEnterAt,scopeExitAt:scopeExitAt,
+                cacheEnterAt:nil,cacheExitAt:nil,lookup:nil)
+        }
+        let cacheEnterAt = CACurrentMediaTime()
+        // No suspension or mutation of scope between the snapshot above and
+        // the initial lookup. Revalidation is mandatory after a pending wait.
+        let lookup = await startupPlayURLCacheLookup(for:bvid,cid:cid,page:page,
+            preferredQuality:context.preferredQuality,maximumPendingWait:maximumPendingWait,
+            validatedScope:scope)
+        return .init(scope:scope,scopeEnterAt:scopeEnterAt,scopeExitAt:scopeExitAt,
+            cacheEnterAt:cacheEnterAt,cacheExitAt:CACurrentMediaTime(),lookup:lookup)
+    }
     func startupPlayURLCacheLookup(
         for bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
         maximumPendingWait: UInt64? = nil, scopeToken: ScopeToken? = nil
     ) async -> StartupPlayURLCacheLookup {
-        let miss = StartupPlayURLCacheLookup(pendingOrCached: nil, playable: nil, stored: nil)
+        let miss = StartupPlayURLCacheLookup(pendingOrCached:nil,playable:nil,stored:nil)
         guard let scope = validatedScope(scopeToken) else { return miss }
-        var stored = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope,playableOnly:false)
+        return await startupPlayURLCacheLookup(for:bvid,cid:cid,page:page,
+            preferredQuality:preferredQuality,maximumPendingWait:maximumPendingWait,validatedScope:scope)
+    }
+    private func startupPlayURLCacheLookup(
+        for bvid:String,cid:Int,page:Int?,preferredQuality:Int?,maximumPendingWait:UInt64?,
+        validatedScope scope:ScopeToken
+    ) async -> StartupPlayURLCacheLookup {
+        let effectivePage = normalizedPage(page)
+        var keys = pendingRequestKeys(bvid:bvid,cid:cid,page:effectivePage,preferredQuality:preferredQuality,scope:scope)
+        var stored = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,
+            validatedScope:scope,keys:keys,playableOnly:false)
         let alreadyReady = stored != nil
         var joinedPending = false
         var pendingJoinBeginAt: Double?
         var pendingJoinEndAt: Double?
-        if !alreadyReady, let task = matchingPendingPlayURLTask(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality) {
-            pendingJoinBeginAt = CACurrentMediaTime()
-            if let maximumPendingWait {
-                if maximumPendingWait > 0,
-                    let _ = try? await PendingTaskDeadline.result(of: task, within: maximumPendingWait) {
-                    // A finished nil payload is still a finished owner, not a
-                    // cache hit; reopen exact authority just as on the old path.
+        if !alreadyReady {
+            let pendingKeys = effectivePage == page ? keys
+                : pendingRequestKeys(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scope:scope)
+            if let task = matchingPendingPlayURLTask(keys:pendingKeys,preferredQuality:preferredQuality) {
+                pendingJoinBeginAt = CACurrentMediaTime()
+                if let maximumPendingWait {
+                    if maximumPendingWait > 0,
+                        let _ = try? await PendingTaskDeadline.result(of: task, within: maximumPendingWait) {
+                        // A finished nil payload is still a finished owner, not a
+                        // cache hit; reopen exact authority just as on the old path.
+                        joinedPending = true
+                    }
+                } else {
+                    _ = await task.value
                     joinedPending = true
                 }
-            } else {
-                _ = await task.value
-                joinedPending = true
+                pendingJoinEndAt = CACurrentMediaTime()
+                guard validatedScope(scope) != nil else {
+                    // Diagnostic evidence of the wait survives account/network
+                    // invalidation; no stale candidate or receipt survives it.
+                    return StartupPlayURLCacheLookup(pendingOrCached:nil,playable:nil,stored:nil,
+                        pendingJoinBeginAt:pendingJoinBeginAt,pendingJoinEndAt:pendingJoinEndAt)
+                }
+                // Rebuild from current validated scope after suspension, then
+                // share the same keys within this uninterrupted actor turn.
+                keys = pendingRequestKeys(bvid:bvid,cid:cid,page:effectivePage,preferredQuality:preferredQuality,scope:scope)
+                stored = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,
+                    validatedScope:scope,keys:keys,playableOnly:false)
             }
-            pendingJoinEndAt = CACurrentMediaTime()
-            guard validatedScope(scope) != nil else { return miss }
-            // Reopen once after the suspension, including a possible late-ready
-            // stored fallback on timeout. Data and receipt come from the same turn.
-            stored = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope,playableOnly:false)
         }
         let pending = alreadyReady || joinedPending ? stored : nil
-        let playable=ownedCachedPlayablePlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope)
+        let playable = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,
+            validatedScope:scope,keys:keys,playableOnly:true)
         return StartupPlayURLCacheLookup(pendingOrCached:pending?.data,playable:playable?.data,stored:stored?.data,
             pendingDisposition:pending==nil ? "miss" : alreadyReady ? "ready" : "joined",
             warmProvenance:pending?.warmProvenance,pendingReceipt:pending?.receipt,playableReceipt:playable?.receipt,storedReceipt:stored?.receipt,
@@ -1204,7 +1263,11 @@ actor VideoPreloadCenter {
     private func matchingPendingPlayURLTask(bvid: String, cid: Int, page: Int?, preferredQuality: Int?) -> Task<
         PlayURLData?, Never
     >? {
-        for key in pendingRequestKeys(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality) {
+        matchingPendingPlayURLTask(keys:pendingRequestKeys(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality),
+            preferredQuality:preferredQuality)
+    }
+    private func matchingPendingPlayURLTask(keys:[RequestKey],preferredQuality:Int?) -> Task<PlayURLData?,Never>? {
+        for key in keys {
             guard let task = startupBroker.pending(for: key)?.task, preferredQuality == nil || key.preferredQuality == preferredQuality
             else { continue }
             return task
@@ -1686,8 +1749,8 @@ actor VideoPreloadCenter {
         )
     }
     private func normalizedPage(_ page: Int?) -> Int? { (page ?? 0) > 1 ? page : nil }
-    private nonisolated static func playURLCodecCachePolicyToken(preferredQuality: Int?) -> String {
-        let preference = VideoCodecPreference.stored()
+    private nonisolated static func playURLCodecCachePolicyToken(preferredQuality: Int?,
+        preference: VideoCodecPreference = VideoCodecPreference.stored()) -> String {
         let policy = preferredQuality == 126
             ? "dolbyAutoStrictV4" : (preference.codecOrder.first == .av1 && PlaybackCodecPolicy.canDecodeAV1
                 ? "av1FirstHardwareV1" : "hevcFirstV2")
@@ -1700,11 +1763,20 @@ actor VideoPreloadCenter {
     }
     private func pendingRequestKeys(bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
         scope: ScopeToken? = nil) -> [RequestKey] {
-        var keys = [requestKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality, scope: scope),
-            requestKey(bvid: bvid, cid: cid, page: page, scope: scope)]
+        // All aliases are a single same-turn projection. Reuse one captured
+        // preference and scope instead of four reads of app settings/network.
+        let captured = scope ?? boundScopeToken()
+        let preference = VideoCodecPreference.stored()
+        let requestedCodec = Self.playURLCodecCachePolicyToken(preferredQuality:preferredQuality,preference:preference)
+        let defaultCodec = preferredQuality == nil ? requestedCodec
+            : Self.playURLCodecCachePolicyToken(preferredQuality:nil,preference:preference)
+        func key(_ page: Int?, quality: Int?, codec: String) -> RequestKey {
+            RequestKey(bvid:bvid,cid:cid,page:page,preferredQuality:quality,codecPolicy:codec,scope:captured)
+        }
+        var keys = [key(page,quality:preferredQuality,codec:requestedCodec),key(page,quality:nil,codec:defaultCodec)]
         if page != nil {
-            keys.append(requestKey(bvid: bvid, cid: cid, page: nil, preferredQuality: preferredQuality, scope: scope))
-            keys.append(requestKey(bvid: bvid, cid: cid, page: nil, scope: scope))
+            keys.append(key(nil,quality:preferredQuality,codec:requestedCodec))
+            keys.append(key(nil,quality:nil,codec:defaultCodec))
         }
         var seen = Set<RequestKey>()
         return keys.filter { seen.insert($0).inserted }
