@@ -114,6 +114,96 @@ nonisolated enum SharedRelayStartupExecution {
         }
     }
 
+    /// Both tasks have already been started by this preparation owner. Observer
+    /// cancellation never implicitly cancels a borrowed task or waits for its
+    /// cancellation to drain. Producer cancellation is explicit and scoped.
+    /// Workers already have bounded transport deadlines; an observer still
+    /// awaiting a cancelled worker owns no media or adapter and exits when it returns.
+    enum JoinBoundary: Sendable, Equatable {
+        case videoAdmissionFirst
+        case bothBeforeAdmission
+    }
+    enum EarlyAudioAction: Sendable {
+        case wait
+        case retireOwnedVideo
+        /// Synchronous adapter recovery already transitioned the exact owner.
+        case ownerTransitioned
+    }
+    enum Joined<Audio: Sendable>: Sendable {
+        case video(Result, Audio?)
+        case earlyAudio(Audio)
+        case cancelled
+    }
+    private enum PreparationEvent<Audio: Sendable>: Sendable {
+        case video(Result)
+        case audio(Audio)
+    }
+
+    /// The desktop video-admission callback may immediately switch the signed
+    /// representation on failed video proof; its existing subsequent audio
+    /// wait owns that round. An adapter requiring the full pair instead waits
+    /// for both. Early audio is considered only before the video admission,
+    /// and the adapter supplies typed evidence, not a platform permission.
+    @MainActor static func collect<Audio: Sendable>(
+        video: Task<Result, Never>,
+        audio: Task<Audio, Never>?,
+        boundary: JoinBoundary,
+        stopOwnedVideo: @escaping @Sendable () -> Void,
+        onEarlyAudio: @MainActor (Audio) -> EarlyAudioAction
+    ) async -> Joined<Audio> {
+        let (events, continuation) = AsyncStream<PreparationEvent<Audio>>.makeStream(
+            bufferingPolicy: .bufferingOldest(2))
+        let videoObserver = Task.detached(priority: .userInitiated) {
+            let value = await video.value
+            if !Task.isCancelled { continuation.yield(.video(value)) }
+        }
+        let audioObserver = audio.map { task in
+            Task.detached(priority: .userInitiated) {
+                let value = await task.value
+                if !Task.isCancelled { continuation.yield(.audio(value)) }
+            }
+        }
+        defer {
+            continuation.finish()
+            videoObserver.cancel()
+            audioObserver?.cancel()
+        }
+        return await withTaskCancellationHandler {
+            var receivedVideo: Result?
+            var receivedAudio: Audio?
+            for await event in events {
+                guard !Task.isCancelled else { return .cancelled }
+                switch event {
+                case .video(let result):
+                    receivedVideo = result
+                case .audio(let result):
+                    receivedAudio = result
+                    if receivedVideo == nil {
+                        switch onEarlyAudio(result) {
+                        case .wait: break
+                        case .retireOwnedVideo:
+                            video.cancel()
+                            stopOwnedVideo()
+                            return .earlyAudio(result)
+                        case .ownerTransitioned:
+                            return .earlyAudio(result)
+                        }
+                    }
+                }
+                if let receivedVideo,
+                   boundary == .videoAdmissionFirst || audio == nil || receivedAudio != nil {
+                    return .video(receivedVideo, receivedAudio)
+                }
+            }
+            return .cancelled
+        } onCancel: {
+            continuation.finish()
+            video.cancel()
+            audio?.cancel()
+            stopOwnedVideo()
+        }
+    }
+
     static func launch(
         start: @escaping @Sendable () async throws -> URL,
         stop: @escaping @Sendable () -> Void

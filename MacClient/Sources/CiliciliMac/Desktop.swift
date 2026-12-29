@@ -779,7 +779,6 @@ nonisolated struct MacRelatedReturnStack {
     }
     private var pendingNativeURL:URL?
     private var audioPrecheckTask:Task<MacAudioPrecheckResult,Never>?
-    private var earlyTerminalAudioTask:Task<Void,Never>?
     // Optional C1 experiment only. One task and one bound proof on this existing
     // native attempt. Never passed into the native command yet.
     private var pendingReadyAudioAdmission:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?
@@ -1308,7 +1307,6 @@ nonisolated struct MacRelatedReturnStack {
         cancelEarlyAudioRefresh()
         surfaceWaitTask?.cancel();surfaceWaitTask=nil
         disposeActiveBackupProbeLease()
-        earlyTerminalAudioTask?.cancel();earlyTerminalAudioTask=nil
         // The detached start may not have entered its cancellation handler yet.
         // Close only this still-pending relay now, not a submitted/retained one.
         if let op=relayStartOp {relayStartOp=nil;op.cancel();nativeRelay?.stop()}
@@ -1523,9 +1521,17 @@ nonisolated struct MacRelatedReturnStack {
             // it owns the original relay's cancellation and unchanged deadline.
             let startOp=SharedRelayStartupExecution.launch(start:{try await relay.start()},stop:{relay.stop()})
             relayStartOp=startOp
+            let earlyAudioHandler=createsInitialAudioPrecheck && audioPrecheckTask != nil
+                ? earlyTerminalAudioFirstHandler(plan:plan,relay:relay,mediaID:mediaID,attempt:attempt,
+                    deadline:started+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000)
+                : nil
+            let observedAudio=earlyAudioHandler != nil ? audioPrecheckTask:nil
             relayStartTask=Task{@MainActor [weak self] in
-                guard let self else{startOp.cancel();relay.stop();return}
-                let startResult=await withTaskCancellationHandler{await startOp.value}onCancel:{startOp.cancel();relay.stop()}
+                guard let self else{startOp.cancel();observedAudio?.cancel();relay.stop();return}
+                let joined=await SharedRelayStartupExecution.collect(video:startOp,audio:observedAudio,
+                    boundary:.videoAdmissionFirst,stopOwnedVideo:{relay.stop()},
+                    onEarlyAudio:{result in earlyAudioHandler?(result) ?? .wait})
+                guard case .video(let startResult,let joinedAudio)=joined else{return}
                 let actorReturnAt=CACurrentMediaTime()
                 let localURL=startResult.url
                 guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
@@ -1582,7 +1588,7 @@ nonisolated struct MacRelatedReturnStack {
                 }
                 if let localURL {
                     self.relayStage="中继已接管 · \(elapsed) ms"
-                    self.launchNative(url:localURL,relay:relay,mediaID:mediaID,attempt:attempt)
+                    self.launchNative(url:localURL,relay:relay,mediaID:mediaID,attempt:attempt,joinedAudio:joinedAudio)
                     emitPreflightDiag()
                     return
                 }
@@ -1696,14 +1702,10 @@ nonisolated struct MacRelatedReturnStack {
                 }
                 self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
                 self.selectedRoute = .selected(url:candidate)
-                self.launchNative(url:candidate,relay:nil,mediaID:mediaID,attempt:attempt)
+                self.launchNative(url:candidate,relay:nil,mediaID:mediaID,attempt:attempt,joinedAudio:joinedAudio)
             }
             if !singleOpenEnabled,let origin=experimentalOrigin,let precheck=audioPrecheckTask {
                 beginExperimentalAudioProof(origin:origin,precheck:precheck,relay:relay)
-            }
-            if createsInitialAudioPrecheck,let precheck=audioPrecheckTask {
-                beginEarlyTerminalAudioFirst(plan:plan,relay:relay,mediaID:mediaID,attempt:attempt,precheck:precheck,
-                    deadline:started+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000)
             }
         }catch{
             // Listener construction failure is not evidence the media route is bad. Match
@@ -1715,9 +1717,9 @@ nonisolated struct MacRelatedReturnStack {
     /// Only the initial, owned audio probe may move its already-bounded fresh
     /// exact recovery ahead of video proof. The ordinary join remains the sole
     /// consumer unless this callback synchronously commits the recovery.
-    private func beginEarlyTerminalAudioFirst(plan:MacDeclaredPlaybackPlan,relay:MPVStableVideoRangeRelay,
-        mediaID:UUID,attempt:UUID,precheck:Task<MacAudioPrecheckResult,Never>,deadline:Double){
-        guard MacEarlyTerminalAudioFirstPolicy.enabled,earlyTerminalAudioTask==nil,
+    private func earlyTerminalAudioFirstHandler(plan:MacDeclaredPlaybackPlan,relay:MPVStableVideoRangeRelay,
+        mediaID:UUID,attempt:UUID,deadline:Double)->(@MainActor (MacAudioPrecheckResult)->SharedRelayStartupExecution.EarlyAudioAction)?{
+        guard MacEarlyTerminalAudioFirstPolicy.enabled,
               generation==mediaID,nativeSession.ownsPreparation(attempt),nativeRelay===relay,
               audioLaunchTask==nil,preNativeAudioRound==1,audioRecoveryRefreshAttempts==0,
               audioRecoveryCompatibilityAttempts==0,recoveryAttemptCount==0,!plan.usesAudioCompatibilityFallback,
@@ -1734,11 +1736,10 @@ nonisolated struct MacRelatedReturnStack {
               relay.scope.approvedURLs.allSatisfy({url in plan.videoCandidates.contains(url) && !url.isPCDNOrMCDNURL}),
               relay.scope.sessionID==attempt.uuidString,
               relay.scope.accountScope==(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
-        else{return}
+        else{return nil}
         let loadID=playURLLoadCoordinator.activeLoadID
-        guard playURLLoadCoordinator.owns(loadID) else{return}
-        earlyTerminalAudioTask=Task{@MainActor [weak self] in
-            let result=await precheck.value
+        guard playURLLoadCoordinator.owns(loadID) else{return nil}
+        return { [weak self] result in
             guard let self,!Task.isCancelled,self.generation==mediaID,self.nativeSession.ownsPreparation(attempt),
                   self.nativeRelay===relay,self.audioLaunchTask==nil,self.preNativeAudioRound==1,
                   self.playURLLoadCoordinator.owns(loadID),self.startupTapIntent==tap,
@@ -1753,7 +1754,7 @@ nonisolated struct MacRelatedReturnStack {
                   result.verifiedPlayableURLs.isEmpty,result.outcome.deferredInitialPrimary==nil,
                   result.outcome.audioFiles.isEmpty,(result.outcome.fallbackAudio ?? []).isEmpty,
                   result.compatiblePrepared==nil,result.consumedCompatibleProof==nil,result.committedCompatiblePlan==nil
-            else{return}
+            else{return .wait}
             let receipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
                 confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
                 unconfirmed:result.outcome.unconfirmedProbeURLs,diagnosticProbePlan:result.outcome.diagnosticProbePlan)
@@ -1766,9 +1767,9 @@ nonisolated struct MacRelatedReturnStack {
                 denied302:result.exactDenied302URLs,allUnavailable:result.outcome.allConfirmedUnavailable,
                 ownerPreparing:self.nativeSession.ownsPreparation(attempt),ordinaryJoinStarted:self.audioLaunchTask != nil,
                 exactContext:true,refreshBudgetAvailable:budget,now:CACurrentMediaTime(),deadline:deadline)
-            else{return}
+            else{return .wait}
             guard SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:self.audioLaunchTask != nil,
-                evidence:.exactRedirectRecoveryAuthorized) else{return}
+                evidence:.exactRedirectRecoveryAuthorized) else{return .wait}
             // No suspension between eligibility and existing recovery's budget
             // reservation. Its owner transition cancels the obsolete video,
             // this observer, and the original precheck. Never score its cancel.
@@ -1786,6 +1787,10 @@ nonisolated struct MacRelatedReturnStack {
             MacPlaybackDiagLogger.write(fields)
             result.outcome.backupProbeLease?.dispose()
             self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"earlyConfirmed302",receipt:receipt)
+            // The existing handler may reject the recovery. In that case,
+            // continue waiting for the original video (never cancel it here).
+            return self.nativeRelay !== relay || !self.nativeSession.ownsPreparation(attempt)
+                ? .ownerTransitioned : .wait
         }
     }
 
@@ -1799,7 +1804,7 @@ nonisolated struct MacRelatedReturnStack {
             && plan.manualManifest?.bvid==current?.bvid && plan.manualManifest?.cid==currentCID
     }
     private func launchNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID,
-        recheckedCompatiblePlan:MacDeclaredPlaybackPlan?=nil){
+        recheckedCompatiblePlan:MacDeclaredPlaybackPlan?=nil,joinedAudio:MacAudioPrecheckResult?=nil){
         if let committed=recheckedCompatiblePlan,
            !matchesCommittedCompatiblePlan(committed,relay:relay,mediaID:mediaID,attempt:attempt){
             guard generation==mediaID,nativeGeneration==attempt else{return}
@@ -1809,7 +1814,9 @@ nonisolated struct MacRelatedReturnStack {
             guard let precheck=audioPrecheckTask else{playbackIssue=DASHAudioRecovery.exhausted;loadingPlayback=false;stopRelay(next:.terminal);return}
             let round=preNativeAudioRound
             audioLaunchTask=Task{@MainActor [weak self] in
-                var result=await withTaskCancellationHandler{await precheck.value}onCancel:{precheck.cancel()}
+                var result:MacAudioPrecheckResult
+                if let joinedAudio {result=joinedAudio}
+                else{result=await withTaskCancellationHandler{await precheck.value}onCancel:{precheck.cancel()}}
                 let audioActorReturnAt=CACurrentMediaTime()
                 guard let self,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
                       self.preNativeAudioRound==round else{

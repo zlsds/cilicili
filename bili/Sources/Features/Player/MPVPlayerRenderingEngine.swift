@@ -5248,59 +5248,22 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             var didEarlyShortCircuitAudio = false
             if let relay = startedRelay, let relayTask = relayStartTask {
                 let relayOutcome: (url: URL?, elapsedMs: Double)?
-                if let audioTask = audioPrecheckTask {
-                    enum PreflightRaceResult: Sendable {
-                        case relay(url: URL?, elapsedMs: Double)
-                        case audio(MPVAudioStartupPrecheck.Outcome)
-                    }
-                    let raced: (relay: (url: URL?, elapsedMs: Double)?, audio: MPVAudioStartupPrecheck.Outcome?, shortCircuited: Bool) =
-                        await withTaskCancellationHandler {
-                            await withTaskGroup(of: PreflightRaceResult.self) { group in
-                                group.addTask {
-                                    let r = await relayTask.value
-                                    return .relay(url: r.url, elapsedMs: r.elapsedMs)
-                                }
-                                group.addTask {
-                                    let a = await audioTask.value
-                                    return .audio(a)
-                                }
-                                var gotRelay: (url: URL?, elapsedMs: Double)?
-                                var gotAudio: MPVAudioStartupPrecheck.Outcome?
-                                var shortCircuited = false
-                                while let next = await group.next() {
-                                    switch next {
-                                    case let .relay(url, elapsedMs):
-                                        gotRelay = (url, elapsedMs)
-                                    case let .audio(outcome):
-                                        gotAudio = outcome
-                                        if SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:gotRelay != nil,
-                                            evidence:outcome.noUsableAudioThisAttempt ? .currentAttemptTerminal:.notTerminal) {
-                                            shortCircuited = true
-                                            relayTask.cancel()
-                                            relay.stop()
-                                            group.cancelAll()
-                                            return (nil, gotAudio, true)
-                                        }
-                                    }
-                                }
-                                return (gotRelay, gotAudio, shortCircuited)
-                            }
-                        } onCancel: {
-                            relayTask.cancel()
-                            audioTask.cancel()
-                            relay.stop()
-                        }
-                    relayOutcome = raced.relay
-                    preloadedAudioOutcome = raced.audio
-                    didEarlyShortCircuitAudio = raced.shortCircuited
-                } else {
-                    relayOutcome = await withTaskCancellationHandler {
-                        let r = await relayTask.value
-                        return (r.url, r.elapsedMs)
-                    } onCancel: {
-                        relayTask.cancel()
-                        relay.stop()
-                    }
+                let joined=await SharedRelayStartupExecution.collect(video:relayTask,audio:audioPrecheckTask,
+                    boundary:.bothBeforeAdmission,stopOwnedVideo:{relay.stop()},onEarlyAudio:{outcome in
+                        SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:false,
+                            evidence:outcome.noUsableAudioThisAttempt ? .currentAttemptTerminal:.notTerminal)
+                            ? .retireOwnedVideo : .wait
+                    })
+                switch joined {
+                case .video(let result,let audio):
+                    relayOutcome=(result.url,result.elapsedMs)
+                    preloadedAudioOutcome=audio
+                case .earlyAudio(let audio):
+                    relayOutcome=nil
+                    preloadedAudioOutcome=audio
+                    didEarlyShortCircuitAudio=true
+                case .cancelled:
+                    return
                 }
                 if didEarlyShortCircuitAudio {
                     if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
