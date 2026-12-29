@@ -1051,6 +1051,94 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         return MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
     }
 
+    /// Typed external presentation projection, not a replacement for the
+    /// current DASH plan or its recovery budget. No signed URL synthesis.
+    nonisolated struct CastProjection:Sendable,CustomStringConvertible {
+        let url:URL
+        let backups:[URL]
+        let quality:Int
+        let data:PlayURLData
+        let expiresAt:Date
+        let requiresHeaderProxy:Bool
+        var description:String {"CastProjection(redacted)"}
+    }
+    nonisolated static func declaredCastProjection(data:PlayURLData,expiresAt:Date,requestedQuality:Int,
+        original:MacDeclaredPlaybackPlan,requiresHeaderProxy:Bool)->CastProjection? {
+        guard PlayURLMediaExpiration.isReusable(expirationDate:expiresAt),
+              data.code.map({$0==0}) ?? true,data.durl?.count==1,
+              let actual=data.quality,actual>0,actual<=requestedQuality else{return nil}
+        // Never mistake a DASH video representation or one segment of a
+        // multipart declaration for a complete externally playable movie.
+        let integrated=PlayURLData(code:data.code,message:data.message,durl:data.durl,dash:nil,
+            quality:actual,acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,
+            supportFormats:data.supportFormats,lastPlayTime:nil,lastPlayCID:nil)
+        guard let plan=MacDeclaredPlaybackPlan.resolve(data:integrated,scope:original.scope,
+            credentialVersion:original.credentialVersion,accountMID:original.accountMID,codec:.automatic,
+            preferredQuality:actual,requiresHardwareDecode:false,networkSelection:original.networkSelection,
+            streamSource:original.streamSource),SharedReferenceDASHPreparation.isSingleProgressive(plan),
+              plan.variant.quality==actual,let primary=plan.variant.videoURL,
+              plan.videoCandidates.contains(primary) else{return nil}
+        return .init(url:primary,backups:plan.videoCandidates.filter{$0 != primary},quality:actual,
+            data:integrated,expiresAt:expiresAt,requiresHeaderProxy:requiresHeaderProxy)
+    }
+    /// An explicit external format request uses the same Catalog credential,
+    /// risk, signed declaration, network and current-owner fences as playback.
+    /// TV projection remains first; only typed compatibility/empty-format
+    /// failure can enter the existing HTML5 WBI single-DURL fallback.
+    func castProjection(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,requestedQuality:Int,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws->CastProjection {
+        try Task.checkCancellation()
+        guard requestedQuality>0,cid>0,ownerIsCurrent(),isCurrentSelection(original),
+              let manifest=original.manualManifest,manifest.bvid==movie.bvid,manifest.cid==cid else{throw CatalogError.changedScope}
+        let auth=snapshot(),key=startupKey(movie,auth:auth)
+        let fence:@MainActor @Sendable ()->Bool={[weak self] in
+            guard let self else{return false}
+            return ownerIsCurrent() && self.isCurrentSelection(original) && self.isPlayURLRequestCurrent(movie,auth:auth,key:key)
+        }
+        try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+        // A currently declared complete progressive movie can be reused without
+        // another HTTP request. Do not mistake normal DASH data for a cast URL.
+        if manifest.data.quality==requestedQuality,
+           let existing=Self.declaredCastProjection(data:manifest.data,expiresAt:manifest.expiresAt,
+                requestedQuality:requestedQuality,original:original,requiresHeaderProxy:true) {return existing}
+        let referer="https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(movie.bvid))"
+        func freshProjection(_ data:PlayURLData,proxy:Bool)throws->CastProjection? {
+            try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+            if let code=data.code,code != 0{throw BiliAPIError.api(code:code,message:data.message)}
+            let expiry=PlayURLMediaExpiration.expirationDate(for:data,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
+            return Self.declaredCastProjection(data:data,expiresAt:expiry,requestedQuality:requestedQuality,
+                original:original,requiresHeaderProxy:proxy)
+        }
+        if let objectID=movie.pgcEpisodeID ?? movie.aid ?? BiliVideoID.bvToAV(movie.bvid),objectID>0 {
+            let profile=BiliAppSigner.Profile.androidLogin
+            var query=["actionKey":"appkey","cid":String(cid),"fourk":"1","is_proj":"1",
+                "object_id":String(objectID),"mobi_app":"android","platform":"android",
+                "playurl_type":movie.isPGC ? "2":"1","protocol":"0","qn":String(requestedQuality)]
+            if let accessKey=auth.accessKey,!accessKey.isEmpty {
+                query["access_key"]=accessKey;query["mobile_access_key"]=accessKey
+            }
+            do {
+                let data=try await get("/x/tv/playurl",BiliAppSigner.sign(query,profile:profile),PlayURLData.self,
+                    auth:auth,purpose:.playback,referer:referer,userAgent:profile.userAgent,extraFence:fence).0
+                if let projection=try freshProjection(data,proxy:false){return projection}
+            }catch {
+                try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+                guard SharedFullPlayURLFallbackTransaction.permitsAuthenticatedContinuation(after:error) else{throw error}
+            }
+        }
+        // PGC identity cannot be reinterpreted as another UGC request when the
+        // typed TV projection fails. Keep the current native player intact.
+        guard !movie.isPGC else{throw CatalogError.unsupported}
+        let keys=try await wbi(auth,purpose:.playback,extraFence:fence)
+        let identifier=BiliVideoID.playURLIdentifierQueryItem(for:movie.bvid)
+        let params=[identifier.key:identifier.value,"cid":String(cid),"qn":String(requestedQuality),
+            "fnval":"1","fnver":"0","fourk":"1","platform":"html5","high_quality":"1"]
+        let data=try await get("/x/player/wbi/playurl",WBISigner.sign(params,keys:keys),PlayURLData.self,
+            auth:auth,purpose:.playback,referer:referer,userAgent:BiliSharedPlayURLQuery.userAgent(for:.web),extraFence:fence).0
+        guard let projection=try freshProjection(data,proxy:true) else{throw CatalogError.unsupported}
+        return projection
+    }
+
     /// Refresh a current declaration, not an audio failure. The exact selected
     /// video and audio spec (or single integrated DURL) must survive; an expired
     /// address or an AV/HLS transport terminal cannot authorize a codec/quality/
