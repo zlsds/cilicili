@@ -537,8 +537,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             // Only the exact reserved owner can transfer its real handle;
             // /view is still usable if no raw flight survived verification.
             let adoptedWBI:PreloadedSearchWBI?
-            if let reservation,let selectedCID,
-               let transfer=reservation.take(ownerID:reservation.ownerID,bvid:value.bvid,cid:selectedCID,currentScope:expectedKey) {
+            if let reservation,let selectedCID,let verifiedBVID=value.bvid,
+               let transfer=reservation.take(ownerID:reservation.ownerID,bvid:verifiedBVID,cid:selectedCID,currentScope:expectedKey) {
                 let handle=transfer.handle
                 if handle.cid==selectedCID,handle.key==expectedKey,handle.rawOwnerID==transfer.ownerID,
                    handle.queryQuality==SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(
