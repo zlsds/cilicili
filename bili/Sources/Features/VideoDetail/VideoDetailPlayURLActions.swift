@@ -307,6 +307,10 @@ extension VideoDetailViewModel {
         return trimmed.isEmpty ? "-" : String(trimmed.map { $0.isWhitespace || $0 == "|" ? "_" : $0 })
     }
     func loadPlayURL(entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil,authoritativeDemand:MobileAuthoritativeDemandOwner?=nil) async {
+        if let offlineCID=playbackOptions.explicitOfflineCID {
+            loadExplicitOfflinePlayback(cid:selectedCID ?? offlineCID)
+            return
+        }
         if isMacReferenceRoute {
             // No silent fallback to the independent old mobile coordinator:
             // manual/resume/recovery are explicitly outside this cold reference.
