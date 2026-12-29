@@ -887,10 +887,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if pendingStartupResume?.time == proposed { pendingStartupResume = nil }
         if validated <= 0.25 { didApplyResumeTime = true }
     }
-    @discardableResult func saveReferenceHistoryProgress(_ time: Double, duration: Double?) -> Bool {
+    var referenceHistoryAncillaryProgressAllowed: Bool {
+        referenceHistoryBinding?.isCurrent ?? (referencePlaybackContext == nil)
+    }
+    @discardableResult func saveReferenceHistoryProgress(_ time: Double, duration: Double?,
+                                                         bvid: String? = nil, cid: Int? = nil) -> Bool {
         // The shared reference route can never fall through to the old writer
         // even if its history binding was not yet configured.
         guard let binding = referenceHistoryBinding else { return referencePlaybackContext != nil }
+        guard bvid == nil || bvid == binding.movie.bvid, cid == nil || cid == binding.cid else { return true }
         if hasPresentedPlayback { binding.recordPresented() }
         binding.saveProgress(time, duration: duration)
         return true
@@ -908,9 +913,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
               let seek = binding.takeLate(ready: hasPresentedPlayback && engine.hasMedia,
                 editingSeek: isUserSeeking, paused: !wantsAutoplay || !snapshot.isPlaying,
                 position: pos, duration: duration) else { return false }
-        guard let target = mpv.applyReferenceLateHistorySeek(seek, diagnosticsOwnerID: binding.diagnosticsOwnerID) else { return false }
-        updatePlaybackTime(target, force: true, countsAsNaturalPlayback: false, isExplicitSeek: false)
-        return true
+        // Queued authorization can still be revoked. Native observations,
+        // not an optimistic UI assignment, own the actual resumed time.
+        return mpv.applyReferenceLateHistorySeek(seek, diagnosticsOwnerID: binding.diagnosticsOwnerID) != nil
     }
     private let startupResumePolicy: PlayerStartupResumePolicy
     @ObservationIgnored private var engine: PlayerRenderingEngine
