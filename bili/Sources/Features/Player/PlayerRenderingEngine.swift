@@ -73,6 +73,32 @@ struct PlayerStreamSource: Equatable, Sendable {
 /// OS presentation/decoder adapter for an actual shared Mac-reference
 /// media owner. PiP, lock-screen/background and AV engine transitions consume
 /// this exact current signed plan, not a separately selected URL.
+/// A single already-approved native load may cross the engine's dispatch
+/// queue. Revocation is synchronous; this is not an additional media grant.
+nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
+    let id=UUID()
+    let ownerID:UUID
+    let generation:Int
+    private let lock=NSLock()
+    private var state:State = .pending
+    private enum State {case pending,issued,retired}
+    private let validate:@Sendable ()->Bool
+    init(ownerID:UUID,generation:Int,validate:@escaping @Sendable ()->Bool) {
+        self.ownerID=ownerID;self.generation=generation;self.validate=validate
+    }
+    func permitsPending(generation:Int)->Bool {
+        self.generation==generation && lock.withLock{state == .pending} && validate()
+    }
+    func claim(generation:Int)->Bool {
+        guard self.generation==generation,validate() else{return false}
+        return lock.withLock {
+            guard state == .pending else{return false}
+            state = .issued;return true
+        }
+    }
+    var wasIssued:Bool {lock.withLock{state == .issued}}
+    func retire(){lock.withLock{state = .retired}}
+}
 @MainActor final class ReferencePlaybackContext {
     let receipt:MobileMacReferencePlaybackReceipt
     private(set) var recoveryOwner:SharedReferenceDASHRecoveryOwner
@@ -81,7 +107,21 @@ struct PlayerStreamSource: Equatable, Sendable {
     private(set) var planGeneration:UInt64=0
     private var presentationOwner:UUID?
     private var nativeSubmission:(owner:UUID,attempt:MPVDirectVideoOpenReceipt.Attempt,revision:UInt64)?
-    func beginNativePreparation(ownerID:UUID){if owns(ownerID:ownerID){nativeSubmission=nil}}
+    private var nativeQueuePermit:SharedReferenceNativeQueuePermit?
+    private func retireNativeQueuePermit(){nativeQueuePermit?.retire();nativeQueuePermit=nil}
+    func beginNativePreparation(ownerID:UUID){if owns(ownerID:ownerID){retireNativeQueuePermit();nativeSubmission=nil}}
+    func issueNativeQueuePermit(ownerID:UUID,generation:Int,plan:MacDeclaredPlaybackPlan,
+        validate:@escaping @Sendable ()->Bool)->SharedReferenceNativeQueuePermit? {
+        guard owns(ownerID:ownerID),canAdoptRecoveredPlan(plan),
+              MacEarlyAudioRefreshOwnership.matchesPlanIdentity(currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback) else{return nil}
+        retireNativeQueuePermit()
+        let permit=SharedReferenceNativeQueuePermit(ownerID:ownerID,generation:generation,validate:validate)
+        nativeQueuePermit=permit;return permit
+    }
+    func markNativeQueueIssued(_ permit:SharedReferenceNativeQueuePermit) {
+        guard nativeQueuePermit===permit,permit.wasIssued,owns(ownerID:permit.ownerID) else{return}
+        markNativeSubmitted(ownerID:permit.ownerID,attempt:.mobile(permit.generation))
+    }
     func markNativeSubmitted(ownerID:UUID,attempt:MPVDirectVideoOpenReceipt.Attempt){
         if owns(ownerID:ownerID){nativeSubmission=(ownerID,attempt,planGeneration)}
     }
@@ -103,10 +143,12 @@ struct PlayerStreamSource: Equatable, Sendable {
     func owns(ownerID:UUID)->Bool {!retired && presentationOwner==ownerID && isCurrentScope()}
     func transfer(from old:UUID,to new:UUID)->Bool {
         guard old != new,owns(ownerID:old) else{return false}
+        retireNativeQueuePermit();nativeSubmission=nil
         presentationOwner=new;return true
     }
     func retire(ownerID:UUID) {
         guard presentationOwner==ownerID,!retired else{return}
+        retireNativeQueuePermit();nativeSubmission=nil
         retired=true;presentationOwner=nil;recoveryOwner.retire();receipt.retire()
     }
     func isCurrentScope()->Bool {!retired && receipt.isCurrentScope() && securityOwner()}
@@ -118,12 +160,13 @@ struct PlayerStreamSource: Equatable, Sendable {
     /// automatic retry or another refresh budget for the failed one.
     func resetExplicitRecovery(ownerID:UUID)->Bool {
         guard owns(ownerID:ownerID),let catalog=receipt.catalogIfCurrent else{return false}
-        recoveryOwner.retire();nativeSubmission=nil
+        retireNativeQueuePermit();recoveryOwner.retire();nativeSubmission=nil
         recoveryOwner=SharedReferenceDASHRecoveryOwner(mediaID:receipt.id,movie:receipt.movie,cid:receipt.cid,catalog:catalog)
         return true
     }
     func adoptManualPlan(_ candidate:MacDeclaredPlaybackPlan,ownerID:UUID)->Bool {
         guard owns(ownerID:ownerID),canAdoptRecoveredPlan(candidate),let catalog=receipt.catalogIfCurrent else{return false}
+        retireNativeQueuePermit();nativeSubmission=nil
         recoveryOwner.retire()
         recoveryOwner=SharedReferenceDASHRecoveryOwner(mediaID:receipt.id,movie:receipt.movie,cid:receipt.cid,catalog:catalog)
         currentPlan=candidate;planGeneration &+= 1
@@ -136,6 +179,7 @@ struct PlayerStreamSource: Equatable, Sendable {
               canAdoptRecoveredPlan(candidate),
               let source=Self.source(plan:candidate,base:base,position:base.resumeTime,mode:base.playbackContentMode,forAV:false),
               apply(source) else{return nil}
+        retireNativeQueuePermit()
         currentPlan=candidate;planGeneration &+= 1
         onPlanCommitted?(candidate)
         return source
