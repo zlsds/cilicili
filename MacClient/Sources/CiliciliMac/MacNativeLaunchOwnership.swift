@@ -105,26 +105,28 @@ nonisolated enum MacPreNativeVideoRetentionPolicy {
         guard let manifest=plan.manualManifest,manifest.bvid==bvid,manifest.cid==cid else{return false}
         return PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt,now:now)
     }
+    static func audioRound(_ plan:MacDeclaredPlaybackPlan,bvid:String?,cid:Int?) -> SharedAudioRecoveryVideoRetention.AudioRound? {
+        guard let manifest=plan.manualManifest,manifest.bvid==bvid,manifest.cid==cid,
+              let video=plan.variant.videoStream,MacRenditionKey(plan.variant) != nil,
+              let selectedURL=plan.variant.videoURL else{return nil}
+        let declaration=SharedAudioRecoveryVideoRetention.Declaration(bvid:manifest.bvid,cid:manifest.cid,
+            accountMID:plan.accountMID,credentialVersion:plan.credentialVersion,
+            accountScope:(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
+            networkScope:plan.scope,networkSelection:plan.networkSelection,streamSource:plan.streamSource,
+            requiresHardwareDecode:plan.requiresHardwareDecode,prefersBackup:manifest.backup,cellular:manifest.cellular,
+            video:video,quality:plan.variant.quality,range:plan.variant.dynamicRange,selectedURL:selectedURL.absoluteString,
+            orderedVideoURLs:plan.videoCandidates.map(\.absoluteString),reusableUntil:manifest.expiresAt)
+        return .init(video:declaration,variant:plan.variant,candidates:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates)
+    }
     static func sameAudioRound(_ retained:MacDeclaredPlaybackPlan,_ current:MacDeclaredPlaybackPlan,
         bvid:String?,cid:Int?,now:Date=Date())->Bool {
-        retained.variant==current.variant &&
-        retained.audioCandidates.map(\.absoluteString)==current.audioCandidates.map(\.absoluteString) &&
-        retained.knownFailedAudioCandidates==current.knownFailedAudioCandidates &&
-        sameDeclaration(retained,current,bvid:bvid,cid:cid,now:now)
+        guard let retained=audioRound(retained,bvid:bvid,cid:cid),let current=audioRound(current,bvid:bvid,cid:cid) else{return false}
+        return retained==current && retained.video.reusable(now:now)
     }
     static func sameDeclaration(_ old:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan,
         bvid:String?,cid:Int?,now:Date=Date())->Bool {
-        guard old.scope==next.scope,old.credentialVersion==next.credentialVersion,old.accountMID==next.accountMID,
-              old.networkSelection==next.networkSelection,old.networkSelection.isAutomatic,
-              old.streamSource==next.streamSource,old.requiresHardwareDecode==next.requiresHardwareDecode,
-              let video=old.variant.videoStream,video==next.variant.videoStream,
-              let rendition=MacRenditionKey(old.variant),rendition==MacRenditionKey(next.variant),
-              old.variant.videoURL?.absoluteString==next.variant.videoURL?.absoluteString,
-              !old.videoCandidates.isEmpty,old.videoCandidates.map(\.absoluteString)==next.videoCandidates.map(\.absoluteString),
-              let a=old.manualManifest,let b=next.manualManifest,a.bvid==b.bvid,a.cid==b.cid,
-              a.bvid==bvid,a.cid==cid,a.backup==b.backup,a.cellular==b.cellular,
-              a.expiresAt==b.expiresAt,PlayURLMediaExpiration.isReusable(expirationDate:a.expiresAt,now:now)
-        else{return false}
-        return true
+        guard let old=audioRound(old,bvid:bvid,cid:cid),let next=audioRound(next,bvid:bvid,cid:cid) else{return false}
+        return SharedAudioRecoveryVideoRetention.sameDeclaration(old.video,next.video,now:now) &&
+            SharedAudioRecoveryVideoRetention.sameVideoRendition(old.variant,next.variant)
     }
 }

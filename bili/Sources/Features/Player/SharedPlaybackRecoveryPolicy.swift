@@ -37,6 +37,126 @@ nonisolated struct PlaybackSourceContextScope: Equatable, Hashable, Sendable {
     var probeConfiguration: String? = nil
 }
 
+/// Current video-owned audio recovery. Declarations are immutable values;
+/// a receipt carries no socket or audio bytes and cannot substitute for the
+/// actual live Relay's strict, unsubmitted 206 verification.
+nonisolated enum SharedAudioRecoveryVideoRetention {
+    static func sameVideoRendition(_ old:PlayVariant,_ next:PlayVariant)->Bool {
+        old.videoURL != nil && old.videoURL?.absoluteString==next.videoURL?.absoluteString &&
+            old.videoStream==next.videoStream && old.quality==next.quality && old.dynamicRange==next.dynamicRange
+    }
+
+    struct Declaration:Equatable,Sendable {
+        let bvid:String
+        let cid:Int
+        let accountMID:Int?
+        let credentialVersion:Int
+        let accountScope:String
+        let networkScope:PlaybackCDNRouteHealthScope
+        let networkSelection:SharedDeclaredPlaybackNetworkSelection
+        let streamSource:PlaybackStreamSourcePreference
+        let requiresHardwareDecode:Bool
+        let prefersBackup:Bool
+        let cellular:Bool
+        let video:DASHStream
+        let quality:Int
+        let range:BiliVideoDynamicRange
+        let selectedURL:String
+        let orderedVideoURLs:[String]
+        let reusableUntil:Date
+
+        func reusable(now:Date=Date())->Bool {
+            !bvid.isEmpty && cid>0 && !accountScope.isEmpty && networkSelection.isAutomatic &&
+                !selectedURL.isEmpty && !orderedVideoURLs.isEmpty &&
+                PlayURLMediaExpiration.isReusable(expirationDate:reusableUntil,now:now)
+        }
+    }
+
+    struct AudioRound:Equatable,Sendable {
+        let video:Declaration
+        let variant:PlayVariant
+        let candidates:[URL]
+        let scopedExcluded:[URL]
+        // Preserve literal signed ordering and actual selected track.
+        static func ==(lhs:Self,rhs:Self)->Bool {
+            lhs.video==rhs.video && lhs.variant==rhs.variant &&
+                lhs.candidates.map(\.absoluteString)==rhs.candidates.map(\.absoluteString) &&
+                lhs.scopedExcluded==rhs.scopedExcluded
+        }
+    }
+
+    struct Owner:Equatable,Sendable {
+        let mediaOwnerID:String
+        let attempt:MPVDirectVideoOpenReceipt.Attempt
+        let relayScope:MPVStableVideoRangeRelayScope
+        let seekEpoch:UInt64
+        let resumeTime:Double
+        let paused:Bool
+    }
+
+    static func sameDeclaration(_ old:Declaration,_ next:Declaration,now:Date=Date())->Bool {
+        old==next && old.reusable(now:now)
+    }
+
+    /// Evidence is exactly the old admitted audio track, exhausted via the
+    /// existing strict pre-native redirect path. No scoped-only, timeout or
+    /// native receipt can create a new retained audio round.
+    static func mayRetain(previous:AudioRound,next:AudioRound,exhausted:SharedAudioAttemptReceipt,
+                          owner:Owner,currentRound:Int,ownerCurrent:Bool,now:Date=Date())->Bool {
+        guard ownerCurrent,owner.seekEpoch==0,owner.resumeTime.isFinite,owner.resumeTime>=0,!owner.mediaOwnerID.isEmpty,
+              (1..<3).contains(currentRound),sameDeclaration(previous.video,next.video,now:now),
+              sameVideoRendition(previous.variant,next.variant),
+              let previousAudio=previous.variant.audioStream,let nextAudio=next.variant.audioStream,
+              !MPVAudioCompatibilityPolicy.sameSpec(previousAudio,nextAudio),!next.candidates.isEmpty,
+              exhausted.admittedURLs==Set(previous.candidates),
+              exhausted.authorizesSecondCompatibleAudio(for:previous.variant.audioStream),
+              owner.relayScope.accountScope==previous.video.accountScope,
+              owner.relayScope.representationID==MPVStableVideoRangeRelayScope.declaredRepresentationID(previous.video.video),
+              !owner.relayScope.approvedURLs.isEmpty,owner.relayScope.isAutomaticSelection,
+              !owner.relayScope.sessionID.isEmpty,
+              owner.relayScope.approvedURLs.allSatisfy({previous.video.orderedVideoURLs.contains($0.absoluteString)})
+        else{return false}
+        switch owner.attempt {
+        case .desktop(let attempt):
+            guard owner.relayScope.sessionID==attempt.uuidString else{return false}
+        case .mobile(let generation):
+            // Existing mobile Relay scope identity; a future in-engine
+            // audio-only round must keep this exact generation. No transfer.
+            guard owner.relayScope.sessionID=="\(previous.video.bvid)-\(generation)" else{return false}
+        }
+        return true
+    }
+
+    struct Receipt:Sendable,CustomStringConvertible,CustomDebugStringConvertible {
+        var description:String {"RetainedAudioRoundReceipt(redacted)"}
+        var debugDescription:String {description}
+        let owner:Owner
+        let round:AudioRound
+        let roundNumber:Int
+        let localPlaybackURL:URL
+        fileprivate init(owner:Owner,round:AudioRound,roundNumber:Int,localPlaybackURL:URL) {
+            self.owner=owner;self.round=round;self.roundNumber=roundNumber;self.localPlaybackURL=localPlaybackURL
+        }
+        /// Current adapter must independently verify the same Relay object is
+        /// still live, unused, and strictly pinned before every consume.
+        func permits(owner:Owner,round:AudioRound,roundNumber:Int,
+                     verifiedRelayURL:URL?,ownerCurrent:Bool,now:Date=Date())->Bool {
+            ownerCurrent && self.owner==owner && self.round==round &&
+                self.roundNumber==roundNumber && round.video.reusable(now:now) &&
+                verifiedRelayURL==localPlaybackURL
+        }
+    }
+
+    static func issue(previous:AudioRound,next:AudioRound,exhausted:SharedAudioAttemptReceipt,
+                      owner:Owner,currentRound:Int,ownerCurrent:Bool,verifiedRelayURL:URL?,now:Date=Date())->Receipt? {
+        guard let verifiedRelayURL,verifiedRelayURL.scheme=="http",verifiedRelayURL.host=="127.0.0.1",
+              verifiedRelayURL.port != nil,!verifiedRelayURL.path.isEmpty,
+              mayRetain(previous:previous,next:next,exhausted:exhausted,owner:owner,currentRound:currentRound,ownerCurrent:ownerCurrent,now:now)
+        else{return nil}
+        return .init(owner:owner,round:next,roundNumber:currentRound+1,localPlaybackURL:verifiedRelayURL)
+    }
+}
+
 nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
     struct Key: Hashable, Sendable {
         let videoID: String

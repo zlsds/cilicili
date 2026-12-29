@@ -791,7 +791,7 @@ nonisolated struct MacRelatedReturnStack {
     private var experimentalAudioProofObservation:MacAudioProofObservation?
 
     private var preNativeAudioRound=1
-    private var preNativeRetainedPlan:MacDeclaredPlaybackPlan?
+    private var preNativeRetainedRound:SharedAudioRecoveryVideoRetention.Receipt?
     private var audioRecoveryRefreshTask: Task<Void,Never>?
     private var retainedAudioRecoveryTaskID:UUID?
     private var earlyAudioFreshTask:Task<MacEarlyAudioFreshResult,Error>?
@@ -1315,7 +1315,7 @@ nonisolated struct MacRelatedReturnStack {
     private func stopRelay(next:MacNativeLaunchOwnership<PreparedNativeLaunch>.RestingPhase = .idle){
         if let attempt=nativeGeneration{catalog.cancelLiveCDNProbe(source:attempt)}
         nativeSession.reset(to:next)
-        preNativeRetainedPlan=nil
+        preNativeRetainedRound=nil
         cancelNativePreparation()
         nativeRelay?.stop();nativeRelay=nil
     }
@@ -1859,7 +1859,7 @@ nonisolated struct MacRelatedReturnStack {
                         }
                     }
                 }
-                if let retained=self.preNativeRetainedPlan,
+                if let retained=self.preNativeRetainedRound,
                    !self.validatesPreNativeRetention(retained,relay:relay,localURL:url) {
                     result.outcome.backupProbeLease?.dispose()
                     if committedCompatiblePlan != nil {
@@ -2035,7 +2035,7 @@ nonisolated struct MacRelatedReturnStack {
             do { try await Task.sleep(for:.seconds(3)) } catch { return }
             guard let self,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
                   let disposition=self.nativeSession.surfaceTimeoutDisposition(for:attempt,requiresExactPreparationFence:{
-                      self.preNativeRetainedPlan != nil || $0.committedCompatiblePlan != nil
+                      self.preNativeRetainedRound != nil || $0.committedCompatiblePlan != nil
                   }) else{return}
             self.surfaceWaitTask=nil
             // An exact retained video or committed hedge/recheck can expire
@@ -2062,7 +2062,7 @@ nonisolated struct MacRelatedReturnStack {
             stopRelay(next:.terminal);loadingPlayback=false
             playbackIssue=CatalogError.changedScope.localizedDescription;return
         }
-        if let retained=preNativeRetainedPlan,!validatesPreNativeRetention(retained,relay:prepared.relay,localURL:prepared.url){
+        if let retained=preNativeRetainedRound,!validatesPreNativeRetention(retained,relay:prepared.relay,localURL:prepared.url){
             prepared.lease?.dispose()
             if prepared.committedCompatiblePlan != nil {
                 stopRelay(next:.terminal);loadingPlayback=false;playbackIssue=DASHAudioRecovery.exhausted
@@ -2118,7 +2118,7 @@ nonisolated struct MacRelatedReturnStack {
             playbackIssue=CatalogError.changedScope.localizedDescription;return
         }
         guard let launch=nativeSession.take(for:attempt,surfaceReady:true) else{return}
-        preNativeRetainedPlan=nil
+        preNativeRetainedRound=nil
         let (experimental,lateTake)=finishExperimentalAudioProofBeforeNativeLaunch(launch)
         launchNativeEngine(url:launch.url,relay:launch.relay,view:view,mediaID:launch.mediaID,attempt:launch.attempt,
             audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease,audioReceipt:launch.audioReceipt,
@@ -2244,8 +2244,12 @@ nonisolated struct MacRelatedReturnStack {
     /// Same-media, same signed video, actual pre-native audio exhaustion.
     /// Keep the listener and *native preparation* identity, not a player or
     /// audio probe. Fresh PlayURL and native-submitted routes remain unchanged.
-    private func preNativeVideoRetentionURL(from old:MacDeclaredPlaybackPlan,to next:MacDeclaredPlaybackPlan,
-            mediaID:UUID,attempt:UUID,source:String,receipt:SharedAudioAttemptReceipt,retainedToken:UUID?)->URL? {
+    private func preNativeAudioRoundOwner(mediaID:UUID,attempt:UUID,relay:MPVStableVideoRangeRelay)->SharedAudioRecoveryVideoRetention.Owner {
+        .init(mediaOwnerID:mediaID.uuidString,attempt:.desktop(attempt),relayScope:relay.scope,seekEpoch:0,
+            resumeTime:nativeResumeTime,paused:nativeResumePaused)
+    }
+    private func preNativeVideoRetentionReceipt(from old:MacDeclaredPlaybackPlan,to next:MacDeclaredPlaybackPlan,
+            mediaID:UUID,attempt:UUID,source:String,receipt:SharedAudioAttemptReceipt,retainedToken:UUID?)->SharedAudioRecoveryVideoRetention.Receipt? {
         #if DEBUG
         let retentionEnabled = UserDefaults.standard.bool(forKey:"experimentalPreNativeVideoRelayRetention")
         #else
@@ -2253,27 +2257,37 @@ nonisolated struct MacRelatedReturnStack {
         #endif
         guard retentionEnabled,source=="precheck",
               retainedToken==nil,!editingSeek,!manualSwitchPending,!ready,generation==mediaID,
-              nativeSession.ownsPreparation(attempt),preNativeAudioRound<3,
-              receipt.admittedURLs==Set(old.audioCandidates),receipt.authorizesSecondCompatibleAudio(for:old.variant.audioStream),
-              catalog.isCurrentSelection(old),catalog.isCurrentSelection(next),
-              old.scope.isCurrent(),MacPreNativeVideoRetentionPolicy.sameDeclaration(old,next,bvid:current?.bvid,cid:currentCID),
-              let relay=nativeRelay,relay.scope.sessionID==attempt.uuidString,
-              relay.scope.accountScope==(old.accountMID.map(String.init) ?? "guest")+"|"+String(old.credentialVersion),
-              relay.scope.approvedURLs.allSatisfy({url in old.videoCandidates.contains(where:{$0.absoluteString==url.absoluteString})})
+              nativeSession.ownsPreparation(attempt),
+              catalog.isCurrentSelection(old),catalog.isCurrentSelection(next),old.scope.isCurrent(),
+              let oldRound=MacPreNativeVideoRetentionPolicy.audioRound(old,bvid:current?.bvid,cid:currentCID),
+              let nextRound=MacPreNativeVideoRetentionPolicy.audioRound(next,bvid:current?.bvid,cid:currentCID),
+              let relay=nativeRelay
         else{return nil}
-        return relay.preNativeRetainedPlaybackURL(networkGeneration:old.scope.networkGeneration)
+        let owner=preNativeAudioRoundOwner(mediaID:mediaID,attempt:attempt,relay:relay)
+        guard SharedAudioRecoveryVideoRetention.mayRetain(previous:oldRound,next:nextRound,exhausted:receipt,
+            owner:owner,currentRound:preNativeAudioRound,ownerCurrent:true) else{return nil}
+        // This existing method is the actual live 206/unsubmitted proof and
+        // retires any unclaimed parked startup handoff. Never synthesize URL.
+        let verified=relay.preNativeRetainedPlaybackURL(networkGeneration:old.scope.networkGeneration)
+        return SharedAudioRecoveryVideoRetention.issue(previous:oldRound,next:nextRound,exhausted:receipt,
+            owner:owner,currentRound:preNativeAudioRound,ownerCurrent:true,verifiedRelayURL:verified)
     }
 
-    private func validatesPreNativeRetention(_ retained:MacDeclaredPlaybackPlan,relay:MPVStableVideoRangeRelay?,localURL:URL)->Bool{
-        guard let relay,let plan=activePlan,nativeRelay===relay,
-              relay.scope.sessionID==nativeGeneration?.uuidString,
-              !editingSeek,!manualSwitchPending,!ready,
-              retained.scope.isCurrent(),catalog.isCurrentSelection(retained),catalog.isCurrentSelection(plan),
-              MacPreNativeVideoRetentionPolicy.sameAudioRound(retained,plan,bvid:current?.bvid,cid:currentCID),
-              relay.scope.accountScope==(retained.accountMID.map(String.init) ?? "guest")+"|"+String(retained.credentialVersion),
-              relay.scope.approvedURLs.allSatisfy({url in retained.videoCandidates.contains(where:{$0.absoluteString==url.absoluteString})})
-        else{return false}
-        return relay.preNativeRetainedPlaybackURL(networkGeneration:retained.scope.networkGeneration)==localURL
+    private func validatesPreNativeRetention(_ retained:SharedAudioRecoveryVideoRetention.Receipt,
+        relay:MPVStableVideoRangeRelay?,localURL:URL,expectedRound:Int?=nil)->Bool {
+        guard let relay,let plan=activePlan,nativeRelay===relay,let attempt=nativeGeneration,
+              !editingSeek,!manualSwitchPending,!ready,plan.scope.isCurrent(),catalog.isCurrentSelection(plan),
+              let round=MacPreNativeVideoRetentionPolicy.audioRound(plan,bvid:current?.bvid,cid:currentCID),
+              retained.localPlaybackURL==localURL else{return false}
+        let owner=preNativeAudioRoundOwner(mediaID:generation,attempt:attempt,relay:relay)
+        // Check the immutable receipt BEFORE probing the actual live state;
+        // a stale receipt cannot discard this new owner's parked handoff.
+        guard retained.owner==owner,retained.round==round,
+              retained.roundNumber==(expectedRound ?? preNativeAudioRound),
+              round.video.reusable() else{return false}
+        let verified=relay.preNativeRetainedPlaybackURL(networkGeneration:plan.scope.networkGeneration)
+        return retained.permits(owner:owner,round:round,roundNumber:expectedRound ?? preNativeAudioRound,
+            verifiedRelayURL:verified,ownerCurrent:true)
     }
 
     private func restartInvalidPreNativeRetention(mediaID:UUID,attempt:UUID){
@@ -2287,12 +2301,13 @@ nonisolated struct MacRelatedReturnStack {
     }
 
     private func launchNextPreNativeAudioRound(plan:MacDeclaredPlaybackPlan,relay:MPVStableVideoRangeRelay,
-        localURL:URL,mediaID:UUID,attempt:UUID,preparedCompatibility:MacAudioPrecheckResult?=nil){
+        retained:SharedAudioRecoveryVideoRetention.Receipt,mediaID:UUID,attempt:UUID,preparedCompatibility:MacAudioPrecheckResult?=nil){
         guard generation==mediaID,nativeSession.ownsPreparation(attempt) else{return}
-        guard validatesPreNativeRetention(plan,relay:relay,localURL:localURL) else{
+        let localURL=retained.localPlaybackURL
+        guard validatesPreNativeRetention(retained,relay:relay,localURL:localURL,expectedRound:preNativeAudioRound+1) else{
             restartInvalidPreNativeRetention(mediaID:mediaID,attempt:attempt);return
         }
-        preNativeRetainedPlan=plan
+        preNativeRetainedRound=retained
         // The old C3 audio-track proof cannot authorize the next track, even
         // though it retains the exact same video relay and native attempt.
         cancelExperimentalAudioProof()
@@ -2381,7 +2396,7 @@ nonisolated struct MacRelatedReturnStack {
             audioRecoveryCompatibilityHistory.commit(failed:failed,replacement:replacement,receipt:receipt) {
             let priorRate=speed,priorVolume=volume
             let canReuse=canRetainAudioRecoveryVideo(from:plan,to:compatible,attempt:attempt,token:retainedToken)
-            let retainedPreNativeURL=preNativeVideoRetentionURL(from:plan,to:compatible,mediaID:mediaID,attempt:attempt,source:source,receipt:receipt,retainedToken:retainedToken)
+            let retainedPreNativeRound=preNativeVideoRetentionReceipt(from:plan,to:compatible,mediaID:mediaID,attempt:attempt,source:source,receipt:receipt,retainedToken:retainedToken)
             var preparedCompatibility:MacAudioPrecheckResult?
             if !canReuse,source=="precheck",!editingSeek,let prepared=hedgePreparation,
                prepared.mediaID==mediaID,prepared.attempt==attempt,
@@ -2396,7 +2411,7 @@ nonisolated struct MacRelatedReturnStack {
                 preparedCompatibility=prepared.result;earlyAudioPrechecked=nil
             }
             cancelEarlyAudioRefresh()
-            if !canReuse,retainedPreNativeURL==nil {if retainedToken != nil{native.stop()};pendingNativeURL=nil;stopRelay()}
+            if !canReuse,retainedPreNativeRound==nil {if retainedToken != nil{native.stop()};pendingNativeURL=nil;stopRelay()}
             ready=false;loadingPlayback=true;playbackIssue=nil
             nativeStage="同规格音轨不可用，尝试兼容音轨"
             activePlan=compatible;pendingNativeURL=url;selectedRoute = .selected(url:url)
@@ -2406,9 +2421,9 @@ nonisolated struct MacRelatedReturnStack {
                 "fromAudioStreamID":plan.variant.audioStream?.id ?? -1,"toAudioStreamID":compatible.variant.audioStream?.id ?? -1,
                 "toCodec":compatible.variant.audioStream?.codecs ?? "unknown","toBitrate":compatible.variant.audioStream?.bandwidth ?? 0,
                 "reason":audioRecoveryCompatibilityAttempts==2 ? "secondDistinctProbeExhausted":"freshExactExhausted","sameVideoRendition":MacRenditionKey(compatible.variant)==exact,
-                "retainedVideoCandidate":canReuse || retainedPreNativeURL != nil])
-            if let retainedPreNativeURL,let relay=nativeRelay {
-                launchNextPreNativeAudioRound(plan:compatible,relay:relay,localURL:retainedPreNativeURL,mediaID:mediaID,attempt:attempt,
+                "retainedVideoCandidate":canReuse || retainedPreNativeRound != nil])
+            if let retainedPreNativeRound,let relay=nativeRelay {
+                launchNextPreNativeAudioRound(plan:compatible,relay:relay,retained:retainedPreNativeRound,mediaID:mediaID,attempt:attempt,
                     preparedCompatibility:preparedCompatibility)
             }else if canReuse,let retainedToken {
                 startRetainedAudioRecovery(plan:compatible,mediaID:mediaID,attempt:attempt,token:retainedToken,rebuildURL:url,prepared:preparedCompatibility)
