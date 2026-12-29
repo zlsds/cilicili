@@ -1,5 +1,73 @@
 import Foundation
 
+/// Observation only: a bounded prefix request is not the later native HTTP open.
+nonisolated enum SharedAudioTerminalEvidence {
+    enum ProbeKind: String, Sendable {
+        case prefixVerified, temporaryHTTP, temporaryConnection, urlSessionTimeout
+        case cancelled, policyDenied, httpRejected, otherError, unverified
+    }
+    static func probeKind(status:Int?,error:Error?,exactPrefix:Bool,
+                          confirmedRedirectDenied:Bool=false,callerCancelled:Bool=false)->ProbeKind {
+        if confirmedRedirectDenied {return .policyDenied}
+        if callerCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {return .cancelled}
+        if let error {
+            guard let urlError=error as? URLError else{return .otherError}
+            if urlError.code == .timedOut {return .urlSessionTimeout}
+            if PlaybackTransientRouteEvidence.isTemporaryConnectionError(urlError.code){return .temporaryConnection}
+            return .otherError
+        }
+        if let status {
+            if PlaybackTransientRouteEvidence.isTemporaryHTTPStatus(status){return .temporaryHTTP}
+            if (400...599).contains(status){return .httpRejected}
+            if status==206,exactPrefix{return .prefixVerified}
+        }
+        return .unverified
+    }
+    /// Fresh opaque token per actual precheck run, not per video/generation/round.
+    /// Retained only in the exact attempt's in-memory receipt.
+    struct ProbePlan:Sendable,Equatable {
+        enum Owner:Sendable,Equatable {case mobile(Int),desktop(UUID)}
+        let id=UUID()
+        let owner:Owner
+        let admitted:Set<URL>
+        let networkEpoch:UInt64
+        func matches(owner:Owner,admitted:Set<URL>,networkEpoch:UInt64)->Bool {
+            self.owner==owner && self.admitted==admitted && self.networkEpoch==networkEpoch
+        }
+        func fields(for url:URL)->[String:String] {
+            guard let index=SharedAudioTerminalEvidence.candidateOrdinal(url,admitted:admitted) else{return [:]}
+            return ["probePlanID":id.uuidString,"candidateOrdinal":String(index),"candidateCount":String(admitted.count),
+                "networkEpoch":String(networkEpoch),"seekEpoch":"0"]
+        }
+    }
+    /// Anonymous ordinal only within one exact admitted candidate set.
+    /// Never compare it across owners, generations or different audio rounds.
+    static func candidateOrdinal(_ url:URL?,admitted:Set<URL>)->Int? {
+        guard let url,admitted.contains(url) else{return nil}
+        return admitted.map(\.absoluteString).sorted().firstIndex(of:url.absoluteString)
+    }
+    static func nativeFields(raw:String?,admitted:Set<URL>,receiptCurrent:Bool,
+        pendingCommand:Bool,abortRequested:Bool,reason:String,selected:Bool?,
+        observedMatches:Bool?,sampleRateValid:Bool?,seekEpoch:UInt64,networkEpoch:UInt64?,
+        probePlan:ProbePlan?,owner:ProbePlan.Owner)->[String:String] {
+        guard receiptCurrent,seekEpoch==0,let networkEpoch,let probePlan,
+              probePlan.matches(owner:owner,admitted:admitted,networkEpoch:networkEpoch),
+              let ordinal=candidateOrdinal(raw.flatMap(URL.init(string:)),admitted:admitted) else{
+            return ["audioTerminalCorrelation":"unavailable","nativeTransportEvidence":"unobserved"]
+        }
+        let known:Set<String>=["timeout","audioTimeout","noSampleRate","noTrack","headerErr","endBeforeAudioReady","localAudioInconclusive","filenameMismatch"]
+        return ["audioTerminalCorrelation":"sameProbePlanCandidate","probePlanID":probePlan.id.uuidString,
+                "candidateOrdinal":String(ordinal),
+                "candidateCount":String(admitted.count),"seekEpoch":String(seekEpoch),"networkEpoch":String(networkEpoch),
+                "terminalReason":known.contains(reason) ? reason:"other",
+                "pendingCommand":String(pendingCommand),"abortRequested":String(abortRequested),
+                "nativeSelected":selected.map(String.init) ?? "unknown",
+                "nativeFilenameExact":observedMatches.map(String.init) ?? "unknown",
+                "nativeSampleRateValid":sampleRateValid.map(String.init) ?? "unknown",
+                "nativeTransportEvidence":"unobserved"]
+    }
+}
+
 /// Immutable command/load epoch. A later seek request must never relabel an
 /// old native failure just because its event has not yet drained.
 nonisolated struct SharedAudioReceiptEpochFence: Equatable, Sendable {
@@ -34,14 +102,24 @@ nonisolated struct SharedAudioAttemptReceipt: Equatable, Sendable, CustomStringC
     private(set) var nativeRetiredFailures: Set<URL> = []
     private(set) var decodedURL: URL?
     private(set) var isValid = true
+    let diagnosticProbePlan:SharedAudioTerminalEvidence.ProbePlan?
 
     init(admitted: [URL], scopedExcluded: [URL] = [], confirmed: Set<URL> = [],
-         redirects:Set<URL> = [], unconfirmed:Set<URL> = []) {
+         redirects:Set<URL> = [], unconfirmed:Set<URL> = [],
+         diagnosticProbePlan:SharedAudioTerminalEvidence.ProbePlan?=nil) {
         admittedURLs = Set(admitted)
+        self.diagnosticProbePlan=diagnosticProbePlan?.admitted==Set(admitted) ? diagnosticProbePlan:nil
         scopedExcludedURLs = Set(scopedExcluded).subtracting(admittedURLs)
         confirmedProbeFailures = confirmed.intersection(admittedURLs.union(scopedExcludedURLs))
         confirmedRedirectFailures=redirects.intersection(confirmedProbeFailures).intersection(admittedURLs)
         unconfirmedProbeURLs=unconfirmed.intersection(admittedURLs).subtracting(confirmedProbeFailures)
+    }
+    static func ==(lhs:Self,rhs:Self)->Bool {
+        lhs.admittedURLs==rhs.admittedURLs && lhs.scopedExcludedURLs==rhs.scopedExcludedURLs
+            && lhs.confirmedProbeFailures==rhs.confirmedProbeFailures && lhs.confirmedRedirectFailures==rhs.confirmedRedirectFailures
+            && lhs.unconfirmedProbeURLs==rhs.unconfirmedProbeURLs && lhs.nativeSubmittedURLs==rhs.nativeSubmittedURLs
+            && lhs.nativeTerminalFailures==rhs.nativeTerminalFailures && lhs.nativeRetiredFailures==rhs.nativeRetiredFailures
+            && lhs.decodedURL==rhs.decodedURL && lhs.isValid==rhs.isValid
     }
     var description:String { "AudioAttemptReceipt(admitted=\(admittedURLs.count),failed=\(exactFailedURLs.count),valid=\(isValid))" }
     var debugDescription:String { description }

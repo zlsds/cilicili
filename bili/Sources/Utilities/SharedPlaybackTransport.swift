@@ -245,8 +245,13 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         let elapsed=end.timeIntervalSince(start)*1_000
         return elapsed.isFinite && elapsed>=0 && elapsed<=60_000 ? elapsed:nil
     }
-    func result(status:Int?,bytes:Int?,error:Error?,strictExactPrefixComplete:Bool=false) {
+    func result(status:Int?,bytes:Int?,error:Error?,strictExactPrefixComplete:Bool=false,
+                confirmedRedirectDenied:Bool=false) {
         var row=Self.errorFields(error)
+        row["audioTransportStage"]="prefixProbe"
+        row["probeTerminalKind"]=SharedAudioTerminalEvidence.probeKind(status:status,error:error,
+            exactPrefix:strictExactPrefixComplete,confirmedRedirectDenied:confirmedRedirectDenied,
+            callerCancelled:Task.isCancelled).rawValue
         if let status,(100...599).contains(status){row["status"]=String(status)}
         if let bytes{row["prefixBytes"]=String(bytes)}
         if let first=timingLock.withLock({firstVerifiedPrefixByteMs}) {

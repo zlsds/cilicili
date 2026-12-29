@@ -326,7 +326,9 @@ private enum MacAudioPrecheckAdapter{
         // full 420ms budget for fallback rounds and non-single-open paths.
         let precheckBudget: TimeInterval = (openAudio != nil && audioRound == 1) ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds : MPVAudioStartupPrecheck.budgetSeconds
         let openDeadline=CACurrentMediaTime()+precheckBudget
-        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,budgetSeconds:precheckBudget,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+        let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:.desktop(attempt),
+            admitted:Set(plan.audioCandidates),networkEpoch:capturedScope.networkGeneration)
+        var outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,budgetSeconds:precheckBudget,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
             verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,
             preferDeferredPrimaryForOpenAudio:openAudio != nil,probe:{url in
             evidence.begin(url)
@@ -375,6 +377,7 @@ private enum MacAudioPrecheckAdapter{
                 var row:[String:Any]=fields
                 row["event"]="audioProbeTransportV1";row["bvid"]=traceBVID;row["mediaGeneration"]=mediaID.uuidString
                 row["nativeAttemptID"]=attempt.uuidString;row["audioRound"]=audioRound;row["candidateIndex"]=index
+                for (key,value) in diagnosticProbePlan.fields(for:url){row[key]=value}
                 MacPlaybackDiagLogger.write(row)
             }
             // A per-task instance of the SAME fence associates late metrics with
@@ -394,19 +397,21 @@ private enum MacAudioPrecheckAdapter{
                 let denied=evidence.deniedRedirectStatus(for:url)
                 trace.result(status:result.response.statusCode,bytes:result.count,error:nil,
                     strictExactPrefixComplete:denied==nil && plan.audioProbePrefixBytes>1 &&
-                        result.count==plan.audioProbePrefixBytes && result.response.url?.absoluteString==url.absoluteString)
+                        result.count==plan.audioProbePrefixBytes && result.response.url?.absoluteString==url.absoluteString,
+                    confirmedRedirectDenied:denied != nil)
                 disposition = denied.map{.httpFailure(host:url.host?.lowercased() ?? "unknown",statusCode:$0)}
                     ?? MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)
                 detail = .response(result.response,requestedURL:url,bytes:result.count,prefix:plan.audioProbePrefixBytes,elapsedMs:elapsedMs(),
                     confirmedRedirectStatus:denied,observesWinnerProof:retainPrefix)
             }catch{
-                trace.result(status:nil,bytes:nil,error:error)
                 let denied=evidence.deniedRedirectStatus(for:url)
+                trace.result(status:nil,bytes:nil,error:error,confirmedRedirectDenied:denied != nil)
                 disposition=MPVAudioStartupPrecheck.classify(error:error,host:url.host,confirmedRedirectStatus:denied)
                 detail = .failure(error,elapsedMs:elapsedMs(),requestedURL:url,confirmedRedirectStatus:denied)
             }
             evidence.finish(url,disposition,detail:detail);return disposition
         },onTransportFailure:{host,reason in evidence.record(host,reason)})
+        if !Task.isCancelled,capturedScope.isCurrent(),plan.networkSelection == .current(),diagnosticProbePlan.admitted.count==plan.audioCandidates.count{outcome.diagnosticProbePlan=diagnosticProbePlan}
         let openProof=openAudio?.reservation.freeze(deferredWinner:Task.isCancelled ? nil:outcome.deferredInitialPrimary)
         let observed=evidence.observed()
         let candidates=MacAudioCandidateDiagnostics.summarize(runnable:plan.audioCandidates,knownFailed:plan.knownFailedAudioCandidates,
@@ -1138,7 +1143,7 @@ nonisolated struct MacRelatedReturnStack {
             }
             let receipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
                 confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
-                unconfirmed:result.outcome.unconfirmedProbeURLs)
+                unconfirmed:result.outcome.unconfirmedProbeURLs,diagnosticProbePlan:result.outcome.diagnosticProbePlan)
             guard (!production || receipt.exactFailedURLs.isEmpty),
                   let bound=lease.bind(current:origin,videoScope:relay.scope,winner:winner,receipt:receipt,
                 currentNetworkGeneration:NetworkPathSnapshot.shared.networkGeneration) else{
@@ -1784,7 +1789,7 @@ nonisolated struct MacRelatedReturnStack {
             else{return}
             let receipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
                 confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
-                unconfirmed:result.outcome.unconfirmedProbeURLs)
+                unconfirmed:result.outcome.unconfirmedProbeURLs,diagnosticProbePlan:result.outcome.diagnosticProbePlan)
             let cdn=self.audioRecoveryCDNConfiguration ?? plan.networkSelection
             let budget=self.earlyAudioRefreshOwner.canStartOrConsume(attempt:attempt) &&
                 MacAudioRefreshRecoveryBudget.allows(attempts:self.audioRecoveryRefreshAttempts,isLoading:self.audioRecoveryRefreshTask != nil,
@@ -1905,7 +1910,7 @@ nonisolated struct MacRelatedReturnStack {
                 }
                 let audioReceipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
                     confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
-                    unconfirmed:result.outcome.unconfirmedProbeURLs)
+                    unconfirmed:result.outcome.unconfirmedProbeURLs,diagnosticProbePlan:result.outcome.diagnosticProbePlan)
                 var singleOpenDiagPayload: [String: Any]?
                 if let reservation=result.openAudioReservation {
                     var published=false
@@ -2640,7 +2645,7 @@ nonisolated struct MacRelatedReturnStack {
             }
             let receipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
                 confirmed:result.outcome.confirmedFailedURLs,redirects:result.outcome.confirmedRedirectFailures,
-                unconfirmed:result.outcome.unconfirmedProbeURLs)
+                unconfirmed:result.outcome.unconfirmedProbeURLs,diagnosticProbePlan:result.outcome.diagnosticProbePlan)
             self.audioRecoveryFailedURLs.formUnion(receipt.exactFailedURLs)
             self.audioPrecheckMilliseconds=result.outcome.elapsedMs
             var retainedFields=result.candidates.payload
@@ -2810,8 +2815,18 @@ nonisolated struct MacRelatedReturnStack {
         // immutable identifiers, never read the subsequently active window.
         let evidenceBVID=current?.bvid ?? "local",evidenceTapID=startupTapIntent?.id.uuidString ?? "-"
         let evidenceTapAttempt=startupTapAttempt?.uuidString ?? "-"
+        let audioEvidenceScope=launchPlan?.scope
         let audioObserver:MacMPVBackend.AudioEvidenceObserver={nativeID,evidence in
             var fields=evidence.payload
+            if let terminal=evidence.terminalEvidence {
+                if let scope=audioEvidenceScope,scope.isCurrent(),nativeID==attempt,
+                   terminal["networkEpoch"]==String(scope.networkGeneration) {
+                    for (key,value) in terminal{fields[key]=value}
+                } else {
+                    fields["audioTerminalCorrelation"]="unavailable"
+                    fields["nativeTransportEvidence"]="unobserved"
+                }
+            }
             fields.merge(["event":"nativeAudioEvidenceV1","bvid":evidenceBVID,"tapID":evidenceTapID,"tapAttemptID":evidenceTapAttempt,
                 "mediaGeneration":mediaID.uuidString,"nativeAttemptID":nativeID.uuidString]){_,new in new}
             MacPlaybackDiagLogger.write(fields)

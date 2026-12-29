@@ -444,6 +444,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         let backupProbeLease: BackupProbeLease?
         // Exact attempt-local observations frozen before returning to the owner.
         var confirmedFailedURLs: Set<URL> = []
+        var diagnosticProbePlan:SharedAudioTerminalEvidence.ProbePlan?=nil
         var transientUnavailableURLs: Set<URL> = []
         /// Choose the existing attempt-terminal path, not a new native raw
         /// attempt, if no audio remained. Transient candidates must not be
