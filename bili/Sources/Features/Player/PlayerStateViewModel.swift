@@ -2401,6 +2401,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             return false
         }
+        // A watchdog failure may have already released every media object.
+        // The standard background pause can then return without pausing, even
+        // though the logical resume is awaiting retry. Retire that exact
+        // failed token only for a confirmed background transition and no
+        // actual playback; active PiP/external modes above are untouched.
+        if currentApplicationState == .background, let token = streamSource.resumeMeasurement,
+           errorMessage != nil, !wantsAutoplay, !isPlaying, !isPreparing, !playbackSnapshot().isPlaying {
+            StartupTapMeasurementLedger.shared.invalidateResumeMeasurement(token,reason:"background",onlyIfAwaitingRetry:true)
+        }
         if continuesPlaybackInBackground {
             if canBypassStartupFirstFrameAudioSuppression { releaseStartupFirstFrameAudioSuppressionIfNeeded() }
             // Audio-only playback and opted-in recorded-video playback stay active.
@@ -3181,6 +3190,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
         mediaPreparationGeneration &+= 1
         mediaPreparationTask?.cancel()
         mediaPreparationTask = nil
+        // This exact resume attempt failed, but the logical open may still
+        // recover on the same CID. End the old measurement attempt before the
+        // ordinary native pause; do not let that internal pause classify the
+        // user's open as a manual interruption. Actual pause/fences remain.
+        if let token = streamSource.resumeMeasurement {
+            StartupTapMeasurementLedger.shared.recordAttemptFailure(token.tap,bvid:token.tap.bvid,
+                cid:token.cid,attempt:token.attempt,reason:"watchdog:"+failureType)
+        }
         engine.pause()
         engine.cancelPendingStartupRecovery()
         recordPlaybackFailure(message: message, reason: failureReason)
@@ -3952,6 +3969,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         cancelScrubSeekTasks(resetUserSeeking: true)
         wantsAutoplay = false
         cancelActivePlaybackTracking()
+        if let token = streamSource.resumeMeasurement {
+            StartupTapMeasurementLedger.shared.invalidateResumeMeasurement(token,
+                reason: retainingAppBackgroundResumeIntent || usesAppBackgroundPause ? "background" : "pause")
+        }
         if retainingAppBackgroundResumeIntent || usesAppBackgroundPause {
             engine.pauseForAppBackground()
         } else { engine.pause() }
@@ -3971,6 +3992,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
             engine.debugRecoveryEvent("sessionEnded", fields: ["reason": "systemTransition"])
         #endif
         guard !isTerminated else { return }
+        if let token = streamSource.resumeMeasurement {
+            StartupTapMeasurementLedger.shared.invalidateResumeMeasurement(token,reason:"navigation")
+        }
         explicitPauseGeneration &+= 1
         failurePlaybackIntentSnapshot = nil
         hasPublishedNowPlayingInCurrentBackgroundSession = false
@@ -5560,9 +5584,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         } else if isBuffering { schedulePlaybackRecoveryWatchdog(reason: .stall) }
     }
     private func cancelStartupResumeCorrectionAfterUserSeek() {
-        if let token=streamSource.resumeMeasurement,
-           StartupTapMeasurementLedger.shared.active(token.tap,attempt:token.attempt) {
-            StartupTapMeasurementLedger.shared.invalidate(token.tap,reason:"userSeekBeforeResumeFrame")
+        if let token=streamSource.resumeMeasurement {
+            StartupTapMeasurementLedger.shared.invalidateResumeMeasurement(token,reason:"userSeekBeforeResumeFrame")
         }
         deferredStartupResumeTask?.cancel()
         deferredStartupResumeTask = nil
