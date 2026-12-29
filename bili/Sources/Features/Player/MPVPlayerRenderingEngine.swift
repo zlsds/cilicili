@@ -5150,6 +5150,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             var req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders, prefixBytes:audioProbePrefixBytes)
                             let retain=firstByteEvidence?.retentionCallback(for:sameTrackBackupURLs)
                             if retain != nil {req.httpShouldHandleCookies=false}
+                            if openAudioPair != nil,!roundBudget.permitsOrdinaryProbe() {
+                                let disposition:MPVAudioStartupPrecheck.ProbeDisposition = .unconfirmed
+                                audioRouteAudit.finish(candidateURL,disposition:disposition,prefix:audioProbePrefixBytes)
+                                return disposition
+                            }
                             do {
                                 let sample = try await PlaybackBoundedPrefixProbe.read(req,limit:audioProbePrefixBytes,requireExactPrefix:audioProbePrefixBytes>1,
                                     onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL);trace.markStrictPrefixFirstByte()},onVerifiedPayload:retain,taskDelegate:delegate)
@@ -5268,7 +5273,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                         gotRelay = (url, elapsedMs)
                                     case let .audio(outcome):
                                         gotAudio = outcome
-                                        if gotRelay == nil && outcome.noUsableAudioThisAttempt {
+                                        if SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:gotRelay != nil,
+                                            evidence:outcome.noUsableAudioThisAttempt ? .currentAttemptTerminal:.notTerminal) {
                                             shortCircuited = true
                                             relayTask.cancel()
                                             relay.stop()
@@ -5491,7 +5497,17 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         }
                     }
                 }
-                if outcome.noUsableAudioThisAttempt {
+                guard let selectedVideo=URL(string:resolvedPrimaryURLString) else{throw PlayerEngineError.unsupportedMedia}
+                let preparation=SharedRelayStartupExecution.admitPreparation(video:selectedVideo,
+                    ownerCurrent:precheckScopeIsCurrent && !Task.isCancelled && isCurrentGeneration(generation),
+                    audio:.prechecked(outcome,receipt:audioAttemptReceipt))
+                PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
+                    message:"preparationAdmission=\(preparation.diagnosticLabel) gen=\(generation)")
+                if case .stale=preparation {
+                    guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
+                    throw PlayerEngineError.unsupportedMedia
+                }
+                if case .recoverAudio(let recoveryReason)=preparation {
                     if let plan=audioCandidatePlan {
                         PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
                             message:"audioPrecheckExhausted gen=\(generation) transientCount=\(outcome.transientUnavailableURLs.count) audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1) routes=\(audioRouteAudit.snapshot(runnable:plan.runnableURLs,knownFailed:plan.knownFailedURLs))")
@@ -5527,8 +5543,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         statusCode: outcome.lastFailedStatusCode,
                         urlHost: outcome.lastFailedAudioHost,
                         rangeDescription: nil,
-                        underlyingDescription: !outcome.transientUnavailableURLs.isEmpty ? "externalAudioPrecheckTransientUnavailable" :
-                            (outcome.probedCount>0 ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioExhausted"),
+                        underlyingDescription: recoveryReason == .transientUnavailable ? "externalAudioPrecheckTransientUnavailable" :
+                            (recoveryReason == .confirmedExhausted ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioPrecheckNoAdmissibleCandidate"),
                         audioAttemptReceipt:audioAttemptReceipt)
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
                     throw NSError(
@@ -5536,9 +5552,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         code: -1,
                         userInfo: [NSLocalizedDescriptionKey: DASHAudioRecovery.exhausted])
                 }
-                resolvedAudioFiles = outcome.audioFiles
-                fallbackAudioURLStrings = outcome.fallbackAudio
-                deferredInitialPrimary = outcome.deferredInitialPrimary
+                guard case .submit(let selected)=preparation else{return}
+                resolvedPrimaryURLString=selected.video.absoluteString
+                resolvedAudioFiles = selected.audioFiles.map(\.absoluteString)
+                fallbackAudioURLStrings = selected.fallbackAudio?.map(\.absoluteString)
+                deferredInitialPrimary = selected.deferredInitialPrimary?.absoluteString
                 if let reservation = openAudioReservation {
                     var published = false
                     let rawWinnerURL = deferredInitialPrimary.flatMap(URL.init(string:))
@@ -5567,16 +5585,22 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 // Manual CDN, local/offline file://, or non-eligible audio URL:
                 // preserve exact original `audioFiles` and non-nil `fallbackAudio` sentinel so
                 // `EngineRuntime` verifies the exact track instead of hanging on `isWaitingForExternalAudio`.
-                resolvedAudioFiles = audioFiles
+                let fallback:[URL]?
                 if !manualRecoveryTracks.isEmpty {
-                    let primaryAudioSet = Set(audioFiles)
-                    var fallbackSeen = Set<String>()
-                    fallbackAudioURLStrings = manualRecoveryTracks.flatMap(\.urls)
-                        .map(\.absoluteString)
-                        .filter { !primaryAudioSet.contains($0) && fallbackSeen.insert($0).inserted }
-                } else {
-                    fallbackAudioURLStrings = nil
-                }
+                    let primaryAudioSet=Set(audioFiles)
+                    var fallbackSeen=Set<String>()
+                    fallback=manualRecoveryTracks.flatMap(\.urls).filter {
+                        !primaryAudioSet.contains($0.absoluteString) && fallbackSeen.insert($0.absoluteString).inserted
+                    }
+                } else {fallback=nil}
+                guard let selectedVideo=URL(string:resolvedPrimaryURLString) else{throw PlayerEngineError.unsupportedMedia}
+                let preparation=SharedRelayStartupExecution.admitPreparation(video:selectedVideo,
+                    ownerCurrent:!Task.isCancelled && isCurrentGeneration(generation),
+                    audio:.direct(files:isAudioOnly ? [] : source.audioURL.map{[$0]} ?? [],fallback:fallback))
+                guard case .submit(let selected)=preparation else{return}
+                resolvedPrimaryURLString=selected.video.absoluteString
+                resolvedAudioFiles=selected.audioFiles.map(\.absoluteString)
+                fallbackAudioURLStrings=selected.fallbackAudio?.map(\.absoluteString)
             }
             // Final URL admission: a policy change while awaiting precheck must not start blocked routes.
             let submittedURLs=[resolvedPrimaryURLString]+resolvedAudioFiles+(fallbackAudioURLStrings ?? [])+[deferredInitialPrimary].compactMap{$0}
