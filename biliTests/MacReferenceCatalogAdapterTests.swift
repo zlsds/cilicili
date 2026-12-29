@@ -22,7 +22,7 @@ import XCTest
     private enum PendingCase {case dropUnclaimed,supersedeHeld}
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -217,6 +217,47 @@ import XCTest
             return
         }
         #endif
+
+        if declaredRefreshFixture {
+            let recoveryMovie=Movie(bvid:Self.bvid,title:"fixture",pic:nil,owner:nil,startupCID:Self.cid)
+            let owner=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog)
+            func reason(_ category:HLSBridgeRemoteFailureCategory)->HLSBridgeFailureReason {
+                .init(layer:.avPlayerItem,category:category,statusCode:nil,urlHost:nil,rangeDescription:nil,underlyingDescription:"fixture actual terminal")
+            }
+            for rejected in [HLSBridgeRemoteFailureCategory.authDenied,.rateLimited,.cancelled,.codecUnsupported,.decoderFailed,.unknown,.externalAudioExhausted] {
+                XCTAssertNil(owner.reserveDeclaredRefresh(plan:result.plan,trigger:.terminal(reason(rejected)),ownerCurrent:true,actualNativeTerminal:true))
+            }
+            XCTAssertNil(owner.reserveDeclaredRefresh(plan:result.plan,trigger:.expiredSignedManifest,ownerCurrent:true,actualNativeTerminal:false))
+            XCTAssertNil(owner.reserveDeclaredRefresh(plan:result.plan,trigger:.terminal(reason(.timeout)),ownerCurrent:true,actualNativeTerminal:false))
+            XCTAssertNil(owner.reserveDeclaredRefresh(plan:result.plan,trigger:.terminal(reason(.timeout)),ownerCurrent:false,actualNativeTerminal:true))
+            XCTAssertEqual(MacReferenceHTTPFixture.events(),events)
+            let real=try XCTUnwrap(owner.reserveDeclaredRefresh(plan:result.plan,trigger:.terminal(reason(.timeout)),ownerCurrent:true,actualNativeTerminal:true))
+            XCTAssertNil(owner.reserveDeclaredRefresh(plan:result.plan,trigger:.terminal(reason(.timeout)),ownerCurrent:true,actualNativeTerminal:true))
+            let fresh=try await owner.resolveDeclaredRefresh(real,ownerCurrent:{true})
+            XCTAssertEqual(fresh.action,"refreshExactDeclaration");XCTAssertNil(fresh.retainedVideo)
+            XCTAssertEqual(MacRenditionKey(fresh.plan.variant),MacRenditionKey(result.plan.variant))
+            XCTAssertTrue(MPVAudioCompatibilityPolicy.sameSpec(try XCTUnwrap(fresh.plan.variant.audioStream),try XCTUnwrap(result.plan.variant.audioStream)))
+            XCTAssertEqual(fresh.plan.manualManifest?.cid,Self.cid)
+            XCTAssertTrue(owner.declaredRefreshUsed);XCTAssertEqual(owner.refreshAttempts,0);XCTAssertEqual(owner.compatibilityHistory.attempts,0)
+            XCTAssertNil(owner.reserve(plan:fresh.plan,receipt:.init(admitted:fresh.plan.audioCandidates),source:"native",preferredVideoHost:nil,ownerCurrent:true,editingSeek:false),"General refresh consumes the same one actual fresh request slot, not audio proof")
+            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,2)
+            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="viewStart"}.count,1)
+            let rejectedOwner=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog)
+            var expired=result.plan;let manifest=try XCTUnwrap(result.plan.manualManifest)
+            expired.manualManifest=MacRenditionManifest(bvid:manifest.bvid,cid:manifest.cid,data:manifest.data,
+                expiresAt:Date().addingTimeInterval(-10),backup:manifest.backup,cellular:manifest.cellular)
+            let exp=try XCTUnwrap(rejectedOwner.reserveDeclaredRefresh(plan:expired,trigger:.expiredSignedManifest,ownerCurrent:true,actualNativeTerminal:false))
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false,omitSelectedAudio:true)
+            do{_=try await rejectedOwner.resolveDeclaredRefresh(exp,ownerCurrent:{true});XCTFail("Fresh manifest lacking exact selected audio may not downgrade")}
+            catch CatalogError.unsupported{}
+            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,1,"Once spent, no alternate codec or audio request")
+            XCTAssertEqual(rejectedOwner.refreshAttempts,0);XCTAssertEqual(rejectedOwner.compatibilityHistory.attempts,0)
+            XCTAssertNil(rejectedOwner.reserveDeclaredRefresh(plan:expired,trigger:.expiredSignedManifest,ownerCurrent:true,actualNativeTerminal:false))
+            #if os(iOS)
+            XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+            #endif
+            return
+        }
 
         // The real shared fresh-recovery executor may never issue a new
         // request once the transport/UI attempt owner has been retired.
@@ -521,6 +562,9 @@ import XCTest
         XCTAssertEqual(resolve(.recovery,cid:222),.init(entry:.recovery,readsHistory:false,wantsPlayback:false,retainsRate:true))
         XCTAssertEqual(resolve(next:"B",override:false),.init(entry:.newOpen,readsHistory:false,wantsPlayback:false,retainsRate:true))
     }
+    func testActualDeclaredTerminalAndExpiredManifestRefreshSharesOneExactRequestWithoutAudioDowngrade() async throws {
+        try await run(knownCID:false,declaredRefreshFixture:true)
+    }
     func testKnownExplicitPartStartsActualWBIWhileAuthoritativeViewHeldThenReadyClaim() async throws {
         try await run(knownCID:true)
     }
@@ -582,13 +626,17 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     nonisolated(unsafe) private static var eventLog:[String]=[]
     nonisolated(unsafe) private static var hold=false
     nonisolated(unsafe) private static var holdFirstManually=false
+    nonisolated(unsafe) private static var omitAudio=false
     nonisolated(unsafe) private static var fence=DispatchSemaphore(value:0)
     private let cancellationLock=NSLock()
     private var stopped=false
     private var manualHeldView=false
-    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false) {
+    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false) {
         lock.lock();defer{lock.unlock()}
-        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;fence=DispatchSemaphore(value:0)
+        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;omitAudio=omitSelectedAudio;fence=DispatchSemaphore(value:0)
+    }
+    private static func currentPlayData()->String {
+        lock.withLock{omitAudio ? playData.replacingOccurrences(of:"\"id\":30280",with:"\"id\":30216"):playData}
     }
     static func events()->[String]{lock.lock();defer{lock.unlock()};return eventLog}
     private static func record(_ event:String){lock.lock();defer{lock.unlock()};eventLog.append(event)}
@@ -621,7 +669,7 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
                 Self.record("wbiFixtureAuthenticated")
             }
             Self.signalWBI()
-            respond("{\"code\":0,\"data\":"+Self.playData+"}")
+            respond("{\"code\":0,\"data\":"+Self.currentPlayData()+"}")
         }else if path=="/pgc/view/web/season" {
             Self.record("pgcSeasonStart")
             respond(#"{"code":0,"result":{"season_id":900,"title":"fixture","episodes":[{"id":901,"ep_id":901,"aid":170002,"bvid":"BV1Q541167Qg","cid":333,"title":"P1","duration":120000}]}}"#)
