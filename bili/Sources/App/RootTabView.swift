@@ -1413,10 +1413,14 @@ struct RootTabView: View {
         }
     }
     func beginSpeculativePlaybackPreload(for video: VideoItem) {
-        guard !MacReferencePlaybackMode.isEnabled else{return}
         let store = dependencies.libraryStore, api = dependencies.api
         let preferred = store.effectivePreferredVideoQuality, cdn = store.effectivePlaybackCDNPreference
         let accountScope = PlaybackAccountScopeIdentity.make(libraryStore: store, sessionStore: dependencies.sessionStore)
+        if MacReferencePlaybackMode.isEnabled {
+            api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:preferred,cdnPreference:cdn,
+                expectedAccountScope:accountScope,intent:.pressedCandidate,source:"routePress")
+            return
+        }
         Task(priority: PlaybackEntryIntent.pressedCandidate.priority) {
             await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: api,
                 preferredQuality: preferred, cdnPreference: cdn, intent: .pressedCandidate,

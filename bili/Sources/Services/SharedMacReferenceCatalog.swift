@@ -2406,6 +2406,18 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         startupBroker.start(key:key,owner:id,task:task,demand:false,beganAt:now,context:pendingDetail)
         return .admitted
     }
+    /// Viewport adapters retain the exact actual broker producer, not just
+    /// the BVID. An obsolete UI owner must never cancel a newer same-key task.
+    func startupSpeculationProducerID(for key:StartupWarmKey)->UUID? {
+        guard let pending=startupBroker.pending(for:key),!pending.demand else{return nil}
+        return pending.ownerID
+    }
+    func cancelExactStartupSpeculation(key:StartupWarmKey,ownerID:UUID) {
+        guard let pending=startupBroker.pending(for:key),pending.ownerID==ownerID,!pending.demand else{return}
+        MacPreloadTelemetry.shared.recordCancelled(bvid:key.bvid)
+        logStartupCandidate(key.bvid,event:"cancelled",reason:"exactViewportOwnerRetired")
+        startupBroker.cancel(key)
+    }
     /// Wait on the actual broker task, not a timer or a second request. A
     /// cancelled/claimed/stale owner cannot advance a passive candidate.
     func awaitVisibleStartupReady(_ movie:Movie,identity:StartupWarmKey) async->Bool{

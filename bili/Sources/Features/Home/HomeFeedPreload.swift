@@ -261,9 +261,14 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             guard !Task.isCancelled else { return }
             for (index, video) in candidates.enumerated() {
                 guard !Task.isCancelled else { return }
-                await VideoPreloadCenter.shared.preloadSpeculativeStartup(
-                    video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                    intent: .visibleCandidate, expectedAccountScope: accountScope, source: "homeInitial")
+                if MacReferencePlaybackMode.isEnabled {
+                    api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:preferredQuality,cdnPreference:cdnPreference,
+                        expectedAccountScope:accountScope,intent:.visibleCandidate,source:"homeInitial",sequential:true)
+                }else{
+                    await VideoPreloadCenter.shared.preloadSpeculativeStartup(
+                        video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                        intent: .visibleCandidate, expectedAccountScope: accountScope, source: "homeInitial")
+                }
                 if index < candidates.count - 1 { try? await Task.sleep(nanoseconds: 280_000_000) }
             }
         }
@@ -314,7 +319,8 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         if sourcePrefix == "home" || sourcePrefix == "dailyPicks" || sourcePrefix == "dynamic" {
             let retired = speculativeOwner
             speculativeOwner = UUID()
-            Task { await VideoPreloadCenter.shared.cancelOrdinarySpeculation(ownedBy: retired, preserving: bvid) }
+            if MacReferencePlaybackMode.isEnabled {latestContext?.api.macReferenceCoordinator.cancelSpeculative(ownedBy:retired,preserving:bvid)}
+            else{Task { await VideoPreloadCenter.shared.cancelOrdinarySpeculation(ownedBy: retired, preserving: bvid) }}
         }
     }
     func invalidateDailyPicksVisibility(eligibleBVIDs: Set<String>, context: HomeFeedPreloadContext,
@@ -377,9 +383,15 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             unconfirmedPressTask?.cancel()
             unconfirmedPressTask = Task(priority: intent.priority) {
                 guard !Task.isCancelled else { return }
-                await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: context.api,
-                    preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
-                    intent: intent, expectedAccountScope: accountScope, source: "\(prefix)Press", speculationOwner: owner)
+                if MacReferencePlaybackMode.isEnabled {
+                    context.api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:context.preferredQuality,
+                        cdnPreference:context.cdnPreference,expectedAccountScope:accountScope,intent:intent,
+                        source:"\(prefix)Press",owner:owner)
+                }else{
+                    await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: context.api,
+                        preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
+                        intent: intent, expectedAccountScope: accountScope, source: "\(prefix)Press", speculationOwner: owner)
+                }
             }
         }
     }
@@ -390,8 +402,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let retired=speculativeOwner;speculativeOwner=UUID()
         cancelStableVisiblePreload();stableVisibleCandidates.removeAll()
         stableVisibleBudget.invalidate(resetsBudget:true);pressedPreloadTimestamps.removeAll()
+        if MacReferencePlaybackMode.isEnabled{latestContext?.api.macReferenceCoordinator.cancelSpeculative(ownedBy:retired)}
+        else{Task{await VideoPreloadCenter.shared.cancelOrdinarySpeculation(ownedBy:retired)}}
         stableVisibleFeedRootBVID=root;latestContext=nil
-        Task{await VideoPreloadCenter.shared.cancelOrdinarySpeculation(ownedBy:retired)}
     }
     func recordVisibleCard(_ video: VideoItem, index: Int, context: HomeFeedPreloadContext) {
         let bvid = video.bvid
@@ -417,7 +430,8 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             Task { [weak self] in
                 guard let self, !self.isPaused, self.speculativeOwner == owner,
                     self.stableVisibleCandidates[video.bvid] == nil else { return }
-                await VideoPreloadCenter.shared.cancelOrdinarySpeculation(for: video.bvid, owner: owner)
+                if MacReferencePlaybackMode.isEnabled{self.latestContext?.api.macReferenceCoordinator.cancelSpeculative(for:video.bvid,owner:owner)}
+                else{await VideoPreloadCenter.shared.cancelOrdinarySpeculation(for:video.bvid,owner:owner)}
             }
         }
         guard !isPaused else {
@@ -492,10 +506,17 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             guard self.stableVisibleBudget.canRecord(candidateBVID),
                 self.stableVisibleSelection.markAwaitingCompletion(ticket) else { return }
             PlayerMetricsLog.logger.info("preloadCandidateV1 phase=eligible source=\(prefix, privacy:.public) bvid=\(candidateBVID, privacy:.public) ticket=\(ticket.id.uuidString, privacy:.public) rank=\((ranked.firstIndex(of:candidateBVID) ?? 0)+1, privacy:.public)")
-            let outcome=await VideoPreloadCenter.shared.preloadSpeculativeStartup(
-                candidate.video, api: context.api, preferredQuality: context.preferredQuality,
-                cdnPreference: context.cdnPreference, intent: .visibleCandidate, expectedAccountScope: accountScope,
-                source: "\(prefix)Visible", speculationOwner: owner,sequential:true,admissionID:ticket.id)
+            let outcome:StartupSpeculativeAdmission
+            if MacReferencePlaybackMode.isEnabled{
+                outcome=context.api.macReferenceCoordinator.preloadSpeculative(candidate.video,preferredQuality:context.preferredQuality,
+                    cdnPreference:context.cdnPreference,expectedAccountScope:accountScope,intent:.visibleCandidate,
+                    source:"\(prefix)Visible",owner:owner,sequential:true)
+            }else{
+                outcome=await VideoPreloadCenter.shared.preloadSpeculativeStartup(
+                    candidate.video, api: context.api, preferredQuality: context.preferredQuality,
+                    cdnPreference: context.cdnPreference, intent: .visibleCandidate, expectedAccountScope: accountScope,
+                    source: "\(prefix)Visible", speculationOwner: owner,sequential:true,admissionID:ticket.id)
+            }
             // The actor may have admitted real network work just before a
             // cancellation. Account for it within the same feed owner even
             // when the visible ticket is no longer current.
@@ -513,8 +534,14 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                 advance=true
                 return
             }
-            let completed=await VideoPreloadCenter.shared.awaitVisibleSpeculationReady(candidate.video,owner:owner,
-                expectedAccountScope:accountScope,preferredQuality:context.preferredQuality,cdnPreference:context.cdnPreference)
+            let completed:Bool
+            if MacReferencePlaybackMode.isEnabled{
+                completed=await context.api.macReferenceCoordinator.awaitSpeculativeReady(candidate.video,owner:owner,
+                    expectedAccountScope:accountScope,preferredQuality:context.preferredQuality,cdnPreference:context.cdnPreference)
+            }else{
+                completed=await VideoPreloadCenter.shared.awaitVisibleSpeculationReady(candidate.video,owner:owner,
+                    expectedAccountScope:accountScope,preferredQuality:context.preferredQuality,cdnPreference:context.cdnPreference)
+            }
             guard ownsSelection() else{return}
             self.stableVisibleBudget.recordCompletion(for:candidateBVID,completed:completed)
             PlayerMetricsLog.logger.info("preloadCandidateV1 phase=\(completed ? "ready":"finished",privacy:.public) reason=\(completed ? "published":"unavailable",privacy:.public) source=\(prefix,privacy:.public) bvid=\(candidateBVID,privacy:.public) ticket=\(ticket.id.uuidString,privacy:.public)")
