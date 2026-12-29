@@ -354,10 +354,17 @@ extension UIApplication {
                     return intentCID != newCID
                 }()
                 if switchedAwayFromKnownCID || mismatchesIntentCID {
+                    hasSwitchedCIDFromInitialLaunch = true
+                    legacySessionBoundCID = nil
                     if let intent = startupTapIntent {
                         StartupTapMeasurementLedger.shared.invalidate(intent, reason: "cidChanged")
                     }
                     clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot: true)
+                } else if !hasSwitchedCIDFromInitialLaunch,
+                          legacySessionBoundCID == nil,
+                          let newCID = selectedCID, newCID > 0
+                {
+                    legacySessionBoundCID = newCID
                 }
                 detailStartupDemandFence.invalidate()
                 subtitleRenderStore.invalidateTrackLoad()
@@ -558,13 +565,21 @@ extension UIApplication {
         let playURLSource: String
         let cacheDisposition: String
     }
+    struct RecordedStartupAPIReadyKey: Equatable {
+        let tapID: UUID
+        let loadStartedAt: CFTimeInterval
+        let playURLGeneration: Int
+    }
     let startupDiagnosticsOwnerID = UUID()
+    let routeOpenedAt = Date()
+    var legacySessionBoundCID: Int?
+    var hasSwitchedCIDFromInitialLaunch = false
     var startupTapIntent: StartupTapIntent? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     var activeDiagnosticsTapID: UUID? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     var startupPlayerGeneration: UInt64 = 0
     var activePlayURLLoadProvenance: StartupPlayURLLoadProvenance?
     var pendingStartupAPIReady: PendingStartupAPIReadyEvidence?
-    var recordedStartupAPIReadyTapID: UUID?
+    var recordedStartupAPIReadyKey: RecordedStartupAPIReadyKey?
     var startupTapCacheDisposition = "unknown"
     @Published var lastPlayURLSource: String? {
         didSet {
@@ -580,7 +595,7 @@ extension UIApplication {
         activeDiagnosticsTapID = nil
         activePlayURLLoadProvenance = nil
         pendingStartupAPIReady = nil
-        recordedStartupAPIReadyTapID = nil
+        recordedStartupAPIReadyKey = nil
         if clearLedgerSnapshot {
             StartupTapMeasurementLedger.shared.clearSnapshot(ownerID: startupDiagnosticsOwnerID)
         }
@@ -598,8 +613,11 @@ extension UIApplication {
     ) {
         guard !isPlaybackInvalidatedForNavigation,
               let intent = startupTapIntent,
-              recordedStartupAPIReadyTapID != intent.id,
               let loadStartedAt,
+              recordedStartupAPIReadyKey != RecordedStartupAPIReadyKey(
+                  tapID: intent.id,
+                  loadStartedAt: loadStartedAt,
+                  playURLGeneration: playURLGeneration),
               playURLLoadStartTime == loadStartedAt,
               startupPlayURLGeneration == playURLGeneration,
               detail.bvid == bvid,
@@ -658,8 +676,11 @@ extension UIApplication {
         variant: PlayVariant
     ) {
         guard !isPlaybackInvalidatedForNavigation,
-              recordedStartupAPIReadyTapID != intent.id,
               let pending = pendingStartupAPIReady,
+              recordedStartupAPIReadyKey != RecordedStartupAPIReadyKey(
+                  tapID: pending.tapID,
+                  loadStartedAt: pending.loadStartedAt,
+                  playURLGeneration: pending.playURLGeneration),
               pending.tapID == intent.id,
               pending.bvid == bvid,
               pending.cid == cid,
@@ -680,7 +701,10 @@ extension UIApplication {
             cacheDisposition: pending.cacheDisposition,
             playURLSource: pending.playURLSource,
             at: pending.resolvedAt)
-        recordedStartupAPIReadyTapID = intent.id
+        recordedStartupAPIReadyKey = RecordedStartupAPIReadyKey(
+            tapID: pending.tapID,
+            loadStartedAt: pending.loadStartedAt,
+            playURLGeneration: pending.playURLGeneration)
         pendingStartupAPIReady = nil
     }
     var currentPlayURLData: PlayURLData? {
@@ -827,6 +851,9 @@ extension UIApplication {
         self.detail = seedVideo
         let explicitCID=playbackOptions.initialSelectedPageCID
         self.selectedCID = explicitCID ?? seedVideo.historyCID ?? seedVideo.cid ?? seedVideo.pages?.first?.cid
+        if let initialCID = self.selectedCID, initialCID > 0 {
+            self.legacySessionBoundCID = initialCID
+        }
         self.manuallySelectedPageCID=explicitCID
         if explicitCID != nil{self.didResolveCloudHistoryResume=true}
         self.videoListenQueueSession = VideoListenQueueSession(seedVideo: seedVideo)

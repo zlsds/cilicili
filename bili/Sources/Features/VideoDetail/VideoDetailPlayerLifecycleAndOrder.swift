@@ -879,20 +879,31 @@ extension VideoDetailViewModel {
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
                 let variant = self.selectedPlayVariant
             else { return }
-            if let provenance = startupProvenance, self.acceptsStartupCallback(provenance: provenance) {
+            let preservedIntent = playerViewModel.consumeFailurePlaybackIntent()
+            self.finishPlaybackStartupWaiters(with: .failed)
+            if self.restoreCompatibleVideoListenAudioAfterFailure(message) { return }
+            if self.restoreVideoAfterVideoListenFailure(message) { return }
+            let beforePlayerGen = self.startupPlayerGeneration
+            let beforePlayURLGen = self.startupPlayURLGeneration
+            let beforeRecoveryAttempts = self.playbackRecoveryAttemptCount
+            self.handlePlaybackError(
+                message ?? PlayerEngineError.unsupportedMedia.localizedDescription, reason: reason, for: variant,
+                preservedPlaybackIntent: preservedIntent)
+            let didTriggerRecovery = self.startupPlayerGeneration != beforePlayerGen
+                || self.startupPlayURLGeneration != beforePlayURLGen
+                || self.playbackRecoveryAttemptCount != beforeRecoveryAttempts
+                || self.playVariantSwitchTask != nil
+                || self.playURLState.isLoading
+            if !didTriggerRecovery,
+               let provenance = startupProvenance,
+               self.acceptsStartupCallback(provenance: provenance)
+            {
                 StartupTapMeasurementLedger.shared.recordLaunchFailure(
                     provenance.playerTap,
                     bvid: provenance.playerBVID,
                     cid: provenance.playerCID,
                     reason: message ?? PlayerEngineError.unsupportedMedia.localizedDescription)
             }
-            let preservedIntent = playerViewModel.consumeFailurePlaybackIntent()
-            self.finishPlaybackStartupWaiters(with: .failed)
-            if self.restoreCompatibleVideoListenAudioAfterFailure(message) { return }
-            if self.restoreVideoAfterVideoListenFailure(message) { return }
-            self.handlePlaybackError(
-                message ?? PlayerEngineError.unsupportedMedia.localizedDescription, reason: reason, for: variant,
-                preservedPlaybackIntent: preservedIntent)
         }
         playerViewModel.onBufferingPressure = { [weak self, weak playerViewModel] count in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
@@ -947,6 +958,8 @@ extension VideoDetailViewModel {
         fromInAppMiniPlayer: Bool = false
     ) {
         let playerViewModel = session.playerViewModel
+        hasSwitchedCIDFromInitialLaunch = true
+        legacySessionBoundCID = nil
         if let intent = startupTapIntent {
             StartupTapMeasurementLedger.shared.invalidate(intent, reason: "miniPlayerAdopted")
         }

@@ -19,6 +19,9 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
     var selectedCID: Int?
     var startupDiagnosticsOwnerID: UUID?
     var startupTapID: UUID?
+    var legacySessionBoundCID: Int?
+    var legacySessionMatchesCurrentLaunch = false
+    var routeOpenedAt: Date?
     var selectedPlayVariant: PlayVariant?
     var playerViewModel: PlayerStateViewModel?
     var detailLoadElapsedMilliseconds, playURLElapsedMilliseconds, relatedElapsedMilliseconds: Int?
@@ -32,6 +35,12 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
         selectedCID = viewModel.selectedCID
         startupDiagnosticsOwnerID = viewModel.startupDiagnosticsOwnerID
         startupTapID = viewModel.activeDiagnosticsTapID
+        legacySessionBoundCID = viewModel.legacySessionBoundCID
+        legacySessionMatchesCurrentLaunch = !viewModel.hasSwitchedCIDFromInitialLaunch
+            && viewModel.activeDiagnosticsTapID != nil
+            && (viewModel.selectedCID ?? 0) > 0
+            && viewModel.legacySessionBoundCID == viewModel.selectedCID
+        routeOpenedAt = viewModel.routeOpenedAt
         selectedPlayVariant = viewModel.selectedPlayVariant
         playerViewModel = viewModel.stablePlayerViewModel
         detailLoadElapsedMilliseconds = viewModel.detailLoadElapsedMilliseconds
@@ -46,6 +55,9 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
             && lhs.selectedCID == rhs.selectedCID
             && lhs.startupDiagnosticsOwnerID == rhs.startupDiagnosticsOwnerID
             && lhs.startupTapID == rhs.startupTapID
+            && lhs.legacySessionBoundCID == rhs.legacySessionBoundCID
+            && lhs.legacySessionMatchesCurrentLaunch == rhs.legacySessionMatchesCurrentLaunch
+            && lhs.routeOpenedAt == rhs.routeOpenedAt
             && lhs.selectedPlayVariant == rhs.selectedPlayVariant && lhs.playerViewModel === rhs.playerViewModel
             && lhs.detailLoadElapsedMilliseconds == rhs.detailLoadElapsedMilliseconds
             && lhs.playURLElapsedMilliseconds == rhs.playURLElapsedMilliseconds
@@ -62,6 +74,9 @@ struct VideoDetailNetworkDiagnosticsRenderSnapshot: Equatable {
     var selectedCID: Int? { snapshot.selectedCID }
     var startupDiagnosticsOwnerID: UUID? { snapshot.startupDiagnosticsOwnerID }
     var startupTapID: UUID? { snapshot.startupTapID }
+    var legacySessionBoundCID: Int? { snapshot.legacySessionBoundCID }
+    var legacySessionMatchesCurrentLaunch: Bool { snapshot.legacySessionMatchesCurrentLaunch }
+    var routeOpenedAt: Date? { snapshot.routeOpenedAt }
     var selectedPlayVariant: PlayVariant? { snapshot.selectedPlayVariant }
     var playerViewModel: PlayerStateViewModel? { snapshot.playerViewModel }
     var detailLoadElapsedMilliseconds: Int? { snapshot.detailLoadElapsedMilliseconds }
@@ -473,9 +488,53 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             wrappedValue: PlayerPerformanceSessionObserver(metricsID: diagnosticsStore.metricsID))
     }
     private var variant: PlayVariant? { diagnosticsStore.selectedPlayVariant }
-    private var currentSession: PlayerPerformanceSession? {
-        guard let session = performanceObserver.session, session.metricsID == diagnosticsStore.metricsID else { return nil }
+    @MainActor
+    static func matchedLegacySession(
+        _ session: PlayerPerformanceSession?,
+        metricsID: String,
+        selectedCID: Int?,
+        legacySessionBoundCID: Int?,
+        legacySessionMatchesCurrentLaunch: Bool,
+        routeOpenedAt: Date? = nil,
+        matchedSnapshot: StartupLaunchDiagnosticsSnapshot?
+    ) -> PlayerPerformanceSession? {
+        guard let session,
+              !metricsID.isEmpty,
+              session.metricsID == metricsID,
+              legacySessionMatchesCurrentLaunch,
+              let selectedCID, selectedCID > 0,
+              legacySessionBoundCID == selectedCID,
+              let matchedSnapshot,
+              matchedSnapshot.bvid == metricsID,
+              matchedSnapshot.cid == selectedCID
+        else { return nil }
+        if let routeOpenedAt, let sessionOpenedAt = session.openedAt,
+           sessionOpenedAt < routeOpenedAt.addingTimeInterval(-5.0)
+        {
+            return nil
+        }
         return session
+    }
+    private var matchedStartupSnapshot: StartupLaunchDiagnosticsSnapshot? {
+        _ = startupSnapshotRevision
+        guard let ownerID = diagnosticsStore.startupDiagnosticsOwnerID,
+              let tapID = diagnosticsStore.startupTapID
+        else { return nil }
+        return StartupTapMeasurementLedger.shared.snapshot(
+            ownerID: ownerID,
+            tapID: tapID,
+            bvid: diagnosticsStore.metricsID,
+            cid: diagnosticsStore.selectedCID)
+    }
+    private var currentSession: PlayerPerformanceSession? {
+        Self.matchedLegacySession(
+            performanceObserver.session,
+            metricsID: diagnosticsStore.metricsID,
+            selectedCID: diagnosticsStore.selectedCID,
+            legacySessionBoundCID: diagnosticsStore.legacySessionBoundCID,
+            legacySessionMatchesCurrentLaunch: diagnosticsStore.legacySessionMatchesCurrentLaunch,
+            routeOpenedAt: diagnosticsStore.routeOpenedAt,
+            matchedSnapshot: matchedStartupSnapshot)
     }
     @MainActor
     static func makeStartupPresentation(
@@ -486,6 +545,9 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         playerViewModel: PlayerStateViewModel?,
         resumeTargetTime: TimeInterval?,
         currentSession: PlayerPerformanceSession?,
+        legacySessionBoundCID: Int? = nil,
+        legacySessionMatchesCurrentLaunch: Bool = false,
+        routeOpenedAt: Date? = nil,
         ledger: StartupTapMeasurementLedger = .shared
     ) -> StartupDiagnosticsPresentation {
         let fallbackEngine: StartupLaunchEngineMarker = {
@@ -526,8 +588,16 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         }
         let isResume = (resumeTargetTime ?? 0) > 0.25
         let didFail = playerViewModel?.errorMessage != nil
+        let verifiedLegacySession = Self.matchedLegacySession(
+            currentSession,
+            metricsID: metricsID,
+            selectedCID: selectedCID,
+            legacySessionBoundCID: legacySessionBoundCID,
+            legacySessionMatchesCurrentLaunch: legacySessionMatchesCurrentLaunch,
+            routeOpenedAt: routeOpenedAt,
+            matchedSnapshot: matchedSnapshot)
         let legacyFirstFrameTotalMs: Int? = !matchedSnapshot.isResumeExcluded
-            ? currentSession?.firstFrameTotalMilliseconds
+            ? verifiedLegacySession?.firstFrameTotalMilliseconds
             : nil
         let isPending = (playerViewModel?.hasPresentedPlayback == false) && !didFail
         return StartupDiagnosticsPresentation.make(
@@ -548,7 +618,10 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             selectedCID: diagnosticsStore.selectedCID,
             playerViewModel: diagnosticsStore.playerViewModel,
             resumeTargetTime: diagnosticsStore.resumeDiagnostics.targetTime,
-            currentSession: currentSession,
+            currentSession: performanceObserver.session,
+            legacySessionBoundCID: diagnosticsStore.legacySessionBoundCID,
+            legacySessionMatchesCurrentLaunch: diagnosticsStore.legacySessionMatchesCurrentLaunch,
+            routeOpenedAt: diagnosticsStore.routeOpenedAt,
             ledger: .shared)
     }
     private var routeSummary: PlaybackDiagnosticsRouteSummary {

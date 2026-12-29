@@ -866,6 +866,8 @@ nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
     let source: String
     let apiReadyMs: Double?
     let apiReadyUsesReceiveFallback: Bool
+    let latestRetryAPIReadyMs: Double?
+    let latestRetryPlayURLSource: String?
     let loadSubmittedMs: Double?
     let nativeLoadfileCallMs: Double?
     let fileLoadedMs: Double?
@@ -892,6 +894,13 @@ nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
             return nativeLoadfileCallMs
         }
         return loadSubmittedMs
+    }
+
+    var retryRecoveryIntervalMs: Double? {
+        guard let retryMs = latestRetryAPIReadyMs, retryMs.isFinite, retryMs >= 0,
+              let firstMs = apiReadyMs, firstMs.isFinite, firstMs >= 0
+        else { return nil }
+        return retryMs - firstMs
     }
 
     var submitCaliber: StartupSubmitCaliber {
@@ -952,6 +961,12 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     static let rawRestartMarkerTitle = "MPV Restart 原始标记"
     static let submitCaliberTitle = "提交口径"
     static let playURLSourceTitle = "取流来源"
+    static let retryAttemptTitle = "重试次数"
+    static let initialAPIReadyTitle = "首次取流就绪"
+    static let initialPlayURLSourceTitle = "首次取流来源"
+    static let retryAPIReadyTitle = "重试取流完成"
+    static let retryRecoveryIntervalTitle = "恢复间隔"
+    static let retryPlayURLSourceTitle = "当前重试来源"
     static let phaseNote = "同次点击单调时钟 6 段拆分；并行阶段会标注早于前项毫秒数，未观测阶段显示未记录（不以 0 ms 代替）。"
     private static let defaultPlayURLSourceTitles: [String: String] = [
         "playableCache": "可播放缓存",
@@ -967,6 +982,8 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         "pendingCacheStaleWhileRefresh": "预加载结果，后台刷新",
         "detailWarmCache": "详情预热缓存",
         "network": "网络请求",
+        "foreground": "前台请求",
+        "preload": "预加载",
         "playableCacheFallbackAfterNetworkFailure": "可播放缓存降级",
         "cacheFallbackAfterNetworkFailure": "缓存降级",
         "pendingCacheFallbackAfterNetworkFailure": "预加载缓存降级",
@@ -1145,11 +1162,14 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             : StartupLaunchCacheDisposition.displayTitle(
                 disposition: snapshot?.cacheDisposition ?? .unknown,
                 rawValue: snapshot?.rawCacheDisposition)
+        let attemptCount = snapshot?.attemptIndex ?? 0
+        let isRetryLaunch = !excluded && (attemptCount > 1 || snapshot?.latestRetryAPIReadyMs != nil)
+        let formatSource = playURLSourceFormatter ?? Self.defaultPlayURLSourceTitle
         let sourceText: String = {
             guard !excluded, let rawSource = snapshot?.playURLSource, !rawSource.isEmpty else {
                 return unrecordedText
             }
-            return (playURLSourceFormatter ?? Self.defaultPlayURLSourceTitle)(rawSource)
+            return formatSource(rawSource)
         }()
 
         let resolvedLegacyTotalMs: Int? = {
@@ -1160,12 +1180,32 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         var contextRows: [StartupDiagnosticsRow] = [
             StartupDiagnosticsRow(title: "详情就绪", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.detailReadyMs)),
             StartupDiagnosticsRow(title: "取流准入", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.apiAdmittedMs)),
-            StartupDiagnosticsRow(title: "取流就绪", value: excluded ? unrecordedText : formatAPIReadyOffset(snapshot)),
+            StartupDiagnosticsRow(
+                title: isRetryLaunch ? initialAPIReadyTitle : "取流就绪",
+                value: excluded ? unrecordedText : formatAPIReadyOffset(snapshot)),
             StartupDiagnosticsRow(title: "VM 初始化", value: excluded ? unrecordedText : formatOffsetMilliseconds(snapshot?.viewModelInitMs)),
             StartupDiagnosticsRow(title: "取流缓存", value: cacheText),
-            StartupDiagnosticsRow(title: playURLSourceTitle, value: sourceText),
+            StartupDiagnosticsRow(
+                title: isRetryLaunch ? initialPlayURLSourceTitle : playURLSourceTitle,
+                value: sourceText),
             StartupDiagnosticsRow(title: "引擎与口径", value: "\(effectiveEngine.displayTitle) · \(totalKind.displayTitle)"),
         ]
+        if isRetryLaunch {
+            let attemptLabel = attemptCount > 1 ? "第 \(attemptCount) 次尝试" : "第 2 次取流"
+            contextRows.append(StartupDiagnosticsRow(title: retryAttemptTitle, value: attemptLabel))
+            if let retryAPIReadyMs = snapshot?.latestRetryAPIReadyMs, retryAPIReadyMs.isFinite, retryAPIReadyMs >= 0 {
+                contextRows.append(StartupDiagnosticsRow(title: retryAPIReadyTitle, value: formatOffsetMilliseconds(retryAPIReadyMs)))
+                if let intervalMs = snapshot?.retryRecoveryIntervalMs {
+                    let intervalText = intervalMs >= 0
+                        ? formatMilliseconds(intervalMs)
+                        : "早于首次 \(max(1, Int((-intervalMs).rounded()))) ms"
+                    contextRows.append(StartupDiagnosticsRow(title: retryRecoveryIntervalTitle, value: intervalText))
+                }
+            }
+            if let rawRetrySource = snapshot?.latestRetryPlayURLSource, !rawRetrySource.isEmpty {
+                contextRows.append(StartupDiagnosticsRow(title: retryPlayURLSourceTitle, value: formatSource(rawRetrySource)))
+            }
+        }
         if !excluded, let caliber = snapshot?.submitCaliber, caliber != .unrecorded {
             contextRows.append(StartupDiagnosticsRow(title: submitCaliberTitle, value: caliber.displayTitle))
         }
@@ -1196,6 +1236,22 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     nonisolated static let snapshotOwnerIDUserInfoKey = "ownerID"
     nonisolated static let snapshotOwnerIDsUserInfoKey = "ownerIDs"
     private static let maxRetainedSnapshotOwners = 16
+    nonisolated static func boundedRedactedFailureReason(_ raw: String, maxLength: Int = 120) -> String {
+        let singleLine = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singleLine.isEmpty else { return "playbackFailed" }
+        let strippedURLs = singleLine.replacingOccurrences(
+            of: #"https?://[^\s]+"#,
+            with: "[url-redacted]",
+            options: .regularExpression)
+        let strippedSecrets = strippedURLs.replacingOccurrences(
+            of: #"(?i)(cookie|sessdata|bili_jct|authorization|token|sign|key)\s*[:=]\s*[^\s,;]+"#,
+            with: "$1=[redacted]",
+            options: .regularExpression)
+        guard maxLength > 0, strippedSecrets.count > maxLength else { return strippedSecrets }
+        return String(strippedSecrets.prefix(maxLength)) + "…"
+    }
     private struct Record {
         var owner: UUID
         var intent: StartupTapIntent
@@ -1208,6 +1264,8 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         var apiAdmittedMs: Double?
         var apiReadyMs: Double?
         var apiReadyUsesReceiveFallback = false
+        var latestRetryAPIReadyMs: Double?
+        var latestRetryPlayURLSource: String?
         var viewModelInitMs: Double?
         var loadSubmittedMs: Double?
         var nativeLoadfileCallMs: Double?
@@ -1523,20 +1581,31 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             return
         }
         guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
-        // One-shot per tap (unless upgrading a fallback receive-only marker with authoritative ready time):
-        // never mix an earlier authoritative API timestamp with a retry's later source or cache state.
-        guard record.apiReadyMs == nil || record.apiReadyUsesReceiveFallback else { return }
+        // Keep the first authoritative API-ready timestamp + source + cache sealed on the tap;
+        // on subsequent retries, record separate retry provenance without overwriting first-route fields.
         let ms = (at - record.intent.at) * 1000
-        record.apiReadyMs = ms
-        record.apiReadyUsesReceiveFallback = false
-        record.data["apiReadyMs"] = String(format: "%.1f", ms)
-        if let cacheDisposition, !cacheDisposition.isEmpty {
-            record.rawCacheDisposition = cacheDisposition
-            record.data["cache"] = cacheDisposition
-        }
-        if let playURLSource, !playURLSource.isEmpty {
-            record.playURLSource = playURLSource
-            record.data["playURLSource"] = playURLSource
+        if record.apiReadyMs == nil || record.apiReadyUsesReceiveFallback {
+            record.apiReadyMs = ms
+            record.apiReadyUsesReceiveFallback = false
+            record.data["apiReadyMs"] = String(format: "%.1f", ms)
+            if let cacheDisposition, !cacheDisposition.isEmpty {
+                record.rawCacheDisposition = cacheDisposition
+                record.data["cache"] = cacheDisposition
+            }
+            if let playURLSource, !playURLSource.isEmpty {
+                record.playURLSource = playURLSource
+                record.data["playURLSource"] = playURLSource
+            }
+        } else {
+            record.latestRetryAPIReadyMs = ms
+            record.data["latestRetryAPIReadyMs"] = String(format: "%.1f", ms)
+            if let playURLSource, !playURLSource.isEmpty {
+                record.latestRetryPlayURLSource = playURLSource
+                record.data["latestRetryPlayURLSource"] = playURLSource
+            } else {
+                record.latestRetryPlayURLSource = nil
+                record.data["latestRetryPlayURLSource"] = nil
+            }
         }
         records[intent.id] = record
         storeSnapshot(for: record)
@@ -1610,8 +1679,8 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         let ms = (at - record.intent.at) * 1000
         record.engineFirstFrameMarkerMs = ms
         record.data["engineFirstFrameMarkerMs"] = String(format: "%.1f", ms)
-        records[intent.id] = record
         storeSnapshot(for: record)
+        remove(record)
     }
     func recordLaunchFailure(
         _ intent: StartupTapIntent,
@@ -1629,10 +1698,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             return
         }
         guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
-        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        record.failureReason = trimmed.isEmpty ? "playbackFailed" : trimmed
-        records[intent.id] = record
+        let boundedReason = Self.boundedRedactedFailureReason(reason)
+        record.failureReason = boundedReason
+        emit(record, phase: "unknown", extra: ["reason": boundedReason])
         storeSnapshot(for: record)
+        remove(record)
     }
     func evidence(_ intent:StartupTapIntent,values:[String:String]){
         guard var record=records[intent.id],record.claimed else{return}
@@ -1706,16 +1776,24 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         guard let value, let parsed = Double(value), parsed.isFinite, parsed >= 0 else { return nil }
         return parsed
     }
+    private func resolvedPlayURLSource(from values: [String: String]) -> String? {
+        for key in ["playURLSource", "playURLRequestSource"] {
+            if let value = values[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !value.isEmpty, value != "unknown", value != "offline"
+            {
+                return value
+            }
+        }
+        return nil
+    }
     private func applyEvidenceMetadata(_ values: [String: String], to record: inout Record) {
         if record.rawCacheDisposition == nil,
            let cache = values["cache"], !cache.isEmpty, cache != "unknown"
         {
             record.rawCacheDisposition = cache
         }
-        if record.playURLSource == nil,
-           let playURLSource = values["playURLSource"], !playURLSource.isEmpty,
-           playURLSource != "unknown", playURLSource != "offline"
-        {
+        let incomingSource = resolvedPlayURLSource(from: values)
+        if record.playURLSource == nil, let playURLSource = incomingSource {
             record.playURLSource = playURLSource
         }
         if let engine = values["engine"] {
@@ -1729,6 +1807,11 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             if record.apiReadyMs == nil || record.apiReadyUsesReceiveFallback {
                 record.apiReadyMs = ms
                 record.apiReadyUsesReceiveFallback = false
+            } else if record.attemptIndex > 1 {
+                record.latestRetryAPIReadyMs = ms
+                if let incomingSource {
+                    record.latestRetryPlayURLSource = incomingSource
+                }
             }
         } else if record.apiReadyMs == nil, let ms = parseNonNegativeDouble(values["macAPIResultReceivedMs"]) {
             record.apiReadyMs = ms
@@ -1820,6 +1903,8 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             source: record.intent.source,
             apiReadyMs: record.apiReadyMs,
             apiReadyUsesReceiveFallback: record.apiReadyUsesReceiveFallback,
+            latestRetryAPIReadyMs: record.latestRetryAPIReadyMs,
+            latestRetryPlayURLSource: record.latestRetryPlayURLSource,
             loadSubmittedMs: record.loadSubmittedMs,
             nativeLoadfileCallMs: record.nativeLoadfileCallMs,
             fileLoadedMs: record.fileLoadedMs,

@@ -754,7 +754,7 @@ nonisolated struct MacRelatedReturnStack {
         guard let startupTapIntent,let startupTapAttempt else{return}
         StartupTapMeasurementLedger.shared.stage(startupTapIntent,attempt:startupTapAttempt,name:name)
     }
-    private func invalidateStartupTap(_ reason:String){
+    private func cancelStartupTapNativeObservers(){
 #if canImport(Libmpv)
         // C1 proof belongs to this confirmed cold tap, including a seek issued
         // before native playback is ready. Do not let its tail open after invalidation.
@@ -765,6 +765,9 @@ nonisolated struct MacRelatedReturnStack {
         nativeRelay?.cancelNativeBodyHealthSample()
         nativeRelay?.discardVideoStartupHandoff()
 #endif
+    }
+    private func invalidateStartupTap(_ reason:String){
+        cancelStartupTapNativeObservers()
         if let startupTapIntent{
             StartupTapMeasurementLedger.shared.invalidate(startupTapIntent,reason:reason)
             if activeDiagnosticsTapID == startupTapIntent.id,
@@ -772,10 +775,25 @@ nonisolated struct MacRelatedReturnStack {
                    ownerID:startupMeasurementOwner,
                    tapID:startupTapIntent.id,
                    bvid:current?.bvid ?? startupTapIntent.bvid,
-                   cid:currentCID ?? startupTapIntent.cid) == nil
+                   cid:currentCID ?? requestedPlaybackCID ?? startupTapIntent.cid) == nil
             {
                 activeDiagnosticsTapID=nil
             }
+        }
+        startupTapIntent=nil;startupTapAttempt=nil;startupSubphaseKeys.removeAll(keepingCapacity:true)
+        #if canImport(Libmpv)
+        nativeSurface?.metalLayer.cancelQualified()
+        #endif
+    }
+    private func recordTerminalStartupFailure(_ reason:String){
+        cancelStartupTapNativeObservers()
+        if let startupTapIntent{
+            let boundedReason=StartupTapMeasurementLedger.boundedRedactedFailureReason(reason)
+            StartupTapMeasurementLedger.shared.recordLaunchFailure(
+                startupTapIntent,
+                attempt:startupTapAttempt,
+                reason:boundedReason)
+            activeDiagnosticsTapID=startupTapIntent.id
         }
         startupTapIntent=nil;startupTapAttempt=nil;startupSubphaseKeys.removeAll(keepingCapacity:true)
         #if canImport(Libmpv)
@@ -1724,7 +1742,7 @@ nonisolated struct MacRelatedReturnStack {
                         "cdnMode":plan.networkSelection.mode,"elapsedMs":elapsed]
                     if let code=rejected?.statusCode{fields["httpStatus"]=code}
                     MacPlaybackDiagLogger.write(fields)
-                    self.invalidateStartupTap("videoPreflightRejected")
+                    self.recordTerminalStartupFailure("videoPreflightRejected: \(rejected?.reason ?? "noEligibleDeclaredRoute")")
                     self.pendingNativeURL=nil;self.stopRelay(next:.terminal)
                     self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
                     self.ready=false;self.loadingPlayback=false;return
@@ -2540,7 +2558,7 @@ nonisolated struct MacRelatedReturnStack {
                 }catch{
                     guard !Task.isCancelled,self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery),
                           self.current?.bvid==movie.bvid,self.currentCID==cid else{return}
-                    self.audioRecoveryRefreshTask=nil;self.nativeSession.reset(to:.terminal);self.invalidateStartupTap("audioRefreshFailed")
+                    self.audioRecoveryRefreshTask=nil;self.nativeSession.reset(to:.terminal);self.recordTerminalStartupFailure("audioRefreshFailed")
                     self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted
                     MacPlaybackDiagLogger.write(["event":"audioRefreshFailed","bvid":movie.bvid,"cid":cid,"attempt":self.audioRecoveryRefreshAttempts,
                         "previousNativeAttemptID":attempt.uuidString,"mediaGeneration":mediaID.uuidString,
@@ -2595,7 +2613,7 @@ nonisolated struct MacRelatedReturnStack {
                           self.current?.bvid==movie.bvid,self.currentCID==cid else{return}
                     self.audioRecoveryRefreshTask=nil
                     guard !Task.isCancelled else{return}
-                    self.invalidateStartupTap("audioAlternateLaneFailed")
+                    self.recordTerminalStartupFailure("audioAlternateLaneFailed")
                     self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用"
                     self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay(next:.terminal)
                     MacPlaybackDiagLogger.write(["event":"audioAlternateLaneFailed","bvid":movie.bvid,"cid":cid,
@@ -2605,7 +2623,7 @@ nonisolated struct MacRelatedReturnStack {
             return
         }
         if retainedToken != nil{native.stop()}
-        invalidateStartupTap("audioExhausted");ready=false;loadingPlayback=false;nativeStage="独立音频不可用"
+        recordTerminalStartupFailure("audioExhausted");ready=false;loadingPlayback=false;nativeStage="独立音频不可用"
         playbackIssue=DASHAudioRecovery.exhausted;pendingNativeURL=nil;stopRelay(next:.terminal)
     }
 
@@ -3310,7 +3328,7 @@ nonisolated struct MacRelatedReturnStack {
                             }
                         }
                     }
-                    self.invalidateStartupTap("engineFailure")
+                    self.recordTerminalStartupFailure("engineFailure: \(reason.category.rawValue) (\(code))")
                     MacPlaybackDiagLogger.write(["event":"mpvFailed","bvid":self.current?.bvid ?? "local","code":Int(code),"reason":reason.category.rawValue,"videoHost":self.selectedRoute?.displayText ?? "unknown"])
                     self.ready=false;self.loadingPlayback=false;self.playbackIssue="MPV 打开失败（代码 \(code)）";self.stopRelay(next:.terminal)
                 }
@@ -4740,7 +4758,7 @@ nonisolated struct MacRelatedReturnStack {
 #endif
             } catch { guard let self,self.generation==id,!Task.isCancelled,
                            self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent) else{return}
-                self.invalidateStartupTap("openFailure");self.playbackIssue = error.localizedDescription; self.loadingPlayback = false
+                self.recordTerminalStartupFailure("openFailure: \(error.localizedDescription)");self.playbackIssue = error.localizedDescription; self.loadingPlayback = false
                 if self.commentsLoading && self.commentTask==nil{self.loadComments(automatic:true)} }
         }
         // On the experiment lane, publish logical UI identity first, then
@@ -4922,7 +4940,7 @@ nonisolated struct MacRelatedReturnStack {
                 isPending:false,didFail:false,isResume:false)
         }
         let matched=StartupTapMeasurementLedger.shared.snapshot(
-            ownerID:startupMeasurementOwner,tapID:tapID,bvid:bvid,cid:currentCID,attemptID:startupTapAttempt)
+            ownerID:startupMeasurementOwner,tapID:tapID,bvid:bvid,cid:currentCID ?? requestedPlaybackCID,attemptID:startupTapAttempt)
         let isPending = matched != nil && loadingPlayback && !didFail
         return StartupDiagnosticsPresentation.make(
             snapshot:matched,legacyFirstFrameTotalMs:nil,fallbackEngine:fallbackEngine,
