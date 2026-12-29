@@ -1431,6 +1431,8 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case playbackRestart(UInt64)
     case endFileEOF
     case endFileError(code: Int32, message: String, videoReceipt: MPVDirectVideoOpenReceipt?)
+    case referenceNativeQueueIssued(UUID)
+    case referenceNativeQueueRetired(UUID)
     case loadCommandResult(code: Int32, message: String, submittedAt: CFTimeInterval)
     case timePos(Double, UInt64)
     // No media-time payload: the receiver takes a current-generation native cache snapshot.
@@ -1958,13 +1960,29 @@ nonisolated private struct MPVLoadRequest: Sendable {
             pacingTimer?.schedule(deadline: .now() + 1, repeating: .seconds(1))
         }
 
-        func loadMedia(_ request: MPVLoadRequest, startupTapSignal: MPVStartupTapPositionSignal? = nil) {
+        func loadMedia(_ request: MPVLoadRequest, startupTapSignal: MPVStartupTapPositionSignal? = nil,
+                       referencePermit:SharedReferenceNativeQueuePermit?=nil) {
             let receiptFence=positionCacheLock.withLock { state -> SharedAudioReceiptEpochFence in
                 state = MPVPositionCacheState(generation: request.generation, startupTapSignal: startupTapSignal)
                 return .init(generation:state.generation,seekEpoch:state.seekGeneration)
             }
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                func rejectRetiredReference(_ permit:SharedReferenceNativeQueuePermit,configured:Bool) {
+                    request.backupProbeLease?.dispose();request.mobileLocalAudio?.discard()
+                    if configured,self.currentGeneration==request.generation {
+                        self.cancelAudioRecovery(handle,discardAcceptedLocalAudio:true)
+                        self.fileLoadedGeneration=nil;self.audioStartupTrace=nil
+                    }
+                    self.positionCacheLock.withLock{$0.markFileEnded(generation:request.generation)}
+                    self.eventHandler(request.generation,[.referenceNativeQueueRetired(permit.id)])
+                }
+                func generationCurrent()->Bool {
+                    self.positionCacheLock.withLock{$0.generation==request.generation}
+                }
+                if let permit=referencePermit,(!generationCurrent() || !permit.permitsPending(generation:request.generation)) {
+                    rejectRetiredReference(permit,configured:false);return
+                }
                 let submittedURLs=[request.primaryURL]+request.audioFiles+(request.fallbackAudio ?? [])+[request.deferredInitialPrimary].compactMap{$0}
                 guard submittedURLs.compactMap(URL.init(string:)).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
                     request.backupProbeLease?.dispose()
@@ -2091,6 +2109,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if self.audioStartup.active,request.isVideoEnabled {
                     self.audioStartupTrace=MPVAudioStartupTrace(generation:request.generation,seekEpoch:0,loadAt:loadSubmittedAt)
                 }
+                // Last possible check before libmpv sees an approved path. No
+                // MainActor hop, await, new URL, or replacement grant here.
+                if let permit=referencePermit,(!generationCurrent() || !permit.claim(generation:request.generation)) {
+                    rejectRetiredReference(permit,configured:true);return
+                }
                 let loadStatus = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
                 if loadStatus >= 0 {
                     self.audioStartup.markInitialLoadSubmitted()
@@ -2110,7 +2133,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 let loadEvent: MPVRuntimeEvent = loadStatus < 0
                     ? .loadCommandResult(code: loadStatus, message: Self.errorString(loadStatus), submittedAt: loadSubmittedAt)
                     : .loadCommandResult(code: 0, message: "accepted", submittedAt: loadSubmittedAt)
-                self.eventHandler(request.generation, [loadEvent])
+                if let permit=referencePermit {
+                    self.eventHandler(request.generation,[.referenceNativeQueueIssued(permit.id),loadEvent])
+                }else {self.eventHandler(request.generation,[loadEvent])}
                 if let pacing = self.pacing, Self.pacingEnabled, let layer = self.retainedLayerBox?.layer {
                     PlayerMetricsLog.diagnostic(pacing.header(drawable: layer.drawableSize,
                         property: { Self.stringProperty(handle, $0) }))
@@ -4227,6 +4252,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan?
     private var referenceDASHPlan:MacDeclaredPlaybackPlan?
     private var referenceDASHCurrent:(()->Bool)?
+    private var queuedReferenceNativePermit:SharedReferenceNativeQueuePermit?
     private var referencePlaybackContext:ReferencePlaybackContext?
     private var referenceBackendRequired=false
     private(set) var referenceRetainedAudioToken:UUID?
@@ -4916,6 +4942,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     // MARK: - Media Preparation
 
     func prepare(source: PlayerStreamSource) async throws {
+        queuedReferenceNativePermit?.retire();queuedReferenceNativePermit=nil
         let videoStartupSeed=videoStartupAuthorizationSeed
         videoStartupAuthorizationSeed=nil
         activeForegroundStartupGrant?.retire()
@@ -6235,6 +6262,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 let declared=finalURL.flatMap{url in startedRelay?.pinnedDeclaredVideoURL(for:url) ?? url}
                 try validateAdmittedVideoSource(declared)
             }
+            var nativeReferencePermit:SharedReferenceNativeQueuePermit?
             if let referenceRound {
                 guard let selection=referenceSelection else{try failRetiredPreparationOwner("referenceNativeGrantMissing")}
                 if referenceAudioResult?.openAudioReservation != nil {
@@ -6244,9 +6272,25 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             stream:plan.variant.audioStream,selection:plan.networkSelection,manifestExpiry:expiry)
                     else{try failRetiredPreparationOwner("referenceRawAudioOwnerRetired")}
                 }
-                guard referenceRound.take(selection:selection,ownerCurrent:preparationOwnerDisposition() == .current && (context.map{MacEarlyAudioRefreshOwnership.matchesPlanIdentity($0.currentPlan,referenceRound.plan,compatibility:referenceRound.plan.usesAudioCompatibilityFallback)} ?? false),actualRelay:self.videoRangeRelay) else{
-                    try failRetiredPreparationOwner("referenceNativeGrantRetired")
+                guard let context,let owner=viewModel?.referencePlaybackOwnerID,
+                      let selectedURL=URL(string:resolvedPrimaryURLString),selection.video==selectedURL,
+                      let expiry=referenceRound.plan.manualManifest?.expiresAt else{try failRetiredPreparationOwner("referenceNativeGrantMissing")}
+                let plan=referenceRound.plan,security=context.securityOwner
+                let local=admittedLocalVideo
+                let relay=startedRelay
+                guard let permit=context.issueNativeQueuePermit(ownerID:owner,generation:generation,plan:plan,validate:{
+                    guard security(),plan.scope.isCurrent(),plan.networkSelection == .current(),
+                          PlayURLMediaExpiration.isReusable(expirationDate:expiry) else{return false}
+                    if let local,selectedURL==local.url {
+                        return relay?.pinnedDeclaredVideoURL(for:selectedURL)==local.anchor
+                    }
+                    return plan.videoCandidates.contains(selectedURL) && plan.networkSelection.permitsDeclaredMediaURL(selectedURL)
+                }) else{try failRetiredPreparationOwner("referenceNativeGrantRetired")}
+                guard referenceRound.take(selection:selection,ownerCurrent:preparationOwnerDisposition() == .current &&
+                    MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,referenceRound.plan,compatibility:referenceRound.plan.usesAudioCompatibilityFallback),actualRelay:self.videoRangeRelay) else{
+                    permit.retire();try failRetiredPreparationOwner("referenceNativeGrantRetired")
                 }
+                nativeReferencePermit=permit;queuedReferenceNativePermit=permit
             }
             if startedRelay != nil, self.videoRangeRelay === startedRelay {
                 relayCommitted = true
@@ -6296,9 +6340,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             syncImmediateUnpauseAllowed()
             if referenceRound != nil {
                 referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)
-                if let context,let owner=viewModel?.referencePlaybackOwnerID {context.markNativeSubmitted(ownerID:owner,attempt:.mobile(generation))}
             }
-            bridge.loadMedia(request,startupTapSignal:startupTapSignal)
+            bridge.loadMedia(request,startupTapSignal:startupTapSignal,referencePermit:nativeReferencePermit)
             onLoadingProgressChange?(0.55)
 
             let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
@@ -6455,6 +6498,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     func stop(synchronousVideoSuspend: Bool) {
+        queuedReferenceNativePermit?.retire();queuedReferenceNativePermit=nil
         retireReferenceRetainedAudio();referenceSubmittedVideoPath=nil
         retireForegroundStartupGrant()
         videoRangeRelay?.discardVideoStartupHandoff()
@@ -7164,6 +7208,25 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 shouldUpdatePresentationActivity = true
                 publishPlaybackState(.ended)
 
+            case let .referenceNativeQueueIssued(id):
+                if let permit=queuedReferenceNativePermit,permit.id==id,permit.generation==generation {
+                    referencePlaybackContext?.markNativeQueueIssued(permit)
+                }
+            case let .referenceNativeQueueRetired(id):
+                guard let permit=queuedReferenceNativePermit,permit.id==id,permit.generation==generation else{continue}
+                queuedReferenceNativePermit=nil;permit.retire()
+                referenceSubmittedVideoPath=nil
+                videoRangeRelay?.stop();videoRangeRelay=nil
+                disposeActiveBackupProbeLease()
+                isWaitingForExternalAudio=false;isWaitingForInitialExternalAudioOpen=false;externalAudioWaitDeadline=nil
+                recordTapAttemptFailure(reason:"referenceNativeQueueRetired")
+                emitAndClearStartupMilestones(outcome:.cancelled,at:CACurrentMediaTime(),sawPlaybackRestart:false)
+                // Scope loss is not a network/representation failure. An old
+                // generation is already discarded by the event receiver.
+                let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
+                    rangeDescription:nil,underlyingDescription:"referenceNativeQueueRetired")
+                lastPlaybackFailureReason=reason;lastErrorMessage=reason.playbackMessage;hasFailedCurrentMedia=true
+                publishPlaybackState(.failed(reason.playbackMessage))
             case let .loadCommandResult(code, message, submittedAt):
                 if code < 0 {
                     let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
