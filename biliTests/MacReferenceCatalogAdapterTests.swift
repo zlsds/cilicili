@@ -22,7 +22,7 @@ import XCTest
     private enum PendingCase:Equatable {case dropUnclaimed,supersedeHeld,retryFailure}
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -82,6 +82,32 @@ import XCTest
             subKey:"abcdef0123456789abcdef0123456789"),storedAt:Date(),
             accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
             userDefaults:defaults)
+
+        if retireExplicitView {
+            // Actual /view transport (no explicit CID = no provisional WBI).
+            // Retire the typed owner while the HTTP body is held, not a fake
+            // Task timer; no late metadata receipt or extra request may escape.
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
+            let owner=SharedReferenceOwnerAuthority(id:UUID())
+            let work=Task{@MainActor in
+                try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:1,cid:nil,
+                    expectedAuth:auth,permitsExplicitRawOverlap:false,referenceOwner:owner,
+                    referenceConfirmedAt:CACurrentMediaTime())
+            }
+            defer{MacReferenceHTTPFixture.releaseHeldView();work.cancel()}
+            try await waitForFixtureEvent("viewStart")
+            owner.retire()
+            MacReferenceHTTPFixture.releaseHeldView()
+            do{_=try await work.value;XCTFail("retired actual /view owner published")}
+            catch CatalogError.changedScope{}catch is CancellationError{}
+            let events=MacReferenceHTTPFixture.events()
+            XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
+            XCTAssertEqual(events.filter{$0=="wbiStart"}.count,0)
+            #if os(iOS)
+            XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+            #endif
+            return
+        }
 
         #if os(iOS)
         if let pendingCase {
@@ -212,6 +238,15 @@ import XCTest
         XCTAssertEqual(result.trace.origin,.wbi)
         XCTAssertEqual(result.trace.cacheDisposition,"miss")
         XCTAssertNotNil(result.trace.ownerID)
+        // Actual callback clock survives the result's authoritative owner.
+        let viewStart=try XCTUnwrap(result.trace.networkClock.viewNetworkStartAt)
+        let viewEnd=try XCTUnwrap(result.trace.networkClock.viewNetworkEndAt)
+        let wbiStart=try XCTUnwrap(result.trace.networkClock.wbiNetworkStartAt)
+        let wbiEnd=try XCTUnwrap(result.trace.networkClock.wbiNetworkEndAt)
+        XCTAssertLessThanOrEqual(viewStart,viewEnd)
+        XCTAssertLessThanOrEqual(wbiStart,wbiEnd)
+        XCTAssertLessThanOrEqual(max(viewEnd,wbiEnd),result.trace.readyAt)
+        if knownCID{XCTAssertLessThanOrEqual(wbiStart,viewEnd)}
         if ordinaryMode == nil {
             let cold=try XCTUnwrap(result.trace.coldStartupProof)
             XCTAssertEqual(Optional(cold.ownerID),result.trace.ownerID)
@@ -596,6 +631,9 @@ import XCTest
     }
     func testActualDeclaredTerminalAndExpiredManifestRefreshSharesOneExactRequestWithoutAudioDowngrade() async throws {
         try await run(knownCID:false,declaredRefreshFixture:true)
+    }
+    func testRetiredActualExplicitViewOwnerCannotPublishOrOpenWBI() async throws {
+        try await run(knownCID:false,retireExplicitView:true)
     }
     func testKnownExplicitPartStartsActualWBIWhileAuthoritativeViewHeldThenReadyClaim() async throws {
         try await run(knownCID:true)
