@@ -460,6 +460,10 @@ extension VideoDetailViewModel {
         recreatePlayerPreservingPlaybackState(seamlessHandoff: true)
     }
     func setVideoListenModeEnabled(_ isEnabled: Bool) {
+        guard !isMacReferenceRoute else{
+            if isEnabled {transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移听视频模式")}
+            return
+        }
         guard !isPlaybackInvalidatedForNavigation, !isSwitchingPlayQuality, !isSwitchingVideoListenMode,
             let variant = selectedPlayVariant
         else { return }

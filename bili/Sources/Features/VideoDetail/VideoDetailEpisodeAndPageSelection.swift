@@ -1424,6 +1424,12 @@ extension VideoDetailViewModel {
     }
     func selectPage(_ page: VideoPage, cancelsCompletionTask: Bool = true) {
         guard !isPlaybackTerminatedForNavigation else { return }
+        if isMacReferenceRoute {
+            if selectedCID != page.cid {
+                transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移播放中选集")
+            }
+            return
+        }
         if cancelsCompletionTask {
             playbackCompletionTask?.cancel()
             playbackCompletionTask = nil
@@ -1482,12 +1488,20 @@ extension VideoDetailViewModel {
         manuallySelectedPlayVariantQuality = nil
     }
     func selectPgcEpisode(_ video: VideoItem, startsFromBeginning: Bool = false) {
+        guard !isMacReferenceRoute else{
+            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移番剧切集")
+            return
+        }
         guard !isPlaybackTerminatedForNavigation, video.isPGCEpisode,
             video.bvid != detail.bvid || video.cid != selectedCID
         else { return }
         switchEpisodeContent(to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: false)
     }
     func selectUgcSeasonEpisode(_ video: VideoItem, startsFromBeginning: Bool = false) {
+        guard !isMacReferenceRoute else{
+            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移合集切集")
+            return
+        }
         guard !isPlaybackTerminatedForNavigation, video.bvid != detail.bvid else { return }
         switchEpisodeContent(
             to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: startsFromBeginning)
