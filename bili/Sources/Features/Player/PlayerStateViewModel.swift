@@ -800,8 +800,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     let playbackClock = PlayerPlaybackClock()
     let speedBoostModel = PlayerSpeedBoostModel()
     @ObservationIgnored private var hasAppliedInitialDefaultPlaybackRate = false
+    @ObservationIgnored private var referenceIntentEpoch:UInt64=0
     private(set) var wantsAutoplay = true {
-        didSet { if wantsAutoplay != oldValue { updateDisplayWakeIfActive() } }
+        didSet { if wantsAutoplay != oldValue { referenceIntentEpoch &+= 1;updateDisplayWakeIfActive() } }
     }
     #if DEBUG
         @ObservationIgnored private var debugManualPauseStartedAt: Double?
@@ -818,7 +819,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let engineID:ObjectIdentifier
         let preparationGeneration:Int
         let callbackGeneration:Int
-        let surfaceGeneration:Int
+        let intentEpoch:UInt64
         let userSeek:Date?
         let wantsAutoplay:Bool
     }
@@ -828,8 +829,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
               !isStandbyPrewarm,!isPictureInPictureActive else{return nil}
         return .init(ownerID:referencePlaybackOwnerID,engineID:ObjectIdentifier(engine),
             preparationGeneration:mediaPreparationGeneration,callbackGeneration:engineCallbackGeneration,
-            surfaceGeneration:surfaceAttachmentGeneration,userSeek:lastUserSeekAt,wantsAutoplay:wantsAutoplay)
+            intentEpoch:referenceIntentEpoch,userSeek:lastUserSeekAt,wantsAutoplay:wantsAutoplay)
     }
+    /// Same-owner surface attachment during cold preparation is expected.
+    /// Engine/prepare/callback generation and intent/seek, not view geometry,
+    /// own the verified backend request; the native surface has its own gate.
     func referenceOwnerFenceIsCurrent(_ fence:ReferenceOwnerFence,for candidate:PlayerRenderingEngine)->Bool {
         referenceOwnerFence(for:candidate)==fence
     }
@@ -3744,6 +3748,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         else {
             play()
             return }
+        referenceIntentEpoch &+= 1
         seamlessPlaybackHandoffSource = source
         wantsAutoplay = true
         errorMessage = nil
@@ -3767,6 +3772,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let sourceSnapshot = source.playbackSnapshot()
         let sourceTime = max(sourceSnapshot.currentTime ?? 0, source.currentTime)
         guard sourceTime.isFinite, sourceTime > 0.25 else { return }
+        if pendingStartupResume?.time != sourceTime {referenceIntentEpoch &+= 1}
         pendingStartupResume = PendingStartupResume(time: sourceTime, reason: "seamlessPlaybackHandoff")
         didApplyResumeTime = true
         cancelStartupResumeRetryTask()
@@ -3799,6 +3805,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         PlayerMetricsLog.signpostEvent(
             "PlayerStartupResume", message: "request reason=\(reason) target=\(String(format: "%.2f", time))")
         cancelStartupResumeRecoveryTracking()
+        if pendingStartupResume?.time != time {referenceIntentEpoch &+= 1}
         pendingStartupResume = PendingStartupResume(time: time, reason: reason)
         didApplyResumeTime = true
         cancelStartupResumeRetryTask()
