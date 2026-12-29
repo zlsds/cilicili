@@ -277,6 +277,7 @@ actor VideoPreloadCenter {
     func admitRootPlaybackDemand(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
         cdnPreference: PlaybackCDNPreference, historyRequest: CloudHistoryReadRequest?,
         accountScope: String, lease: RootPlaybackDemandFence.Lease, source: String = "manual") {
+        guard !MacReferencePlaybackMode.isEnabled else{return}
         let intent = PlaybackEntryIntent.confirmedDemand
         lease.performIfCurrent {
             let authorityFirst=SharedColdForegroundDemandAdmission.allows(bvid:video.bvid,
@@ -325,6 +326,7 @@ actor VideoPreloadCenter {
             PlayerMetricsLog.logger.info("preloadCandidateV1 phase=\(outcome.rawValue,privacy:.public) reason=\(reason,privacy:.public) bvid=\(video.bvid,privacy:.public) source=\(source,privacy:.public) ticket=\(admissionID?.uuidString ?? "-",privacy:.public)")
             return outcome
         }
+        guard !MacReferencePlaybackMode.isEnabled else{return report(.declined,"macReferenceColdBackend")}
         guard intent.isSpeculative, !Task.isCancelled, !video.bvid.isEmpty,
               !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return report(.declined,"invalidIntentOrIdentity") }
         let live = await MainActor.run {
@@ -470,7 +472,7 @@ actor VideoPreloadCenter {
         relatedPrefetchID: String? = nil, preloadSource: String = "other",
         expectedAccountScope: String? = nil, rootDemandLease: RootPlaybackDemandFence.Lease? = nil,
         retentionClass:StartupReadyRetentionClass = .other) {
-        guard !Task.isCancelled else { return }
+        guard !MacReferencePlaybackMode.isEnabled,!Task.isCancelled else { return }
         guard admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) != nil else {
             PlayerMetricsLog.logger.info(
                 "playInfoPreloadSkipped reason=staleAccountScope source=\(preloadSource, privacy: .public) bvid=\(video.bvid, privacy: .public)"
@@ -536,7 +538,7 @@ actor VideoPreloadCenter {
     func preloadRelatedPlayURLAfterFirstFrame(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference = .automatic,
         relatedPrefetchID: String? = nil) -> RelatedPlaybackEarlyPlayURLPrefetchDisposition? {
-        guard !Task.isCancelled, !video.bvid.isEmpty, let cid = video.cid else { return nil }
+        guard !MacReferencePlaybackMode.isEnabled,!Task.isCancelled, !video.bvid.isEmpty, let cid = video.cid else { return nil }
         currentScopeToken(cdnPreference: cdnPreference)
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
@@ -563,7 +565,7 @@ actor VideoPreloadCenter {
     func preloadRelatedStartupPackageAfterFirstFrame(
         _ video: VideoItem, preferredQuality: Int?, targetPreferredQuality: Int? = nil,
         cdnPreference: PlaybackCDNPreference = .automatic) async -> RelatedPlaybackStartupPackageWarmupDisposition {
-        guard !Task.isCancelled, !video.bvid.isEmpty, let cid = video.cid else { return .missingPlayURL }
+        guard !MacReferencePlaybackMode.isEnabled,!Task.isCancelled, !video.bvid.isEmpty, let cid = video.cid else { return .missingPlayURL }
         currentScopeToken(cdnPreference: cdnPreference)
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
@@ -677,6 +679,7 @@ actor VideoPreloadCenter {
         warmsMedia: Bool, mediaWarmupMode: VideoPreloadMediaWarmupMode, mediaWarmupDelay: TimeInterval,
         priority: TaskPriority, relatedPrefetchID: String? = nil, preloadSource: String = "other",
         expectedAccountScope: String? = nil,retentionClass:StartupReadyRetentionClass = .other) {
+        guard !MacReferencePlaybackMode.isEnabled else{return}
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
             targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
@@ -839,7 +842,7 @@ actor VideoPreloadCenter {
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 1.25,
         priority: TaskPriority = .utility, preloadSource: String = "other",
         expectedAccountScope: String? = nil, rootDemandLease: RootPlaybackDemandFence.Lease? = nil,retentionClass:StartupReadyRetentionClass = .other) {
-        guard !Task.isCancelled, shouldAllowPreload(bvid: video.bvid, priority: priority) else { return }
+        guard !MacReferencePlaybackMode.isEnabled,!Task.isCancelled, shouldAllowPreload(bvid: video.bvid, priority: priority) else { return }
         guard let scope = admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) else { return }
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
