@@ -1330,6 +1330,7 @@ extension UIApplication {
         // No old detail/PlayURL/preload/history orchestration. Shared plan
         // is handed directly to the platform's MPV surface adapter.
         updateStablePlayerViewModelIfNeeded(resumeTimeOverride:0,shouldResumePlayback:true)
+        scheduleMacReferenceRenditionOptions(plan,receipt:reference)
     }
 
     private func resumeLoadedDetailIfNeeded() async {

@@ -1008,8 +1008,10 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         credentialEpochs.invalidateChanged(current:{self.requestScope($0)},retire:{$0.cancelAll()})
     }
     func exactManualPlan(movie:Movie, cid:Int, original:MacDeclaredPlaybackPlan, requested:MacRenditionKey,
-        retainedAudio:MacAudioContinuityReceipt?=nil) async throws -> MacDeclaredPlaybackPlan {
-        guard isCurrentSelection(original), let stored=original.manualManifest, stored.bvid==movie.bvid,stored.cid==cid else { throw CatalogError.changedScope }
+        retainedAudio:MacAudioContinuityReceipt?=nil,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool={true}) async throws -> MacDeclaredPlaybackPlan {
+        try Task.checkCancellation()
+        guard ownerIsCurrent(),isCurrentSelection(original), let stored=original.manualManifest, stored.bvid==movie.bvid,stored.cid==cid else { throw CatalogError.changedScope }
         let auth=snapshot(), key=startupKey(movie,auth:auth)
         // Use the currently advertised same-CID result, or refresh through the authenticated normal path.
         var source=stored
@@ -1018,18 +1020,18 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
                 // A manual rendition is not the global default: use the exact
                 // selected codec/quality, and revalidate against the fresh manifest.
                 let raw=try await fetchPGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:requested.quality,
-                    codec:VideoCodecPreference(codecOrder:[requested.codec]),exactRendition:true,extraFence:{self.isCurrentSelection(original)})
+                    codec:VideoCodecPreference(codecOrder:[requested.codec]),exactRendition:true,extraFence:{ownerIsCurrent() && self.isCurrentSelection(original)})
                 let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
                 source=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
             }else{
                 let raw=try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,
-                    quality:requested.quality,extraFence:{self.isCurrentSelection(original)})
+                    quality:requested.quality,extraFence:{ownerIsCurrent() && self.isCurrentSelection(original)})
                 let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
                 source=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
             }
         }
         try Task.checkCancellation()
-        guard source.cid==cid,isCurrentSelection(original),startupKey(movie,auth:auth)==key else { throw CatalogError.changedScope }
+        guard ownerIsCurrent(),source.cid==cid,isCurrentSelection(original),startupKey(movie,auth:auth)==key else { throw CatalogError.changedScope }
         // A video rendition switch does not request a new audio spec. Reuse the exact
         // verified signed address only if this fresh or retained manifest still declares it.
         if let receipt=retainedAudio,receipt.matchesContext(plan:original,bvid:movie.bvid,cid:cid),

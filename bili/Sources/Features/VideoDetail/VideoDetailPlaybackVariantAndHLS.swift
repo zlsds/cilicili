@@ -478,9 +478,7 @@ extension VideoDetailViewModel {
     func selectPlayVariant(_ variant: PlayVariant, usesCurrentIntentOnly: Bool = false) {
         guard !isPlaybackInvalidatedForNavigation else { return }
         if isMacReferenceRoute {
-            if selectedPlayVariant?.id != variant.id {
-                transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移手动清晰度切换")
-            }
+            selectMacReferenceRendition(variant)
             return
         }
         guard variant.isPlayable else {
@@ -543,6 +541,89 @@ extension VideoDetailViewModel {
                 playbackRateOverride: playbackRate, preservesPreviousPlayerUntilFirstFrame: true,
                 usesSeamlessPlaybackHandoff: self.playbackContentMode == .audioOnly && shouldResumePlayback)
         }
+    }
+    /// The existing Mac exact-advertised rendition executor is the only
+    /// provider in reference mode. The platform adapter preserves actual
+    /// visible media position/intent/rate without a new legacy startup API.
+    private func selectMacReferenceRendition(_ variant:PlayVariant) {
+        guard let requested=MacRenditionKey(variant),let original=activeMacReferencePlan else{
+            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端当前无法切换此清晰度")
+            return
+        }
+        guard requested != MacRenditionKey(original.variant) else{return}
+        guard !isSwitchingPlayQuality,let receipt=macReferenceReceipt,receipt.isCurrentScope(),
+              let catalog=receipt.catalogIfCurrent,let player=stablePlayerViewModel,
+              player.hasPresentedPlayback,!player.isUserSeeking,player.speedBoostModel.phase == .idle,
+              let context=player.referencePlaybackContext,context.owns(ownerID:player.referencePlaybackOwnerID),
+              let manifest=original.manualManifest,manifest.bvid==detail.bvid,manifest.cid==selectedCID,
+              manifest.options(plan:original).contains(requested) else{
+            transientFeedbackToast=VideoDetailTransientToast(message:"参考后端当前无法切换此清晰度")
+            return
+        }
+        cancelPlayVariantSwitchTask()
+        let token=UUID(),owner=player.referencePlaybackOwnerID
+        playVariantSwitchToken=token;isSwitchingPlayQuality=true;pendingPlayVariantID=variant.id
+        let current:@MainActor @Sendable ()->Bool = {[weak self,weak player] in
+            guard let self,let player,!Task.isCancelled,!self.isPlaybackInvalidatedForNavigation,
+                  self.playVariantSwitchToken==token,self.stablePlayerViewModel===player,
+                  self.macReferenceReceipt===receipt,self.activeMacReferencePlan?.variant==original.variant,
+                  self.activeMacReferencePlan?.videoCandidates==original.videoCandidates,
+                  self.activeMacReferencePlan?.audioCandidates==original.audioCandidates,
+                  self.detail.bvid==receipt.movie.bvid,self.selectedCID==receipt.cid,
+                  player.hasPresentedPlayback,!player.isUserSeeking,player.speedBoostModel.phase == .idle,
+                  context.owns(ownerID:owner),receipt.isCurrentScope() else{return false}
+            return true
+        }
+        playVariantSwitchTask=Task(priority:.userInitiated){[weak self,weak player] in
+            guard let self,let player else{return}
+            defer{self.clearPlayVariantSwitchIfCurrent(token)}
+            do{
+                // No decoded continuity receipt is synthesized. The native
+                // context may expose one in a later actual verified handoff.
+                let next=try await catalog.exactManualPlan(movie:receipt.movie,cid:receipt.cid,
+                    original:original,requested:requested,retainedAudio:nil,ownerIsCurrent:current)
+                try Task.checkCancellation()
+                guard current(),receipt.canAdoptRecoveredPlan(next),
+                      MacRenditionKey(next.variant)==requested,
+                      let nextManifest=next.manualManifest else{throw CatalogError.changedScope}
+                let position=self.currentPlaybackResumeTime()
+                let intent=self.currentPlaybackIntent()
+                let rate=player.playbackRate
+                guard context.adoptManualPlan(next,ownerID:owner) else{throw CatalogError.changedScope}
+                if let intent=self.startupTapIntent {
+                    StartupTapMeasurementLedger.shared.invalidate(intent,reason:"manualRendition")
+                    self.clearStartupDiagnosticsLaunchBinding()
+                }
+                self.activeMacReferencePlan=next
+                self.currentPlayURLData=nextManifest.data
+                self.currentPlayURLContextScope=self.currentPlaybackSourceContextScope()
+                self.selectedPlayVariant=next.variant
+                self.didSelectPlayVariantManually=true
+                self.manuallySelectedPlayVariantQuality=next.variant.quality
+                self.playbackFallbackMessage=nil
+                self.updateStablePlayerViewModelIfNeeded(resumeTimeOverride:position,
+                    shouldResumePlayback:intent,playbackRateOverride:rate,preservesPreviousPlayerUntilFirstFrame:true)
+                self.scheduleMacReferenceRenditionOptions(next,receipt:receipt)
+            }catch{
+                guard current() else{return}
+                self.transientFeedbackToast=VideoDetailTransientToast(message:error.localizedDescription)
+            }
+        }
+    }
+    /// The Mac menu computes options only when needed. The iOS menu's
+    /// render snapshot needs a list; prepare that same common result after
+    /// the real first frame, never on confirmed-demand critical path.
+    func scheduleMacReferenceRenditionOptions(_ plan:MacDeclaredPlaybackPlan,receipt:MobileMacReferencePlaybackReceipt) {
+        guard let manifest=plan.manualManifest else{return}
+        trackBackgroundTask(Task(priority:.utility){[weak self] in
+            guard let self,await self.waitForFirstFrameOrFailure(),!Task.isCancelled,
+                  self.macReferenceReceipt===receipt,receipt.isCurrentScope(),
+                  self.activeMacReferencePlan?.variant==plan.variant else{return}
+            let options=manifest.optionVariants(plan:plan).map(\.variant)
+            guard self.macReferenceReceipt===receipt,receipt.isCurrentScope(),
+                  self.activeMacReferencePlan?.variant==plan.variant else{return}
+            self.playVariants=options.isEmpty ? [plan.variant] : options
+        })
     }
     private func beginManualPlayVariantSelection(for variant: PlayVariant) -> UUID {
         didSelectPlayVariantManually = true
