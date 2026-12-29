@@ -3,15 +3,15 @@ import Foundation
 import QuartzCore
 import UIKit
 
-/// Dedicated reference development route; never silently falls back to the
-/// separate old mobile backend after entering this route.
+/// The normal mobile playback entry uses the shared Mac reference backend.
+/// Debug tests may explicitly exercise the old independent path for comparison.
 nonisolated enum MacReferencePlaybackMode {
     static let enabledKey="cc.bili.referenceBackend.mac1158.v1"
     static var isEnabled:Bool {
         #if DEBUG
         UserDefaults.standard.bool(forKey:enabledKey)
         #else
-        false
+        true
         #endif
     }
 }
