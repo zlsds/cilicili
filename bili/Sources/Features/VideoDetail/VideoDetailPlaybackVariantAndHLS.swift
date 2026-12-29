@@ -156,7 +156,7 @@ extension VideoDetailViewModel {
         hlsRenditionPrebuildGeneration += 1
         let prebuildGeneration = hlsRenditionPrebuildGeneration
         let limit = hlsRenditionPrebuildLimit
-        guard currentPrefersLocalHLSWarmup, playbackContentMode == .video, !isPlaybackInvalidatedForNavigation,
+        guard !isMacReferenceRoute,currentPrefersLocalHLSWarmup, playbackContentMode == .video, !isPlaybackInvalidatedForNavigation,
             let cid, let startupVariant, let startupAudioURL = startupVariant.audioURL, limit > 0
         else { return }
         let pool = sortedPlayVariants(playVariants).filter {
@@ -274,7 +274,7 @@ extension VideoDetailViewModel {
         if advancesGeneration { bufferingCDNRefreshGeneration += 1 }
     }
     func rankPlaybackCDNCandidatesAfterFirstFrameIfNeeded(_ variant: PlayVariant?, cid: Int?) {
-        guard !isPlaybackInvalidatedForNavigation, libraryStore.playbackCDNPreference == .automatic,
+        guard !isMacReferenceRoute,!isPlaybackInvalidatedForNavigation, libraryStore.playbackCDNPreference == .automatic,
             !PlaybackEnvironment.current.shouldPreferConservativePlayback, let cid, let variant, variant.isPlayable,
             variant.videoStream?.backupPlayURLs.isEmpty == false || variant.audioStream?.backupPlayURLs.isEmpty == false
         else { return }
@@ -300,7 +300,7 @@ extension VideoDetailViewModel {
             })
     }
     func warmSelectedVariantAfterFirstFrameIfNeeded(_ variant: PlayVariant?, cid: Int?, page: Int?) {
-        guard currentPrefersLocalHLSWarmup, !isPlaybackInvalidatedForNavigation, let cid, let variant,
+        guard !isMacReferenceRoute,currentPrefersLocalHLSWarmup, !isPlaybackInvalidatedForNavigation, let cid, let variant,
             !variant.isProgressiveFastStart
         else { return }
         let (bvid, variantID) = (detail.bvid, variant.id)
@@ -477,6 +477,12 @@ extension VideoDetailViewModel {
     }
     func selectPlayVariant(_ variant: PlayVariant, usesCurrentIntentOnly: Bool = false) {
         guard !isPlaybackInvalidatedForNavigation else { return }
+        if isMacReferenceRoute {
+            if selectedPlayVariant?.id != variant.id {
+                transientFeedbackToast=VideoDetailTransientToast(message:"参考后端暂未迁移手动清晰度切换")
+            }
+            return
+        }
         guard variant.isPlayable else {
             if variant.isAvailabilityPending { resolveAdvertisedPlayVariant(variant) }
             return
