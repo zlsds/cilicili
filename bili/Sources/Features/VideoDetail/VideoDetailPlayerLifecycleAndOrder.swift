@@ -1544,6 +1544,11 @@ extension VideoDetailViewModel {
                 video: detail, cid: selectedCID ?? detail.cid, resumeTime: resumeTime, libraryStore: libraryStore,
                 api: api)
         }
+        if let tap = startupTapIntent, let cid = selectedCID, cid > 0,
+           tap.bvid == detail.bvid {
+            StartupTapMeasurementLedger.shared.invalidateResumeLaunchForNavigation(tap,
+                owner:startupDiagnosticsOwnerID,cid:cid)
+        }
         isPlaybackTerminatedForNavigation = true
         isPlaybackInvalidatedForNavigation = true
         if isAwaitingRelatedVideoReturnPlayback {

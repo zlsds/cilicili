@@ -1876,6 +1876,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         var isResumeExcluded = false
         var failureReason: String?
         var lastAttemptFailureReason: String?
+        var lastFailedAttemptID: UUID?
         var invalidationReason: String?
     }
     private let legacyOwner=UUID()
@@ -2262,6 +2263,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         clearAttemptMarkers(on: &record)
         record.failureReason = nil
         record.lastAttemptFailureReason = nil
+        record.lastFailedAttemptID = nil
         record.invalidationReason = nil
         records[intent.id]=record;emit(record,phase:"attempt")
         storeSnapshot(for:record)
@@ -2483,8 +2485,33 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         if !record.hasResumePosition { clearAttemptMarkers(on: &record) }
         record.attempt = nil
         record.lastAttemptFailureReason = boundedReason
+        record.lastFailedAttemptID = id
         records[intent.id] = record
         storeSnapshot(for: record)
+    }
+    /// A watchdog's internal pause follows a failed native resume attempt,
+    /// not the end of the logical user launch. A real subsequent pause/seek
+    /// may retire that exact failed attempt while it is awaiting recovery,
+    /// but an old player's token cannot retire a successor's new attempt.
+    func invalidateResumeMeasurement(_ token: StartupResumeMeasurement, reason: String,
+        onlyIfAwaitingRetry: Bool = false) {
+        guard let record = records[token.tap.id], record.claimed,
+              record.owner == token.owner, activeByOwner[token.owner] == token.tap.id,
+              record.boundCID == token.cid, record.intent.bvid == token.tap.bvid,
+              record.attemptTargetSeconds == token.target, record.hasResumePosition,
+              (!onlyIfAwaitingRetry && record.attempt == token.attempt)
+                || (record.attempt == nil && record.lastFailedAttemptID == token.attempt)
+        else { return }
+        retire(record, reason: reason)
+    }
+    /// The accepted detail route owns the logical resume measurement even
+    /// between native players. Real route exit must retire it when a recovery
+    /// cleared the stable player; a stale route/tap or a cold launch cannot.
+    func invalidateResumeLaunchForNavigation(_ intent: StartupTapIntent, owner: UUID, cid: Int) {
+        guard let record = records[intent.id], record.claimed, record.owner == owner,
+              activeByOwner[owner] == intent.id, record.boundCID == cid,
+              record.intent.bvid == intent.bvid, record.hasResumePosition else { return }
+        retire(record,reason:"navigation")
     }
     func recordLaunchFailure(
         _ intent: StartupTapIntent,
