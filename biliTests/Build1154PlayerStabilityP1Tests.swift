@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import UIKit
 import XCTest
+import os
 
 @testable import bili
 
@@ -329,6 +330,59 @@ final class Build1154PlayerStabilityP1Tests: XCTestCase {
         XCTAssertGreaterThanOrEqual(deadInFlight.stopCount, 1)
     }
 
+    #if DEBUG
+    func testCurrentRoutePlanWaiterRetriesExactRetiredScopedProducerOnce() async throws {
+        let cache=HLSRoutePlanCacheStore<String>(pendingJoinTimeoutNanoseconds:2_000_000_000)
+        let live=OSAllocatedUnfairLock(initialState:true),started=AsyncGate(),release=AsyncGate(),joined=AsyncGate()
+        await cache.debugSetScopedPendingJoin{joined.open()}
+        let old=Task{
+            try await ReferenceStandbyNetworkAuthorization.$current.withValue({live.withLockUnchecked{$0}}){
+                try await cache.cachedOrBuild(for:"scope-plan"){
+                    started.open();await release.wait();try ReferenceStandbyNetworkAuthorization.check();return "old"
+                }
+            }
+        }
+        await started.wait()
+        let builds=OSAllocatedUnfairLock(initialState:0)
+        let current=Task{try await cache.cachedOrBuild(for:"scope-plan"){
+            builds.withLockUnchecked{$0+=1};return "current"
+        }}
+        await joined.wait();live.withLockUnchecked{$0=false};release.open()
+        do{_ = try await old.value;XCTFail("retired scoped producer returned plan")}catch{}
+        let result=try await current.value
+        XCTAssertEqual(result.plan,"current");XCTAssertEqual(builds.withLockUnchecked{$0},1)
+    }
+    func testCurrentRangeWaiterRetriesExactRetiredScopedProducerOnce() async throws {
+        let cache=VideoRangeCache(rootURL:FileManager.default.temporaryDirectory.appendingPathComponent("standby-range-"+UUID().uuidString))
+        let url=try XCTUnwrap(URL(string:"https://fixture.invalid/scope-range")),range=HTTPByteRange(start:0,endInclusive:1)
+        let live=OSAllocatedUnfairLock(initialState:true),started=AsyncGate(),release=AsyncGate(),joined=AsyncGate()
+        await cache.debugSetScopedPendingJoin{joined.open()}
+        await cache._setBeforeFinishBufferedFetchHookForTesting{
+            started.open();await release.wait()
+        }
+        let old=Task{
+            try await ReferenceStandbyNetworkAuthorization.$current.withValue({live.withLockUnchecked{$0}}){
+                try await cache.cachedOrFetchWithSource(url:url,range:range){
+                    // Actual loader already succeeded; retirement arrives
+                    // while shared publication callback is held.
+                    Data([1,1])
+                }
+            }
+        }
+        await started.wait()
+        let builds=OSAllocatedUnfairLock(initialState:0)
+        let current=Task{try await cache.cachedOrFetchWithSource(url:url,range:range){
+            builds.withLockUnchecked{$0+=1};return Data([2,2])
+        }}
+        await joined.wait();live.withLockUnchecked{$0=false};release.open()
+        do{_ = try await old.value;XCTFail("retired scoped producer returned data")}catch{}
+        let result=try await current.value
+        XCTAssertEqual(result.data,Data([2,2]));XCTAssertEqual(builds.withLockUnchecked{$0},1)
+        let cached=await cache.data(url:url,range:range)
+        XCTAssertEqual(cached,Data([2,2]))
+        await cache.clear()
+    }
+    #endif
     func testHLSRoutePlanCacheStaleBuildDoesNotClearNewerPendingBuild() async throws {
         let cache = HLSRoutePlanCacheStore<String>(pendingJoinTimeoutNanoseconds: 500_000_000)
         let staleStarted = AsyncGate()

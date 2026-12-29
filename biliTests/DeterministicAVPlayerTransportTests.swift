@@ -6,6 +6,7 @@ import Network
 import QuartzCore
 import UniformTypeIdentifiers
 import XCTest
+import os
 
 @testable import bili
 
@@ -363,6 +364,143 @@ final class DeterministicAVPlayerTransportTests: XCTestCase {
         let requests = await fixture.server.requestSnapshot()
         XCTAssertTrue(requests.isEmpty)
     }
+    func testReferenceStandbyRangeReservationRejectsActiveAndCannotBeReused() {
+        let gate=ReferenceStandbyRangeAdmissionGate()
+        XCTAssertEqual(gate.admit(),.ordinary)
+        XCTAssertTrue(gate.enable())
+        let a=gate.admit(),b=gate.admit()
+        XCTAssertEqual(a,.tracked);XCTAssertEqual(b,.tracked)
+        XCTAssertTrue(gate.allowsFailurePublication(a))
+        XCTAssertFalse(gate.reserve())
+        gate.finish(a);XCTAssertFalse(gate.reserve())
+        gate.finish(b);XCTAssertTrue(gate.reserve())
+        XCTAssertEqual(gate.admit(),.wait)
+        XCTAssertFalse(gate.allowsFailurePublication(a))
+        XCTAssertFalse(gate.reserve())
+        gate.release()
+        XCTAssertFalse(gate.allowsFailurePublication(a))
+        XCTAssertTrue(gate.allowsFailurePublication(.ordinary))
+        XCTAssertEqual(gate.admit(),.ordinary)
+        XCTAssertFalse(gate.reserve());XCTAssertFalse(gate.enable())
+        gate.retire();XCTAssertEqual(gate.admit(),.retired)
+    }
+    func testReferenceStandbyActualSecurityRevocationBlocksNextRangeAndPromotedOwner() {
+        let speculative=OSAllocatedUnfairLock(initialState:true)
+        let gate=ReferenceStandbyRangeAdmissionGate()
+        XCTAssertTrue(gate.enable(authorization:{speculative.withLockUnchecked{$0}}))
+        let tracked=gate.admit()
+        XCTAssertEqual(tracked,.tracked)
+        let actualAuthorization=gate.authorizationForAdmission(tracked)
+        XCTAssertEqual(actualAuthorization?(),true)
+        speculative.withLockUnchecked{$0=false}
+        XCTAssertEqual(actualAuthorization?(),false)
+        XCTAssertEqual(gate.admit(),.retired)
+        gate.finish(tracked)
+        let another=ReferenceStandbyRangeAdmissionGate(),foreground=OSAllocatedUnfairLock(initialState:true)
+        XCTAssertTrue(another.enable());XCTAssertTrue(another.reserve())
+        XCTAssertTrue(another.release(authorization:{foreground.withLockUnchecked{$0}}))
+        let promoted=another.admit()
+        XCTAssertEqual(promoted,.ordinary)
+        let promotedAuthorization=another.authorizationForAdmission(promoted)
+        XCTAssertEqual(promotedAuthorization?(),true)
+        foreground.withLockUnchecked{$0=false}
+        XCTAssertEqual(promotedAuthorization?(),false)
+        XCTAssertEqual(another.admit(),.retired)
+    }
+    func testPromotedRangeAdmissionRetiredBeforeAuthorizationCannotBecomeUnscoped() {
+        let ordinary=ReferenceStandbyRangeAdmissionGate()
+        XCTAssertNil(ordinary.authorizationForAdmission(ordinary.admit()))
+        let gate=ReferenceStandbyRangeAdmissionGate()
+        XCTAssertTrue(gate.enable()); XCTAssertTrue(gate.reserve()); XCTAssertTrue(gate.release())
+        let admission=gate.admit()
+        XCTAssertEqual(admission,.ordinary)
+        gate.retire()
+        let authorization=gate.authorizationForAdmission(admission)
+        XCTAssertNotNil(authorization); XCTAssertEqual(authorization?(),false)
+    }
+    func testReferenceStandbyCancelledReservationCannotAdmitRemoteRange() {
+        let gate=ReferenceStandbyRangeAdmissionGate()
+        XCTAssertTrue(gate.enable());XCTAssertTrue(gate.reserve())
+        XCTAssertEqual(gate.admit(),.wait)
+        gate.retire();gate.release()
+        XCTAssertEqual(gate.admit(),.retired)
+        XCTAssertFalse(gate.reserve())
+    }
+    #if DEBUG
+    @MainActor func testRevokedSpeculativeActualBootstrapAndStreamNeverContactFixture() async throws {
+        let fixture=try await DeterministicDASHPlaybackFixture.make()
+        defer{fixture.server.stop()}
+        let engine=AVPlayerHLSBridgeEngine()
+        defer{engine.stop()}
+        await LocalHLSBridge.clearWarmupCache(for:fixture.mediaURLStrings)
+        do{
+            try await ReferenceStandbyNetworkAuthorization.$current.withValue({false}){
+                try await engine.prepare(source:fixture.primarySource)
+            }
+            XCTFail("revoked authorization allowed actual bootstrap")
+        }catch{}
+        XCTAssertNil(engine.debugCurrentPlayerItem)
+        let url=try XCTUnwrap(fixture.primarySource.videoURL)
+        var request=URLRequest(url:url);request.setValue("bytes=0-0",forHTTPHeaderField:"Range")
+        let stream=ReferenceStandbyNetworkAuthorization.$current.withValue({false}){
+            HLSRemoteRangeSystemTransport.shared.start(request:request)
+        }
+        defer{stream.cancel()}
+        do{_ = try await stream.response();XCTFail("revoked authorization resumed actual URLSession task")}catch{}
+        let upstream=await fixture.server.requestSnapshot()
+        XCTAssertTrue(upstream.isEmpty)
+    }
+    @MainActor func testActualInflightScopedResponseRetirementPublishesNoBytes() async throws {
+        let fixture=try DeterministicRangeFixtureServer(mediaByPath:["/hold.m4s":Data(repeating:7,count:64)],holdsResponses:true)
+        try await fixture.start()
+        defer{fixture.stop()}
+        let live=OSAllocatedUnfairLock(initialState:true)
+        var request=URLRequest(url:fixture.url(path:"/hold.m4s"))
+        request.setValue("bytes=0-63",forHTTPHeaderField:"Range")
+        let stream=ReferenceStandbyNetworkAuthorization.$current.withValue({live.withLockUnchecked{$0}}){
+            HLSRemoteRangeSystemTransport.shared.start(request:request)
+        }
+        defer{stream.cancel()}
+        let deadline=CACurrentMediaTime()+3
+        while (await fixture.requestSnapshot()).isEmpty && CACurrentMediaTime()<deadline{
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        let observed=await fixture.requestSnapshot()
+        XCTAssertEqual(observed.count,1,"The actual upstream request must be in flight")
+        live.withLockUnchecked{$0=false}
+        fixture.releaseHeldResponses()
+        do{_ = try await stream.response();XCTFail("retired actual response published")}catch{}
+        var chunks=stream.chunks.makeAsyncIterator()
+        do{if let data=try await chunks.next(){XCTFail("retired scoped bytes published: \(data.count)")}}catch{}
+    }
+    @MainActor func testReferenceStandbyActualPreparedBridgeRetainsItemAtOneShotReservation() async throws {
+        let fixture=try await DeterministicDASHPlaybackFixture.make()
+        defer{fixture.server.stop()}
+        let engine=AVPlayerHLSBridgeEngine()
+        defer{engine.stop()}
+        await LocalHLSBridge.clearWarmupCache(for:fixture.mediaURLStrings)
+        engine.debugEnableStandbyRangeFenceForTest=true
+        engine.setStandbyPrewarmMode(true);engine.setTemporaryAudioSuppressed(true)
+        try await engine.prepare(source:fixture.primarySource)
+        try await waitUntil("actual native standby item ready",timeout:12){engine.debugCurrentPlayerItem?.status == .readyToPlay}
+        let item=try XCTUnwrap(engine.debugCurrentPlayerItem)
+        XCTAssertTrue(engine.debugHasLocalBridgeSession)
+        // Existing admitted preroll range may finish; only an actual idle
+        // exclusive bridge can reserve. No synthetic foreground receipt.
+        var reserved=false
+        try await waitUntil("actual bridge idle reservation",timeout:12){
+            if !reserved{reserved=engine.debugReserveStandbyRangeFenceForTest()}
+            return reserved
+        }
+        XCTAssertTrue(item===engine.debugCurrentPlayerItem)
+        XCTAssertEqual(engine.debugActualPlayerRate,0)
+        XCTAssertFalse(engine.debugReserveStandbyRangeFenceForTest())
+        engine.debugReleaseStandbyRangeFenceForTest()
+        XCTAssertTrue(item===engine.debugCurrentPlayerItem)
+        XCTAssertFalse(engine.debugReserveStandbyRangeFenceForTest())
+        XCTAssertEqual(engine.debugActualPlayerRate,0)
+    }
+    #endif
     @MainActor func testGeneratedDASHSourcePlaysThroughLocalHLSBridge() async {
         do {
             let fixture = try await DeterministicDASHPlaybackFixture.make()
@@ -1200,8 +1338,10 @@ private final class DeterministicRangeFixtureServer: @unchecked Sendable {
     private var connections: [NWConnection] = []
     private var requests: [Request] = []
     private var baseURL: URL?
-    init(mediaByPath: [String: Data]) throws {
-        self.mediaByPath = mediaByPath
+    private var holdsResponses:Bool
+    private var heldResponses:[(Data,NWConnection)]=[]
+    init(mediaByPath:[String:Data],holdsResponses:Bool=false)throws {
+        self.mediaByPath=mediaByPath;self.holdsResponses=holdsResponses
         listener = try NWListener(using: .tcp, on: .any)
     }
     func start() async throws {
@@ -1315,8 +1455,16 @@ private final class DeterministicRangeFixtureServer: @unchecked Sendable {
             send(Data(header.utf8) + media, to: connection)
         }
     }
-    private func send(_ data: Data, to connection: NWConnection) {
-        connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
+    func releaseHeldResponses(){
+        queue.sync{
+            holdsResponses=false
+            let pending=heldResponses;heldResponses.removeAll()
+            for (data,connection) in pending{send(data,to:connection)}
+        }
+    }
+    private func send(_ data:Data,to connection:NWConnection) {
+        if holdsResponses{heldResponses.append((data,connection));return}
+        connection.send(content:data,completion:.contentProcessed{_ in connection.cancel()})
     }
     private static func byteRange(_ header: String, length: Int) -> Range<Int>? {
         guard header.lowercased().hasPrefix("bytes="), let separator = header.firstIndex(of: "-") else { return nil }
