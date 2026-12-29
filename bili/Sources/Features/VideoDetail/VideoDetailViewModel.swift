@@ -905,11 +905,13 @@ extension UIApplication {
     var activeMacReferenceReceipt:MobileMacReferencePlaybackReceipt?
     var activeMacReferencePending:MobileMacReferencePending?
     var referenceContentSwitchTask:Task<Void,Never>?
+    private var didEnterMacReferenceRoute=false
+    private var supersededInitialReferenceReceipt=false
     var macReferenceReceipt:MobileMacReferencePlaybackReceipt? {
-        activeMacReferenceReceipt ?? (activeMacReferencePending == nil ? playbackOptions.macReferenceReceipt:nil)
+        activeMacReferenceReceipt ?? (activeMacReferencePending == nil && !supersededInitialReferenceReceipt ? playbackOptions.macReferenceReceipt:nil)
     }
     var isMacReferenceRoute:Bool {
-        activeMacReferenceReceipt != nil || activeMacReferencePending != nil ||
+        didEnterMacReferenceRoute || activeMacReferenceReceipt != nil || activeMacReferencePending != nil ||
             playbackOptions.macReferenceReceipt != nil || playbackOptions.macReferencePending != nil
     }
     var startupPlayURLGeneration = 0
@@ -1214,11 +1216,13 @@ extension UIApplication {
             return
         }
         if !isMacReferenceRoute,MacReferencePlaybackMode.isEnabled {
+            didEnterMacReferenceRoute=true
             do{activeMacReferencePending=try api.macReferenceCoordinator.beginCard(video:detail)}
             catch{state = .failed("Mac 参考后端：\(error.localizedDescription)");return}
         }
-        if let pending=activeMacReferencePending ?? playbackOptions.macReferencePending {
+        if let pending=activeMacReferencePending ?? (!supersededInitialReferenceReceipt ? playbackOptions.macReferencePending:nil) {
             guard !isInitialLoadInFlight,referenceContentSwitchTask==nil else{return}
+            didEnterMacReferenceRoute=true;supersededInitialReferenceReceipt=true
             isInitialLoadInFlight=true;state = .loading
             defer{isInitialLoadInFlight=false}
             do{
@@ -1239,6 +1243,9 @@ extension UIApplication {
             }
             return
         }
+        // A failed/consumed reference route cannot fall through to the old
+        // separate mobile pipeline on a later SwiftUI mount.
+        if isMacReferenceRoute{return}
         prefetchSeedUploaderAvatarIfNeeded()
         if isInitialLoadInFlight { return }
         if playbackOptions.recordsPlaybackHistory { libraryStore.recordSessionWatchedVideo(bvid: detail.bvid) }
@@ -1311,6 +1318,7 @@ extension UIApplication {
         hasStartedInitialLoad=true
         initialLoadExecutionCount += 1
         hasResolvedDetailMetadata=true
+        didEnterMacReferenceRoute=true
         activeMacReferenceReceipt=reference
         activeMacReferencePlan=plan
         currentPlayURLData=manifest.data
@@ -1373,6 +1381,7 @@ extension UIApplication {
         referenceContentSwitchTask?.cancel()
         activeMacReferencePending?.retire()
         activeMacReferencePending=pending
+        didEnterMacReferenceRoute=true;supersededInitialReferenceReceipt=true
         activeMacReferenceReceipt=nil;activeMacReferencePlan=nil
         cancelBackgroundTasks()
         resetPlaybackStateForSelectedPage()
