@@ -2,6 +2,33 @@ import XCTest
 @testable import bili
 
 final class PlayerControlsLayoutRedesignTests: XCTestCase {
+    func testEmbeddedLiveControlRowUsesRealCanvasWithoutChangingFullscreenOrListenMode() {
+        for width: CGFloat in [320,375,428,834,1024,1366] {
+            var metrics=PlayerNativeControlMetrics.adaptive(for:CGSize(width:width,height:240),isLive:true)
+            let pad=metrics.horizontalEdgeInset
+            metrics.configureEmbeddedTransport(containerWidth:width,leadingPad:pad+8,trailingPad:pad+12,
+                isPresentedFullscreen:false,isLive:true,alignsEmbeddedLiveTransport:true)
+            XCTAssertTrue(metrics.alignsEmbeddedTransportToContainer)
+            XCTAssertEqual(metrics.embeddedTransportContentWidth,width-2*pad-20)
+            XCTAssertNil(metrics.maxTransportChromeWidth)
+            metrics.configureEmbeddedTransport(containerWidth:width,leadingPad:pad,trailingPad:pad,
+                isPresentedFullscreen:true,isLive:true,alignsEmbeddedLiveTransport:true)
+            XCTAssertFalse(metrics.alignsEmbeddedTransportToContainer)
+            XCTAssertNil(metrics.embeddedTransportContentWidth)
+            metrics.configureEmbeddedTransport(containerWidth:width,leadingPad:pad,trailingPad:pad,
+                isPresentedFullscreen:false,isAudioOnly:true,isLive:true,alignsEmbeddedLiveTransport:true)
+            XCTAssertFalse(metrics.alignsEmbeddedTransportToContainer)
+        }
+        var zero=PlayerNativeControlMetrics.livePortrait
+        zero.configureEmbeddedTransport(containerWidth:0,leadingPad:20,trailingPad:20,
+            isPresentedFullscreen:false,isLive:true,alignsEmbeddedLiveTransport:true)
+        XCTAssertTrue(zero.alignsEmbeddedTransportToContainer)
+        XCTAssertNil(zero.embeddedTransportContentWidth)
+        XCTAssertFalse(BiliPlayerControlLayout.livePiliPod.showsProgress)
+        XCTAssertTrue(BiliPlayerControlLayout.livePiliPod.showsPlaybackToggle)
+        XCTAssertTrue(BiliPlayerControlLayout.livePiliPod.isLive)
+    }
+
     func testNarrowEmbeddedTransportReservesTrailingControlsBeforeScrollableShelf() {
         // A 560pt player has 520pt of transport space after its 20pt side insets.
         // Four tabs (including a longer chapter label) are wider than the slot.
