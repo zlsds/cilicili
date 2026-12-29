@@ -1448,7 +1448,7 @@ nonisolated private struct MobileExperimentalAudioAttachment: Sendable {
     let relay: MPVStableVideoRangeRelay
     let owner: MPVAudioRelayBindingExperiment.Owner
     let raw: URL
-    let authorization: @Sendable () -> Bool
+    let authorization: SharedForegroundAudioAuthorization
     func discard() { relay.discardExperimentalAudioRoute(for: owner) }
 }
 
@@ -2961,7 +2961,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let fallbackPlan = audioStartup.experimentalRawFallbackPlan(now: now)
             let baseRequest = activeLoadRequest
             let localAuthorized = local.map {
-                $0.authorization() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
+                $0.authorization.permitsRawFallback() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
             } ?? true
             let deferredSeek = pendingLocalAudioSeek
             let preDestroyObservedPos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name)
@@ -3039,7 +3039,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
             let postInitNow = DispatchTime.now()
             let postInitLocalAuthorized = local.map {
-                $0.authorization() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
+                $0.authorization.permitsRawFallback() && PlayURLMediaExpiration.isReusable(expirationDate: $0.owner.reusableUntil)
             } ?? true
             guard !isShutDown,
                   currentGeneration == retirementGen,
@@ -3193,7 +3193,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 submitMobileDeferredRaw(handle,raw:raw,id:id,into:&batch)
                 executeDeferredLocalAudioSeek(deferredSeek, handle: handle, into: &batch)
             case .ready(let raw):
-                guard local.authorization(),local.relay.markExperimentalAudioAccepted(for:local.owner) else {
+                guard local.authorization.permitsLocalStartup(),local.relay.markExperimentalAudioAccepted(for:local.owner) else {
                     retireMobileLocalAudioToRawFallback(handle: handle, local: local, into: &batch)
                     return
                 }
@@ -3454,7 +3454,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && Self.stringProperty(handle,"current-tracks/audio/selected")=="yes",now:now))
                     switch effect {
                     case .attachDeferred(let deferredPrimary):
-                        if let local=mobileLocalAudio,local.raw.absoluteString==deferredPrimary,local.authorization() {
+                        if let local=mobileLocalAudio,local.raw.absoluteString==deferredPrimary,local.authorization.permitsLocalStartup() {
                             let (tokenURL,disposition)=local.relay.takeReadyExperimentalAudioResult(for:local.owner)
                             logAudioStartup("experimentalLateTake",fields:"disposition=\(disposition.rawValue) taken=\(tokenURL != nil ? 1:0) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary))",into:&batch)
                             if disposition == .ready,let tokenURL,
@@ -3495,6 +3495,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             } else {
                                 local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
                             }
+                        } else if let local=mobileLocalAudio,local.raw.absoluteString==deferredPrimary {
+                            // Startup admission may have expired independently of the signed
+                            // media owner. Discard the unused local token; keep raw fallback.
+                            local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
                         }
                         submitMobileDeferredRaw(handle,raw:deferredPrimary,id:audioStartup.nextCommand(),into:&batch)
                     case .armDeadline(let deadline):
@@ -3937,7 +3941,8 @@ nonisolated struct MPVStartupMilestones {
 nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     let bvid:String
     let cid:Int
-    let tapID:UUID
+    let tapID:UUID?
+    var foregroundGrant: SharedForegroundStartupGrant? = nil
     let video:DASHStream
     let selectedURL:URL
     let dynamicRange:BiliVideoDynamicRange
@@ -3961,9 +3966,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(url,now:now)
     }
 
-    func matches(bvid:String,cid:Int,tapID:UUID,video:DASHStream?,url:URL,
+    func matches(bvid:String,cid:Int,tapID:UUID?,video:DASHStream?,url:URL,
                  dynamicRange:BiliVideoDynamicRange,scope:PlaybackCDNRouteHealthScope)->Bool {
-        self.bvid==bvid && self.cid==cid && cid>0 && self.tapID==tapID && self.video==video &&
+        self.bvid==bvid && self.cid==cid && cid>0 && ((tapID != nil && self.tapID==tapID) || foregroundGrant?.permits(bvid:bvid,cid:cid)==true) && self.video==video &&
             selectedURL.absoluteString==url.absoluteString && self.dynamicRange==dynamicRange &&
             self.scope==scope && !accountScope.isEmpty && selection.isAutomatic && selection.excludeBiliMCDN &&
             authorization.permits(url)
@@ -4063,7 +4068,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var lastAudioRouteSignature: String?
     private var declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan?
     private var videoStartupAuthorizationSeed:MPVMobileVideoStartupAuthorizationSeed?
+    private var activeForegroundStartupGrant: SharedForegroundStartupGrant?
+    private func retireForegroundStartupGrant() {
+        videoStartupAuthorizationSeed?.foregroundGrant?.retire()
+        videoStartupAuthorizationSeed = nil
+        activeForegroundStartupGrant?.retire()
+        activeForegroundStartupGrant = nil
+    }
     func configureVideoStartupAuthorization(_ seed:MPVMobileVideoStartupAuthorizationSeed?){
+        retireForegroundStartupGrant()
         videoStartupAuthorizationSeed=seed
     }
     private var redirectTrapCleanAlternativeProvider: (() -> Bool)?
@@ -4674,6 +4687,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     func prepare(source: PlayerStreamSource) async throws {
         let videoStartupSeed=videoStartupAuthorizationSeed
         videoStartupAuthorizationSeed=nil
+        activeForegroundStartupGrant?.retire()
+        activeForegroundStartupGrant=videoStartupSeed?.foregroundGrant
         let tapPrepareStartedAt=CACurrentMediaTime()
         let isAudioOnly = source.playbackContentMode == .audioOnly
         let primaryURL: URL
@@ -4892,7 +4907,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             var relayStartTask: Task<SharedRelayStartupExecution.Result, Never>?
             var audioPrecheckTask: Task<MPVAudioStartupPrecheck.Outcome, Never>?
             var openAudioReservation: MPVStableVideoRangeRelay.OpenAudioReservation?
-            var openAudioOwnerAuth: (@Sendable () -> Bool)?
+            var openAudioOwnerAuth: SharedForegroundAudioAuthorization?
             let audioRouteAudit = MPVAudioStartupPrecheck.RouteAudit()
             var precheckLease: MPVAudioStartupPrecheck.BackupProbeLease?
             var leaseCommitted = false
@@ -4962,8 +4977,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 guard let seed=videoStartupSeed else{return reject("noSeed")}
                 guard let actualKey=failedVideoChainKey,seed.matchesChain(actualKey) else{return reject("chainMismatch")}
                 guard seed.securityPermits(primaryURL,chain:actualKey) else{return reject("securityDenied")}
-                guard let tap=source.startupTapIntent,tapAttempt != nil,
-                      StartupTapMeasurementLedger.shared.matches(tap,bvid:actualKey.bvid,cid:actualKey.cid) else{return reject("tapMismatch")}
+                let measuredTap = source.startupTapIntent.flatMap { tap -> UUID? in
+                    tapAttempt != nil && StartupTapMeasurementLedger.shared.matches(tap,bvid:actualKey.bvid,cid:actualKey.cid) ? tap.id : nil
+                }
+                guard measuredTap != nil || seed.foregroundGrant?.permits(bvid:actualKey.bvid,cid:actualKey.cid)==true
+                else{return reject(seed.foregroundGrant == nil ? "tapMismatch" : "foregroundOwnerMismatch")}
                 guard !isAudioOnly,!source.isLiveStream,source.resumeTime<=0.25,source.usesAutomaticCDNSelection,
                       !primaryURL.isFileURL,!primaryURL.isPCDNOrMCDNURL,confirmedFailedDirectVideoURLs.isEmpty,
                       resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue != true else{return reject("mediaOrRouteIneligible")}
@@ -4972,7 +4990,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                       UIApplication.shared.applicationState == .active else{return reject("playerInactive")}
                 guard MPVVideoOpenRangeHandoff.permitsPath(scope:audioRecoveryScope,selection:seed.selection) else{return reject("pathDisallowed")}
                 guard source.videoURL?.absoluteString==primaryURL.absoluteString,
-                      seed.matches(bvid:source.metricsID,cid:actualKey.cid,tapID:tap.id,video:source.videoStream,url:primaryURL,
+                      seed.matches(bvid:source.metricsID,cid:actualKey.cid,tapID:measuredTap,video:source.videoStream,url:primaryURL,
                           dynamicRange:source.dynamicRange,scope:audioRecoveryScope) else{return reject("seedMismatch")}
                 return seed
             }()
@@ -5033,7 +5051,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 var openAudioPair: (relay: MPVStableVideoRangeRelay, reservation: MPVStableVideoRangeRelay.OpenAudioReservation)?
                 let audioOpenSeed: MPVMobileVideoStartupAuthorizationSeed? = {
                     if let seed = authorizedVideoSeed { return seed }
-                    guard let seed = videoStartupSeed,
+                    guard let seed = videoStartupSeed, seed.foregroundGrant == nil,
                           seed.bvid == source.metricsID, seed.cid > 0, !seed.accountScope.isEmpty,
                           seed.scope == audioRecoveryScope, seed.isSecurityOwnerCurrent(),
                           PlayURLMediaExpiration.isReusable(expirationDate: seed.authorization.reusableUntil),
@@ -5085,12 +5103,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         owners: openOwners,
                         isCurrentOwner: ownerAuth,
                         isCurrentAdmission: {
-                            ownerAuth() && capturedScope.isCurrent() && MPVVideoOpenRangeHandoff.permitsPath(scope: capturedScope, selection: seed.selection)
+                            ownerAuth() && (seed.foregroundGrant?.permits(bvid:seed.bvid,cid:seed.cid) ?? true)
+                                && capturedScope.isCurrent() && MPVVideoOpenRangeHandoff.permitsPath(scope: capturedScope, selection: seed.selection)
                         },
                         enabled: true)
                     {
                         openAudioReservation = reserved
-                        openAudioOwnerAuth = ownerAuth
+                        openAudioOwnerAuth = .init(securityOwner:ownerAuth,
+                            startupAdmission:{ seed.foregroundGrant?.permits(bvid:seed.bvid,cid:seed.cid) ?? true })
                         openAudioPair = (relay, reserved)
                     }
                 }
@@ -5549,7 +5569,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         published = relay.publishOpenAudioInitialization(
                             reservation, proof: proof, winner: winnerURL, receipt: receipt)
                         if published {
-                            let auth = openAudioOwnerAuth ?? { false }
+                            let auth = openAudioOwnerAuth ?? .init(securityOwner:{ false },startupAdmission:{ false })
                             mobileLocalAudio = MobileExperimentalAudioAttachment(
                                 relay: relay, owner: proof.owner, raw: winnerURL, authorization: auth)
                         }
@@ -5656,9 +5676,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) {
                 startupTapSignal = MPVStartupTapPositionSignal(attempt:attempt,expiresAt:intent.at+30)
             } else { startupTapSignal=nil }
-            if startupTapSignal==nil || source.resumeTime > 0.25 || !request.isVideoEnabled ||
+            let directStartupAllowed = admittedVideoSeed?.foregroundGrant?.permits(bvid:source.metricsID,cid:admittedVideoSeed?.cid ?? 0) == true
+                && viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) && !$0.isStandbyPrewarm } == true
+            if (startupTapSignal==nil && !directStartupAllowed) || source.resumeTime > 0.25 || !request.isVideoEnabled ||
                 viewModel?.wantsAutoplay != true || viewModel?.isPictureInPictureActive != false ||
                 UIApplication.shared.applicationState != .active {
+                activeForegroundStartupGrant?.retire()
                 startedRelay?.discardVideoStartupHandoff()
             }
             if startupTapSignal != nil,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
@@ -5799,7 +5822,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     func pauseForNavigation() {
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
-        videoStartupAuthorizationSeed=nil
+        retireForegroundStartupGrant()
         pauseInternal(deactivatesAudioSession: false, notifiesStateChange: true)
     }
 
@@ -5814,7 +5837,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     func stop(synchronousVideoSuspend: Bool) {
-        videoStartupAuthorizationSeed=nil
+        retireForegroundStartupGrant()
         videoRangeRelay?.discardVideoStartupHandoff()
         clearTapDrawableMeasurement()
         if let stalledDurationMs = stallSummaryTracker.finishIfActive(at: CACurrentMediaTime()) {
@@ -6069,7 +6092,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     func scrubLivePreview(toProgress progress: Double, duration: TimeInterval?) {
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
-        videoStartupAuthorizationSeed=nil
+        retireForegroundStartupGrant()
         guard hasMedia else { return }
         disposeActiveBackupProbeLease()
         let resolvedDuration = effectiveDuration(durationHint: duration)
@@ -6096,7 +6119,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     func seekAfterUserScrub(toProgress progress: Double, duration: TimeInterval?) async -> TimeInterval? {
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
-        videoStartupAuthorizationSeed=nil
+        retireForegroundStartupGrant()
         guard hasMedia else { return nil }
         cancelLiveScrubPreview()
         disposeActiveBackupProbeLease()
@@ -6813,7 +6836,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     private func handleAppWillResignActive() {
-        if tapAttempt != nil {
+        if tapAttempt != nil || activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil {
             invalidateTapMeasurement(reason: "inactive")
         }
         // Keep video output alive across transient inactive overlays (Control Center,
@@ -6925,7 +6948,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
-        videoStartupAuthorizationSeed=nil
+        retireForegroundStartupGrant()
         if let intent=source?.startupTapIntent,tapAttempt != nil{
             StartupTapMeasurementLedger.shared.evidence(intent,values:["qualificationGate":tapLastGate])
             StartupTapMeasurementLedger.shared.invalidate(intent,reason:reason)
@@ -6939,7 +6962,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
-        videoStartupAuthorizationSeed=nil
+        retireForegroundStartupGrant()
         if let intent=source?.startupTapIntent,let attempt=tapAttempt{
             let redacted=PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(reason)
             let trimmed=redacted.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -7204,6 +7227,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     private func pauseInternal(deactivatesAudioSession: Bool, notifiesStateChange: Bool) {
         guard !isStopped else { return }
+        if activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil {
+            retireForegroundStartupGrant()
+        }
         pendingPresentationWindowTrigger = nil
         cancelAnomalyTelemetryWindow()
         invalidateAudioSessionActivation()

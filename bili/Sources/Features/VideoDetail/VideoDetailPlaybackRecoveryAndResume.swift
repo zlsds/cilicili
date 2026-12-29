@@ -1924,14 +1924,14 @@ extension VideoDetailViewModel {
         return true
     }
 
-    func applyPlayerForLoadedPlayURL(resumeTime: TimeInterval?) {
+    func applyPlayerForLoadedPlayURL(resumeTime: TimeInterval?, foregroundGrant: SharedForegroundStartupGrant? = nil) {
         guard let request = PlaybackRecoveryLoad.request else {
             let staleEvictedAccount = hasEvictedNavigationPage && currentEvictedNavigationIntent == nil
             let navigationReturn = consumePendingNavigationReturnState()
             updateStablePlayerViewModelIfNeeded(
                 resumeTimeOverride: navigationReturn.resumeTime ?? resumeTime ?? (staleEvictedAccount ? 0 : nil),
                 shouldResumePlayback: navigationReturn.shouldResumePlayback,
-                playbackRateOverride: navigationReturn.playbackRate)
+                playbackRateOverride: navigationReturn.playbackRate, foregroundGrant: foregroundGrant)
             return
         }
         guard isCurrentRecoveryLoad else { return }

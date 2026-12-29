@@ -390,7 +390,7 @@ extension View {
             ).navigationHistoryRole(.video)
         }.navigationDestination(for: PlaybackLinkVideoPartRoute.self) { route in
             VideoDetailView(seedVideo:route.video,
-                playbackOptions:VideoDetailPlaybackOptions(initialSelectedPageCID:route.selectedCID),
+                playbackOptions:VideoDetailPlaybackOptions(initialSelectedPageCID:route.selectedCID, foregroundLinkReceipt:route.foregroundReceipt),
                 initialCommentAnchor:route.commentAnchor).id(route).environment(
                     \.videoDetailUsesTransparentNavigationBar,usesTransparentNavigationBar
                 ).navigationHistoryRole(.video)

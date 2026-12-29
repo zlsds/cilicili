@@ -255,6 +255,137 @@ nonisolated enum SharedStartupSeedCID {
 /// Ordinary confirmed BV demand without any seed or selected part uses authoritative
 /// detail followed by foreground PlayURL, not a newly-created speculative PlayURL.
 /// Existing pending/ready prediction owners can still be adopted by each platform.
+/// Admission facts have the same meaning on both platforms. A measurement tap
+/// is deliberately not an admission fact; adapters prove the logical owner.
+nonisolated enum SharedForegroundStartupAdmission {
+    enum Disposition: String, Equatable, Sendable {
+        case admitted, entryIneligible, cacheNotCold, sourceNotForeground, responseNotWBI, identityMismatch
+    }
+    static func disposition(entryAllowed: Bool, cacheMiss: Bool, foreground: Bool,
+        responseIsWBI: Bool, identityMatches: Bool) -> Disposition {
+        guard entryAllowed else { return .entryIneligible }
+        guard cacheMiss else { return .cacheNotCold }
+        guard foreground else { return .sourceNotForeground }
+        guard responseIsWBI else { return .responseNotWBI }
+        return identityMatches ? .admitted : .identityMismatch
+    }
+}
+
+/// Exact authenticated content/playback scope captured across a link's real /view.
+nonisolated struct SharedForegroundLinkScope: Equatable, Sendable {
+    let accountMID: Int
+    let credentialVersion: Int
+    let networkGeneration: UInt64
+    let configured: PlaybackStreamSourcePreference
+    func matches(_ origin: MPVExhaustedAudioLaneRecovery.OriginScope, bvid: String, cid: Int) -> Bool {
+        origin.bvid == bvid && origin.cid == cid && origin.accountMID == accountMID
+            && origin.credentialVersion == credentialVersion && origin.networkGeneration == networkGeneration
+            && origin.configured == configured
+    }
+}
+
+/// A link receipt is not a tap and cannot be replayed by a later in-player
+/// part selection. It is issued only from authoritative, unambiguous /view.
+nonisolated final class SharedForegroundLinkReceipt: Hashable, @unchecked Sendable {
+    private let id = UUID()
+    let bvid: String
+    let cid: Int
+    let scope: SharedForegroundLinkScope
+    private let verifiedAt: UInt64
+    private let lock = NSLock()
+    private var boundOwner: UUID?
+    private var boundLoadID: UInt64?
+    private var spent = false
+    private init(bvid: String, cid: Int, scope: SharedForegroundLinkScope, verifiedAt: UInt64) {
+        self.bvid = bvid; self.cid = cid; self.scope = scope; self.verifiedAt = verifiedAt
+    }
+    static func == (lhs: SharedForegroundLinkReceipt, rhs: SharedForegroundLinkReceipt) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+    static func verified(admission: BiliPlaybackLinkAdmission, authoritativeBVID: String, authoritativeAID: Int?,
+        defaultCID: Int?, pages: [VideoPage]?, capturedScope: SharedForegroundLinkScope?,
+        currentScope: SharedForegroundLinkScope?, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> SharedForegroundLinkReceipt? {
+        guard let scope = capturedScope, currentScope == scope, scope.accountMID > 0,
+              now <= UInt64.max - 20_000_000_000,
+              let part = try? admission.verifiedPart(actualBVID: authoritativeBVID, actualAID: authoritativeAID,
+                  defaultCID: defaultCID, pages: pages), part.bvid == authoritativeBVID,
+              BiliVideoID.extractBVID(from: part.bvid) == part.bvid,
+              let pages, let selected = pages.first(where: { $0.cid == part.cid }),
+              let number = selected.page, number > 0,
+              pages.filter({ $0.cid == part.cid }).count == 1,
+              pages.filter({ $0.page == number }).count == 1 else { return nil }
+        return .init(bvid: part.bvid, cid: part.cid, scope: scope, verifiedAt: now)
+    }
+    /// Bind the first logical load only. A later same-CID part control, recovery
+    /// or replacement cannot obtain the initial link's privilege, even if its
+    /// previous request never reached commit.
+    func bind(owner: UUID, loadID: UInt64, bvid: String, cid: Int, entry: PlaybackLoadEntryIntent) {
+        lock.withLock {
+            guard !spent else { return }
+            if boundOwner != nil {
+                if boundOwner != owner || boundLoadID != loadID { spent = true }
+                return
+            }
+            guard loadID != 0, bvid == self.bvid, cid == self.cid, entry == .manualPage else {
+                spent = true; return
+            }
+            boundOwner = owner; boundLoadID = loadID
+        }
+    }
+    /// /view authority may have been obtained through its existing scoped cache
+    /// or coalescer. Freshness of the selected signed media is instead proved by
+    /// the actual current foreground WBI transport owner after that observation.
+    /// Must be called at the exact final committed manifest, not while pending.
+    func take(owner: UUID, loadID: UInt64, bvid: String, cid: Int, entry: PlaybackLoadEntryIntent,
+        cacheMiss: Bool, foreground: Bool, currentScope: SharedForegroundLinkScope?,
+        transportOwnerID: UUID?, response: MPVExhaustedAudioLaneRecovery.ResponseOrigin?,
+        now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> SharedForegroundStartupGrant? {
+        lock.withLock {
+            guard !spent, boundOwner == owner, boundLoadID == loadID else { return nil }
+            spent = true
+            guard !Task.isCancelled, let response, currentScope == scope, now >= verifiedAt,
+                  now - verifiedAt <= 20_000_000_000,
+                  let transportOwnerID, let proof = response.foregroundTransportOwner,
+                  proof.ownerID == transportOwnerID, proof.startedAt >= verifiedAt,
+                  proof.startedAt <= now else { return nil }
+            let wbi: Bool
+            switch response.profile { case .piliPlusWBI, .standardWBI: wbi = true; case .legacy: wbi = false }
+            guard SharedForegroundStartupAdmission.disposition(entryAllowed: entry == .manualPage,
+                cacheMiss: cacheMiss, foreground: foreground, responseIsWBI: wbi,
+                identityMatches: bvid == self.bvid && cid == self.cid && scope.matches(response.scope, bvid: bvid, cid: cid)) == .admitted
+            else { return nil }
+            return .init(bvid: bvid, cid: cid, expiresAt: verifiedAt + 20_000_000_000)
+        }
+    }
+}
+
+/// Startup-only admission lifetime. Security and accepted media-body ownership
+/// remain with the existing relay, so retiring this grant cannot cut a healthy
+/// already-playing audio/video stream.
+nonisolated final class SharedForegroundStartupGrant: @unchecked Sendable {
+    let bvid: String
+    let cid: Int
+    private let expiresAt: UInt64
+    private let lock = NSLock()
+    private var retired = false
+    fileprivate init(bvid: String, cid: Int, expiresAt: UInt64) {
+        self.bvid = bvid; self.cid = cid; self.expiresAt = expiresAt
+    }
+    func permits(bvid: String, cid: Int, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+        lock.withLock { !retired && bvid == self.bvid && cid == self.cid && now <= expiresAt }
+    }
+    func retire() { lock.withLock { retired = true } }
+}
+
+/// Keep startup optimization authority separate from the signed media owner.
+/// In particular, retiring an optional startup grant is not evidence that a
+/// valid original CDN audio URL has failed or lost its account authority.
+nonisolated struct SharedForegroundAudioAuthorization: Sendable {
+    let securityOwner: @Sendable () -> Bool
+    let startupAdmission: @Sendable () -> Bool
+    func permitsRawFallback() -> Bool { securityOwner() }
+    func permitsLocalStartup() -> Bool { securityOwner() && startupAdmission() }
+}
+
 nonisolated enum SharedColdForegroundDemandAdmission {
     static func allows(bvid:String,seedCID:Int?,selectedCID:Int?,isPGC:Bool)->Bool {
         !isPGC && seedCID==nil && selectedCID==nil && BiliVideoID.extractBVID(from:bvid)==bvid
@@ -380,6 +511,9 @@ nonisolated enum PlaybackStartupRequestSchedulingPolicy {
 }
 
 nonisolated final class StartupPlayURLRequestLease: @unchecked Sendable {
+    /// Existing logical foreground request owner, independent of diagnostics.
+    @TaskLocal static var foregroundTransportOwner: StartupPlayURLRequestLease?
+    let ownerID = UUID()
     private let lock = NSLock()
     private var active = true
     var isActive: Bool { lock.withLock { active } }

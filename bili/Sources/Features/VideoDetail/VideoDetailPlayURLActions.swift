@@ -108,6 +108,7 @@ nonisolated struct ScopedPlayURLPayload: Sendable {
     let owner: PlayURLLoadOwner
     let scopeToken: VideoPreloadCenter.ScopeToken
     var httpTrace: BiliPlayURLRequestTraceContext.Snapshot? = nil
+    var foregroundTransportOwnerID: UUID? = nil
 }
 nonisolated struct StartupPlayURLRequest: Sendable {
     let task: Task<PlayURLData, Error>
@@ -357,6 +358,8 @@ extension VideoDetailViewModel {
             signpostMessage = "bvid=\(detail.bvid) missing cid"
             return
         }
+        playbackOptions.foregroundLinkReceipt?.bind(owner: startupDiagnosticsOwnerID, loadID: loadID,
+            bvid: detail.bvid, cid: cid, entry: entryIntent)
         if !didSelectPlayVariantManually,
            let offlineEntry = OfflineVideoCacheStore.shared.completedEntry(bvid: detail.bvid, cid: cid),
            let offlineVariant = OfflineVideoCacheStore.shared.resolveOfflinePlayVariant(for: offlineEntry)
@@ -1028,7 +1031,7 @@ extension VideoDetailViewModel {
         guard ownsPlayURLLoad(owner) else { return .discarded }
         let result = await applyPlayURLDataResult(payload.data, cid: owner.cid, page: owner.page, source: "network",
             skipsHistoryResumeCheck: true, capturedContextScope: owner.context.playbackScope, loadOwner: owner,
-            candidateTrace: candidateTrace)
+            candidateTrace: candidateTrace, foregroundTransportOwnerID:payload.foregroundTransportOwnerID)
         if result != .redirected { recordPlayURLApplyOutcome(result, owner: owner, source: "network") }
         if result == .applied { storeVerifiedPlayURLInPreloadCenter(payload, cdnPreference: cdnPreference) }
         return result
@@ -1039,7 +1042,7 @@ extension VideoDetailViewModel {
         cacheOwner:VideoDetailCachePlaybackOwner?=nil,
         requiredCacheContext:VideoDetailCacheApplyContext?=nil,loadOwner:PlayURLLoadOwner?=nil,
         resolutionNote:String?=nil,resolutionError:Error?=nil,
-        candidateTrace: StartupPlayURLCandidateTrace? = nil
+        candidateTrace: StartupPlayURLCandidateTrace? = nil, foregroundTransportOwnerID: UUID? = nil
     ) async -> PlayURLApplyResult {
         if let loadOwner, !ownsPlayURLLoad(loadOwner) { return .discarded }
         let bvid=detail.bvid
@@ -1300,7 +1303,19 @@ extension VideoDetailViewModel {
             scheduleHistoryResumeWarmupInBackgroundIfNeeded(
                 selectedVariant, cid: cid, page: page, resumeTime: resumeTime)
         }
-        applyPlayerForLoadedPlayURL(resumeTime:resumeTime)
+        let foregroundGrant: SharedForegroundStartupGrant? = {
+            guard let owner = loadOwner, ownsCommittedPlayURL(owner), let cid,
+                  let receipt = playbackOptions.foregroundLinkReceipt else { return nil }
+            let foreground = !hasEvictedNavigationPage && !isPlaybackInvalidatedForNavigation
+                && PlaybackRecoveryLoad.request == nil && playbackOptions.initialSelectedPageCID == cid
+                && (resumeTime ?? 0) <= 0.25 && currentPlaybackIntent()
+            return receipt.take(owner: startupDiagnosticsOwnerID, loadID: owner.loadID,
+                bvid: bvid, cid: cid, entry: owner.entryIntent,
+                cacheMiss: source == "network" && cacheOwner == nil, foreground: foreground,
+                currentScope: api.foregroundLinkScope(), transportOwnerID:foregroundTransportOwnerID,
+                response: data.audioRecoveryLaneOrigin)
+        }()
+        applyPlayerForLoadedPlayURL(resumeTime:resumeTime, foregroundGrant: foregroundGrant)
         let afterPlayerCreate = CACurrentMediaTime()
         PlayerMetricsLog.record(
             .manifestStage, metricsID: detail.bvid,
@@ -2029,7 +2044,8 @@ extension VideoDetailViewModel {
             didAdmit(request.owner.generation)
             let data = try await waitForStartupPlayURLTask(request.task, requestLease: request.lease, timeout: timeout)
             guard ownsPlayURLLoad(request.owner), request.lease.isActive else { throw CancellationError() }
-            return .init(data: data, owner: request.owner, scopeToken: scopeToken, httpTrace: request.traceContext?.snapshot())
+            return .init(data: data, owner: request.owner, scopeToken: scopeToken, httpTrace: request.traceContext?.snapshot(),
+                foregroundTransportOwnerID:request.lease.ownerID)
         }
         startupPlayURLRequest?.cancel()
         let generation = advanceStartupPlayURLGeneration()
@@ -2039,9 +2055,11 @@ extension VideoDetailViewModel {
         let traceContext = BiliPlayURLRequestTraceContext(bvid: admittedOwner.bvid, cid: admittedOwner.cid)
         let task = Task(priority: .userInitiated) { [weak self] in
             guard let self, self.ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
-            let data = try await BiliPlayURLRequestTraceContext.$current.withValue(traceContext) {
-                try await self.fetchStartupPlayURL(
-                    bvid: admittedOwner.bvid, cid: admittedOwner.cid, page: admittedOwner.page, requestLease: lease)
+            let data = try await StartupPlayURLRequestLease.$foregroundTransportOwner.withValue(lease) {
+                try await BiliPlayURLRequestTraceContext.$current.withValue(traceContext) {
+                    try await self.fetchStartupPlayURL(
+                        bvid: admittedOwner.bvid, cid: admittedOwner.cid, page: admittedOwner.page, requestLease: lease)
+                }
             }
             try Task.checkCancellation()
             guard self.ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
@@ -2059,7 +2077,8 @@ extension VideoDetailViewModel {
         let data = try await waitForStartupPlayURLTask(task, requestLease: lease, timeout: timeout)
         guard ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
         succeeded = true
-        return .init(data: data, owner: admittedOwner, scopeToken: scopeToken, httpTrace: traceContext.snapshot())
+        return .init(data: data, owner: admittedOwner, scopeToken: scopeToken, httpTrace: traceContext.snapshot(),
+            foregroundTransportOwnerID:lease.ownerID)
     }
     private func waitForStartupPlayURLTask(_ task: Task<PlayURLData, Error>, requestLease: StartupPlayURLRequestLease?,
         timeout: UInt64?) async throws -> PlayURLData

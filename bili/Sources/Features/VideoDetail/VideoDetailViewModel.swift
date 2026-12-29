@@ -15,6 +15,7 @@ nonisolated struct VideoDetailPlaybackOptions: Equatable, Sendable {
     var usesStartupCaches = true
     /// Only supplied by a typed playback-link route after authoritative part validation.
     var initialSelectedPageCID:Int?=nil
+    var foregroundLinkReceipt: SharedForegroundLinkReceipt? = nil
     static let performanceTest = VideoDetailPlaybackOptions(
         recordsPlaybackHistory: false, resumesPlaybackHistory: false, usesStartupCaches: false)
 }

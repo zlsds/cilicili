@@ -411,6 +411,16 @@ nonisolated final class BiliAPIClient: @unchecked Sendable {
               content.currentUserMID==mid,content.playbackCredentialVersion==playback.playbackCredentialVersion else{return nil}
         return playback.playbackCredentialVersion
     }
+    nonisolated func foregroundLinkScope() -> SharedForegroundLinkScope? {
+        guard let version = matchingAuthoritativeDemandCredentialVersion() else { return nil }
+        let playback = requestSnapshot(purpose: .playback)
+        guard playback.playbackCredentialVersion == version, playback.isLoggedIn,
+              !playback.guestModeEnabled, playback.isAccountPurposeEnabled,
+              let mid = playback.currentUserMID, mid > 0 else { return nil }
+        return .init(accountMID: mid, credentialVersion: version,
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration,
+            configured: playback.playbackStreamSourcePreference)
+    }
     nonisolated func requestSnapshot(purpose: BiliAccountPurpose = .main) -> RequestSnapshot {
         let settings = libraryStore.threadSafeRequestSettings()
         let preferred = settings.preferredVideoQuality
@@ -695,7 +705,8 @@ nonisolated extension BiliAPIClient {
         referer: String = "https://www.bilibili.com", userAgent: String? = nil, cookieHeader: String? = nil,
         additionalHeaders: [String: String] = [:], cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         responseCachePolicy: BiliAPIResponseCachePolicy? = nil, priority: Float = URLSessionTask.defaultPriority,
-        timeoutInterval: TimeInterval? = nil, coalesceRead: Bool = true, responseDataObserver: (@Sendable (Data) -> Void)? = nil,
+        timeoutInterval: TimeInterval? = nil, coalesceRead: Bool = true,
+        onTransportOwnerSuccess: (@Sendable (UInt64) -> Void)? = nil, responseDataObserver: (@Sendable (Data) -> Void)? = nil,
         onUnwrappedData: (@Sendable (Data) -> Void)? = nil
     ) async throws -> T {
         var request = try await makeRequest(
@@ -787,7 +798,8 @@ nonisolated extension BiliAPIClient {
             }
         }
         do {
-            let data = try await readData(for: request, priority: priority, coalesceRead: coalesceRead)
+            let data = try await readData(for: request, priority: priority, coalesceRead: coalesceRead,
+                onTransportOwnerSuccess: onTransportOwnerSuccess)
             guard !data.isEmpty else { throw BiliAPIError.emptyData }
             let decoded: T = try await Self.decode(data, priority: priority)
             if let endpoint = BiliAPIReadEndpointDiagnostics.endpoint(for: request),
@@ -1102,9 +1114,16 @@ nonisolated extension BiliAPIClient {
             }
         }
     }
-    func readData(for request: URLRequest, priority: Float, coalesceRead: Bool = true) async throws -> Data {
+    func readData(for request: URLRequest, priority: Float, coalesceRead: Bool = true,
+        onTransportOwnerSuccess: (@Sendable (UInt64) -> Void)? = nil) async throws -> Data {
         guard coalesceRead, let digest = Self.readRequestCoalescingKey(for: request) else {
-            return try await data(for: request, priority: priority).0
+            let startedAt = onTransportOwnerSuccess.map { _ in DispatchTime.now().uptimeNanoseconds }
+            let (body, response) = try await data(for: request, priority: priority)
+            if let startedAt, !body.isEmpty, !Task.isCancelled,
+               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true {
+                onTransportOwnerSuccess?(startedAt)
+            }
+            return body
         }
         let scope = BiliReadCoalescingScope(sourceID: readCoalescingSourceID,
             networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
@@ -1119,8 +1138,15 @@ nonisolated extension BiliAPIClient {
         return try await BiliReadRequestCoalescer.shared.data(
             for: scope.key(for: digest), priority: priority, onJoin: onJoin
         ) { [self] priorityHandle in
-            let (data, _) = try await self.executeTransportRequest(
+            // The coalescer invokes this closure only for its actual owner.
+            // Joined callers never execute it or receive a new provenance stamp.
+            let startedAt = onTransportOwnerSuccess.map { _ in DispatchTime.now().uptimeNanoseconds }
+            let (data, response) = try await self.executeTransportRequest(
                 request, priority: priority, priorityHandle: priorityHandle, retryPolicy: .api)
+            if let startedAt, !data.isEmpty, !Task.isCancelled,
+               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true {
+                onTransportOwnerSuccess?(startedAt)
+            }
             return data
         }
     }

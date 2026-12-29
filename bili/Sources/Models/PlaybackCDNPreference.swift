@@ -1740,6 +1740,11 @@ nonisolated enum MPVExhaustedAudioLaneRecovery {
             self.networkGeneration=networkGeneration;self.configured=configured
         }
     }
+    struct ForegroundTransportOwnerProof: Sendable, Equatable {
+        let ownerID: UUID
+        /// Lower read flight's actual owner operation start, not socket TTFB.
+        let startedAt: UInt64
+    }
     struct ResponseOrigin:Sendable,Equatable {
         let scope:OriginScope
         let profile:ResponseProfile
@@ -1747,6 +1752,9 @@ nonisolated enum MPVExhaustedAudioLaneRecovery {
         // A coalesced read can join an older actual transport, so the caller's
         // timestamp alone never proves a fresh independently issued response.
         var transportUncoalesced:Bool=false
+        // Minted by a successful HTTP owner operation only; a joining caller,
+        // stale/cache response or an unrelated foreground owner cannot restamp it.
+        var foregroundTransportOwner: ForegroundTransportOwnerProof? = nil
     }
     /// The original lane may have been PiliPlus (distinct query profile), but
     /// the actual fresh response must prove configured standard WBI. The
