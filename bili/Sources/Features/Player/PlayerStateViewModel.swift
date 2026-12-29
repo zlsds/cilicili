@@ -817,6 +817,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
     // a write target from UI presentation metadata or an unrelated file.
     @ObservationIgnored var explicitOfflineProgressEntryID:String?
     let referencePlaybackOwnerID=UUID()
+    /// Synchronous, side-effect-free preflight of the actual target engine's
+    /// declared source while the old presentation still owns its context.
+    func canTransitionReferenceListen(to mode:PlayerPlaybackContentMode,position:TimeInterval)->Bool {
+        guard !isTerminated,let context=referencePlaybackContext,
+              context.owns(ownerID:referencePlaybackOwnerID) else{return false}
+        if mode == .audioOnly {
+            return context.sourceForAVTransition(base:streamSource,position:position,mode:mode)
+                .map(AVPlayerHLSBridgeEngine.canPrepareStreamSource)==true
+        }
+        return context.sourceForPlatformTransition(base:streamSource,position:position,mode:mode)?.videoURL != nil
+    }
     struct ReferenceOwnerFence:Equatable {
         let ownerID:UUID
         let engineID:ObjectIdentifier

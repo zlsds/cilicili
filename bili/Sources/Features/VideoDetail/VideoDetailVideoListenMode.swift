@@ -505,14 +505,19 @@ extension VideoDetailViewModel {
         guard target != playbackContentMode,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation,
               !isSwitchingPlayQuality,!isSwitchingVideoListenMode,let previous=stablePlayerViewModel,
               let context=previous.referencePlaybackContext,context.owns(ownerID:previous.referencePlaybackOwnerID),
-              context.canAdoptRecoveredPlan(context.currentPlan),
               !previous.isPictureInPictureActive,!previous.isExternalPlaybackActive,
               selectedPlayVariant?.videoURL != nil else{return}
         if enabled && currentReferenceListenChoice==nil {
             transientFeedbackToast=VideoDetailTransientToast(message:"当前声明没有可用的独立音轨");return
         }
+        let position=currentPlaybackResumeTime()
+        guard let plan=activeMacReferencePlan,
+              MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback),
+              previous.canTransitionReferenceListen(to:target,position:position) else {
+            transientFeedbackToast=VideoDetailTransientToast(message:"当前播放地址已失效或目标模式不可用，继续原播放");return
+        }
         let priorMode=playbackContentMode,priorIdentity=stablePlayerIdentity
-        let position=currentPlaybackResumeTime(),wants=currentPlaybackIntent(),rate=previous.playbackRate
+        let wants=currentPlaybackIntent(),rate=previous.playbackRate
         let controls=PlaybackRecoveryLoad.AudioControls(previous)
         synchronizeReferenceListenChoice();cancelHLSRenditionPrebuildTask()
         playbackContentMode=target;isSwitchingVideoListenMode=true;playbackFallbackMessage=nil
