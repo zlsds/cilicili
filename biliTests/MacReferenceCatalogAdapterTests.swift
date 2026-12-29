@@ -144,14 +144,32 @@ import XCTest
             XCTAssertEqual(actualCID,Self.cid)
             return .init(plan:plan,trace:try XCTUnwrap(box.trace),commit:{catalog.commitOpenedStartup(commit,movie:movie,cid:actualCID)})
             #else
+            if explicit {MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)}
             let destination=await AppLinkRouter.playbackDestination(for:.video(bvid:Self.bvid,aid:nil,
                 page:nil,cid:explicit ? Self.cid:nil),sourceURL:nil,api:api)
-            guard case .videoPart(let route)=destination else {
-                XCTFail("actual AppLink reference route did not return a verified part")
+            guard case .referencePending(let seed,let pending,_)=destination else {
+                XCTFail("actual AppLink must return the owned pending route before detail completes")
                 throw CatalogError.rejected
             }
-            let receipt=try XCTUnwrap(route.macReferenceReceipt)
-            XCTAssertEqual(route.selectedCID,Self.cid)
+            XCTAssertNil(seed.cid);XCTAssertNil(seed.aid)
+            XCTAssertEqual(pending.requestedCID,explicit ? Self.cid:nil)
+            XCTAssertTrue(coordinator.owns(pending.id))
+            let obsolete=Task{@MainActor in
+                await AppLinkRouter.playbackDestination(for:.video(bvid:"BV1Q541167Qg",aid:nil,page:nil,cid:222),sourceURL:nil,api:api)
+            }
+            obsolete.cancel()
+            guard case .playbackUnavailable=await obsolete.value else{XCTFail("cancelled route admitted");throw CatalogError.rejected}
+            XCTAssertTrue(coordinator.owns(pending.id))
+            if explicit {
+                defer {MacReferenceHTTPFixture.releaseHeldView()}
+                try await waitForFixtureEvent("viewStart")
+                try await waitForFixtureEvent("wbiStart")
+                XCTAssertFalse(MacReferenceHTTPFixture.events().contains("viewBody"))
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,1)
+            }
+            let receipt=try await pending.resolve()
+            XCTAssertEqual(receipt.id,pending.id)
+            XCTAssertEqual(receipt.cid,Self.cid)
             let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
             XCTAssertNil(receipt.take(bvid:Self.bvid,cid:Self.cid),"receipt must be one-shot")
             XCTAssertEqual(receipt.referenceColdStartupAuthorized,ordinaryMode==nil)
@@ -298,8 +316,10 @@ import XCTest
             #else
             let url=try XCTUnwrap(URL(string:"https://www.bilibili.com/video/\(Self.bvid)?cid=222&t=28"))
             let resumed=await AppLinkRouter.playbackDestination(for:.video(bvid:Self.bvid,aid:nil,page:nil,cid:222),sourceURL:url,api:api)
-            guard case .videoPart(let resumedRoute)=resumed else{throw CatalogError.rejected}
-            let resumedReceipt=try XCTUnwrap(resumedRoute.macReferenceReceipt)
+            guard case .referencePending(let resumedSeed,let resumedPending,_)=resumed else{throw CatalogError.rejected}
+            XCTAssertNil(resumedSeed.cid)
+            XCTAssertEqual(resumedPending.requestedCID,222)
+            let resumedReceipt=try await resumedPending.resolve()
             XCTAssertEqual(resumedReceipt.cid,222)
             XCTAssertEqual(resumedReceipt.entryIntent,.historyContinuation)
             XCTAssertEqual(resumedReceipt.initialResumeTarget,28)
@@ -578,7 +598,8 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
         return hold ? (fence,false):nil
     }
     private static func signalWBI(){lock.lock();defer{lock.unlock()};if hold{fence.signal()}}
-    private static func releaseCanceledView(){lock.lock();defer{lock.unlock()};fence.signal()}
+    static func releaseHeldView(){lock.lock();defer{lock.unlock()};fence.signal()}
+    private static func releaseCanceledView(){releaseHeldView()}
     private var isStopped:Bool{cancellationLock.withLock{stopped}}
     override class func canInit(with request:URLRequest)->Bool{true}
     override class func canonicalRequest(for request:URLRequest)->URLRequest{request}
