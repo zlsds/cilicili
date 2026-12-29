@@ -426,6 +426,7 @@ nonisolated enum MacMPVRecoveryPolicy {
     let cid:Int
     let catalog:DesktopCatalog
     private(set) var refreshAttempts=0
+    private(set) var declaredRefreshUsed=false
     private(set) var compatibilityHistory=MPVAudioCompatibilityHistory()
     private(set) var failedURLs=Set<URL>()
     private(set) var refreshHadGenuineExhaustion=false
@@ -447,7 +448,7 @@ nonisolated enum MacMPVRecoveryPolicy {
     func mayEarlyRecover(plan:MacDeclaredPlaybackPlan,result:MacAudioPrecheckResult,ownerCurrent:Bool,
                          ordinaryJoinStarted:Bool,deadline:Double)->Bool {
         guard MacEarlyTerminalAudioFirstPolicy.enabled,!movie.isPGC,isCurrent(plan:plan,ownerCurrent:ownerCurrent),
-              outstanding==nil,refreshAttempts==0,compatibilityHistory.attempts==0,!plan.usesAudioCompatibilityFallback,
+              outstanding==nil,!declaredRefreshUsed,refreshAttempts==0,compatibilityHistory.attempts==0,!plan.usesAudioCompatibilityFallback,
               plan.scope.networkClass=="wifi",plan.networkSelection.isAutomatic,plan.networkSelection.excludeBiliMCDN,
               !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
               NetworkPathSnapshot.shared.networkUnavailable != true,
@@ -477,7 +478,7 @@ nonisolated enum MacMPVRecoveryPolicy {
         failedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(currentFailures,declared:plan.audioCandidates))
         let cdn=plan.networkSelection
         let exact=MacRenditionKey(plan.variant)
-        let eligible=allowFresh && MacAudioRefreshRecoveryBudget.allows(attempts:refreshAttempts,isLoading:false,
+        let eligible=allowFresh && !declaredRefreshUsed && MacAudioRefreshRecoveryBudget.allows(attempts:refreshAttempts,isLoading:false,
             current:catalog.isCurrentSelection(plan),automatic:cdn.permits(.current()),
             networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable==true,
             hasExactRepresentation:exact != nil && plan.manualManifest != nil)
@@ -524,6 +525,51 @@ nonisolated enum MacMPVRecoveryPolicy {
         }else{return nil}
         let token=UUID();outstanding=token
         return .init(id:token,plan:plan,receipt:receipt,action:action,source:source,cdn:cdn,videoHost:preferredVideoHost)
+    }
+
+    enum DeclaredRefreshTrigger {
+        case expiredSignedManifest
+        case terminal(HLSBridgeFailureReason)
+    }
+    struct DeclaredRefreshTicket {
+        let id:UUID
+        let plan:MacDeclaredPlaybackPlan
+        let trigger:DeclaredRefreshTrigger
+    }
+    /// An AV/HLS/native transport failure is not audio-exhaustion evidence.
+    /// Both physical engines spend the same one fresh PlayURL slot; any prior
+    /// exact audio refresh has already consumed it. No compatibility budget or
+    /// candidate-failure memory is fabricated by this path.
+    func reserveDeclaredRefresh(plan:MacDeclaredPlaybackPlan,trigger:DeclaredRefreshTrigger,
+        ownerCurrent:Bool,actualNativeTerminal:Bool,allowFresh:Bool=true)->DeclaredRefreshTicket? {
+        guard allowFresh,isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,!declaredRefreshUsed,
+              refreshAttempts==0,NetworkPathSnapshot.shared.networkUnavailable != true,
+              let manifest=plan.manualManifest,
+              MacRenditionKey(plan.variant) != nil || SharedReferenceDASHPreparation.isSingleProgressive(plan) else{return nil}
+        switch trigger {
+        case .expiredSignedManifest:
+            guard !PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return nil}
+        case .terminal(let reason):
+            guard actualNativeTerminal else{return nil}
+            switch reason.category {
+            case .urlExpired,.rangeUnsupported,.serverUnavailable,.timeout,.network,.invalidResponse,.terminalStall,.openFailureUnknownTrack:
+                break
+            default:return nil
+            }
+        }
+        declaredRefreshUsed=true
+        let token=UUID();outstanding=token
+        return .init(id:token,plan:plan,trigger:trigger)
+    }
+    func resolveDeclaredRefresh(_ ticket:DeclaredRefreshTicket,ownerCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> Resolution {
+        guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()) else{throw CatalogError.changedScope}
+        defer{if outstanding==ticket.id{outstanding=nil}}
+        let next=try await catalog.freshDeclaredRecoveryPlan(movie:movie,cid:cid,original:ticket.plan,ownerIsCurrent:ownerCurrent)
+        try Task.checkCancellation()
+        guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()),catalog.isCurrentSelection(next),
+              next.manualManifest?.bvid==movie.bvid,next.manualManifest?.cid==cid,
+              next.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true else{throw CatalogError.changedScope}
+        return .init(plan:next,retainedVideo:nil,action:"refreshExactDeclaration")
     }
 
     struct VideoRetry {
