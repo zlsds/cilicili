@@ -867,6 +867,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var isPlaybackStoppedForAppBackground = false
     @ObservationIgnored private var didPrepareStoppedAppBackgroundPlayback = false
     @ObservationIgnored private var appBackgroundPlaybackRestoreTime: TimeInterval?
+    private struct RetainedPausedNativeBackground {
+        let engineID: ObjectIdentifier
+        let mediaGeneration: Int
+        let pauseGeneration: Int
+        let seekGeneration: UInt64
+        let restoreTime: TimeInterval
+        var surfaceRestored = false
+    }
+    // The stream source is immutable for this view model. Engine/media generations
+    // additionally fence re-preparation and native/AV handoffs within this owner.
+    @ObservationIgnored private var retainedPausedNativeForBackground: RetainedPausedNativeBackground?
     @ObservationIgnored private var appBackgroundSurfaceRecoveryBaselineTime: TimeInterval?
     @ObservationIgnored private var appBackgroundSurfaceRecoveryLastRenderedTime: TimeInterval?
     @ObservationIgnored private var appBackgroundSurfaceRecoveryStableSampleCount = 0
@@ -2235,6 +2246,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
 
     func recoverPlaybackAfterAppResume() {
+        defer { retainedPausedNativeForBackground = nil }
         guard !isTerminated else { return }
         setAppInBackgroundForNowPlaying(false)
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
@@ -2272,6 +2284,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         invalidatePictureInPicturePlaybackState()
         schedulePlaybackRecoveryWatchdog(reason: hasPresentedPlayback ? .stall : .firstFrame)
         guard errorMessage == nil else { return }
+        if currentRetainedPausedNativeBackground != nil,
+            lastFailureReason?.category == .externalAudioExhausted || engine.lastFailureReason?.category == .externalAudioExhausted {
+            return
+        }
         let restored = completeDeferredNavigationReturnIfPossible()
         if engine.needsMediaRecovery {
             rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: allowsPlaybackRecoveryWithDetachedSurface)
@@ -2288,6 +2304,58 @@ enum PlayerScrubInteractionSource: String, Sendable {
             refreshPlaybackState()
         }
     }
+    /// A user-paused native item is not a playback interrupted by backgrounding.
+    /// Keep the same media owner and use only the mandatory surface/audio-session
+    /// suspend; a genuine media failure still enters the existing recovery path.
+    private var permitsRetainedPausedNativeBackground: Bool {
+        !isTerminated && ActivePlaybackCoordinator.shared.isActive(self)
+            && !audioInterruptionState.isActive && navigationAudioSuspension == nil
+            && !isSurfaceMigrating && !isUserSeeking && scrubSeekTask == nil && liveScrubPreviewTask == nil
+            && pendingUserSeekRevealTargetTime == nil
+            && !isPictureInPictureActive && !engine.isPictureInPictureActive
+            && !isCustomPictureInPictureStarting && !isSwappedToAVPlayerForMPVBackgroundPiP
+            && !needsRestoreMPVOnForeground && standbyPiPHandoffTask == nil && standbyPiPReturnToMPVTask == nil
+            && !isHybridMiniPlayerHandoffTarget && !isExternalPlaybackActive
+            && !hasPendingSeamlessPlaybackHandoff && !isStandbyPrewarm
+            && mediaPreparationTask == nil && !wantsAutoplay && !isPlaying
+    }
+    var shouldRetainPausedNativeBackgroundMedia: Bool {
+        guard engine.canRetainPausedMediaAcrossAppBackground, permitsRetainedPausedNativeBackground,
+            playbackContentMode == .video, !isLiveStream,
+            !isPlaybackStoppedForAppBackground, !shouldResumePlaybackAfterAppBackground,
+            hasPresentedPlayback, playbackPhase == .paused, !isPreparing,
+            engine.hasMedia, !engine.needsMediaRecovery, errorMessage == nil
+        else { return false }
+        return !playbackSnapshot().isPlaying
+    }
+    private var currentRetainedPausedNativeBackground: RetainedPausedNativeBackground? {
+        guard let retained = retainedPausedNativeForBackground,
+            ObjectIdentifier(engine) == retained.engineID,
+            mediaPreparationGeneration == retained.mediaGeneration,
+            explicitPauseGeneration == retained.pauseGeneration,
+            explicitSeekGeneration == retained.seekGeneration,
+            permitsRetainedPausedNativeBackground else { return nil }
+        return retained
+    }
+    var hasRetainedPausedNativeBackgroundSurface: Bool {
+        currentRetainedPausedNativeBackground?.surfaceRestored == true && engine.hasMedia && !engine.needsMediaRecovery
+            && errorMessage == nil
+    }
+    private func promoteFailedRetainedPausedNativeBackgroundIfNeeded() {
+        guard currentApplicationState != .background,
+            let retained = currentRetainedPausedNativeBackground,
+            engine.needsMediaRecovery || !engine.hasMedia else { return }
+        guard lastFailureReason?.category != .externalAudioExhausted,
+            engine.lastFailureReason?.category != .externalAudioExhausted else { return }
+        retainedPausedNativeForBackground = nil
+        isPlaybackStoppedForAppBackground = true
+        didPrepareStoppedAppBackgroundPlayback = false
+        appBackgroundPlaybackRestoreTime = retained.restoreTime
+        beginAppBackgroundSurfaceRecovery(at: retained.restoreTime)
+        PlayerMetricsLog.record(.resumeDecision, metricsID: metricsID, title: title,
+            message: "appBackgroundResume mode=retainedUserPause action=pausedMediaRecovery")
+    }
+
     @discardableResult func pauseForAppBackground(pausesActivePictureInPicture: Bool = false) -> Bool {
         recoveryTestRunnerStorage?.cancel(reason: "播放页面离开或播放器停止", pausePlayback: false)
         manualResumeRecoveryTiming = nil
@@ -2378,6 +2446,39 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 beginAppBackgroundSurfaceRecovery(at: appBackgroundPlaybackRestoreTime ?? currentTime)
                 return true
             }
+            // The session coordinator and view host may both receive the same
+            // background transition. Do not reclassify a retained item on the
+            // second notification, even if it failed while backgrounded.
+            if let retained = currentRetainedPausedNativeBackground {
+                if retained.surfaceRestored {
+                    // Foreground was delivered to the session but not consumed by
+                    // the view host. A new background must suspend output again.
+                    retainedPausedNativeForBackground?.surfaceRestored = false
+                    if engine.hasMedia, !engine.needsMediaRecovery, errorMessage == nil {
+                        engine.pauseForAppBackground()
+                    }
+                }
+                return true
+            }
+            retainedPausedNativeForBackground = nil
+            if shouldRetainPausedNativeBackgroundMedia {
+                let snapshotTime = playbackSnapshot().currentTime ?? currentTime
+                let target = snapshotTime.isFinite ? max(snapshotTime, 0) : (currentTime.isFinite ? max(currentTime, 0) : 0)
+                retainedPausedNativeForBackground = RetainedPausedNativeBackground(
+                    engineID: ObjectIdentifier(engine), mediaGeneration: mediaPreparationGeneration,
+                    pauseGeneration: explicitPauseGeneration, seekGeneration: explicitSeekGeneration,
+                    restoreTime: target)
+                didPrepareStoppedAppBackgroundPlayback = false
+                appBackgroundPlaybackRestoreTime = nil
+                cancelAppBackgroundResumeRecovery()
+                cancelAppBackgroundSurfaceRecovery()
+                engine.pauseForAppBackground()
+                PlayerMetricsLog.record(.resumeDecision, metricsID: metricsID, title: title,
+                    message: "appBackgroundStop mode=retainedUserPause action=surfaceOnly networkGeneration=\(NetworkPathSnapshot.shared.networkGeneration)")
+                // The lifecycle host retains the existing frame snapshot, but
+                // must not enter its interrupted-playback seek/rebuild ladder.
+                return true
+            }
             let snapshot = playbackSnapshot()
             let shouldStop = wantsAutoplay || isPlaying || isPreparing || snapshot.isPlaying || engine.hasMedia
             guard shouldStop else {
@@ -2436,15 +2537,28 @@ enum PlayerScrubInteractionSource: String, Sendable {
             scheduleReturnFromStandbyPiPToMPV(immediate: true)
             return
         }
-        if continuesPlaybackInBackground || hadPendingStandbyPiPGrace {
+        let retained = currentRetainedPausedNativeBackground
+        if retained == nil { retainedPausedNativeForBackground = nil }
+        if continuesPlaybackInBackground || hadPendingStandbyPiPGrace || retained?.surfaceRestored == false {
             engine.restoreVideoSurfaceAfterBackgroundPlayback()
             if surfaceView != nil { refreshSurfaceLayout() }
+            if currentRetainedPausedNativeBackground != nil {
+                retainedPausedNativeForBackground?.surfaceRestored = true
+            }
+            if hasRetainedPausedNativeBackgroundSurface, !continuesPlaybackInBackground, !hadPendingStandbyPiPGrace {
+                PlayerMetricsLog.record(.resumeDecision, metricsID: metricsID, title: title,
+                    message: "appBackgroundResume mode=retainedUserPause action=surfaceOnly networkGeneration=\(NetworkPathSnapshot.shared.networkGeneration)")
+            }
         }
+        promoteFailedRetainedPausedNativeBackgroundIfNeeded()
         if completeDeferredNavigationReturnIfPossible(), !engine.hasMedia, wantsAutoplay {
             prepareMediaAndPlay()
         }
     }
     @discardableResult func prepareStoppedPlaybackAfterAppBackgroundIfNeeded() -> Bool {
+        // An engine failure can arrive between foreground surface restoration
+        // and the host's asynchronous stopped-recovery decision.
+        promoteFailedRetainedPausedNativeBackgroundIfNeeded()
         guard isPlaybackStoppedForAppBackground,
             lastFailureReason?.category != .externalAudioExhausted else { return false }
         setAppInBackgroundForNowPlaying(false)
@@ -3335,6 +3449,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             scheduleReturnFromStandbyPiPToMPV(immediate: true)
             return
         }
+        promoteFailedRetainedPausedNativeBackgroundIfNeeded()
+        retainedPausedNativeForBackground = nil
         let isRestartingStoppedBackgroundPlayback = isPlaybackStoppedForAppBackground
         let stoppedBackgroundResumeTime: TimeInterval? = isRestartingStoppedBackgroundPlayback
             ? max(appBackgroundPlaybackRestoreTime ?? engine.snapshot(durationHint: durationHint).currentTime
@@ -3789,6 +3905,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             engine.debugRecoveryEvent("sessionEnded", fields: ["reason": "pause"])
         #endif
+        retainedPausedNativeForBackground = nil
         cancelSeamlessPlaybackHandoffForExplicitPause()
         if audioInterruptionState.isActive {
             audioInterruptionIntent.cancel()
@@ -3845,6 +3962,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         explicitPauseGeneration &+= 1
         failurePlaybackIntentSnapshot = nil
         hasPublishedNowPlayingInCurrentBackgroundSession = false
+        retainedPausedNativeForBackground = nil
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
         shouldResumePlaybackAfterAppBackground = false
@@ -4022,6 +4140,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         endStandbyPiPBackgroundTask()
         deactivateStandbyPictureInPictureAnchor()
         speedBoostModel.end(reason: .terminated, playerViewModel: self, showPlaybackControls: {})
+        retainedPausedNativeForBackground = nil
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
         shouldResumePlaybackAfterAppBackground = false
@@ -6155,6 +6274,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         wantsAutoplay = wantsPlayback
         if wantsPlayback {
+            retainedPausedNativeForBackground = nil
             if isPlaybackStoppedForAppBackground {
                 let resumeTime = max(
                     appBackgroundPlaybackRestoreTime ?? engine.snapshot(durationHint: durationHint).currentTime

@@ -248,6 +248,8 @@ struct PlayerQualityControlItem: Identifiable {
 @MainActor protocol PlayerRenderingEngine: AnyObject, Sendable {
     var hasMedia: Bool { get }
     var needsMediaRecovery: Bool { get }
+    /// Native engines whose loaded paused item can survive a presentation-only suspend.
+    var canRetainPausedMediaAcrossAppBackground: Bool { get }
     var playbackErrorMessage: String? { get }
     var lastFailureReason: HLSBridgeFailureReason? { get }
     var supportsPictureInPicture: Bool { get }
@@ -335,6 +337,7 @@ struct PlayerQualityControlItem: Identifiable {
 }
 
 extension PlayerRenderingEngine {
+    var canRetainPausedMediaAcrossAppBackground: Bool { false }
     var canHandOffToSystemPictureInPicture: Bool { true }
     var prefersLocalHLSWarmup: Bool { false }
     var isVideoSurfaceSuspendedForBackgroundPlayback: Bool { false }

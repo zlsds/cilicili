@@ -4133,6 +4133,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     var hasMedia: Bool { !isStopped && hasLoadedOrLoadingMedia }
     var needsMediaRecovery: Bool { !isStopped && hasFailedCurrentMedia }
+    var canRetainPausedMediaAcrossAppBackground: Bool { true }
     var playbackErrorMessage: String? { lastErrorMessage }
     var lastFailureReason: HLSBridgeFailureReason? { lastPlaybackFailureReason }
     var supportsPictureInPicture: Bool { false }

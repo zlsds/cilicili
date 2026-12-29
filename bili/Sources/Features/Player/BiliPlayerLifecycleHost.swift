@@ -879,6 +879,7 @@ struct BiliPlayerViewRuntimeContextBuilder {
             guard viewModel.resumePlaybackAfterAppBackgroundIfNeeded() else {
                 guard !viewModel.isAwaitingAppBackgroundSurfaceRecovery else { return }
                 let keepsBackgroundAudio = viewModel.shouldContinuePlaybackInBackgroundForLifecycle
+                let retainedPausedSurface = viewModel.hasRetainedPausedNativeBackgroundSurface
                 viewModel.recoverPlaybackAfterAppResume()
                 if viewModel.isAwaitingAppBackgroundSurfaceRecovery {
                     recoveryModel.releaseForAppBackgroundPlaybackRecovery(
@@ -887,7 +888,9 @@ struct BiliPlayerViewRuntimeContextBuilder {
                             !viewModel.isTerminated && viewModel.errorMessage == nil && viewModel.wantsAutoplay
                                 && ActivePlaybackCoordinator.shared.isActive(viewModel)
                         }, onReleased: { viewModel.finishAppBackgroundSurfaceRecoveryReveal() })
-                } else if keepsBackgroundAudio {
+                } else if keepsBackgroundAudio || retainedPausedSurface {
+                    // Passive paused video uses the bounded surface transition.
+                    // Do not wait for playback advance or force a seek/reload.
                     recoveryModel.releaseForStableSurfaceTransition(isReadyForReveal: {
                         viewModel.validateCurrentPlaybackSurfaceReadyForReveal()
                     })
