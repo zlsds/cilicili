@@ -903,11 +903,14 @@ extension UIApplication {
     var startupPlayURLRequest: StartupPlayURLRequest?
     var activeMacReferencePlan:MacDeclaredPlaybackPlan?
     var activeMacReferenceReceipt:MobileMacReferencePlaybackReceipt?
+    var activeMacReferencePending:MobileMacReferencePending?
+    var referenceContentSwitchTask:Task<Void,Never>?
     var macReferenceReceipt:MobileMacReferencePlaybackReceipt? {
-        activeMacReferenceReceipt ?? playbackOptions.macReferenceReceipt
+        activeMacReferenceReceipt ?? (activeMacReferencePending == nil ? playbackOptions.macReferenceReceipt:nil)
     }
     var isMacReferenceRoute:Bool {
-        playbackOptions.macReferenceReceipt != nil || playbackOptions.macReferencePending != nil
+        activeMacReferenceReceipt != nil || activeMacReferencePending != nil ||
+            playbackOptions.macReferenceReceipt != nil || playbackOptions.macReferencePending != nil
     }
     var startupPlayURLGeneration = 0
     nonisolated struct CloudHistoryResumeFetch: Sendable {
@@ -956,7 +959,9 @@ extension UIApplication {
         didSet { if isPlaybackInvalidatedForNavigation {
             detailStartupDemandFence.invalidate()
             macReferenceReceipt?.retire()
+            activeMacReferencePending?.retire()
             playbackOptions.macReferencePending?.retire()
+            referenceContentSwitchTask?.cancel()
         } }
     }
     var isPlaybackTerminatedForNavigation = false
@@ -1208,21 +1213,25 @@ extension UIApplication {
             loadMacReferenceInitial(reference)
             return
         }
-        if let pending=playbackOptions.macReferencePending {
-            guard !isInitialLoadInFlight else{return}
+        if !isMacReferenceRoute,MacReferencePlaybackMode.isEnabled {
+            do{activeMacReferencePending=try api.macReferenceCoordinator.beginCard(video:detail)}
+            catch{state = .failed("Mac 参考后端：\(error.localizedDescription)");return}
+        }
+        if let pending=activeMacReferencePending ?? playbackOptions.macReferencePending {
+            guard !isInitialLoadInFlight,referenceContentSwitchTask==nil else{return}
             isInitialLoadInFlight=true;state = .loading
             defer{isInitialLoadInFlight=false}
             do{
                 let reference=try await pending.resolve()
                 try Task.checkCancellation()
-                guard !isPlaybackInvalidatedForNavigation,reference.id==pending.id,
-                      pending.bvid==detail.bvid,reference.video.bvid==detail.bvid,reference.isCurrent() else{
+                guard !isPlaybackInvalidatedForNavigation,pending.matches(reference),reference.isCurrent() else{
                     reference.retire();return
                 }
                 // Never let a seed CID become authority. The actual common
                 // Catalog's /view-verified part is the only plan CID.
                 detail=reference.video;selectedCID=reference.cid
                 loadMacReferenceInitial(reference)
+                activeMacReferencePending=nil
             }catch{
                 if !isPlaybackInvalidatedForNavigation,!Task.isCancelled {
                     state = .failed("Mac 参考后端：\(error.localizedDescription)")
@@ -1290,7 +1299,8 @@ extension UIApplication {
         }
         await loadFullDetailAndMetadata(priority: .userInitiated)
     }
-    private func loadMacReferenceInitial(_ reference:MobileMacReferencePlaybackReceipt) {
+    private func loadMacReferenceInitial(_ reference:MobileMacReferencePlaybackReceipt,
+        shouldResumePlayback:Bool=true,playbackRate:BiliPlaybackRate?=nil) {
         guard !isPlaybackInvalidatedForNavigation else{return}
         if activeMacReferencePlan != nil {return}
         guard let cid=selectedCID,let plan=reference.take(bvid:detail.bvid,cid:cid),
@@ -1329,8 +1339,78 @@ extension UIApplication {
         reference.commitAssignedPlan()
         // No old detail/PlayURL/preload/history orchestration. Shared plan
         // is handed directly to the platform's MPV surface adapter.
-        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:0,shouldResumePlayback:true)
+        if let catalog=reference.catalogIfCurrent {
+            reference.historyCoordinator.prepare(movie:reference.movie,cid:cid,details:reference.details,
+                plan:plan,catalog:catalog,mediaID:reference.id,
+                localElapsed:{MacLocalHistory(catalog:catalog).entries.first(where:{$0.id==reference.movie.bvid && $0.cid==cid})?.elapsed},
+                ownerCurrent:{[weak self,weak reference] in
+                    guard let self,let reference else{return false}
+                    return !self.isPlaybackInvalidatedForNavigation && self.macReferenceReceipt===reference && reference.isCurrentScope()
+                },
+                nativeSubmitted:{[weak reference] in reference?.initialHistorySourceCommitted ?? true},
+                applyInitial:{[weak reference] target in reference?.setAutomaticInitialResumeTarget(target)})
+        }
+        let resume=reference.commitInitialResumeTarget()
+        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:resume,shouldResumePlayback:shouldResumePlayback,
+            playbackRateOverride:playbackRate)
         scheduleMacReferenceRenditionOptions(plan,receipt:reference)
+    }
+    /// User-selected part/episode and automatic/related advance share the
+    /// same Catalog entry as Mac. UI resets and native teardown are adapters;
+    /// no legacy detail fetch, PlayURL request, or preload owner is created.
+    func switchMacReferenceContent(to target:VideoItem,preferredCID:Int?,preservesPlaybackIntent:Bool=false) {
+        guard isMacReferenceRoute,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation else{return}
+        let priorIntent=currentPlaybackIntent(),rate=stablePlayerViewModel?.playbackRate
+        saveCurrentPlaybackProgressBeforeContentSwitch()
+        let pending:MobileMacReferencePending
+        do {
+            pending=try preferredCID.map{try api.macReferenceCoordinator.beginPart(video:target,cid:$0)}
+                ?? api.macReferenceCoordinator.beginCard(video:target)
+        }catch{
+            transientFeedbackToast=VideoDetailTransientToast(message:"Mac 参考后端：\(error.localizedDescription)")
+            return
+        }
+        referenceContentSwitchTask?.cancel()
+        activeMacReferencePending?.retire()
+        activeMacReferencePending=pending
+        activeMacReferenceReceipt=nil;activeMacReferencePlan=nil
+        cancelBackgroundTasks()
+        resetPlaybackStateForSelectedPage()
+        resetInlineStateForContentSwitch()
+        detail=target;selectedCID=preferredCID ?? target.cid
+        hasResolvedDetailMetadata=false
+        state = .loading;playURLState = .loading
+        let wantsPlayback=preservesPlaybackIntent ? priorIntent:true
+        referenceContentSwitchTask=Task(priority:.userInitiated){[weak self] in
+            guard let self else{return}
+            defer{
+                if self.activeMacReferencePending===pending {
+                    self.activeMacReferencePending=nil;self.referenceContentSwitchTask=nil
+                }
+            }
+            do{
+                let reference=try await pending.resolve()
+                try Task.checkCancellation()
+                guard self.activeMacReferencePending===pending,!self.isPlaybackInvalidatedForNavigation,
+                      pending.matches(reference),reference.isCurrent() else{reference.retire();return}
+                self.detail=reference.video;self.selectedCID=reference.cid
+                if wantsPlayback {
+                    let ledger=StartupTapMeasurementLedger.shared
+                    let intent=ledger.beginConfirmedAdmissionOnly(bvid:reference.video.bvid,cid:reference.cid,
+                        at:pending.confirmedAt,ownerID:self.startupDiagnosticsOwnerID)
+                    self.startupTapIntent=intent;self.activeDiagnosticsTapID=intent?.id
+                    if let intent{
+                        ledger.recordConfirmedAdmission(bvid:reference.video.bvid,cid:reference.cid,at:pending.confirmedAt,
+                            ownerID:self.startupDiagnosticsOwnerID,expectedTapID:intent.id)
+                    }
+                }
+                self.loadMacReferenceInitial(reference,shouldResumePlayback:wantsPlayback,playbackRate:rate)
+            }catch{
+                guard self.activeMacReferencePending===pending,!Task.isCancelled,!self.isPlaybackInvalidatedForNavigation else{return}
+                self.state = .failed("Mac 参考后端：\(error.localizedDescription)")
+                self.playURLState = .failed(error.localizedDescription)
+            }
+        }
     }
 
     private func resumeLoadedDetailIfNeeded() async {

@@ -1031,7 +1031,13 @@ struct RootTabView: View {
         case .browser(let url): inAppBrowserItem = InAppBrowserItem(url: url)
         }
     }
-    func openPgcSeasonRoute(_ route: PgcSeasonRoute) { pushRootRoute(route) }
+    func openPgcSeasonRoute(_ route:PgcSeasonRoute) {
+        if MacReferencePlaybackMode.isEnabled {
+            startPlaybackLinkResolution{api in await AppLinkRouter.referencePGCDestination(route,api:api)}
+            return
+        }
+        pushRootRoute(route)
+    }
     func openVideoOwnerRoute(_ owner: VideoOwner) { if owner.mid > 0 { pushRootRoute(owner) } }
     private func pushRootRoute<Route: Hashable>(_ route: Route) {
         AppOrientationLock.restorePortrait()
@@ -1273,7 +1279,7 @@ struct RootTabView: View {
                         suppressTransitionAnimation:suppressTransitionAnimation,prewarmsStartup:false,
                         acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
                 }catch{
-                    playbackLinkIssue="Mac 参考后端仅支持已迁移的从头播放 UGC DASH：\(error.localizedDescription)"
+                    playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"
                 }
                 return
             }else{

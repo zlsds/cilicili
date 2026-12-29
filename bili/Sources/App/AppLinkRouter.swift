@@ -85,6 +85,16 @@ nonisolated enum AppLinkRouter {
     }
     /// Search and in-app links use one typed playback resolver. Exact part/CID
     /// is verified against authoritative detail; it is never replaced by another part.
+    static func referencePGCDestination(_ route:PgcSeasonRoute,api:BiliAPIClient) async->AppLinkDestination {
+        do {
+            let reference=try await api.macReferenceCoordinator.openPGC(route)
+            return await MainActor.run{
+                .videoPart(.init(video:reference.video,selectedCID:reference.cid,
+                    commentAnchor:nil,macReferenceReceipt:reference))
+            }
+        }catch is CancellationError{return .playbackUnavailable("参考后端请求已取消")}
+        catch{return .playbackUnavailable("Mac 参考后端番剧请求失败：\(error.localizedDescription)")}
+    }
     static func playbackDestination(for submission:BiliSearchSubmission,sourceURL:URL?,api:BiliAPIClient) async -> AppLinkDestination {
         do {
             if case .short(let short)=submission {
@@ -95,11 +105,13 @@ nonisolated enum AppLinkRouter {
             }
             switch submission {
             case .pgcEpisode(let id):
-                if MacReferencePlaybackMode.isEnabled {return .playbackUnavailable("参考后端尚未迁移番剧")}
-                return .pgc(PgcSeasonRoute(episodeID:id,seasonID:nil,title:"番剧",cover:nil))
+                let route=PgcSeasonRoute(episodeID:id,seasonID:nil,title:"番剧",cover:nil)
+                if MacReferencePlaybackMode.isEnabled {return await referencePGCDestination(route,api:api)}
+                return .pgc(route)
             case .pgcSeason(let id):
-                if MacReferencePlaybackMode.isEnabled {return .playbackUnavailable("参考后端尚未迁移番剧")}
-                return .pgc(PgcSeasonRoute(seasonID:id,title:"番剧",cover:nil))
+                let route=PgcSeasonRoute(seasonID:id,title:"番剧",cover:nil)
+                if MacReferencePlaybackMode.isEnabled {return await referencePGCDestination(route,api:api)}
+                return .pgc(route)
             case .pgcMedia:
                 return .playbackUnavailable("此链接仅包含番剧媒体编号，请复制该番剧的播放页或具体分集链接。")
             case .invalidPart:
@@ -113,7 +125,7 @@ nonisolated enum AppLinkRouter {
                                 commentAnchor:sourceURL.flatMap(VideoCommentAnchor.init(url:)),macReferenceReceipt:reference))
                         }
                     }catch is CancellationError {return .playbackUnavailable("参考后端请求已取消")}
-                    catch {return .playbackUnavailable("Mac 参考后端仅支持已迁移的从头播放 UGC DASH：\(error.localizedDescription)")}
+                    catch {return .playbackUnavailable("Mac 参考后端请求失败：\(error.localizedDescription)")}
                 }
                 let resume=sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime
                 let video:VideoItem
