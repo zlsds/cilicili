@@ -151,14 +151,20 @@ nonisolated enum BiliNetworkRetry {
         beforeStart: (@Sendable () throws -> Void)? = nil) async throws -> (Data, URLResponse) {
         let taskBox = CancellableSessionTaskBox()
         let traceContext = BiliPlayURLRequestTraceContext.current
+        let traceMatchesIdentity = traceContext.map {
+            BiliPlayURLRequestTraceContext.matchesIdentity(request, bvid: $0.expectedBVID, cid: $0.expectedCID)
+        } ?? false
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 do { try beforeStart?() } catch { continuation.resume(throwing: error); return }
-                let traceTokenBox = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+                let traceTokenBox: OSAllocatedUnfairLock<UUID?>? =
+                    traceMatchesIdentity ? OSAllocatedUnfairLock(initialState: nil) : nil
                 let task = session.dataTask(with: request) { data, response, error in
-                    let succeeded = error == nil && data != nil
-                        && ((response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? (response != nil))
-                    traceContext?.recordFinish(token: traceTokenBox.withLock { $0 }, succeeded: succeeded)
+                    if let traceContext, let traceTokenBox {
+                        let succeeded = error == nil && data != nil
+                            && ((response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? (response != nil))
+                        traceContext.recordFinish(token: traceTokenBox.withLock { $0 }, succeeded: succeeded)
+                    }
                     priorityHandle?.unbind()
                     if let error {
                         continuation.resume(throwing: error)
@@ -168,8 +174,15 @@ nonisolated enum BiliNetworkRetry {
                 }
                 priorityHandle?.bind(task: task, fallbackPriority: priority)
                 if priorityHandle == nil { task.priority = priority }
-                let token = traceContext?.beginResume(for: request)
-                traceTokenBox.withLock { $0 = token }
+                if let traceContext {
+                    if let traceTokenBox {
+                        let token = traceContext.beginResume(for: request)
+                        traceTokenBox.withLock { $0 = token }
+                    } else if BiliPlayURLRequestTraceContext.isUnprovenPGCPlayURLRequest(
+                        request, cid: traceContext.expectedCID) {
+                        traceContext.recordUnprovenPlayURLActivity()
+                    }
+                }
                 taskBox.bind(task)
                 task.resume()
             }
@@ -314,6 +327,7 @@ actor BiliReadRequestCoalescer {
         try await data(for: key, priority: URLSessionTask.defaultPriority) { _ in try await operation() }
     }
     func data(for key: String, priority: Float = URLSessionTask.defaultPriority,
+        onJoin: (@Sendable () -> Void)? = nil,
         operation: @escaping @Sendable (BiliNetworkTaskPriorityHandle) async throws -> Data) async throws -> Data {
         try Task.checkCancellation()
         let startedAt = Date()
@@ -327,6 +341,7 @@ actor BiliReadRequestCoalescer {
                         return
                     }
                     if var existing = entries[key] {
+                        onJoin?()
                         existing.waiters[waiterID] = Waiter(priority: priority, continuation: continuation)
                         if let maxPriority = existing.waiters.values.map(\.priority).max() {
                             existing.priorityHandle.promote(to: maxPriority)

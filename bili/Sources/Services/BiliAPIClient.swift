@@ -1132,7 +1132,17 @@ nonisolated extension BiliAPIClient {
         }
         let scope = BiliReadCoalescingScope(sourceID: readCoalescingSourceID,
             networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
-        return try await BiliReadRequestCoalescer.shared.data(for: scope.key(for: digest), priority: priority) { [self] priorityHandle in
+        let onJoin: (@Sendable () -> Void)?
+        if let context = BiliPlayURLRequestTraceContext.current,
+           BiliPlayURLRequestTraceContext.isTraceRelevantPlayURLRequest(
+               request, bvid: context.expectedBVID, cid: context.expectedCID) {
+            onJoin = { context.recordUnprovenPlayURLActivity() }
+        } else {
+            onJoin = nil
+        }
+        return try await BiliReadRequestCoalescer.shared.data(
+            for: scope.key(for: digest), priority: priority, onJoin: onJoin
+        ) { [self] priorityHandle in
             let (data, _) = try await self.executeTransportRequest(
                 request, priority: priority, priorityHandle: priorityHandle, retryPolicy: .api)
             return data

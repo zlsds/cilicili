@@ -696,9 +696,12 @@ nonisolated enum StartupPlayURLTraceSource: String, Sendable, Equatable {
 /// Request-scoped passive monotonic HTTP & coordinator provenance observer for
 /// exact-owner startup PlayURL requests. Bound strictly via `@TaskLocal`; never
 /// stores raw URLs, headers, cookies, tokens, or account IDs.
-/// Single-request `singleHTTPResumeAt`/`singleHTTPFinishAt` are emitted ONLY when
-/// exactly ONE `(bvid, cid)`-proven transport request resumed AND completed its
-/// actual callback without races, retries, or losing legs.
+/// `singleObservedOwnerHTTPResumeAt`/`singleObservedOwnerHTTPFinishAt` record ONLY
+/// a single observed owner-task `(bvid, cid)`-proven PlayURL HTTP request whose
+/// `URLSessionDataTask` completed with HTTP 2xx, without races, retries, losing
+/// legs, webpage/PGC activity, coordinator cache/pending joins, or lower
+/// `BiliReadRequestCoalescer` joins. They NEVER represent winning/adopted HTTP
+/// identity or full end-to-end RTT.
 nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
     @TaskLocal static var current: BiliPlayURLRequestTraceContext?
 
@@ -709,8 +712,10 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
     }
 
     struct Snapshot: Equatable, Sendable {
-        let singleHTTPResumeAt: Double?
-        let singleHTTPFinishAt: Double?
+        /// Single observed owner-task PlayURL HTTP resume/finish timestamps only;
+        /// never winning/adopted HTTP identity or full RTT.
+        let singleObservedOwnerHTTPResumeAt: Double?
+        let singleObservedOwnerHTTPFinishAt: Double?
         let matchedRequestCount: Int
         let envelopeStartAt: Double?
         let envelopeEndAt: Double?
@@ -767,12 +772,33 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
         return foundCID == String(cid) && foundBVID == bvid
     }
 
+    /// Returns true when `request` is a PGC PlayURL request lacking `bvid` proof
+    /// (matching `cid` or omitting `cid`), so it can be marked unproven without
+    /// misattributing unrelated CIDs or non-PlayURL reads.
+    static func isUnprovenPGCPlayURLRequest(_ request: URLRequest, cid: Int) -> Bool {
+        guard cid > 0, let url = request.url else { return false }
+        let path = url.path
+        guard path == "/pgc/player/web/playurl" || path == "/pgc/player/web/v2/playurl" else { return false }
+        guard let query = url.query, !query.isEmpty else { return true }
+        var foundCID: String?
+        for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
+            guard let eq = pair.firstIndex(of: "=") else { continue }
+            if pair[..<eq] == "cid" { foundCID = String(pair[pair.index(after: eq)...]) }
+        }
+        return foundCID == nil || foundCID == String(cid)
+    }
+
+    /// True when a lower-layer coalescer join on `request` affects this PlayURL
+    /// trace context (either exact `(bvid, cid)` match or matching/unproven PGC).
+    static func isTraceRelevantPlayURLRequest(_ request: URLRequest, bvid: String, cid: Int) -> Bool {
+        matchesIdentity(request, bvid: bvid, cid: cid) || isUnprovenPGCPlayURLRequest(request, cid: cid)
+    }
+
     @discardableResult
     func beginResume(for request: URLRequest, at: Double = CACurrentMediaTime()) -> UUID? {
         guard at.isFinite else { return nil }
         guard Self.matchesIdentity(request, bvid: expectedBVID, cid: expectedCID) else {
-            if let path = request.url?.path,
-               path == "/pgc/player/web/playurl" || path == "/pgc/player/web/v2/playurl" {
+            if Self.isUnprovenPGCPlayURLRequest(request, cid: expectedCID) {
                 state.withLock { $0.hasUnprovenPlayURLActivity = true }
             }
             return nil
@@ -853,8 +879,8 @@ nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
             let singleResume = isSingleCompletedHTTP ? s.requests.values.first?.resumeAt : nil
             let singleFinish = isSingleCompletedHTTP ? s.requests.values.first?.finishAt : nil
             return Snapshot(
-                singleHTTPResumeAt: singleResume,
-                singleHTTPFinishAt: singleFinish,
+                singleObservedOwnerHTTPResumeAt: singleResume,
+                singleObservedOwnerHTTPFinishAt: singleFinish,
                 matchedRequestCount: s.matchedRequestCount,
                 envelopeStartAt: s.matchedRequestCount > 0 ? s.firstResumeAt : nil,
                 envelopeEndAt: s.matchedRequestCount > 0 ? s.lastFinishAt : nil,

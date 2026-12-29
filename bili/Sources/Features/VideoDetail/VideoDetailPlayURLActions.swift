@@ -54,17 +54,23 @@ nonisolated struct StartupPlayURLCandidateTrace: Equatable, Sendable {
     }
 
     func committedFields(tapAt: Double, variantSelectAt: Double, adoptAt: Double) -> [String: String] {
+        // `apiObservedOwnerHTTP*` strictly reflect observed owner-task PlayURL HTTP
+        // callbacks only (never winning/adopted HTTP identity or full end-to-end RTT).
+        // Coordinator origin (`apiTraceSource`, `apiCoordinatorPendingJoin*`) and
+        // adoption (`apiVariantSelectMs`, `apiAdoptMs`) remain separate markers.
         var fields: [String: String] = [
             "apiTraceSource": source.rawValue,
             "apiRawResultMs": StartupTapMeasurementLedger.formatTraceOffset(rawResultAt, since: tapAt),
             "apiVerifiedProofPassMs": StartupTapMeasurementLedger.formatTraceOffset(verifiedProofPassAt, since: tapAt),
-            "apiHTTPResumeMs": StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleHTTPResumeAt, since: tapAt),
-            "apiHTTPFinishMs": StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.singleHTTPFinishAt, since: tapAt),
-            "apiHTTPCount": httpTrace.map { String($0.matchedRequestCount) } ?? "unknown",
-            "apiHTTPEnvelopeStartMs": (httpTrace?.matchedRequestCount ?? 0) > 1
+            "apiObservedOwnerHTTPResumeMs": StartupTapMeasurementLedger.formatTraceOffset(
+                httpTrace?.singleObservedOwnerHTTPResumeAt, since: tapAt),
+            "apiObservedOwnerHTTPFinishMs": StartupTapMeasurementLedger.formatTraceOffset(
+                httpTrace?.singleObservedOwnerHTTPFinishAt, since: tapAt),
+            "apiObservedOwnerHTTPCount": httpTrace.map { String($0.matchedRequestCount) } ?? "unknown",
+            "apiObservedOwnerHTTPEnvelopeStartMs": (httpTrace?.matchedRequestCount ?? 0) > 1
                 ? StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.envelopeStartAt, since: tapAt)
                 : "unknown",
-            "apiHTTPEnvelopeEndMs": (httpTrace?.matchedRequestCount ?? 0) > 1
+            "apiObservedOwnerHTTPEnvelopeEndMs": (httpTrace?.matchedRequestCount ?? 0) > 1
                 ? StartupTapMeasurementLedger.formatTraceOffset(httpTrace?.envelopeEndAt, since: tapAt)
                 : "unknown",
             "apiCoordinatorPendingJoinBeginMs": httpTrace?.coordinatorOrigin == .pendingJoin
