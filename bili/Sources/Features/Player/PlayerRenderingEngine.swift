@@ -138,6 +138,8 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
     }
     var onPlanCommitted:((MacDeclaredPlaybackPlan)->Void)?
     private var retired=false
+    private var advertisedAVFallbackUsed=false
+    private var explicitlySelectedRendition=false
 
     init?(receipt:MobileMacReferencePlaybackReceipt,plan:MacDeclaredPlaybackPlan,securityOwner:@escaping @Sendable ()->Bool){
         guard receipt.isCurrentScope(),receipt.canAdoptRecoveredPlan(plan),let catalog=receipt.catalogIfCurrent else{return nil}
@@ -178,7 +180,21 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
         recoveryOwner.retire()
         recoveryOwner=SharedReferenceDASHRecoveryOwner(mediaID:receipt.id,movie:receipt.movie,cid:receipt.cid,catalog:catalog)
         currentPlan=candidate;planGeneration &+= 1
+        explicitlySelectedRendition=true
         return true
+    }
+    func advertisedAVFallback(ownerID:UUID,base:PlayerStreamSource)->MacDeclaredPlaybackPlan? {
+        guard receipt.enginePreference == .avPlayer,owns(ownerID:ownerID),base.playbackContentMode == .video,
+              !advertisedAVFallbackUsed,!explicitlySelectedRendition,let catalog=receipt.catalogIfCurrent else{return nil}
+        return catalog.advertisedDecoderFallbackPlan(movie:receipt.movie,cid:receipt.cid,original:currentPlan,
+            ownerIsCurrent:{self.owns(ownerID:ownerID)},canPrepare:{self.canPrepareRecoveredAVTransition($0,base:base,position:base.resumeTime)})
+    }
+    func commitAdvertisedAVFallback(_ candidate:MacDeclaredPlaybackPlan,expected:MacDeclaredPlaybackPlan,ownerID:UUID,
+        base:PlayerStreamSource,apply:(PlayerStreamSource)->Bool)->PlayerStreamSource? {
+        guard !advertisedAVFallbackUsed,!explicitlySelectedRendition,
+              canPrepareRecoveredAVTransition(candidate,base:base,position:base.resumeTime) else{return nil}
+        return commitRecoveredPlan(candidate,expected:expected,ownerID:ownerID,base:base,apply:apply,
+            beforePublish:{self.advertisedAVFallbackUsed=true})
     }
     func commitRecoveredPlan(_ candidate:MacDeclaredPlaybackPlan,expected:MacDeclaredPlaybackPlan,ownerID:UUID,
                              base:PlayerStreamSource,apply:(PlayerStreamSource)->Bool,

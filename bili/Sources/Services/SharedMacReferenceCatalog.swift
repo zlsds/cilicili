@@ -1247,6 +1247,60 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         return next
     }
 
+    /// Existing advertised decoder compatibility order, on the same exact
+    /// owned manifest. The platform supplies native capability only; no new
+    /// request, URL rewriting, selected audio-family change or quality drop.
+    func advertisedDecoderFallbackPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
+        ownerIsCurrent:()->Bool,canPrepare:(MacDeclaredPlaybackPlan)->Bool)->MacDeclaredPlaybackPlan? {
+        guard ownerIsCurrent(),isCurrentSelection(original),let manifest=original.manualManifest,
+              manifest.bvid==movie.bvid,manifest.cid==cid,PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
+              let oldAudio=original.variant.audioStream,!original.usesAudioCompatibilityFallback else{return nil}
+        let auth=snapshot(),key=startupKey(movie,auth:auth),codec=key.scope.codec
+        let probeEvidence=currentLiveProbeEvidence()
+        func resolve(_ data:PlayURLData,exact:MacRenditionKey?)->MacDeclaredPlaybackPlan? {
+            guard ownerIsCurrent(),startupKey(movie,auth:auth)==key,
+                  let resolved=MacDeclaredPlaybackPlan.resolve(data:data,scope:key.scope.network,credentialVersion:auth.version,
+                    accountMID:auth.accountMID,codec:codec,preferredQuality:original.variant.quality,
+                    requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
+                    isCellularNetwork:key.scope.isCellularNetwork,exactRendition:exact,networkSelection:key.scope.networkSelection,
+                    streamSource:key.scope.streamSource,probeEvidence:probeEvidence),
+                  resolved.variant.quality==original.variant.quality,resolved.variant.dynamicRange==original.variant.dynamicRange,
+                  resolved.variant.id != original.variant.id else{return nil}
+            if exact != nil {
+                guard let audio=resolved.variant.audioStream,MPVAudioCompatibilityPolicy.sameSpec(audio,oldAudio) else{return nil}
+            }
+            let next=resolved.retaining(manifest)
+            guard isCurrentSelection(next),canPrepare(next),ownerIsCurrent() else{return nil}
+            return next
+        }
+        // Same order as the old HLS recovery selector. A muxed single DURL
+        // can be used only when actually advertised at this quality, not
+        // under a forced codec preference whose DURL codec is unproven.
+        if codec.forcedCodecFamily==nil,manifest.data.quality==original.variant.quality,manifest.data.durl?.count==1 {
+            let raw=manifest.data
+            let progressive=PlayURLData(code:raw.code,message:raw.message,durl:raw.durl,dash:nil,quality:raw.quality,
+                acceptQuality:raw.acceptQuality,acceptDescription:raw.acceptDescription,supportFormats:raw.supportFormats,
+                lastPlayTime:raw.lastPlayTime,lastPlayCID:raw.lastPlayCID)
+            if let candidate=resolve(progressive,exact:nil),SharedReferenceDASHPreparation.isSingleProgressive(candidate),
+               HLSVideoRenditionSelection.progressiveFallbackVariant(startupVariant:original.variant,playURLData:raw,
+                    variants:{_ in [candidate.variant]}) != nil{return candidate}
+        }
+        let renditions=HLSVideoRenditionSelection.codecFallbackRenditions(startupVariant:original.variant,
+            playURLData:manifest.data,codecPreference:codec,limit:manifest.data.dash?.video?.count ?? 0,
+            allowsHDRStartupFallback:false) {
+                {stream in ([URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs).first {
+                    BiliDeclaredMediaPolicy.acceptsRelay($0) && key.scope.networkSelection.permitsDeclaredMediaURL($0)
+                }}
+            }
+        for rendition in renditions {
+            guard let v=HLSVideoRenditionSelection.codecFallbackVariant(startupVariant:original.variant,rendition:rendition),
+                  let requested=MacRenditionKey(v),let data=manifest.exactData(for:requested,matchingAudio:oldAudio),
+                  let next=resolve(data,exact:requested),MacRenditionKey(next.variant)==requested else{continue}
+            return next
+        }
+        return nil
+    }
+
     func exactManualPlan(movie:Movie, cid:Int, original:MacDeclaredPlaybackPlan, requested:MacRenditionKey,
         retainedAudio:MacAudioContinuityReceipt?=nil,
         ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool={true}) async throws -> MacDeclaredPlaybackPlan {
