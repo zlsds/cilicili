@@ -19,7 +19,7 @@ import XCTest
         var authority:SharedReferenceOwnerAuthority?=nil
     }
 
-    private enum PendingCase {case dropUnclaimed,supersedeHeld}
+    private enum PendingCase:Equatable {case dropUnclaimed,supersedeHeld,retryFailure}
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
         ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false) async throws {
@@ -87,7 +87,8 @@ import XCTest
         if let pendingCase {
             // Unknown seed CID guarantees /view authority must arrive before
             // WBI. Hold actual URLProtocol /view, not a synthetic Task timer.
-            MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:pendingCase != .retryFailure,
+                failsFirstView:pendingCase == .retryFailure)
             let seed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:nil,
                 pubdate:nil,owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil)
             var old:MobileMacReferencePending?=try coordinator.beginCard(video:seed)
@@ -95,6 +96,23 @@ import XCTest
             try await waitForFixtureEvent("viewStart")
             XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0)
             switch pendingCase {
+            case .retryFailure:
+                do{_ = try await XCTUnwrap(old).resolve();XCTFail("fixture view failure unexpectedly resolved")}
+                catch let error as URLError{XCTAssertEqual(error.code,.timedOut)}
+                XCTAssertFalse(coordinator.owns(oldID))
+                XCTAssertFalse(authority.isLive)
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0)
+                MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+                let decision=SharedPlaybackEntryDecision.resolve(requestedEntry:.recovery,explicitResume:false,preferredCID:nil,
+                    previousBVID:Self.bvid,nextBVID:Self.bvid,previousWantsPlayback:false,autoplay:true,playbackIntentOverride:nil)
+                let retry=try XCTUnwrap(old).readmitAfterFailure(decision:decision,target:nil)
+                XCTAssertNotEqual(retry.id,oldID);XCTAssertFalse(retry.initialWantsPlayback)
+                let recovered=try await retry.resolve()
+                XCTAssertEqual(recovered.entryIntent,.recovery);XCTAssertEqual(recovered.id,retry.id)
+                XCTAssertNotNil(recovered.take(bvid:Self.bvid,cid:Self.cid))
+                XCTAssertFalse(recovered.referenceColdStartupAuthorized)
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="viewStart"}.count,1)
+                XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,1)
             case .dropUnclaimed:
                 weak var weakOld=old
                 old=nil
@@ -587,6 +605,9 @@ import XCTest
     func testGuestOrdinaryOpenUsesSharedCatalogWithoutAuthenticatedColdGrant() async throws {
         try await run(knownCID:false,ordinaryMode:.guest)
     }
+    func testActualFailedPendingReadmitsNewRecoveryOwnerWithoutOldTransportOrDuplicateHTTP() async throws {
+        try await run(knownCID:false,pendingCase:.retryFailure)
+    }
     func testDropUnclaimedPendingCancelsActualHeldViewWithoutWBI() async throws {
         try await run(knownCID:false,pendingCase:.dropUnclaimed)
     }
@@ -626,14 +647,16 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     nonisolated(unsafe) private static var eventLog:[String]=[]
     nonisolated(unsafe) private static var hold=false
     nonisolated(unsafe) private static var holdFirstManually=false
+    nonisolated(unsafe) private static var failFirstView=false
     nonisolated(unsafe) private static var omitAudio=false
     nonisolated(unsafe) private static var fence=DispatchSemaphore(value:0)
     private let cancellationLock=NSLock()
     private var stopped=false
     private var manualHeldView=false
-    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false) {
+    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false) {
         lock.lock();defer{lock.unlock()}
-        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;omitAudio=omitSelectedAudio;fence=DispatchSemaphore(value:0)
+        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;omitAudio=omitSelectedAudio
+        failFirstView=failsFirstView;fence=DispatchSemaphore(value:0)
     }
     private static func currentPlayData()->String {
         lock.withLock{omitAudio ? playData.replacingOccurrences(of:"\"id\":30280",with:"\"id\":30216"):playData}
@@ -657,6 +680,8 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
             let wait=Self.viewWait()
             cancellationLock.withLock{manualHeldView=wait?.manual==true}
             Self.record("viewStart")
+            let fails=Self.lock.withLock{let value=Self.failFirstView;Self.failFirstView=false;return value}
+            if fails{client?.urlProtocol(self,didFailWithError:URLError(.timedOut));return}
             DispatchQueue.global().async{[self] in
                 if let wait{_ = wait.gate.wait(timeout:.now()+3)}
                 guard !isStopped else{return}
