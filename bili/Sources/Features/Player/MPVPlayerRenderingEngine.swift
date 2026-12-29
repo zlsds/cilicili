@@ -6695,7 +6695,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         cancelAnomalyTelemetryWindow()
         stallSummaryTracker.reset()
         clearCachedDemuxerObservation()
-        cachedCurrentTime = target
+        // Explicit user seeks preview immediately; deferred history must wait
+        // for real native position rather than claiming a revoked queued seek.
+        if explicit { cachedCurrentTime = target }
         cachedRenderedVideoTime = nil
         hasObservedPlaybackRestart = false
         audioReadyTelemetryGeneration = nil
