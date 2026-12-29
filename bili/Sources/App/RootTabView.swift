@@ -1100,7 +1100,7 @@ struct RootTabView: View {
         recentPlaybackPreloadGate.cancelAdmission()
         do{
             let pending=try dependencies.api.macReferenceCoordinator.beginHistory(video:video,cid:cid,target:target,sourceRequest:sourceRequest)
-            openVideoPayload(video:video,route:.referenceCard(video,pending),traceSource:"macReferenceHistory",
+            openVideoPayload(video:video,route:.referenceCard(video,pending,nil),traceSource:"macReferenceHistory",
                 prewarmsStartup:false,acceptsAction:true,confirmedAdmissionOverride:pending.confirmedAt)
         }catch{
             playbackLinkIssue="参考后端历史续播请求失败：\(error.localizedDescription)"
