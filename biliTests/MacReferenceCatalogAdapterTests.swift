@@ -196,7 +196,28 @@ import XCTest
             XCTAssertEqual(player.canTransitionReferenceListen(to:.video,position:0),
                 AVPlayerHLSBridgeEngine.canPrepareStreamSource(exactAV))
             XCTAssertFalse(player.canTransitionReferenceListen(to:.video,position:-1))
+            XCTAssertEqual(player.canPrepareReferenceManualAVPlan(context.currentPlan,position:0),
+                AVPlayerHLSBridgeEngine.canPrepareStreamSource(exactAV))
+            // The same actual declared video/audio identity can still omit a
+            // SegmentBase required by AV. Catalog ownership alone is not a
+            // reason to pause or transfer the old presentation.
+            let original=context.currentPlan
+            let manifest=try XCTUnwrap(original.manualManifest),video=try XCTUnwrap(v.videoStream)
+            let noIndex=DASHStream(id:video.id,url:try XCTUnwrap(URL(string:video.baseURL)),
+                backupURLs:video.backupPlayURLs,bandwidth:video.bandwidth,codecs:video.codecs,codecid:video.codecid,
+                width:video.width,height:video.height,frameRate:video.frameRate,mimeType:video.mimeType,segmentBase:nil)
+            let incomplete=try XCTUnwrap(MacRenditionManifest.withDeclaredVideo([noIndex],in:manifest.data))
+            let candidate=try XCTUnwrap(MacDeclaredPlaybackPlan.resolve(data:incomplete,scope:original.scope,
+                credentialVersion:original.credentialVersion,accountMID:original.accountMID,codec:.forceH264,
+                preferredQuality:v.quality,requiresHardwareDecode:original.requiresHardwareDecode,
+                prefersBackupAudioURL:manifest.backup,isCellularNetwork:manifest.cellular,
+                networkSelection:original.networkSelection,streamSource:original.streamSource))
+                .retaining(.init(bvid:manifest.bvid,cid:manifest.cid,data:incomplete,expiresAt:manifest.expiresAt,
+                    backup:manifest.backup,cellular:manifest.cellular))
+            XCTAssertTrue(context.canAdoptRecoveredPlan(candidate))
+            XCTAssertFalse(player.canPrepareReferenceManualAVPlan(candidate,position:0))
             XCTAssertTrue(context.owns(ownerID:player.referencePlaybackOwnerID))
+            XCTAssertEqual(context.currentPlan.variant,original.variant)
             let events=MacReferenceHTTPFixture.events()
             XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
             XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
