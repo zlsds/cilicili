@@ -537,6 +537,99 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(counts.withLock{$0},[1,0,0])
     }
 
+
+    @MainActor func testSharedVideoAdmissionUsesExactRestoredAnchorAndManualBlock() {
+        typealias V=SharedRelayStartupExecution
+        typealias Relay=MPVStableVideoRangeRelay
+        let restored=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/v.m4s?token=real%2Fa")!
+        let rewritten=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/v.m4s?token=foreign")!
+        let backup=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/v.m4s?token=backup")!
+        let local=URL(string:"http://127.0.0.1:9/fixture")!
+        let blocked=Relay.RelayStartCandidateEvidence(url:restored,disposition:.confirmedUnplayable,reason:"rejected",statusCode:404)
+        func choose(_ evidence:[URL:Relay.RelayStartCandidateEvidence]=[:],_ excluded:Set<URL>=[],
+            automatic:Bool=false,localURL:URL?=nil,anchor:URL?=nil,current:Bool=true)->V.VideoRouteAdmission<Int>{
+            V.resolveVideo(localURL:localURL,pinnedAnchor:anchor,approvedURLs:[restored,backup],evidence:evidence,
+                excludedURLs:excluded,isAutomaticSelection:automatic,excludeBiliMCDN:true,ownerCurrent:current,
+                cleanAlternate:{nil})
+        }
+        if case .direct(let url)=choose(){XCTAssertEqual(url.absoluteString,restored.absoluteString)}
+        else{XCTFail("must use intact declaration, not rewritten selected input")}
+        XCTAssertNil(Relay.selectDirectFallbackURL(primaryURL:rewritten,approvedURLs:[restored,backup],
+            evidence:[:],isAutomaticSelection:false,excludeBiliMCDN:true))
+        if case .terminal(let evidence)=choose([restored:blocked]){
+            XCTAssertEqual(evidence.confirmedFailures,[restored])
+        }else{XCTFail("manual blocked must not directly open primary or backup")}
+        if case .direct(let url)=choose([restored:blocked],automatic:true){XCTAssertEqual(url,backup)}
+        else{XCTFail("automatic can use exact declared backup")}
+        if case .direct(let url)=choose([:], [restored],automatic:true){XCTAssertEqual(url,backup)}
+        else{XCTFail("already excluded primary must not be retried")}
+        if case .ready(let url)=choose(localURL:local,anchor:restored){XCTAssertEqual(url,local)}
+        else{XCTFail("authorized listener")}
+        if case .terminal(let evidence)=choose(localURL:local,anchor:rewritten){XCTAssertEqual(evidence.reason,"localRelayAnchorUnverified")}
+        else{XCTFail("foreign anchor cannot authorize a listener")}
+        if case .stale=choose(current:false){}else{XCTFail("stale owner cannot submit")}
+    }
+
+    @MainActor func testSharedVideoAdmissionExactRedirectTrapAndRestrictedMCDNFallback() {
+        typealias V=SharedRelayStartupExecution
+        typealias Relay=MPVStableVideoRangeRelay
+        let primary=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/video.m4s?token=one")!
+        let mcdn=URL(string:"https://xy1.mcdn.bilivideo.cn/upgcxcode/video.m4s?token=two")!
+        let alternate=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/alternate.m4s?token=three")!
+        let rejected=Relay.RelayStartCandidateEvidence(url:primary,disposition:.confirmedUnplayable,reason:"disallowedRedirect",statusCode:302)
+        var providerCalls=0
+        func choose(_ evidence:[URL:Relay.RelayStartCandidateEvidence],exclude:Bool,provide:Bool,
+                    automatic:Bool=true)->V.VideoRouteAdmission<String>{
+            V.resolveVideo(localURL:nil,pinnedAnchor:nil,approvedURLs:[primary,mcdn],evidence:evidence,
+                excludedURLs:[],isAutomaticSelection:automatic,excludeBiliMCDN:exclude,ownerCurrent:true,
+                cleanAlternate:{providerCalls+=1;return provide ? .init(payload:"sameQ",url:alternate):nil})
+        }
+        if case .sameQualityAlternate(let value,let proof,let direct)=choose([primary:rejected],exclude:false,provide:true){
+            XCTAssertEqual(value,"sameQ");XCTAssertEqual(proof,.redirectTrap);XCTAssertEqual(direct,mcdn)
+        }else{XCTFail("exact redirect trap should prefer clean same-quality alternate")}
+        if case .direct(let url)=choose([primary:rejected],exclude:false,provide:false){XCTAssertEqual(url,mcdn)}
+        else{XCTFail("preserve explicitly permitted restricted fallback")}
+        if case .terminal=choose([primary:rejected],exclude:true,provide:false){}else{XCTFail("blocked MCDN must stay blocked")}
+        let before=providerCalls
+        if case .terminal=choose([primary:rejected],exclude:false,provide:true,automatic:false){}else{XCTFail("manual must not switch codec")}
+        XCTAssertEqual(providerCalls,before)
+        let mismatch=Relay.RelayStartCandidateEvidence(url:alternate,disposition:.confirmedUnplayable,reason:"disallowedRedirect",statusCode:302)
+        if case .direct(let url)=choose([primary:mismatch],exclude:false,provide:true){XCTAssertEqual(url,primary)}
+        else{XCTFail("mismatched exact evidence cannot authorize rescue")}
+    }
+
+    @MainActor func testSharedVideoAdmissionOnlyConfirmedExhaustionAuthorizesNonRedirectAlternate() {
+        typealias V=SharedRelayStartupExecution
+        typealias Relay=MPVStableVideoRangeRelay
+        let primary=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/video.m4s")!
+        let backup=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/video.m4s")!
+        let alternate=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/new.m4s")!
+        func failure(_ url:URL,_ disposition:Relay.RelayURLProbeDisposition,_ code:Int?)->Relay.RelayStartCandidateEvidence{
+            .init(url:url,disposition:disposition,reason:"fixture",statusCode:code)
+        }
+        var calls=0
+        func choose(_ evidence:[URL:Relay.RelayStartCandidateEvidence],excluded:Set<URL>=[],candidate:URL?=nil)->V.VideoRouteAdmission<Int>{
+            V.resolveVideo(localURL:nil,pinnedAnchor:nil,approvedURLs:[primary,backup],evidence:evidence,
+                excludedURLs:excluded,isAutomaticSelection:true,excludeBiliMCDN:true,ownerCurrent:true,
+                cleanAlternate:{calls+=1;return .init(payload:80,url:candidate ?? alternate)})
+        }
+        let all=[primary:failure(primary,.confirmedUnplayable,404),backup:failure(backup,.confirmedUnplayable,404)]
+        if case .sameQualityAlternate(let value,let proof,let direct)=choose(all){
+            XCTAssertEqual(value,80);XCTAssertEqual(proof,.confirmedDeclaredExhaustion);XCTAssertNil(direct)
+            XCTAssertNotEqual(proof.recoveryReason,V.VideoAlternateProof.redirectTrap.recoveryReason)
+            XCTAssertTrue(V.VideoAlternateProof.matchesRecoveryReason(proof.recoveryReason))
+        }else{XCTFail("both exact confirmed and no direct candidate")}
+        if case .terminal=choose(all,candidate:backup){}else{XCTFail("same failed URL cannot become alternate")}
+        let previous=calls
+        if case .terminal(let info)=choose([primary:failure(primary,.transientUnavailable,503),backup:all[backup]!] ){
+            XCTAssertTrue(info.hasCurrentTransient);XCTAssertEqual(info.confirmedFailures,[backup])
+        }else{XCTFail("temporary failure cannot authorize codec shortcut")}
+        if case .terminal=choose([primary:failure(primary,.confirmedUnplayable,403),backup:all[backup]!]){}
+        else{XCTFail("auth failure must retain existing upper recovery")}
+        if case .terminal=choose([:],excluded:[primary,backup]){}else{XCTFail("no fresh confirmation cannot authorize shortcut")}
+        XCTAssertEqual(calls,previous)
+    }
+
     func testSharedOrdinaryProbeAdmissionRecheckedAfterNoProducerAtAbsoluteDeadline() async throws {
         let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
         let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
