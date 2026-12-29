@@ -565,8 +565,12 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         else{XCTFail("already excluded primary must not be retried")}
         if case .ready(let url)=choose(localURL:local,anchor:restored){XCTAssertEqual(url,local)}
         else{XCTFail("authorized listener")}
-        if case .terminal(let evidence)=choose(localURL:local,anchor:rewritten){XCTAssertEqual(evidence.reason,"localRelayAnchorUnverified")}
-        else{XCTFail("foreign anchor cannot authorize a listener")}
+        if case .direct(let url)=choose(localURL:local,anchor:rewritten){XCTAssertEqual(url,restored)}
+        else{XCTFail("foreign listener proof must not submit local, only exact current raw anchor")}
+        if case .terminal(let evidence)=choose([restored:blocked],localURL:local,anchor:rewritten){
+            XCTAssertEqual(evidence.reason,"localRelayAnchorUnverified")
+            XCTAssertFalse(evidence.hasCurrentConfirmedCoverage)
+        }else{XCTFail("invalid listener must not reopen a blocked anchor")}
         if case .stale=choose(current:false){}else{XCTFail("stale owner cannot submit")}
     }
 
@@ -623,11 +627,49 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let previous=calls
         if case .terminal(let info)=choose([primary:failure(primary,.transientUnavailable,503),backup:all[backup]!] ){
             XCTAssertTrue(info.hasCurrentTransient);XCTAssertEqual(info.confirmedFailures,[backup])
+            XCTAssertFalse(info.hasCurrentConfirmedCoverage)
         }else{XCTFail("temporary failure cannot authorize codec shortcut")}
         if case .terminal=choose([primary:failure(primary,.confirmedUnplayable,403),backup:all[backup]!]){}
         else{XCTFail("auth failure must retain existing upper recovery")}
-        if case .terminal=choose([:],excluded:[primary,backup]){}else{XCTFail("no fresh confirmation cannot authorize shortcut")}
+        if case .terminal(let info)=choose([:],excluded:[primary,backup]){
+            XCTAssertFalse(info.hasCurrentConfirmedCoverage);XCTAssertTrue(info.confirmedFailures.isEmpty)
+        }else{XCTFail("no fresh confirmation cannot authorize shortcut")}
+        let redirect=Relay.RelayStartCandidateEvidence(url:primary,disposition:.confirmedUnplayable,
+            reason:"disallowedRedirect",statusCode:302)
+        for code in [403,429] {
+            if case .terminal(let info)=choose([primary:redirect,backup:failure(backup,.confirmedUnplayable,code)]){
+                XCTAssertTrue(info.hasCurrentConfirmedCoverage)
+            }else{XCTFail("mixed denied302 + auth/rate vetoes both alternate proofs")}
+        }
         XCTAssertEqual(calls,previous)
+    }
+
+
+    @MainActor func testSharedVideoAdmissionConstructorFailureUsesScopeFactoryAnchor() throws {
+        typealias V=SharedRelayStartupExecution
+        let host="upos-sz-mirrorbd.bilivideo.com"
+        let original=URL(string:"https://\(host)/upgcxcode/v.m4s?sign=literal%2Fa")!
+        let rewrite=URL(string:"https://\(host)/upgcxcode/v.m4s?sign=rewritten")!
+        let fixture="""
+        {"id":80,"baseUrl":"\(original.absoluteString)","bandwidth":1200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"}
+        """
+        let stream=try JSONDecoder.bili.decode(DASHStream.self,from:Data(fixture.utf8))
+        // Use a known mirror preference so its host matches the restored
+        // manual declaration. No live setting change or listener is needed.
+        let preference=PlaybackCDNPreference.bd
+        XCTAssertEqual(preference.host,host)
+        let scope=try MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:rewrite,
+            sessionID:"constructor",cdnPreference:preference,usesAutomaticSelection:false,excludeBiliMCDN:true).get()
+        XCTAssertEqual(scope.approvedURLs.first?.absoluteString,original.absoluteString)
+        let result:V.VideoRouteAdmission<Void>=V.resolveVideo(localURL:nil,pinnedAnchor:nil,approvedURLs:scope.approvedURLs,
+            evidence:[:],excludedURLs:[],isAutomaticSelection:scope.isAutomaticSelection,excludeBiliMCDN:true,
+            ownerCurrent:true,cleanAlternate:{nil})
+        if case .direct(let chosen)=result{XCTAssertEqual(chosen.absoluteString,original.absoluteString)}
+        else{XCTFail("constructor failure is not remote negative evidence")}
+        let stale:V.VideoRouteAdmission<Void>=V.resolveVideo(localURL:nil,pinnedAnchor:nil,approvedURLs:scope.approvedURLs,
+            evidence:[:],excludedURLs:[],isAutomaticSelection:scope.isAutomaticSelection,excludeBiliMCDN:true,
+            ownerCurrent:false,cleanAlternate:{XCTFail("stale context cannot request alternate");return nil})
+        if case .stale=stale{}else{XCTFail("retired context cannot raw submit")}
     }
 
     func testSharedOrdinaryProbeAdmissionRecheckedAfterNoProducerAtAbsoluteDeadline() async throws {
