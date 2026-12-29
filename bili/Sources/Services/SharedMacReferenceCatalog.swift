@@ -3232,8 +3232,9 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let takenSearchReceipt:(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)?
         if entryIntent == .newOpen || entryIntent == .manualPage {
             takenSearchReceipt=resolvedSearchReceipt?.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:selectedCID)
-        }else if entryIntent == .historyContinuation {
-            // Explicit-time link already proved its exact part. Do not throw
+        }else if entryIntent == .historyContinuation || entryIntent == .recovery || entryIntent == .evictedReturn {
+            // Already-verified exact part metadata is not a warm PlayURL or
+            // recovery exemption. Do not throw
             // away /view and issue another detail request on the same intent.
             if let metadata=resolvedSearchReceipt?.takeMetadataOnly(expectedKey:key,account:auth,selectedCID:selectedCID){
                 takenSearchReceipt=(metadata.details,nil,metadata.viewNetworkWindow)

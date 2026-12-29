@@ -1470,7 +1470,11 @@ extension VideoDetailViewModel {
             message:
                 "coveredReturn path=\(hasPlayableVariant ? "evictedRebuild" : "reloadPlayURL") shouldResume=\(shouldResumePlaybackAfterCancelledNavigation) hasInterruption=\(hasPendingNavigationInterruption) resumeTime=\(resumeText)"
         )
-        await load()
+        if isMacReferenceRoute {
+            let navigationReturn=consumePendingNavigationReturnState()
+            await reloadMacReferencePlayback(entry:.evictedReturn,target:navigationReturn.resumeTime,
+                wantsPlaybackOverride:navigationReturn.shouldResumePlayback,rateOverride:navigationReturn.playbackRate)
+        }else{await load()}
     }
     @discardableResult func handoffToInAppMiniPlayer() -> Bool {
         guard !isPlaybackInvalidatedForNavigation, !didTransferToSystemMiniPlayer,

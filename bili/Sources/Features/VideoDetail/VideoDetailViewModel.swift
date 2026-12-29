@@ -914,6 +914,9 @@ extension UIApplication {
     var activeMacReferencePlan:MacDeclaredPlaybackPlan?
     var activeMacReferenceReceipt:MobileMacReferencePlaybackReceipt?
     var activeMacReferencePending:MobileMacReferencePending?
+    private var failedMacReferencePending:MobileMacReferencePending?
+    private var referenceFailureRequiresReopen=false
+    var referenceRetryAllowed:Bool {!isMacReferenceRoute || !referenceFailureRequiresReopen}
     var referenceContentSwitchTask:Task<Void,Never>?
     private var didEnterMacReferenceRoute=false
     private var supersededInitialReferenceReceipt=false
@@ -1278,7 +1281,8 @@ extension UIApplication {
                 activeMacReferencePending=nil
             }catch{
                 if !isPlaybackInvalidatedForNavigation,!Task.isCancelled {
-                    state = .failed("Mac 参考后端：\(error.localizedDescription)")
+                    recordReferencePendingFailure(error,pending:pending)
+                    if activeMacReferencePending===pending{activeMacReferencePending=nil}
                 }
             }
             return
@@ -1355,6 +1359,8 @@ extension UIApplication {
             state = .failed("Mac 参考后端请求已失效")
             return
         }
+        failedMacReferencePending=nil
+        referenceFailureRequiresReopen=false
         hasStartedInitialLoad=true
         initialLoadExecutionCount += 1
         hasResolvedDetailMetadata=true
@@ -1466,9 +1472,83 @@ extension UIApplication {
                 self.loadMacReferenceInitial(reference,shouldResumePlayback:wantsPlayback,playbackRate:rate)
             }catch{
                 guard self.activeMacReferencePending===pending,!Task.isCancelled,!self.isPlaybackInvalidatedForNavigation else{return}
-                self.state = .failed("Mac 参考后端：\(error.localizedDescription)")
-                self.playURLState = .failed(error.localizedDescription)
+                self.recordReferencePendingFailure(error,pending:pending)
             }
+        }
+    }
+
+    private func recordReferencePendingFailure(_ error:Error,pending:MobileMacReferencePending) {
+        failedMacReferencePending=pending
+        switch error {
+        case CatalogError.rejected,CatalogError.unsupported: referenceFailureRequiresReopen=true
+        default: referenceFailureRequiresReopen=false
+        }
+        let message="Mac 参考后端：\(error.localizedDescription)"+(referenceFailureRequiresReopen ? "，请返回后重新打开":"")
+        state = .failed(message);playURLState = .failed(message)
+    }
+
+    /// Explicit retry and a returned evicted route use the very same shared
+    /// Catalog transaction as Mac, with a fresh owner and exact known part.
+    /// No failed single-take receipt or separate old mobile request survives.
+    func reloadMacReferencePlayback(entry:PlaybackLoadEntryIntent = .recovery,target:Double?=nil,
+        wantsPlaybackOverride:Bool?=nil,rateOverride:BiliPlaybackRate?=nil) async {
+        guard isMacReferenceRoute,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation,
+              !isInitialLoadInFlight,referenceContentSwitchTask==nil,isRouteVisibleForPlaybackReturn?() != false,
+              referenceRetryAllowed || entry == .evictedReturn,entry == .recovery || entry == .evictedReturn else{return}
+        let video=detail,cid=selectedCID ?? failedMacReferencePending?.requestedCID ?? detail.cid
+        let previousWants=stablePlayerViewModel?.wantsAutoplay ?? failedMacReferencePending?.initialWantsPlayback
+            ?? activeMacReferenceReceipt?.initialWantsPlayback ?? currentPlaybackIntent()
+        let decision=SharedPlaybackEntryDecision.resolve(requestedEntry:entry,explicitResume:target != nil,
+            preferredCID:cid,previousBVID:video.bvid,nextBVID:video.bvid,previousWantsPlayback:previousWants,
+            autoplay:libraryStore.videoDetailAutoplayEnabled,playbackIntentOverride:wantsPlaybackOverride)
+        let defaultRate=BiliPlaybackRate(rawValue:libraryStore.defaultPlaybackRate) ?? .x10
+        let rate=rateOverride ?? (decision.retainsRate ? stablePlayerViewModel?.playbackRate ?? defaultRate:defaultRate)
+        let failed=failedMacReferencePending
+        saveCurrentPlaybackProgressBeforeContentSwitch()
+        // Initiate exact old native close before a recovery/evicted request;
+        // its actual engine shutdown drain remains in the native adapter.
+        activeMacReferencePending?.retire()
+        activeMacReferenceReceipt?.retire()
+        activeMacReferencePending=nil;activeMacReferenceReceipt=nil;activeMacReferencePlan=nil
+        didEnterMacReferenceRoute=true;supersededInitialReferenceReceipt=true
+        cancelBackgroundTasks();resetPlaybackStateForSelectedPage()
+        failedMacReferencePending=nil;referenceFailureRequiresReopen=false
+        state = .loading;playURLState = .loading
+        let pending:MobileMacReferencePending
+        do {
+            if let failed,entry == .recovery {
+                pending=try failed.readmitAfterFailure(decision:decision,target:target)
+            }else{
+                pending=try api.macReferenceCoordinator.beginReload(video:video,cid:cid,decision:decision,target:target)
+            }
+        }catch{
+            if let failed{recordReferencePendingFailure(error,pending:failed)}
+            else{state = .failed(error.localizedDescription);playURLState = .failed(error.localizedDescription)}
+            return
+        }
+        activeMacReferencePending=pending;isInitialLoadInFlight=true
+        defer {
+            isInitialLoadInFlight=false
+            if activeMacReferencePending===pending{activeMacReferencePending=nil}
+        }
+        do{
+            let receipt=try await pending.resolve()
+            try Task.checkCancellation()
+            guard activeMacReferencePending===pending,!isPlaybackInvalidatedForNavigation,
+                  !isPlaybackTerminatedForNavigation,pending.matches(receipt),receipt.isCurrent() else{receipt.retire();return}
+            detail=receipt.video;selectedCID=receipt.cid
+            // Mac's explicit recovery isn't a new cold sample. A valid evicted
+            // return records an admission/resume in its own real cohort.
+            if entry != .recovery,decision.wantsPlayback {
+                let ledger=StartupTapMeasurementLedger.shared
+                let intent=ledger.beginConfirmedAdmissionOnly(bvid:receipt.video.bvid,cid:receipt.cid,
+                    at:pending.confirmedAt,ownerID:startupDiagnosticsOwnerID)
+                startupTapIntent=intent;activeDiagnosticsTapID=intent?.id
+            }
+            loadMacReferenceInitial(receipt,shouldResumePlayback:decision.wantsPlayback,playbackRate:rate)
+        }catch{
+            guard activeMacReferencePending===pending,!Task.isCancelled,!isPlaybackInvalidatedForNavigation else{return}
+            recordReferencePendingFailure(error,pending:pending)
         }
     }
 

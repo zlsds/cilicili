@@ -187,6 +187,7 @@ nonisolated struct StartupCacheQualityMissMemo<Receipt: Hashable & Sendable> {
 struct VideoDetailPlayURLNotice: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @ObservedObject var placeholderStore: VideoDetailPlayerPlaceholderRenderStore
+    var allowsRetry=true
     let retry: () -> Void
     var body: some View {
         if placeholderStore.selectedPlayVariant == nil {
@@ -205,14 +206,14 @@ struct VideoDetailPlayURLNotice: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
-                    retryButton(title: "重试加载播放地址", systemImage: "arrow.clockwise")
+                    if allowsRetry{retryButton(title: "重试加载播放地址", systemImage: "arrow.clockwise")}
                 }
                 .padding(13)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     VideoDetailTheme.secondarySurface,
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            case .idle where placeholderStore.isDetailLoaded:
+            case .idle where placeholderStore.isDetailLoaded && allowsRetry:
                 retryButton(title: "加载播放地址", systemImage: "play.rectangle")
             default: EmptyView()
             }
@@ -259,6 +260,7 @@ extension VideoDetailViewModel {
     }
     func retryPlayURL() async {
         guard !isPlaybackTerminatedForNavigation else { return }
+        if isMacReferenceRoute {await reloadMacReferencePlayback();return}
         isPlaybackInvalidatedForNavigation = false
         resetPlaybackRecoveryBudgetsForExplicitUserRetry()
         await loadPlayURL()

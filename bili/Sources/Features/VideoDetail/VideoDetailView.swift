@@ -382,7 +382,7 @@ struct VideoDetailSummaryCard: View {
             if showsNetworkDiagnosticsButton { VideoDetailNetworkDiagnosticsButton(action: onShowNetworkDiagnostics) }
             VideoDetailInteractionNotice(store: viewModel.interactionRenderStore)
             VideoDetailPlayURLNotice(
-                placeholderStore: viewModel.playbackRenderStore.placeholderStore,
+                placeholderStore: viewModel.playbackRenderStore.placeholderStore,allowsRetry:viewModel.referenceRetryAllowed,
                 retry: { Task { [weak viewModel] in await viewModel?.retryPlayURL() } })
         }
         .frame(width: contentWidth, alignment: .leading)

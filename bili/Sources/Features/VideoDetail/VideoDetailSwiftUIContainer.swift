@@ -1764,14 +1764,16 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     }
                     .buttonStyle(.bordered)
                     .frame(minHeight: 44)
-                    .disabled(retrying)
+                    .disabled(retrying || !viewModel.referenceRetryAllowed)
                     .accessibilityIdentifier("video.detail.initial.retry")
                 }.padding(16).environment(\.colorScheme, .dark)
             }
         }.task(id: retryRevision) {
             guard retryRevision > 0 else { return }
             defer { retrying = false }
-            if store.failedMessage != nil {
+            if viewModel.isMacReferenceRoute {
+                await viewModel.reloadMacReferencePlayback()
+            } else if store.failedMessage != nil {
                 await viewModel.load()
             } else if case .failed = store.playURLState {
                 await viewModel.retryPlayURL()
@@ -1872,8 +1874,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 Group {
                     if let episodeID = viewModel.detail.pgcEpisodeID {
                         VideoDetailPgcResolutionPlaceholder(
-                            store: viewModel.playbackRenderStore.placeholderStore, episodeID: episodeID,
-                            retry: { await viewModel.load() })
+                            store: viewModel.playbackRenderStore.placeholderStore, episodeID: episodeID,allowsRetry:viewModel.referenceRetryAllowed,
+                            retry: { if viewModel.isMacReferenceRoute { await viewModel.reloadMacReferencePlayback() } else { await viewModel.load() } })
                     } else if model.usesBlackInitialPlaybackPlaceholder {
                         VideoDetailBlackInitialPlaybackPlaceholder(
                             store: viewModel.playbackRenderStore.placeholderStore, viewModel: viewModel)
