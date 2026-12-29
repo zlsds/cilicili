@@ -3,15 +3,6 @@ import QuartzCore
 import Combine
 import os
 
-// A default-key speculative package is claimable for an explicit part only
-// after authoritative identity has resolved; a miss leaves ownership intact.
-extension SharedStartupRequestBroker {
-    mutating func claimMatchingReadyPart(_ key:Key,now:Date,matches:(Value)->Bool)->Claim {
-        guard case .ready(let ready)=eligible(key,now:now),matches(ready.value) else{return .miss}
-        return claim(key,now:now)
-    }
-}
-
 // A persisted presentation snapshot, not a second service model. Older v3 history remains decodable.
 struct Movie: Codable, Identifiable, Hashable, Sendable {
     let bvid: String
@@ -3117,12 +3108,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid,commit)
     }
     func commitOpenedStartup(_ commit:StartupCacheCommit?,movie:Movie,cid:Int){
-        guard !Task.isCancelled,let commit,commit.data.cid==cid,startupSpeculationIdentity(movie)==commit.key,
-            Date().timeIntervalSince(commit.data.completedDate)<=StartupSpeculationPolicy.readyTTL,
-            PlayURLMediaExpiration.isReusable(expirationDate:commit.data.expiresAt) else{return}
-        if let newer=startupBroker.ready(for:commit.key),newer.date>commit.data.completedDate{return}
-        startupBroker.store(.init(ownerID:commit.ownerID,value:commit.data,date:commit.data.completedDate,
-            expiresAt:commit.data.expiresAt,retentionClass:.openedStartup,openedAt:Date()),for:commit.key)
+        guard !Task.isCancelled,let commit,commit.data.cid==cid,startupSpeculationIdentity(movie)==commit.key else{return}
+        let now = Date()
+        guard startupBroker.commitOpened(.init(ownerID:commit.ownerID,value:commit.data,date:commit.data.completedDate,
+            expiresAt:commit.data.expiresAt),for:[commit.key],now:now) else{return}
         logStartupCandidate(movie.bvid,event:"retained",reason:"committedOpen",retentionClass:.openedStartup)
         trimReadyStartupPackages()
     }
