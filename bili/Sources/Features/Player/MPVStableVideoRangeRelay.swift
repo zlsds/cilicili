@@ -141,6 +141,20 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
           excludedFailedURLs:excludedFailedURLs)
     }
 #endif
+    /// A single declared integrated A/V object is not a DASH representation.
+    /// Speculative native standby may pin exactly this signed object, never
+    /// synthesize an alternate route or a separate audio declaration.
+    static func resolveDeclaredProgressive(plan:MacDeclaredPlaybackPlan,sessionID:String,now:Date=Date())->Self? {
+        guard let manifest=plan.manualManifest,manifest.cid>0,!manifest.bvid.isEmpty,
+              let video=plan.variant.videoURL,
+              let exact=SharedReferenceDASHPreparation.progressiveDeclaredURL(video,plan:plan,now:now),
+              plan.scope.isCurrent() else{return nil}
+        return .init(sessionID:sessionID,
+            accountScope:"\(plan.accountMID.map(String.init) ?? "guest")|\(plan.credentialVersion)",
+            representationID:"progressive:durl1;\(manifest.bvid);\(manifest.cid);q=\(plan.variant.quality)",
+            approvedURLs:[exact],isAutomaticSelection:false)
+    }
+
     /// Shared renderer-independent scope factory. Caller supplies the exact declared video
     /// representation and account-scoped route plan, never an arbitrary host.
     static func resolveDeclaredVideo(
@@ -1192,6 +1206,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private let queue: DispatchQueue
     private let transport: MPVRelayHealthTransport
     private let ownedTransport: MPVRelayRangeTransport?
+    private weak var speculativeProgressiveLease:SharedSpeculativeProgressiveRelayLease?
+    private let isSpeculativeProgressiveRelay:Bool
     private let experimentalVideoAuthorization:MPVVideoOpenRangeHandoff.Authorization?
     private let videoHandoff=OSAllocatedUnfairLock<MPVVideoOpenRangeHandoff?>(initialState:nil)
 
@@ -1619,8 +1635,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         scope: MPVStableVideoRangeRelayScope,
         httpHeaders: [String: String],
         transport: (any HLSRemoteRangeTransport)? = nil,
-        metricsID: String? = nil, experimentalVideoAuthorization:MPVVideoOpenRangeHandoff.Authorization?=nil
+        metricsID: String? = nil, experimentalVideoAuthorization:MPVVideoOpenRangeHandoff.Authorization?=nil,
+        speculativeProgressiveLease:SharedSpeculativeProgressiveRelayLease?=nil,relaySessionPool:MPVRelaySharedSessionPool = .shared
     ) throws {
+        precondition(speculativeProgressiveLease == nil || (transport == nil && experimentalVideoAuthorization == nil))
+        self.speculativeProgressiveLease=speculativeProgressiveLease
+        self.isSpeculativeProgressiveRelay=speculativeProgressiveLease != nil
         self.scope = scope
         self.metricsID = metricsID
         self.experimentalVideoAuthorization=experimentalVideoAuthorization
@@ -1632,7 +1652,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             self.transport = MPVRelayHealthTransport(upstream: transport)
             self.ownedTransport = nil
         } else {
-            let relayTransport = MPVRelayRangeTransport()
+            let relayTransport = MPVRelayRangeTransport(pool:relaySessionPool,speculativeProgressiveLease:speculativeProgressiveLease)
             self.transport = MPVRelayHealthTransport(upstream: relayTransport)
             self.ownedTransport = relayTransport
         }
@@ -1707,10 +1727,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
+    func hasPinnedProgressiveObject(_ url:URL)->Bool {
+        let epoch=NetworkPathSnapshot.shared.networkGeneration
+        return stateLock.withLock { state in
+            guard !state.isClosed,state.stickyEpoch==epoch,let object=state.pinnedDescriptor else{return false}
+            return object.anchorURL==url && object.totalLength>0 && !object.strongETag.isEmpty
+        }
+    }
+
     private func recordRouteHealth(
         _ leg: MPVRelayHealthLeg, _ outcome: MPVRelayHealthLeg.Outcome,
         isStartup: Bool = false, startupMilliseconds: Int? = nil
     ) {
+        guard !isSpeculativeProgressiveRelay || speculativeProgressiveLease?.isPromoted==true else{return}
         guard let succeeded = leg.verdict(
             outcome, current: .current(), offline: NetworkPathSnapshot.shared.networkUnavailable == true,
             cancelled: Task.isCancelled || stateLock.withLock({ $0.isClosed }))
@@ -2794,6 +2823,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard request.method == "GET" || request.method == "HEAD" else {
             return await sendError(405, reason: "Method Not Allowed", to: connection)
         }
+        // Count the complete local GET/HEAD transaction as well as each
+        // actual upstream task. A confirmed claim may reserve only when
+        // both are idle. A new local request arriving during the hold waits
+        // for that same owner, rather than failing the prepared AV item.
+        let localLease=speculativeProgressiveLease
+        let localAdmission:ReferenceStandbyRangeAdmissionGate.Admission?
+        if isSpeculativeProgressiveRelay {
+            guard let localLease,let admitted=await localLease.awaitLocalAdmission() else{
+                connection.cancel();return
+            }
+            localAdmission=admitted
+        }else{localAdmission=nil}
+        defer{if let localAdmission{localLease?.finishLocalAdmission(localAdmission)}}
         let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
         let snapshot = stateLock.withLock { state in
             (
@@ -3884,6 +3926,213 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     }
 }
 
+/// Actual scoped, bounded progressive standby. The Catalog owns this
+/// object before the exact confirmed claim; the native adapter owns it after
+/// promotion. The same listener/object survives, not a new direct remote item.
+nonisolated final class SharedSpeculativeProgressiveRelayLease:@unchecked Sendable {
+    let id=UUID()
+    let receipt:SharedSpeculativePlaybackPlanReceipt
+    let viewportOwnerID:UUID
+    let signedURL:URL
+    private enum Phase:Equatable,Sendable {case preview,reserved,held(UUID),promoted,retired}
+    private struct State {
+        var phase:Phase = .preview
+        var relay:MPVStableVideoRangeRelay?
+        var localURL:URL?
+        var nativeReady=false
+        var requests=0
+        var activeRequests=0
+        var observedBytes=0
+    }
+    private let state=OSAllocatedUnfairLock(initialState:State())
+    private let gate=ReferenceStandbyRangeAdmissionGate()
+    private let networkDeadline=ContinuousClock.now.advanced(by:.seconds(5))
+    static let maximumRequests=4 // includes the strict bytes=0-0 proof
+    static let maximumObservedBytes=1_048_576 // accepted delegate bytes, not a wire cap
+
+    init(receipt:SharedSpeculativePlaybackPlanReceipt,viewportOwnerID:UUID,signedURL:URL,
+        authorization:@escaping @Sendable()->Bool) throws {
+        self.receipt=receipt;self.viewportOwnerID=viewportOwnerID;self.signedURL=signedURL
+        guard gate.enable(authorization:authorization) else{throw CancellationError()}
+    }
+    var localURL:URL?{state.withLock{$0.localURL}}
+    var isAlive:Bool{state.withLock{$0.phase != .retired}}
+    var isPromoted:Bool{state.withLock{$0.phase == .promoted}}
+    var allowsPreviewReuse:Bool {
+        gate.allowsFailurePublication(.tracked) &&
+            state.withLock{$0.phase == .preview && ($0.nativeReady || ContinuousClock.now<networkDeadline)}
+    }
+    var needsReadyBrokerEntry:Bool{state.withLock{$0.phase == .preview || $0.phase == .reserved}}
+    func start(scope:MPVStableVideoRangeRelayScope,sessionPool:MPVRelaySharedSessionPool = .shared) async throws {
+        let relay=try MPVStableVideoRangeRelay(scope:scope,
+            httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),
+            speculativeProgressiveLease:self,relaySessionPool:sessionPool)
+        guard state.withLock({ value in
+            guard value.phase == .preview,value.relay==nil else{return false}
+            value.relay=relay;return true
+        }) else{relay.stop();throw CancellationError()}
+        Task.detached{[weak self] in
+            try? await Task.sleep(for:.seconds(5))
+            self?.expireNetworkPreparation()
+        }
+        let readyTTL=max(0,StartupSpeculationPolicy.readyTTL-Date().timeIntervalSince(receipt.completedDate))
+        Task.detached{[weak self] in
+            try? await Task.sleep(for:.seconds(readyTTL))
+            self?.retireIf{v in v.phase != .promoted}
+        }
+        do {
+            let url=try await withTaskCancellationHandler {try await relay.start()} onCancel:{[weak self] in self?.retire()}
+            guard relay.hasPinnedProgressiveObject(signedURL),!Task.isCancelled,
+                  gate.allowsFailurePublication(.tracked),
+                  state.withLock({ value in
+                    guard value.phase == .preview,value.relay===relay else{return false}
+                    value.localURL=url;return true
+                  }) else{throw CancellationError()}
+        } catch {retire();throw error}
+    }
+    private func expireNetworkPreparation() {
+        retireIf{v in v.phase == .preview && (!v.nativeReady || v.activeRequests>0)}
+    }
+    func markNativeReady(localURL:URL)->Bool {
+        guard ContinuousClock.now<networkDeadline,gate.allowsFailurePublication(.tracked) else{return false}
+        return state.withLock{value in
+            guard value.phase == .preview,value.localURL==localURL,value.relay != nil else{return false}
+            value.nativeReady=true;return true
+        }
+    }
+    func reserveForConfirmedTransfer()->Bool {
+        guard state.withLock({$0.phase == .preview && $0.nativeReady && $0.localURL != nil}),
+              gate.reserve() else{return false}
+        guard state.withLock({value in
+            guard value.phase == .preview else{return false};value.phase = .reserved;return true
+        }) else{retire();return false}
+        Task.detached{[weak self] in
+            try? await Task.sleep(for:.seconds(3))
+            self?.retireIf{v in
+                if v.phase == .reserved{return true};if case .held=v.phase{return true};return false
+            }
+        }
+        return true
+    }
+    /// Only the Catalog's actual READY claim may bind the new logical owner.
+    func bindConfirmedClaim(ownerID:UUID)->Bool {
+        state.withLock{value in
+            guard value.phase == .reserved else{return false}
+            value.phase = .held(ownerID);return true
+        }
+    }
+    /// Caller must first prove the actual foreground Catalog result/producer.
+    func promote(ownerID:UUID,authorization:@escaping @Sendable()->Bool)->Bool {
+        guard let relay=state.withLock({$0.phase == .held(ownerID) ? $0.relay:nil}),
+              relay.hasPinnedProgressiveObject(signedURL),authorization() else{return false}
+        guard state.withLock({v in
+            guard v.phase == .held(ownerID) else{return false};v.phase = .promoted;return true
+        }) else{return false}
+        guard gate.release(authorization:authorization) else{retire();return false}
+        return true
+    }
+    private func retireIf(_ condition:@Sendable (State)->Bool) {
+        let retired=state.withLock{value -> (Bool,MPVStableVideoRangeRelay?) in
+            guard value.phase != .retired,condition(value) else{return (false,nil)}
+            value.phase = .retired;let old=value.relay;value.relay=nil;return (true,old)
+        }
+        if retired.0{gate.retire();retired.1?.stop()}
+    }
+    func retire(){retireIf{_ in true}}
+    deinit{retire()}
+
+    fileprivate func awaitLocalAdmission() async ->ReferenceStandbyRangeAdmissionGate.Admission? {
+        let deadline=ContinuousClock.now.advanced(by:.seconds(3))
+        while !Task.isCancelled {
+            let admission=gate.admit()
+            switch admission {
+            case .ordinary,.tracked:
+                guard allows(admission) else{gate.finish(admission);return nil}
+                return admission
+            case .retired:return nil
+            case .wait:
+                guard ContinuousClock.now<deadline else{return nil}
+                do{try await Task.sleep(for:.milliseconds(10))}catch{return nil}
+            }
+        }
+        return nil
+    }
+    fileprivate func finishLocalAdmission(_ admission:ReferenceStandbyRangeAdmissionGate.Admission) {
+        gate.finish(admission)
+    }
+
+    /// Each suspended URLSession task has one admission. Cancellation or an
+    /// epoch retirement is not proof of idle; retire the speculative owner
+    /// instead of allowing promotion while a cancelled request is draining.
+    nonisolated final class RequestTicket:@unchecked Sendable {
+        private weak var lease:SharedSpeculativeProgressiveRelayLease?
+        let admission:ReferenceStandbyRangeAdmissionGate.Admission
+        private let finished=OSAllocatedUnfairLock(initialState:false)
+        fileprivate init(lease:SharedSpeculativeProgressiveRelayLease,admission:ReferenceStandbyRangeAdmissionGate.Admission) {
+            self.lease=lease;self.admission=admission
+        }
+        func allowsResume()->Bool{lease?.allows(admission)==true}
+        func resume(_ task:URLSessionTask)->Bool{lease?.resume(task,admission:admission)==true}
+        func allowsRedirect()->Bool{admission == .ordinary && allowsResume()}
+        func acceptsBytes(_ count:Int)->Bool {lease?.acceptsBytes(count,admission:admission)==true}
+        func finish(success:Bool) {
+            guard finished.withLock({old in guard !old else{return false};old=true;return true}) else{return}
+            lease?.finish(admission,success:success)
+        }
+    }
+    fileprivate func admitRequest(_ url:URL?)->RequestTicket? {
+        guard url==signedURL else{return nil}
+        let admission=gate.admit()
+        switch admission {
+        case .ordinary:
+            guard allows(admission) else{return nil}
+        case .tracked:
+            let allowed=state.withLock{value in
+                guard value.phase == .preview,ContinuousClock.now<networkDeadline,
+                      value.requests<Self.maximumRequests,value.observedBytes<Self.maximumObservedBytes else{return false}
+                value.requests+=1;value.activeRequests+=1;return true
+            }
+            guard allowed else{gate.finish(admission);return nil}
+        case .wait,.retired:return nil
+        }
+        return RequestTicket(lease:self,admission:admission)
+    }
+    private func allows(_ admission:ReferenceStandbyRangeAdmissionGate.Admission)->Bool {
+        guard gate.allowsFailurePublication(admission) else{return false}
+        return state.withLock{v in
+            admission == .ordinary ? v.phase == .promoted :
+                v.phase == .preview && ContinuousClock.now<networkDeadline
+        }
+    }
+    private func resume(_ task:URLSessionTask,admission:ReferenceStandbyRangeAdmissionGate.Admission)->Bool {
+        guard gate.allowsFailurePublication(admission) else{return false}
+        // Linearize this actual resume against local retirement. Do not hold
+        // the gate or pool lock while asking URLSession to resume.
+        return state.withLock{v in
+            guard admission == .ordinary ? v.phase == .promoted :
+                v.phase == .preview && ContinuousClock.now<networkDeadline else{return false}
+            task.resume();return true
+        }
+    }
+    private func acceptsBytes(_ count:Int,admission:ReferenceStandbyRangeAdmissionGate.Admission)->Bool {
+        guard count>=0,allows(admission) else{return false}
+        guard admission == .tracked else{return true}
+        let allowed=state.withLock{v in
+            guard v.phase == .preview,count<=Self.maximumObservedBytes-v.observedBytes else{return false}
+            v.observedBytes+=count;return true
+        }
+        if !allowed{retire()}
+        return allowed
+    }
+    private func finish(_ admission:ReferenceStandbyRangeAdmissionGate.Admission,success:Bool) {
+        if admission == .tracked {
+            if !success {retire()}
+            state.withLock{$0.activeRequests=max(0,$0.activeRequests-1)}
+        }
+        gate.finish(admission)
+    }
+}
+
 /// Shared ephemeral `URLSession` pool for MPV video range relays.
 /// Serializes delegate delivery (`maxConcurrentOperationCount = 1`), disables cookies/credentials,
 /// enforces the `DASHAudioRecovery` redirect allowlist + max-5 redirect cap + credential stripping,
@@ -3896,6 +4145,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         let handler: HLSRemoteRangeStreamHandler
         var redirectCount: Int = 0
         let onComplete: (@Sendable (URLSessionTask, Bool) -> Void)?
+        let speculativeTicket:SharedSpeculativeProgressiveRelayLease.RequestTicket?
     }
 
     private static let preconnectCooldownSeconds: CFTimeInterval = 45
@@ -3911,9 +4161,12 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
     private let delegateQueue: OperationQueue
 
     private let networkGeneration: @Sendable () -> UInt64
+    private let sessionConfiguration:@Sendable ()->URLSessionConfiguration
 
-    init(networkGeneration: @escaping @Sendable () -> UInt64 = { NetworkPathSnapshot.shared.networkGeneration }) {
+    init(networkGeneration: @escaping @Sendable () -> UInt64 = { NetworkPathSnapshot.shared.networkGeneration },
+         sessionConfiguration:@escaping @Sendable ()->URLSessionConfiguration = {SharedPlaybackTransport.makePlaybackStreamingConfiguration()}) {
         self.networkGeneration = networkGeneration
+        self.sessionConfiguration=sessionConfiguration
         let queue = OperationQueue()
         // Serialize URLSession delegate delivery, not the transfers themselves.
         queue.maxConcurrentOperationCount = 1
@@ -3925,7 +4178,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
     }
 
     private func makeSession() -> URLSession {
-        let config = SharedPlaybackTransport.makePlaybackStreamingConfiguration()
+        let config = sessionConfiguration()
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
@@ -3958,6 +4211,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         // Removing entries under the lock transfers completion ownership from the
         // delegate. Notify each owner once, and cancel even untracked HEAD tasks.
         for entry in oldEntries {
+            entry.speculativeTicket?.finish(success:false)
             entry.handler.complete(error: URLError(.networkConnectionLost))
             entry.onComplete?(entry.task, false)
         }
@@ -4026,12 +4280,17 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
 
     func createTask(
         request: URLRequest,maximumParkedBytes:Int?=nil,
+        speculativeTicket:SharedSpeculativeProgressiveRelayLease.RequestTicket?=nil,
         onComplete: (@Sendable (URLSessionTask, Bool) -> Void)? = nil
     ) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
         withCurrentSession { session, state in
             let task = session.dataTask(with: request)
-            let handler = HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:maximumParkedBytes)
-            state.entries[ObjectIdentifier(task)] = TaskEntry(task: task, handler: handler, onComplete: onComplete)
+            // The same exact admission also fences the handler's queued
+            // consumer bytes and internal parked URLSession resume, not just
+            // the pool's delegate callbacks. Ordinary relay remains nil.
+            let authorization:(@Sendable()->Bool)?=speculativeTicket.map{ticket in { @Sendable in ticket.allowsResume() }}
+            let handler = HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:maximumParkedBytes,authorization:authorization)
+            state.entries[ObjectIdentifier(task)] = TaskEntry(task: task, handler: handler, onComplete: onComplete,speculativeTicket:speculativeTicket)
             return (task, handler)
         }
     }
@@ -4044,6 +4303,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         let removed = stateLock.withLock { state -> TaskEntry? in
             state.entries.removeValue(forKey: ObjectIdentifier(task))
         }
+        removed?.speculativeTicket?.finish(success:false)
         removed?.handler.cancelStream()
     }
 
@@ -4060,6 +4320,8 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
               SharedMediaProbeRedirectFence.permitsRedirect(original: originalURL, target: targetURL) else {
             return completionHandler(nil)
         }
+        let ticket=stateLock.withLock{$0.entries[ObjectIdentifier(task)]?.speculativeTicket}
+        guard ticket?.allowsRedirect() != false else{return completionHandler(nil)}
         let allowed = stateLock.withLock { state -> Bool in
             let key = ObjectIdentifier(task)
             guard var entry = state.entries[key] else { return false }
@@ -4082,19 +4344,22 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         _: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard let snapshot = stateLock.withLock({ state -> (handler: HLSRemoteRangeStreamHandler, noRedirects: Bool)? in
+        guard let snapshot = stateLock.withLock({ state -> (handler: HLSRemoteRangeStreamHandler, noRedirects: Bool,ticket:SharedSpeculativeProgressiveRelayLease.RequestTicket?)? in
             guard let entry = state.entries[ObjectIdentifier(dataTask)] else { return nil }
-            return (entry.handler, entry.redirectCount == 0)
+            return (entry.handler, entry.redirectCount == 0,entry.speculativeTicket)
         }) else {
             return completionHandler(.cancel)
         }
+        guard snapshot.ticket?.allowsResume() != false else{return completionHandler(.cancel)}
         snapshot.handler.recordObservedNoRedirects(snapshot.noRedirects)
         snapshot.handler.receive(response: response)
         completionHandler(.allow)
     }
 
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        stateLock.withLock({ $0.entries[ObjectIdentifier(dataTask)]?.handler })?.receive(data: data)
+        let entry=stateLock.withLock{$0.entries[ObjectIdentifier(dataTask)]}
+        guard entry?.speculativeTicket?.acceptsBytes(data.count) != false else{dataTask.cancel();return}
+        entry?.handler.receive(data:data)
     }
 
     func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -4102,9 +4367,11 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
             state.entries.removeValue(forKey: ObjectIdentifier(task))
         }
         if let removed {
+            let effectiveError:Error?=removed.speculativeTicket?.allowsResume()==false ? CancellationError():error
+            removed.speculativeTicket?.finish(success:effectiveError==nil)
             removed.handler.recordObservedNoRedirects(removed.redirectCount == 0)
-            removed.onComplete?(task, error == nil)
-            removed.handler.complete(error: error)
+            removed.onComplete?(task,effectiveError==nil)
+            removed.handler.complete(error:effectiveError)
         }
     }
 }
@@ -4121,8 +4388,11 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
     private let pool: MPVRelaySharedSessionPool
     private let registry = OSAllocatedUnfairLock(initialState: Registry())
 
-    init(pool: MPVRelaySharedSessionPool = .shared) {
-        self.pool = pool
+    private weak var speculativeProgressiveLease:SharedSpeculativeProgressiveRelayLease?
+    private let requiresSpeculativeLease:Bool
+    init(pool: MPVRelaySharedSessionPool = .shared,speculativeProgressiveLease:SharedSpeculativeProgressiveRelayLease?=nil) {
+        self.pool=pool;self.speculativeProgressiveLease=speculativeProgressiveLease
+        self.requiresSpeculativeLease=speculativeProgressiveLease != nil
     }
 
     private final class CancelledStreamHandle: HLSRemoteRangeTransportStream, @unchecked Sendable {
@@ -4201,8 +4471,10 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
               !registry.withLock({ $0.isInvalidated }) else {
             return CancelledStreamHandle()
         }
+        let ticket=speculativeProgressiveLease?.admitRequest(request.url)
+        guard !requiresSpeculativeLease || ticket != nil else{return CancelledStreamHandle()}
         let handleBox = WeakStreamHandleBox()
-        let (task, handler) = pool.createTask(request:request,maximumParkedBytes:maximumParkedBytes) { [weak self, handleBox] completedTask, succeeded in
+        let (task, handler) = pool.createTask(request:request,maximumParkedBytes:maximumParkedBytes,speculativeTicket:ticket) { [weak self, handleBox] completedTask, succeeded in
             handleBox.complete(succeeded: succeeded)
             self?.removeTask(forKey: ObjectIdentifier(completedTask))
         }
@@ -4215,13 +4487,17 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
             if !handleBox.hasCompleted { state.activeTasks[key] = (task, handler) }
             return false
         }
-        if rejected {
-            pool.finish(task: task)
+        if rejected || ticket?.allowsResume()==false {
+            finish(task:task)
             handler.cancelStream()
             task.cancel()
             handle.markCompleted()
         } else if !handleBox.hasCompleted {
-            task.resume()
+            if let ticket {
+                if !ticket.resume(task) {
+                    finish(task:task);handler.cancelStream();task.cancel();handle.markCompleted()
+                }
+            } else {task.resume()}
         }
         return handle
     }

@@ -723,6 +723,13 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
     }
     private typealias StartupBroker = SharedStartupRequestBroker<StartupWarmKey, StartupData, StartupData, Error, PendingStartupDetail>
     private var startupBroker = StartupBroker()
+    // One actual bounded native preview per Catalog, never a second virtual
+    // playback owner. A promoted relay is detached and belongs to the player.
+    private var progressiveStandbyRelay:SharedSpeculativeProgressiveRelayLease?
+    private func retireProgressiveStandbyRelay(for bvid:String?=nil) {
+        guard let lease=progressiveStandbyRelay,bvid==nil || bvid==lease.receipt.movie.bvid else{return}
+        progressiveStandbyRelay=nil;lease.retire()
+    }
     // A brief, consume-once metadata handoff from confirmed link lookup, not a
     // signed PlayURL cache. Never persists or crosses credentials/network scope.
     private struct PGCMetadataSeed {
@@ -748,6 +755,10 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let evictions=startupBroker.trimStartupReady(now:now,otherTTL:StartupSpeculationPolicy.readyTTL,absoluteCapacity:5)
         for eviction in evictions {
             logStartupCandidate(eviction.key.bvid,event:"evicted",reason:eviction.reason.rawValue,retentionClass:eviction.retentionClass)
+        }
+        if let lease=progressiveStandbyRelay,
+           !lease.isAlive || (lease.needsReadyBrokerEntry && !isCurrentSpeculativeReceipt(lease.receipt,now:now)) {
+            retireProgressiveStandbyRelay()
         }
     }
     private var liveCDNProbe = SharedPlaybackCDNLiveProbeOwner()
@@ -2501,6 +2512,67 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                     focusedOther:false,pressureUntil:nil,lowDataMode:environment.isLowDataModeEnabled,now:now)
         }
     }
+    /// A single DURL may be prepared only through the actual bounded shared
+    /// relay. Never start an unowned AVURLAsset against the signed remote URL.
+    func prepareSpeculativeProgressiveRelay(_ receipt:SharedSpeculativePlaybackPlanReceipt,viewportOwnerID:UUID,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool,
+        previewSecurityOwner:@escaping @Sendable ()->Bool,
+        sessionPool:MPVRelaySharedSessionPool = .shared) async throws->SharedSpeculativeProgressiveRelayLease {
+        guard ownerIsCurrent(),previewSecurityOwner(),
+              let security=makeSpeculativeSecurityOwner(receipt),
+              let scope=MPVStableVideoRangeRelayScope.resolveDeclaredProgressive(plan:receipt.plan,sessionID:UUID().uuidString),
+              let selected=scope.approvedURLs.first else{throw CancellationError()}
+        // A repeat signal for the same preview is not a second media producer.
+        if let existing=progressiveStandbyRelay,existing.isAlive,
+           existing.viewportOwnerID==viewportOwnerID,existing.receipt.matchesExactSpeculativeReceipt(receipt) {
+            guard existing.allowsPreviewReuse else{retireProgressiveStandbyRelay();throw CancellationError()}
+            guard existing.localURL != nil else{throw CancellationError()}
+            return existing
+        }
+        retireProgressiveStandbyRelay()
+        let lease=try SharedSpeculativeProgressiveRelayLease(receipt:receipt,viewportOwnerID:viewportOwnerID,
+            signedURL:selected,authorization:{security() && previewSecurityOwner()})
+        progressiveStandbyRelay=lease
+        do {
+            try await lease.start(scope:scope,sessionPool:sessionPool)
+            guard !Task.isCancelled,progressiveStandbyRelay===lease,lease.isAlive,ownerIsCurrent(),
+                  security(),previewSecurityOwner(),isCurrentSpeculativeReceipt(receipt) else{throw CancellationError()}
+            return lease
+        } catch {
+            if progressiveStandbyRelay===lease{progressiveStandbyRelay=nil}
+            lease.retire();throw error
+        }
+    }
+    /// Foreground handoff matches the real consumed READY producer, exact
+    /// current signed media and owner. Nothing here authorizes a new player.
+    func promoteSpeculativeProgressiveRelay(_ lease:SharedSpeculativeProgressiveRelayLease,
+        plan:MacDeclaredPlaybackPlan,trace:ReferenceTrace,ownerID:UUID,
+        securityOwner:@escaping @Sendable ()->Bool)->Bool {
+        guard progressiveStandbyRelay===lease else{return false}
+        guard securityOwner(),matchesForegroundSpeculativeReceipt(lease.receipt,plan:plan,trace:trace,ownerID:ownerID),
+              SharedReferenceDASHPreparation.progressiveDeclaredURL(lease.signedURL,plan:plan)==lease.signedURL,
+              lease.promote(ownerID:ownerID,authorization:securityOwner) else {
+            retireProgressiveStandbyRelay();return false
+        }
+        progressiveStandbyRelay=nil;return true
+    }
+    private func bindProgressiveStandbyClaim(_ claim:StartupBroker.Claim,key:StartupWarmKey,
+        foregroundOwnerID:UUID?,demand:ReferenceConfirmedDemand?) {
+        guard let lease=progressiveStandbyRelay else{return}
+        let receipt=lease.receipt
+        guard case .ready(let ready)=claim,let foregroundOwnerID,let demand,
+              demand.ownerID==foregroundOwnerID,demand.ownerIsCurrent(),demand.startupScope==key.scope,
+              demand.bvid==nil || demand.bvid==receipt.movie.bvid,
+              demand.aid==nil || demand.aid==receipt.details.aid,
+              demand.cid==nil || demand.cid==receipt.cid,
+              key==receipt.key,ready.ownerID==receipt.producerID,ready.admissionOrder==receipt.producerOrder,
+              ready.date==receipt.completedDate,ready.expiresAt==receipt.expiresAt,
+              ready.value.cid==receipt.cid,ready.value.details.bvid==receipt.movie.bvid,
+              lease.bindConfirmedClaim(ownerID:foregroundOwnerID) else {
+            retireProgressiveStandbyRelay();return
+        }
+    }
+
     /// The actual foreground stream already made its exact claim. Its owner
     /// must still be current; only the adapter may transfer a matching native
     /// standby object once. No old speculative cache is kept alive here.
@@ -2550,10 +2622,12 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             startupBroker.cancel(key)
         }
         startupBroker.clearReady()
+        retireProgressiveStandbyRelay()
         pressedStartupHold=nil
         await relatedBroker.clearReadyCache()
     }
     func cancelStartupWarmup(for bvid:String?=nil){
+        retireProgressiveStandbyRelay(for:bvid)
         for key in startupBroker.allKeys where bvid==nil || bvid==key.bvid {
             if startupBroker.pending(for:key) != nil {
                 MacPreloadTelemetry.shared.recordCancelled(bvid:key.bvid)
@@ -3679,6 +3753,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                     matches:{$0.cid==selectedCID && $0.details.bvid==movie.bvid})
             }
         } else { claimed = .miss }
+        bindProgressiveStandbyClaim(claimed,key:key,foregroundOwnerID:referenceOwnerID,demand:referenceDemand)
         cancelPendingStartupWarmup()
         switch claimed {
         case .ready(let ready): prepared=ready.value;warmUse="ready";reusedOwner=ready.ownerID
