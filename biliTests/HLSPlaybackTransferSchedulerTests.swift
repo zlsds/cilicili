@@ -398,6 +398,145 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertFalse(SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:true,evidence:.exactRedirectRecoveryAuthorized))
     }
 
+
+    // The same actual event collector runs in Mac and iOS targets. These
+    // non-cooperative held producers deliberately ignore Task cancellation;
+    // every test releases them even when an assertion fails.
+    func testSharedPreparationEarlyAudioRetiresWithoutDrainingHeldVideo() async throws {
+        for boundary in [SharedRelayStartupExecution.JoinBoundary.videoAdmissionFirst,.bothBeforeAdmission] {
+            let held=AsyncGate(),entered=AsyncGate()
+            defer {held.open()}
+            let counts=OSAllocatedUnfairLock(initialState:[0,0,0])
+            let video=Task.detached {
+                counts.withLock{$0[0]+=1};entered.open()
+                await held.wait()
+                return SharedRelayStartupExecution.Result(url:nil,scheduledAt:0,workerDoneAt:1)
+            }
+            await entered.wait()
+            let audio=Task.detached {counts.withLock{$0[1]+=1};return 302}
+            let collector=Task{@MainActor in
+                await SharedRelayStartupExecution.collect(video:video,audio:audio,boundary:boundary,
+                    stopOwnedVideo:{counts.withLock{$0[2]+=1}},onEarlyAudio:{evidence in
+                        SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:false,
+                            evidence:evidence==302 ? .exactRedirectRecoveryAuthorized:.notTerminal)
+                            ? .retireOwnedVideo:.wait
+                    })
+            }
+            let finished=await PendingTaskDeadline.finishes(collector,within:1_000_000_000)
+            XCTAssertTrue(finished,"return before held video producer acknowledges cancellation")
+            XCTAssertTrue(video.isCancelled)
+            XCTAssertFalse(audio.isCancelled)
+            XCTAssertEqual(counts.withLock{$0},[1,1,1])
+            held.open()
+            if case .earlyAudio(let result)=await collector.value {XCTAssertEqual(result,302)}
+            else{XCTFail("expected early audio")}
+            _=await video.value
+        }
+    }
+
+
+    func testSharedPreparationCommittedAdapterRecoveryIsNotCanceledTwice() async throws {
+        let held=AsyncGate()
+        defer{held.open()}
+        let counts=OSAllocatedUnfairLock(initialState:[0,0])
+        let video=Task.detached {
+            await held.wait()
+            return SharedRelayStartupExecution.Result(url:nil,scheduledAt:0,workerDoneAt:1)
+        }
+        let audio=Task.detached {302}
+        let collector=Task{@MainActor in
+            await SharedRelayStartupExecution.collect(video:video,audio:audio,boundary:.videoAdmissionFirst,
+                stopOwnedVideo:{counts.withLock{$0[1]+=1}},onEarlyAudio:{result in
+                    guard result==302 else{return .wait}
+                    // The real adapter commits its previous owner's retirement
+                    // synchronously; the event collector must not retire it again.
+                    video.cancel();counts.withLock{$0[0]+=1};return .ownerTransitioned
+                })
+        }
+        let finished=await PendingTaskDeadline.finishes(collector,within:1_000_000_000)
+        XCTAssertTrue(finished)
+        XCTAssertTrue(video.isCancelled)
+        XCTAssertFalse(audio.isCancelled)
+        XCTAssertEqual(counts.withLock{$0},[1,0])
+        held.open()
+        if case .earlyAudio(let evidence)=await collector.value{XCTAssertEqual(evidence,302)}
+        else{XCTFail("expected committed recovery")}
+        _=await video.value
+    }
+
+    func testSharedPreparationVideoFirstDoesNotCancelBorrowedAudioAndPairWaits() async throws {
+        for boundary in [SharedRelayStartupExecution.JoinBoundary.videoAdmissionFirst,.bothBeforeAdmission] {
+            let held=AsyncGate(),entered=AsyncGate()
+            defer{held.open()}
+            let counts=OSAllocatedUnfairLock(initialState:[0,0,0])
+            let audio=Task.detached {
+                counts.withLock{$0[1]+=1};entered.open()
+                await held.wait();return 206
+            }
+            await entered.wait()
+            let video=Task.detached {
+                counts.withLock{$0[0]+=1}
+                return SharedRelayStartupExecution.Result(url:URL(string:"http://127.0.0.1:1/test"),scheduledAt:0,workerDoneAt:1)
+            }
+            let collector=Task{@MainActor in
+                await SharedRelayStartupExecution.collect(video:video,audio:audio,boundary:boundary,
+                    stopOwnedVideo:{counts.withLock{$0[2]+=1}},onEarlyAudio:{_ in .wait})
+            }
+            if boundary == .videoAdmissionFirst {
+                let finished=await PendingTaskDeadline.finishes(collector,within:1_000_000_000)
+                XCTAssertTrue(finished,"desktop route admission must not wait for held audio")
+                if finished,case .video(let result,let observed)=await collector.value {
+                    XCTAssertNotNil(result.url);XCTAssertNil(observed)
+                }else if finished{XCTFail("expected video")}
+            }else{
+                let prematurelyFinished=await PendingTaskDeadline.finishes(collector,within:30_000_000)
+                XCTAssertFalse(prematurelyFinished)
+            }
+            XCTAssertFalse(audio.isCancelled)
+            held.open()
+            if case .video(let result,let observed)=await collector.value {
+                XCTAssertNotNil(result.url)
+                if boundary == .bothBeforeAdmission {XCTAssertEqual(observed,206)}
+            }else{XCTFail("expected video")}
+            let sameAudio=await audio.value
+            XCTAssertEqual(sameAudio,206)
+            XCTAssertEqual(counts.withLock{$0},[1,1,0])
+        }
+    }
+
+    func testSharedPreparationOwnerCancellationDoesNotDrainOrCancelNextOwner() async throws {
+        let oldVideoGate=AsyncGate(),oldAudioGate=AsyncGate()
+        defer{oldVideoGate.open();oldAudioGate.open()}
+        let counts=OSAllocatedUnfairLock(initialState:[0,0,0])
+        let oldVideo=Task.detached {
+            await oldVideoGate.wait()
+            return SharedRelayStartupExecution.Result(url:nil,scheduledAt:0,workerDoneAt:1)
+        }
+        let oldAudio=Task.detached {await oldAudioGate.wait();return 302}
+        let old=Task{@MainActor in
+            await SharedRelayStartupExecution.collect(video:oldVideo,audio:oldAudio,boundary:.bothBeforeAdmission,
+                stopOwnedVideo:{counts.withLock{$0[0]+=1}},onEarlyAudio:{_ in
+                    counts.withLock{$0[1]+=1};return .retireOwnedVideo})
+        }
+        let newVideo=Task.detached {
+            return SharedRelayStartupExecution.Result(url:URL(string:"http://127.0.0.1:1/new"),scheduledAt:0,workerDoneAt:1)
+        }
+        let newAudio=Task.detached {206}
+        old.cancel()
+        let finished=await PendingTaskDeadline.finishes(old,within:1_000_000_000)
+        XCTAssertTrue(finished)
+        XCTAssertTrue(oldVideo.isCancelled);XCTAssertTrue(oldAudio.isCancelled)
+        let next=await SharedRelayStartupExecution.collect(video:newVideo,audio:newAudio,boundary:.bothBeforeAdmission,
+            stopOwnedVideo:{counts.withLock{$0[2]+=1}},onEarlyAudio:{_ in .wait})
+        XCTAssertFalse(newVideo.isCancelled);XCTAssertFalse(newAudio.isCancelled)
+        if case .video(let result,let audio)=next{XCTAssertEqual(result.url?.path,"/new");XCTAssertEqual(audio,206)}
+        else{XCTFail("next owner must remain independent")}
+        oldVideoGate.open();oldAudioGate.open()
+        if case .cancelled=await old.value {}else{XCTFail("old owner cannot publish a late value")}
+        _=await oldVideo.value;_=await oldAudio.value
+        XCTAssertEqual(counts.withLock{$0},[1,0,0])
+    }
+
     func testSharedOrdinaryProbeAdmissionRecheckedAfterNoProducerAtAbsoluteDeadline() async throws {
         let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
         let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
