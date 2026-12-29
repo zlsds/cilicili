@@ -1721,7 +1721,7 @@ nonisolated struct MacRelatedReturnStack {
                     fields["preparationAdmission"]=preparation.diagnosticLabel
                     MacPlaybackDiagLogger.write(fields)
                 }
-                if !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
+                if self.referencePreparation==nil,!plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
                     for (host,reason) in result.transportFailures{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason,isConfirmedTransportFailure:true)}
                     for redirected in audioReceipt.confirmedRedirectFailures {
                         MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:plan.scope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
