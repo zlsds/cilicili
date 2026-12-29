@@ -2763,6 +2763,10 @@ nonisolated struct MacRelatedReturnStack {
             if !receipt.lease.isActive || catalog.cloudHistoryReadRequest() != receipt.request {nativeResumeTime=0}
             initialCloudResume=nil
         }
+        // Snapshot what this load will actually submit after validating the history lease.
+        if let tap=startupTapIntent, let measurement=startupTapAttempt, let cid=currentCID {
+            StartupTapMeasurementLedger.shared.recordPosition(nativeResumeTime, for:tap, owner:startupMeasurementOwner, cid:cid, attempt:measurement)
+        }
         // A history/seek intent arriving during preparation cannot claim a
         // speculative from-zero body. Keep the existing pinned video route.
         if nativeResumeTime > 0.25 || nativeResumePaused || editingSeek || !NSApp.isActive || view.window?.isKeyWindow != true {
@@ -4860,8 +4864,25 @@ nonisolated struct MacRelatedReturnStack {
             let authorization=catalog.cloudHistoryNativeAuthorization(resume.request) else{return false}
         guard let target=SharedCloudHistoryResumePolicy.eligibleTime(resume.time,duration:duration,
             minimumProgress:Double(catalog.historySyncThreshold)) else{return false}
+        let receipt=StartupLateHistorySeekReceipt(target:target)
+        let tap=startupTapIntent, measurement=startupTapAttempt
+        let diagnosticsTapID=activeDiagnosticsTapID
+        let bvid=current?.bvid ?? "-"
+        if let tap, let measurement {
+            _ = StartupTapMeasurementLedger.shared.registerLateHistorySeek(tap,owner:startupMeasurementOwner,
+                cid:resume.cid,attempt:measurement,receipt:receipt)
+        }
+        let cid=resume.cid
         native.command(["seek",String(target),"absolute+exact"],expected:attempt,
-            authorization:{resume.lease.isActive && authorization()})
+            authorization:{resume.lease.isActive && authorization()},
+            onNativeCommandIssued:{ at in
+                receipt.markIssued(at:at)
+                Task { @MainActor in
+                    // Event only: do not classify a pending tap at delivery time.
+                    StartupTapMeasurementLedger.shared.recordLateHistorySeekIssued(receipt,
+                        tapID:diagnosticsTapID,bvid:bvid,cid:cid,nativeAttemptID:attempt)
+                }
+            })
         return true
     }
 #endif

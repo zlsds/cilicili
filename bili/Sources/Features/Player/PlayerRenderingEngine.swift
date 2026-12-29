@@ -32,6 +32,7 @@ struct PlayerStreamSource: Equatable, Sendable {
     var liveFallbackURLs: [URL] = []
     var liveWarmStartup: LiveHLSWarmStartupPayload? = nil
     var startupTapIntent: StartupTapIntent? = nil
+    var resumeMeasurement: StartupResumeMeasurement? = nil
     // Captured by the admitting player owner. A resumed source keeps its original
     // audio preference; later settings changes apply to newly admitted players.
     var prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.defaultValue
@@ -42,7 +43,7 @@ struct PlayerStreamSource: Equatable, Sendable {
             selectedURL: audioURL,
             advertised: advertisedAudio)
     }
-    func withResumeTime(_ resumeTime: TimeInterval) -> PlayerStreamSource {
+    func withResumeTime(_ resumeTime: TimeInterval, preservingInitialDiagnostic: Bool = false) -> PlayerStreamSource {
         PlayerStreamSource(metricsID: metricsID, videoURL: videoURL, audioURL: audioURL, videoStream: videoStream,
             audioStream: audioStream, alternateVideoRenditions: alternateVideoRenditions, referer: referer,
             httpHeaders: httpHeaders, title: title, durationHint: durationHint, isLiveStream: isLiveStream,
@@ -51,6 +52,7 @@ struct PlayerStreamSource: Equatable, Sendable {
             advertisedAudio: advertisedAudio,
             liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup,
             startupTapIntent: max(resumeTime, 0) <= 0.25 ? startupTapIntent : nil,
+            resumeMeasurement: preservingInitialDiagnostic && resumeMeasurement?.target == resumeTime ? resumeMeasurement : nil,
             prefersBackupAudioURL: prefersBackupAudioURL)
     }
     func withDirectExternalStream(url: URL, isLive: Bool) -> PlayerStreamSource {

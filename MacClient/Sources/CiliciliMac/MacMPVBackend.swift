@@ -1055,7 +1055,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         scheduleSurfaceResize()
     }
 
-    func command(_ args:[String],expected:UUID?=nil,authorization:(@Sendable ()->Bool)?=nil){
+    func command(_ args:[String],expected:UUID?=nil,authorization:(@Sendable ()->Bool)?=nil,
+                 onNativeCommandIssued:(@Sendable (Double)->Void)?=nil){
         queue.async{[self] in
             guard expected==nil || generation==expected,authorization?() ?? true else{return}
             if args.first=="seek",retainedAudioToken != nil {destroy();return}
@@ -1084,6 +1085,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             guard let handle else{return}
             // Same as iOS: a seek gates older speed commands without touching the audio route.
             if args.first=="seek"{MPVNativeSpeedABI.gate(handle,generation:&speedGeneration)}
+            if let onNativeCommandIssued { onNativeCommandIssued(CACurrentMediaTime()) }
             _ = MPVSharedCommands.runCommand(handle,args)
         }
     }

@@ -1020,7 +1020,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         httpHeaders: [String: String]? = nil, artworkURL: URL? = nil,
         playbackContentMode: PlayerPlaybackContentMode = .video, liveFallbackURLs: [URL] = [],
         liveWarmStartup: LiveHLSWarmStartupPayload? = nil, engine: PlayerRenderingEngine? = nil,
-        startupTapIntent: StartupTapIntent? = nil,
+        startupTapIntent: StartupTapIntent? = nil, resumeMeasurement: StartupResumeMeasurement? = nil,
         prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.defaultValue) {
         let resolvedMetricsID = metricsID?.isEmpty == false ? metricsID! : UUID().uuidString
         self.title = title
@@ -1034,7 +1034,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             durationHint: durationHint, isLiveStream: isLiveStream, isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat,
             resumeTime: resumeTime, dynamicRange: dynamicRange, cdnPreference: cdnPreference, requestedCDNPreference: requestedCDNPreference,
             playbackContentMode: playbackContentMode, advertisedAudio: advertisedAudio,
-            liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup, startupTapIntent: startupTapIntent,
+            liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup, startupTapIntent: startupTapIntent, resumeMeasurement: resumeMeasurement,
             prefersBackupAudioURL: prefersBackupAudioURL)
         self.durationHint = durationHint
         self.duration = durationHint
@@ -5209,7 +5209,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             resumeTarget = pendingResumeTime
         } else { resumeTarget = baseSource.resumeTime }
         guard resumeTarget.isFinite, resumeTarget > 0.25 else { return baseSource }
-        return baseSource.withResumeTime(resumeTarget)
+        return baseSource.withResumeTime(resumeTarget, preservingInitialDiagnostic: true)
     }
     private func seekRecoveryPreparationSource(targetTime: TimeInterval?) -> PlayerStreamSource {
         guard let targetTime, targetTime.isFinite, targetTime > 0.25 else { return streamSourceForPreparation() }
@@ -5337,6 +5337,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         } else if isBuffering { schedulePlaybackRecoveryWatchdog(reason: .stall) }
     }
     private func cancelStartupResumeCorrectionAfterUserSeek() {
+        if let token=streamSource.resumeMeasurement,
+           StartupTapMeasurementLedger.shared.active(token.tap,attempt:token.attempt) {
+            StartupTapMeasurementLedger.shared.invalidate(token.tap,reason:"userSeekBeforeResumeFrame")
+        }
         deferredStartupResumeTask?.cancel()
         deferredStartupResumeTask = nil
         cancelStartupResumeRetryTask()

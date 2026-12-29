@@ -3994,6 +3994,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     private var source: PlayerStreamSource?
     private var playbackGeneration = 0
+    private var resumeFrameObservation: (generation:Int, token:StartupResumeMeasurement)?
     private var tapAttempt:UUID?
     private var tapQualification=StartupDrawableQualification()
     private var tapPositionFence=StartupTapPositionFence()
@@ -4750,9 +4751,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         playbackGeneration &+= 1
         let generation = playbackGeneration
         #if !targetEnvironment(simulator)
-        if let intent=source.startupTapIntent,source.resumeTime>0.25{
-            StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"resume"])
-            StartupTapMeasurementLedger.shared.invalidate(intent,reason:"startupResumeExcluded")
+        resumeFrameObservation = nil
+        if let token=source.resumeMeasurement, StartupTapMeasurementLedger.shared.claimResumePreparation(token) {
+            resumeFrameObservation = (generation, token)
+            StartupTapMeasurementLedger.shared.stage(token.tap, attempt:token.attempt,name:"prepareMs",at:tapPrepareStartedAt)
         }
         if let intent=source.startupTapIntent, MPVStartupTapPositionSignal.allowsTapMeasurement(
             resumeTime:source.resumeTime,isAudioOnly:isAudioOnly,isLive:source.isLiveStream,isFile:primaryURL.isFileURL) {
@@ -6866,8 +6868,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     // acquired after current-generation video track + playback progression.
     // Exact frame pixels/PTS and obscuring SwiftUI overlays remain unknown.
     private func recordTapStage(_ name:String,at:Double=CACurrentMediaTime()){
-        guard let intent=source?.startupTapIntent,let attempt=tapAttempt else{return}
-        StartupTapMeasurementLedger.shared.stage(intent,attempt:attempt,name:name,at:at)
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            StartupTapMeasurementLedger.shared.stage(token.tap,attempt:token.attempt,name:name,at:at)
+        } else if let intent=source?.startupTapIntent, let attempt=tapAttempt {
+            StartupTapMeasurementLedger.shared.stage(intent,attempt:attempt,name:name,at:at)
+        }
     }
     private func clearTapDrawableMeasurement(){
         hostView.metalLayer.setPresentationHandler(slot:.startupTap,owner:ObjectIdentifier(self),handler:nil)
@@ -6879,6 +6885,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         tapVideoReconfigured=false;tapDrawableArmed=false;tapLastGate="awaitingPositionCache"
     }
     private func invalidateTapMeasurement(reason:String){
+        // An automatic initial seek is part of a history start. Explicit user seek is
+        // fenced in the view model; ordinary pause/background/navigation are not startup.
+        if reason != "seek", let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            if StartupTapMeasurementLedger.shared.active(token.tap,attempt:token.attempt) {
+                StartupTapMeasurementLedger.shared.invalidate(token.tap,reason:reason)
+            }
+            resumeFrameObservation=nil
+        }
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
         videoStartupAuthorizationSeed=nil
@@ -6889,6 +6904,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         clearTapDrawableMeasurement()
     }
     private func recordTapAttemptFailure(reason:String){
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            StartupTapMeasurementLedger.shared.recordAttemptFailure(token.tap,bvid:token.tap.bvid,cid:token.cid,attempt:token.attempt,reason:reason)
+        }
         videoRangeRelay?.cancelNativeBodyHealthSample()
         videoRangeRelay?.discardVideoStartupHandoff()
         videoStartupAuthorizationSeed=nil
@@ -7027,6 +7046,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             runtime?.markFirstFrameReported(generation: playbackGeneration)
         #endif
         let frameAt = CACurrentMediaTime()
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration {
+            let token=observation.token
+            StartupTapMeasurementLedger.shared.recordResumeFrame(token, source:.mpvEngine, at:frameAt)
+        }
         let sawPlaybackRestart = hasObservedPlaybackRestart
         let audioWaiting = isWaitingForExternalAudio
         // Snapshot reflects engine restart + external-audio gate only — NOT physical display presentation

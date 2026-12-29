@@ -85,6 +85,7 @@ import UIKit
     private var lastPlaybackFailureReason: HLSBridgeFailureReason?
     private var playbackGeneration = 0
     private var prepareRequestGeneration = 0
+    private var resumeFrameObservation: (generation:Int, item:ObjectIdentifier, token:StartupResumeMeasurement)?
     private var playbackIntentResetGeneration = 0
     private var playbackFailureRecoveryAttempts: [String: Int] = [:]
     private var isPlaybackFailureRecoveryInProgress = false
@@ -753,6 +754,10 @@ import UIKit
         isStartupFastStartActive = !prepared.isDirectLiveHLS || LiveHLSFastStartPolicy.activatesForDirectLiveHLS(
                 isDirectLiveHLS: prepared.isDirectLiveHLS, isLiveStream: source.isLiveStream)
         let item = prepared.item
+        resumeFrameObservation = nil
+        if let token = source.resumeMeasurement, StartupTapMeasurementLedger.shared.claimResumePreparation(token) {
+            resumeFrameObservation = (targetGeneration, ObjectIdentifier(item), token)
+        }
         configureStartupBuffering(for: item, source: source)
         if !isVideoSurfaceSuspendedForBackgroundPlayback {
             attachVideoOutput(to: item)
@@ -2722,6 +2727,11 @@ import UIKit
         let hasFreshBaseVideoFrame =
             sampledRenderedVideoTime(cachesFrameImage: true, prefersAsyncFrameCache: true) != nil
         guard isBaseLayerReady && hasFreshBaseVideoFrame else { return }
+        if let observation=resumeFrameObservation, observation.generation==playbackGeneration,
+           observation.item==ObjectIdentifier(item), isCurrentPlayerItem(item) {
+            StartupTapMeasurementLedger.shared.recordResumeFrame(observation.token, source:.avplayerEngine)
+            resumeFrameObservation=nil
+        }
         didReportFirstFrame = true
         hlsBridge?.endStartupMediaHedge()
         cancelTerminalStallWatchdog()
