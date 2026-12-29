@@ -1008,6 +1008,7 @@ extension UIApplication {
                 playbackOptions.macReferencePending?.retire()
             }
             referenceContentSwitchTask?.cancel()
+            clearPendingReferencePortraitStandby()
         } }
     }
     var isPlaybackTerminatedForNavigation = false
@@ -1039,7 +1040,13 @@ extension UIApplication {
     /// Comments and related videos are not reloaded while swiping; collapsing to the detail page loads them.
     var portraitFeedNeedsInlineContentReload = false
     var portraitFeedStandbyEntry: PortraitFeedStandbyEntry?
+    // Visual-only witness for a fully prepared item reserved during actual
+    // confirmed admission. The native range gate stays closed until exact bind.
+    var pendingReferencePortraitStandby:PortraitFeedStandbyEntry?
+    var pendingReferencePortraitStandbyOwnerID:UUID?
+    var pendingReferenceStandbyCancellables=Set<AnyCancellable>()
     var portraitFeedStandbyTask: Task<Void, Never>?
+    var referencePortraitStandbyCancellables=Set<AnyCancellable>()
     var manuallySelectedPageCID: Int?
     var hasStartedInitialLoad = false
     private var isInitialLoadInFlight = false
@@ -1139,7 +1146,13 @@ extension UIApplication {
         cleanupStablePlaybackBeforeDeinit?()
         playbackTransitionReleaseTask?.cancel()
         portraitFeedStandbyTask?.cancel()
+        referenceContentSwitchTask?.cancel()
+        if let pendingEntry=pendingReferencePortraitStandby {
+            pendingEntry.referencePreviewAuthority?.retire()
+            Task { @MainActor [player=pendingEntry.playerViewModel] in player.stop(reason:.deallocated) }
+        }
         if let standbyEntry = portraitFeedStandbyEntry {
+            standbyEntry.referencePreviewAuthority?.retire()
             Task { @MainActor [player = standbyEntry.playerViewModel] in player.stop(reason: .deallocated) }
         }
         if let transitionPlayer = playbackTransitionPlayerViewModel {
@@ -1369,7 +1382,9 @@ extension UIApplication {
         await loadFullDetailAndMetadata(priority: .userInitiated)
     }
     private func loadMacReferenceInitial(_ reference:MobileMacReferencePlaybackReceipt,
-        shouldResumePlayback:Bool?=nil,playbackRate:BiliPlaybackRate?=nil) {
+        shouldResumePlayback:Bool?=nil,playbackRate:BiliPlaybackRate?=nil,referenceStandby:PortraitFeedStandbyEntry?=nil) {
+        var standbyHandled=false
+        defer{if !standbyHandled{referenceStandby?.playerViewModel.stop(reason:.replacedByAnotherPlayer)}}
         guard !isPlaybackInvalidatedForNavigation else{return}
         if activeMacReferencePlan != nil {return}
         guard let cid=selectedCID,let plan=reference.take(bvid:detail.bvid,cid:cid),
@@ -1433,8 +1448,17 @@ extension UIApplication {
         let wantsPlayback=shouldResumePlayback ?? reference.initialWantsPlayback
         isAwaitingInitialManualPlayback = !wantsPlayback
         let rate=playbackRate ?? BiliPlaybackRate(rawValue:libraryStore.defaultPlaybackRate) ?? .x10
-        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:resume,shouldResumePlayback:wantsPlayback,
-            playbackRateOverride:rate)
+        let didInstallStandby:Bool
+        if let referenceStandby,resume==0 {
+            didInstallStandby=installReferencePortraitStandby(referenceStandby,reference:reference,plan:plan,
+                wantsPlayback:wantsPlayback,rate:rate)
+        }else{didInstallStandby=false}
+        standbyHandled=true
+        if !didInstallStandby {
+            referenceStandby?.playerViewModel.stop(reason:.replacedByAnotherPlayer)
+            updateStablePlayerViewModelIfNeeded(resumeTimeOverride:resume,shouldResumePlayback:wantsPlayback,
+                playbackRateOverride:rate)
+        }
         scheduleMacReferenceRenditionOptions(plan,receipt:reference)
         scheduleReferenceDetailSidecars(reference,wantsPlayback:wantsPlayback)
     }
@@ -1462,8 +1486,10 @@ extension UIApplication {
     /// User-selected part/episode and automatic/related advance share the
     /// same Catalog entry as Mac. UI resets and native teardown are adapters;
     /// no legacy detail fetch, PlayURL request, or preload owner is created.
-    func switchMacReferenceContent(to target:VideoItem,preferredCID:Int?) {
-        guard isMacReferenceRoute,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation else{return}
+    func switchMacReferenceContent(to target:VideoItem,preferredCID:Int?,referenceStandby:PortraitFeedStandbyEntry?=nil) {
+        guard isMacReferenceRoute,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation else{
+            referenceStandby?.playerViewModel.stop(reason:.replacedByAnotherPlayer);return
+        }
         let decision=SharedPlaybackEntryDecision.resolve(
             requestedEntry:target.isPGCEpisode || target.prefersPGCPlaceholder ? .manualPage:nil,
             explicitResume:false,preferredCID:preferredCID,previousBVID:detail.bvid,nextBVID:target.bvid,
@@ -1472,17 +1498,21 @@ extension UIApplication {
         let defaultRate=BiliPlaybackRate(rawValue:libraryStore.defaultPlaybackRate) ?? .x10
         let rate=decision.retainsRate ? (stablePlayerViewModel?.playbackRate ?? defaultRate):defaultRate
         saveCurrentPlaybackProgressBeforeContentSwitch()
+        clearPendingReferencePortraitStandby()
         let pending:MobileMacReferencePending
         do {
             pending=try preferredCID.map{try api.macReferenceCoordinator.beginPart(video:target,cid:$0,entryDecision:decision)}
                 ?? api.macReferenceCoordinator.beginCard(video:target,entryDecision:decision)
         }catch{
+            referenceStandby?.playerViewModel.stop(reason:.replacedByAnotherPlayer)
             transientFeedbackToast=VideoDetailTransientToast(message:"Mac 参考后端：\(error.localizedDescription)")
             return
         }
         referenceContentSwitchTask?.cancel()
         activeMacReferencePending?.retire()
         activeMacReferencePending=pending
+        pendingReferencePortraitStandby=referenceStandby
+        pendingReferencePortraitStandbyOwnerID=referenceStandby == nil ? nil:pending.id
         didEnterMacReferenceRoute=true;supersededInitialReferenceReceipt=true
         activeMacReferenceReceipt=nil;activeMacReferencePlan=nil
         cancelBackgroundTasks()
@@ -1491,10 +1521,16 @@ extension UIApplication {
         detail=target;selectedCID=preferredCID ?? target.cid
         hasResolvedDetailMetadata=false
         state = .loading;playURLState = .loading
+        observePendingReferencePortraitStandbyScope()
         let wantsPlayback=pending.initialWantsPlayback
         referenceContentSwitchTask=Task(priority:.userInitiated){[weak self] in
+            var deliveredStandby=false
+            defer{if !deliveredStandby{referenceStandby?.playerViewModel.stop(reason:.replacedByAnotherPlayer)}}
             guard let self else{return}
             defer{
+                if self.pendingReferencePortraitStandbyOwnerID==pending.id {
+                    self.clearPendingReferencePortraitStandby(stopsPending:!deliveredStandby)
+                }
                 if self.activeMacReferencePending===pending {
                     self.activeMacReferencePending=nil;self.referenceContentSwitchTask=nil
                 }
@@ -1515,7 +1551,8 @@ extension UIApplication {
                             ownerID:self.startupDiagnosticsOwnerID,expectedTapID:intent.id)
                     }
                 }
-                self.loadMacReferenceInitial(reference,shouldResumePlayback:wantsPlayback,playbackRate:rate)
+                deliveredStandby=true
+                self.loadMacReferenceInitial(reference,shouldResumePlayback:wantsPlayback,playbackRate:rate,referenceStandby:referenceStandby)
             }catch{
                 guard self.activeMacReferencePending===pending,!Task.isCancelled,!self.isPlaybackInvalidatedForNavigation else{return}
                 self.recordReferencePendingFailure(error,pending:pending)
