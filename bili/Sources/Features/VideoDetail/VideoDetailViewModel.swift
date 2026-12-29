@@ -850,9 +850,10 @@ extension UIApplication {
     ) {
         self.detail = seedVideo
         let explicitCID=playbackOptions.initialSelectedPageCID
-        self.selectedCID = explicitCID ?? seedVideo.historyCID ?? seedVideo.cid ?? seedVideo.pages?.first?.cid
-        if let initialCID = self.selectedCID, initialCID > 0 {
-            self.legacySessionBoundCID = initialCID
+        let initialSelectedCID = explicitCID ?? seedVideo.historyCID ?? seedVideo.cid ?? seedVideo.pages?.first?.cid
+        self.selectedCID = initialSelectedCID
+        if let initialSelectedCID, initialSelectedCID > 0 {
+            self.legacySessionBoundCID = initialSelectedCID
         }
         self.manuallySelectedPageCID=explicitCID
         if explicitCID != nil{self.didResolveCloudHistoryResume=true}
