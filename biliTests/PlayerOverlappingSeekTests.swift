@@ -32,6 +32,12 @@ import XCTest
             engine.onFirstFrame?(12)
             XCTAssertTrue(player.hasPresentedPlayback)
             if playing { engine.play() }
+            if intervention == .initiallyPaused {
+                // Deliberately deliver the first-frame callback while native
+                // transport and user intent are paused; visible phase may be stale.
+                XCTAssertFalse(player.wantsAutoplay)
+                XCTAssertFalse(engine.snapshot(durationHint:600).isPlaying)
+            }
             let before=activationCount
             player.beginUserScrubInteraction()
             XCTAssertFalse(engine.canActivatePlaybackAudio,"A preview alone must not authorize muted transport")
@@ -67,6 +73,46 @@ import XCTest
                 XCTAssertFalse(player.allowsCommittedSeekRevealAudioActivation(for:engine))
                 XCTAssertEqual(activationCount,before,"External loss, user pause or paused scrub never reactivates")
             }
+        }
+    }
+    func testExplicitPauseBeforeLateFirstFrameCannotAuthorizeScrubOrDirectSliderResume() async throws {
+        for beginsDrag in [true,false] {
+            ActivePlaybackCoordinator.shared.stopActivePlayback()
+            var activationCount = 0
+            let session = PlaybackAudioSession(deactivate:{ true },activate:{
+                activationCount += 1
+                return true
+            })
+            let engine = MPVPlayerRenderingEngine(audioSession:session)
+            let player = PlayerStateViewModel(videoURL:nil,audioURL:nil,title:"late first-frame pause fixture",
+                referer:"https://example.invalid",durationHint:600,engine:engine)
+            player.debugApplicationStateOverride = .active
+            let surface = VideoSurfaceContainerView()
+            defer {
+                player.stop()
+                ActivePlaybackCoordinator.shared.unregister(player)
+                _ = surface
+            }
+            engine.debugConfigurePresentationPlaybackState(wantsPlayback:true,isMPVPaused:false,didReportFirstFrame:false)
+            player.attachSurface(surface,prefersNativePlaybackControls:false)
+            ActivePlaybackCoordinator.shared.activate(player)
+            player.setPlaybackIntent(true)
+            engine.play()
+            player.pause()
+            // Native paused state arrives before a queued first-frame callback.
+            engine.debugConfigurePresentationPlaybackState(wantsPlayback:false,isMPVPaused:true)
+            engine.onFirstFrame?(12)
+            XCTAssertTrue(player.hasPresentedPlayback)
+            XCTAssertFalse(player.wantsAutoplay)
+            XCTAssertFalse(engine.snapshot(durationHint:600).isPlaying)
+            let before = activationCount
+            if beginsDrag { player.beginUserScrubInteraction() }
+            player.seekAfterSliderCommit(to:0.55)
+            try await wait { !player.isUserSeeking }
+            XCTAssertFalse(player.wantsAutoplay)
+            XCTAssertFalse(engine.debugWantsPlaybackForTest)
+            XCTAssertFalse(player.allowsCommittedSeekRevealAudioActivation(for:engine))
+            XCTAssertEqual(activationCount,before)
         }
     }
     #endif
