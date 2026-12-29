@@ -191,12 +191,8 @@ nonisolated enum MacMPVRecoveryPolicy {
     /// not an unrelated prior address. Do not increase the initial plan budget.
     static func startupRouteCandidates(preferred: URL, planned: [URL], stream: DASHStream,
         excluded: Set<URL>,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> [URL] {
-        let declared = Set(([URL(string:stream.baseURL)].compactMap{$0} + stream.backupPlayURLs))
-        let eligible = ([preferred] + planned).removingDuplicates().filter {
-            declared.contains($0) && !excluded.contains($0) && BiliDeclaredMediaPolicy.acceptsRelay($0)
-                && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN)
-        }
-        return Array(eligible.prefix(min(3, planned.count)))
+        SharedReferenceDASHPreparation.orderedVideoCandidates(preferred:preferred,planned:planned,stream:stream,
+            excluded:excluded,excludeBiliMCDN:excludeBiliMCDN)
     }
 
     static func selectSameRepresentationAlternate(
