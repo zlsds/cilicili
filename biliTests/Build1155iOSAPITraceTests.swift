@@ -182,6 +182,113 @@ final class Build1155iOSAPITraceTests: XCTestCase {
         }
     }
 
+    func testActualWBIAdapterAndCoordinatorEmitOrderedOwnerStages() async throws {
+        let session=makeMockSession()
+        let (api,namespace)=try await MainActor.run{try Self.makeIsolatedAPIClient(session:session)}
+        defer { UserDefaults(suiteName:namespace)?.removePersistentDomain(forName:namespace) }
+        let bvid="BVWBIStage1157",cid=7265157,q=80
+        let counts=OSAllocatedUnfairLock(initialState:0)
+        StubPlayURLProtocol.handler={ request in
+            let url=try XCTUnwrap(request.url)
+            if url.path=="/x/web-interface/nav" {
+                let resp=try XCTUnwrap(HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",headerFields:nil))
+                let nav="""
+                {"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}
+                """
+                return(resp,Data(nav.utf8))
+            }
+            guard url.path=="/x/player/wbi/playurl" else{throw URLError(.unsupportedURL)}
+            counts.withLock{$0+=1}
+            let (response,body)=try Self.makePlayURLJSONResponse(for:url,marker:"wbi-owner-stages")
+            // Force the existing detached decoder branch without changing media.
+            return(response,body+Data(repeating:32,count:9_000))
+        }
+        let snapshot=api.requestSnapshot(purpose:.playback)
+        let platform=snapshot.playbackStreamSourcePreference.cachePlatform
+        let key=PlayURLCacheKey(bvid:bvid,cid:cid,requestedQuality:q,audioLanguage:"default",fnval:"4048",fnver:"0",
+            platform:BiliAPIClient.playURLCachePlatform(platform,requestedQuality:q,isStartup:true),startupPage:nil)
+        let scope=PlayURLCacheLoginScope(isLoggedIn:snapshot.isLoggedIn,userMID:snapshot.currentUserMID,
+            guestModeEnabled:snapshot.guestModeEnabled,credentialVersion:snapshot.playbackCredentialVersion)
+        let trace=BiliPlayURLRequestTraceContext(bvid:bvid,cid:cid)
+        let result=try await BiliPlayURLRequestTraceContext.$current.withValue(trace) {
+            try await api.fetchPlayURLWithPendingRequest(cacheKey:key,scope:scope,bvid:bvid,cid:cid,
+                requestedQuality:q,source:"fixture",cachePlatform:platform,isStartup:true) {
+                try await api.fetchPiliPlusStyleStartupPlayURL(bvid:bvid,cid:cid,requestedQuality:q)
+            }
+        }
+        XCTAssertEqual(result.startupCIDBoundIdentity,.init(bvid:bvid,cid:cid))
+        XCTAssertEqual(counts.withLock{$0},1)
+        let snap=trace.snapshot()
+        XCTAssertEqual(snap.coordinatorOrigin,.ownerRequest)
+        XCTAssertEqual(snap.matchedRequestCount,1)
+        let finish=try XCTUnwrap(snap.singleObservedOwnerHTTPFinishAt)
+        let decodeStart=try XCTUnwrap(snap.singleOwnerDecodeStartAt)
+        let decodeFinish=try XCTUnwrap(snap.singleOwnerDecodeFinishAt)
+        let decode=try XCTUnwrap(snap.singleOwnerDecodeReturnedAt)
+        let selected=try XCTUnwrap(snap.singleOwnerWBISelectionAt)
+        let published=try XCTUnwrap(snap.singleOwnerCoordinatorPublishAt)
+        let resumed=try XCTUnwrap(snap.singleOwnerCoordinatorResumeAt)
+        XCTAssertGreaterThanOrEqual(decodeStart,finish)
+        XCTAssertGreaterThanOrEqual(decodeFinish,decodeStart)
+        XCTAssertGreaterThanOrEqual(decode,decodeFinish)
+        XCTAssertGreaterThanOrEqual(selected,decode)
+        XCTAssertGreaterThanOrEqual(published,selected)
+        XCTAssertGreaterThanOrEqual(resumed,published)
+    }
+
+    func testDecodeObserverCoversInlineAndDetachedParserWithoutAddingRequests() async throws {
+        struct Fixture:Decodable,Sendable {let code:Int}
+        for padding in [0,9_000] {
+            let stamps=OSAllocatedUnfairLock(initialState:[(Bool,Double)]())
+            let body=Data("{\"code\":0}".utf8)+Data(repeating:32,count:padding)
+            let result:Fixture=try await BiliAPIClient.decode(body,priority:URLSessionTask.highPriority,
+                decodeObserver:{started,at in stamps.withLock{$0.append((started,at))}})
+            XCTAssertEqual(result.code,0)
+            let values=stamps.withLock{$0}
+            XCTAssertEqual(values.map{$0.0},[true,false])
+            XCTAssertGreaterThanOrEqual(values[1].1,values[0].1)
+        }
+    }
+
+    func testOwnerDecodeSelectionPublishResumeRequireSingleExactHTTP() throws {
+        let bvid="BVStageScope",cid=9771
+        let request=URLRequest(url:try XCTUnwrap(URL(string:"https://api.bilibili.com/x/player/wbi/playurl?bvid=\(bvid)&cid=\(cid)")))
+        let trace=BiliPlayURLRequestTraceContext(bvid:bvid,cid:cid)
+        trace.recordCoordinatorOwnerRequest(bvid:bvid,cid:cid)
+        let token=try XCTUnwrap(trace.beginResume(for:request,at:100))
+        trace.recordFinish(token:token,succeeded:true,at:100.09)
+        trace.recordOwnerStage(.coordinatorResume,bvid:bvid,cid:cid,at:100.10)
+        trace.recordOwnerStage(.wbiSelection,bvid:bvid,cid:cid,at:100.10)
+        XCTAssertNil(trace.snapshot().singleOwnerWBISelectionAt)
+        let observe=try XCTUnwrap(trace.ownerDecodeObserver(for:request))
+        observe(true,100.101);observe(false,100.109)
+        trace.recordOwnerDecodeReturned(request,at:100.11)
+        trace.recordOwnerStage(.wbiSelection,bvid:bvid,cid:cid+1,at:100.12)
+        XCTAssertNil(trace.snapshot().singleOwnerWBISelectionAt)
+        trace.recordOwnerStage(.wbiSelection,bvid:bvid,cid:cid,at:100.12)
+        trace.recordOwnerStage(.coordinatorPublish,bvid:bvid,cid:cid,at:100.14)
+        trace.recordOwnerStage(.coordinatorResume,bvid:bvid,cid:cid,at:100.15)
+        let snap=trace.snapshot()
+        XCTAssertEqual(snap.singleOwnerDecodeStartAt,100.101)
+        XCTAssertEqual(snap.singleOwnerDecodeFinishAt,100.109)
+        XCTAssertEqual(snap.singleOwnerDecodeReturnedAt,100.11)
+        XCTAssertEqual(snap.singleOwnerWBISelectionAt,100.12)
+        XCTAssertEqual(snap.singleOwnerCoordinatorPublishAt,100.14)
+        XCTAssertEqual(snap.singleOwnerCoordinatorResumeAt,100.15)
+        let fields=StartupPlayURLCandidateTrace(source:.foreground,rawResultAt:100.16,
+            readyPublishedAt:nil,verifiedProofPassAt:nil,httpTrace:snap)
+            .committedFields(tapAt:100,variantSelectAt:100.17,adoptAt:100.18)
+        XCTAssertEqual(fields["apiObservedOwnerDecodeReturnedMs"],"110.0")
+        XCTAssertEqual(fields["apiObservedOwnerCoordinatorResumeMs"],"150.0")
+        trace.recordUnprovenPlayURLActivity()
+        XCTAssertNil(trace.snapshot().singleOwnerDecodeStartAt)
+        XCTAssertNil(trace.snapshot().singleOwnerDecodeFinishAt)
+        XCTAssertNil(trace.snapshot().singleOwnerDecodeReturnedAt)
+        XCTAssertNil(trace.snapshot().singleOwnerWBISelectionAt)
+        XCTAssertNil(trace.snapshot().singleOwnerCoordinatorPublishAt)
+        XCTAssertNil(trace.snapshot().singleOwnerCoordinatorResumeAt)
+    }
+
     func testMultiRequestRaceRetryIncompleteFailedAndUnprovenLegsStayUnknown() async throws {
         let bvid = "BV1RaceRetry99"
         let cid = 778899

@@ -3,6 +3,47 @@ import XCTest
 @testable import bili
 
 final class VideoDefaultQualitySelectionTests: H264PlaybackTestCase {
+    func testSharedWBIResponsePreparationBuildsOnceAndPreservesDenialsCIDAndQuality() throws {
+        let json="""
+        {"quality":80,"accept_quality":[112,80],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}
+        """
+        let data=try JSONDecoder().decode(PlayURLData.self,from:Data(json.utf8))
+        let policy=PlayURLData.CanonicalVariantProjection.Policy(cdnPreference:.automatic,
+            codecPreference:.forceH264,requiresHardwareDecode:false,prefersBackupAudioURL:false,
+            declaredNetwork:nil,isCellularNetwork:false,excludeBiliMCDN:true)
+        var buildCount=0
+        func build(_ raw:PlayURLData,_ p:PlayURLData.CanonicalVariantProjection.Policy)->[PlayVariant] {
+            buildCount+=1
+            return raw.playVariants(cdnPreference:p.cdnPreference,codecPreference:p.codecPreference,
+                requiresHardwareDecode:p.requiresHardwareDecode,prefersBackupAudioURL:p.prefersBackupAudioURL,
+                declaredNetwork:p.declaredNetwork,isCellularNetwork:p.isCellularNetwork,excludeBiliMCDN:p.excludeBiliMCDN)
+        }
+        let prepared=try SharedPlayURLCodecPolicy.preparePiliPlusResponse(data,policy:policy,requestedQuality:80,buildVariants:build)
+        XCTAssertEqual(prepared.selectedQuality,80)
+        let bound=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(prepared.data,projection:prepared.projection,
+            selectedQuality:prepared.selectedQuality,requestedQuality:80,bvid:"BVSharedWBI1",cid:123)
+        XCTAssertEqual(bound.quality,80)
+        XCTAssertEqual(bound.data.startupCIDBoundIdentity,.init(bvid:"BVSharedWBI1",cid:123))
+        XCTAssertTrue(bound.data.targetQualityAvailabilitySummary(80,responseProjection:prepared.projection).contains("playable=yes"))
+        XCTAssertEqual(buildCount,1)
+        let missing=try SharedPlayURLCodecPolicy.preparePiliPlusResponse(data,policy:policy,requestedQuality:112,buildVariants:build)
+        XCTAssertEqual(missing.selectedQuality,80)
+        XCTAssertThrowsError(try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(missing.data,projection:missing.projection,
+            selectedQuality:missing.selectedQuality,requestedQuality:112,bvid:"BVSharedWBI1",cid:123)){
+            XCTAssertTrue($0 is SharedPlayURLTargetUnavailableError)
+        }
+        XCTAssertEqual(buildCount,2)
+        for code in [-351,-352] {
+            let denial=try JSONDecoder().decode(PlayURLData.self,from:Data("{\"code\":\(code)}".utf8))
+            XCTAssertThrowsError(try SharedPlayURLCodecPolicy.preparePiliPlusResponse(denial,policy:policy,requestedQuality:80,buildVariants:build)){
+                guard case .api(let actual,_)=($0 as? BiliAPIError) else{return XCTFail("service denial changed: \($0)")}
+                XCTAssertEqual(actual,code)
+            }
+        }
+        XCTAssertEqual(buildCount,2,"inner service denials must not build media projections")
+    }
+
+
     func testSelectsConfiguredQualityWhenAvailable() {
         let selected = VideoDetailViewModel.preferredPlayableVariant(
             in: [variant(quality: 112), variant(quality: 80)], preferredQuality: 112)
