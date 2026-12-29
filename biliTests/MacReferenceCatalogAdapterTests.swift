@@ -666,6 +666,7 @@ import XCTest
     func testSupersedeActualHeldViewCannotPublishOldOwnerOrStartOldWBI() async throws {
         try await run(knownCID:false,pendingCase:.supersedeHeld)
     }
+    #endif
     private func waitForFixtureEvent(_ event:String) async throws {
         for _ in 0..<300 {
             if MacReferenceHTTPFixture.events().contains(event){return}
@@ -674,7 +675,6 @@ import XCTest
         XCTFail("missing actual URLProtocol event: \(event)")
         throw URLError(.timedOut)
     }
-    #endif
     private final class TraceBox {var trace:DesktopCatalog.ReferenceTrace?}
     #if os(iOS) && DEBUG
     @MainActor private final class ReferencePlatformFailureGate {
