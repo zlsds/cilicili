@@ -1451,6 +1451,23 @@ struct RootTabView: View {
     func restoreFromInAppMiniPlayer(_ video: VideoItem) {
         let coordinator = InAppMiniPlayerCoordinator.shared
         let retained=coordinator.activeSession
+        if let retained,retained.playerViewModel.explicitOfflineProgressEntryID != nil {
+            guard retained.video.bvid==video.bvid,let route=retained.currentExplicitOfflineRoute,
+                  let token=coordinator.beginRestoreToDetail() else {
+                playbackLinkIssue="本地小窗文件已失效，请重新打开下载文件。";return
+            }
+            AppOrientationLock.restorePortrait()
+            var transaction=Transaction();transaction.disablesAnimations=true
+            withTransaction(transaction){
+                if !didConsumeStartupVideo{didConsumeStartupVideo=true}
+                appendActiveRootRoute(route)
+            }
+            Task{@MainActor in
+                try? await Task.sleep(nanoseconds:1_500_000_000)
+                coordinator.endRestoreToDetailIfNeeded(token:token)
+            }
+            return
+        }
         let exactReferenceCID=retained.flatMap{$0.video.bvid==video.bvid && $0.currentReferenceContext != nil ? $0.selectedCID:nil}
         guard exactReferenceCID != nil || coordinator.hasRetainedSession(for: video),
             let restoreToken = coordinator.beginRestoreToDetail()
@@ -1501,6 +1518,18 @@ struct RootTabView: View {
         return released && !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID)
     }
     func restoreVideoPlaybackUIForPictureInPicture(_ video: VideoItem) async -> Bool {
+        if let session=SystemMiniPlayerCoordinator.shared.activeSession,
+           session.playerViewModel.explicitOfflineProgressEntryID != nil {
+            guard session.video.bvid==video.bvid,let route=session.currentExplicitOfflineRoute else {
+                playbackLinkIssue="本地小窗文件已失效，请重新打开下载文件。";return false
+            }
+            let player=session.playerViewModel
+            let restored=await restorePictureInPictureRoute(route,
+                beforeAppend:{if !didConsumeStartupVideo{didConsumeStartupVideo=true}},maxAttempts:25){
+                    SystemMiniPlayerCoordinator.shared.activeSession?.playerViewModel !== player
+                }
+            return restored && SystemMiniPlayerCoordinator.shared.activeSession?.playerViewModel !== player
+        }
         if let session=SystemMiniPlayerCoordinator.shared.activeSession,session.video.bvid==video.bvid,
            session.currentReferenceContext != nil,let cid=session.selectedCID {
             let route=PlaybackLinkVideoPartRoute(video:video,selectedCID:cid,commentAnchor:nil)

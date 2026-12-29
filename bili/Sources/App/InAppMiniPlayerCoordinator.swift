@@ -456,7 +456,14 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
             session.liveRoom == nil,
             SystemMiniPlayerCoordinator.matches(session: session, targetVideo: targetVideo,explicitCID:explicitCID)
         else { return nil }
-
+        return claimVerifiedSession(session)
+    }
+    func claimExplicitOfflineSession(_ route:ExplicitOfflineRetainedRoute)->SystemMiniPlayerCoordinator.RetainedSession? {
+        guard let session=activeSession,SystemMiniPlayerCoordinator.matchesExplicitOffline(session:session,route:route) else{return nil}
+        return claimVerifiedSession(session)
+    }
+    private func claimVerifiedSession(_ session:SystemMiniPlayerCoordinator.RetainedSession)->SystemMiniPlayerCoordinator.RetainedSession? {
+        guard activeSession?.playerViewModel===session.playerViewModel else{return nil}
         let player = session.playerViewModel
         let playerID = ObjectIdentifier(player)
         player.beginSurfaceMigrationHold()

@@ -52,7 +52,26 @@ import UIKit
             else{return nil}
             return context
         }
+        @MainActor var currentExplicitOfflineRoute:ExplicitOfflineRetainedRoute? {
+            verifiedExplicitOfflineRoute(in:.shared)
+        }
+        @MainActor func verifiedExplicitOfflineRoute(in store:OfflineVideoCacheStore)->ExplicitOfflineRetainedRoute? {
+            guard liveRoom==nil,!playerViewModel.isTerminated,playerViewModel.referencePlaybackContext==nil,
+                  let cid=selectedCID,cid>0,let entryID=playerViewModel.explicitOfflineProgressEntryID,
+                  playerViewModel.metricsID==video.bvid,currentPlayURLData==nil,
+                  let (entry,variant)=store.verifiedExplicitLocalPlayback(bvid:video.bvid,cid:cid),entry.id==entryID,
+                  selectedPlayVariant?.videoURL==variant.videoURL,selectedPlayVariant?.audioURL==variant.audioURL,
+                  playerViewModel.videoStreamURL==variant.videoURL,playerViewModel.audioStreamURL==variant.audioURL else{return nil}
+            return .init(video:video,cid:cid,entryID:entryID,playerOwnerID:playerViewModel.referencePlaybackOwnerID)
+        }
         @MainActor func flushOwnedHistory() {
+            if let entryID=playerViewModel.explicitOfflineProgressEntryID {
+                if currentExplicitOfflineRoute != nil {
+                    OfflineVideoCacheStore.shared.saveExplicitLocalProgress(entryID:entryID,bvid:video.bvid,
+                        videoURL:playerViewModel.videoStreamURL,audioURL:playerViewModel.audioStreamURL,time:playerViewModel.currentTime)
+                }
+                return // even an invalidated local file cannot fall through to a cloud writer
+            }
             if playerViewModel.saveReferenceHistoryProgress(playerViewModel.currentTime,
                 duration:playerViewModel.duration,bvid:video.bvid,cid:selectedCID,closing:true) {return}
             guard recordsPlaybackHistory else{return}
@@ -78,6 +97,11 @@ import UIKit
     }
     func claimSessionIfMatching(for targetVideo: VideoItem,explicitCID:Int?=nil) -> RetainedSession? {
         claimMatchingSession { Self.matches(session: $0, targetVideo: targetVideo,explicitCID:explicitCID) }
+    }
+    func claimExplicitOfflineSession(_ route:ExplicitOfflineRetainedRoute)->RetainedSession? {
+        // A stale local restoration must not stop an unrelated newer PiP.
+        guard let session=activeSession,Self.matchesExplicitOffline(session:session,route:route) else{return nil}
+        return claimMatchingSession{Self.matchesExplicitOffline(session:$0,route:route)}
     }
     private func claimMatchingSession(_ predicate: (RetainedSession) -> Bool) -> RetainedSession? {
         guard let session = activeSession else { return nil }
@@ -335,7 +359,16 @@ import UIKit
         currentReferenceSession(bvid:targetVideo.bvid.isEmpty ? nil:targetVideo.bvid,
             aid:targetVideo.aid,explicitCID:explicitCID ?? targetVideo.cid) != nil
     }
+    static func matchesExplicitOffline(session:RetainedSession,route:ExplicitOfflineRetainedRoute,
+                                       store:OfflineVideoCacheStore = .shared)->Bool {
+        guard let current=session.verifiedExplicitOfflineRoute(in:store) else{return false}
+        return current.video.bvid==route.video.bvid && current.cid==route.cid && current.entryID==route.entryID
+            && current.playerOwnerID==route.playerOwnerID
+    }
     static func matches(session: RetainedSession, targetVideo: VideoItem,explicitCID:Int?=nil) -> Bool {
+        // Ordinary online opens never borrow an explicit local player, even
+        // if that BVID/CID matches. Only a typed local restore claims it.
+        if session.playerViewModel.explicitOfflineProgressEntryID != nil{return false}
         if session.playerViewModel.referencePlaybackContext != nil || MacReferencePlaybackMode.isEnabled {
             guard session.currentReferenceContext != nil else{return false}
         }

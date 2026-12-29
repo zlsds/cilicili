@@ -261,6 +261,10 @@ extension VideoDetailViewModel {
     func retryPlayURL() async {
         guard !isPlaybackTerminatedForNavigation else { return }
         if isMacReferenceRoute {await reloadMacReferencePlayback();return}
+        if let offlineCID=playbackOptions.explicitOfflineCID {
+            isPlaybackInvalidatedForNavigation=false
+            loadExplicitOfflinePlayback(cid:selectedCID ?? offlineCID);return
+        }
         isPlaybackInvalidatedForNavigation = false
         resetPlaybackRecoveryBudgetsForExplicitUserRetry()
         await loadPlayURL()
@@ -310,6 +314,7 @@ extension VideoDetailViewModel {
     }
     func loadPlayURL(entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil,authoritativeDemand:MobileAuthoritativeDemandOwner?=nil) async {
         if let offlineCID=playbackOptions.explicitOfflineCID {
+            if playbackOptions.explicitOfflineRetainedRoute != nil,stablePlayerViewModel==nil{return}
             loadExplicitOfflinePlayback(cid:selectedCID ?? offlineCID)
             return
         }
