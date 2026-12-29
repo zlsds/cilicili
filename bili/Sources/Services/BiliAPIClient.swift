@@ -419,7 +419,8 @@ nonisolated final class BiliAPIClient: @unchecked Sendable {
               let mid = playback.currentUserMID, mid > 0 else { return nil }
         return .init(accountMID: mid, credentialVersion: version,
             networkGeneration: NetworkPathSnapshot.shared.networkGeneration,
-            configured: playback.playbackStreamSourcePreference)
+            configured: playback.playbackStreamSourcePreference,
+            requestedQuality:playback.effectivePreferredVideoQuality ?? LibraryStore.defaultPreferredVideoQuality)
     }
     nonisolated func requestSnapshot(purpose: BiliAccountPurpose = .main) -> RequestSnapshot {
         let settings = libraryStore.threadSafeRequestSettings()

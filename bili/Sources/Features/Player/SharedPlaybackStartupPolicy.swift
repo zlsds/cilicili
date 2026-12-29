@@ -277,6 +277,7 @@ nonisolated struct SharedForegroundLinkScope: Equatable, Sendable {
     let credentialVersion: Int
     let networkGeneration: UInt64
     let configured: PlaybackStreamSourcePreference
+    let requestedQuality: Int
     func matches(_ origin: MPVExhaustedAudioLaneRecovery.OriginScope, bvid: String, cid: Int) -> Bool {
         origin.bvid == bvid && origin.cid == cid && origin.accountMID == accountMID
             && origin.credentialVersion == credentialVersion && origin.networkGeneration == networkGeneration
@@ -288,32 +289,33 @@ nonisolated struct SharedForegroundLinkScope: Equatable, Sendable {
 /// part selection. It is issued only from authoritative, unambiguous /view.
 nonisolated final class SharedForegroundLinkReceipt: Hashable, @unchecked Sendable {
     private let id = UUID()
-    let bvid: String
-    let cid: Int
-    let scope: SharedForegroundLinkScope
-    private let verifiedAt: UInt64
+    private let verifiedPart: SharedVerifiedLinkPartClaim<SharedForegroundLinkScope>
+    var bvid: String { verifiedPart.part.bvid }
+    var cid: Int { verifiedPart.part.cid }
+    var scope: SharedForegroundLinkScope { verifiedPart.scope }
+    private var verifiedAt: UInt64 { verifiedPart.verifiedAt }
     private let lock = NSLock()
     private var boundOwner: UUID?
     private var boundLoadID: UInt64?
     private var spent = false
-    private init(bvid: String, cid: Int, scope: SharedForegroundLinkScope, verifiedAt: UInt64) {
-        self.bvid = bvid; self.cid = cid; self.scope = scope; self.verifiedAt = verifiedAt
+    private init(verifiedPart: SharedVerifiedLinkPartClaim<SharedForegroundLinkScope>) {
+        self.verifiedPart = verifiedPart
     }
     static func == (lhs: SharedForegroundLinkReceipt, rhs: SharedForegroundLinkReceipt) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
     static func verified(admission: BiliPlaybackLinkAdmission, authoritativeBVID: String, authoritativeAID: Int?,
         defaultCID: Int?, pages: [VideoPage]?, capturedScope: SharedForegroundLinkScope?,
         currentScope: SharedForegroundLinkScope?, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> SharedForegroundLinkReceipt? {
-        guard let scope = capturedScope, currentScope == scope, scope.accountMID > 0,
-              now <= UInt64.max - 20_000_000_000,
-              let part = try? admission.verifiedPart(actualBVID: authoritativeBVID, actualAID: authoritativeAID,
-                  defaultCID: defaultCID, pages: pages), part.bvid == authoritativeBVID,
-              BiliVideoID.extractBVID(from: part.bvid) == part.bvid,
-              let pages, let selected = pages.first(where: { $0.cid == part.cid }),
+        guard let scope = capturedScope, scope.accountMID > 0, scope.requestedQuality > 0,
+              let verified = SharedVerifiedLinkPartClaim.verified(admission:admission,
+                authoritativeBVID:authoritativeBVID,authoritativeAID:authoritativeAID,defaultCID:defaultCID,
+                pages:pages,capturedScope:scope,currentScope:currentScope,now:now),
+              BiliVideoID.extractBVID(from: verified.part.bvid) == verified.part.bvid,
+              let pages, let selected = pages.first(where: { $0.cid == verified.part.cid }),
               let number = selected.page, number > 0,
-              pages.filter({ $0.cid == part.cid }).count == 1,
+              pages.filter({ $0.cid == verified.part.cid }).count == 1,
               pages.filter({ $0.page == number }).count == 1 else { return nil }
-        return .init(bvid: part.bvid, cid: part.cid, scope: scope, verifiedAt: now)
+        return .init(verifiedPart: verified)
     }
     /// Bind the first logical load only. A later same-CID part control, recovery
     /// or replacement cannot obtain the initial link's privilege, even if its
@@ -337,13 +339,13 @@ nonisolated final class SharedForegroundLinkReceipt: Hashable, @unchecked Sendab
     /// Must be called at the exact final committed manifest, not while pending.
     func take(owner: UUID, loadID: UInt64, bvid: String, cid: Int, entry: PlaybackLoadEntryIntent,
         cacheMiss: Bool, foreground: Bool, currentScope: SharedForegroundLinkScope?,
-        transportOwnerID: UUID?, response: MPVExhaustedAudioLaneRecovery.ResponseOrigin?,
+        requestedQuality: Int, transportOwnerID: UUID?, response: MPVExhaustedAudioLaneRecovery.ResponseOrigin?,
         now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> SharedForegroundStartupGrant? {
         lock.withLock {
             guard !spent, boundOwner == owner, boundLoadID == loadID else { return nil }
             spent = true
-            guard !Task.isCancelled, let response, currentScope == scope, now >= verifiedAt,
-                  now - verifiedAt <= 20_000_000_000,
+            guard verifiedPart.take(bvid:bvid,cid:cid,currentScope:currentScope,now:now),
+                  requestedQuality == scope.requestedQuality, let response,
                   let transportOwnerID, let proof = response.foregroundTransportOwner,
                   proof.ownerID == transportOwnerID, proof.startedAt >= verifiedAt,
                   proof.startedAt <= now else { return nil }

@@ -1317,8 +1317,11 @@ extension VideoDetailViewModel {
             return receipt.take(owner: startupDiagnosticsOwnerID, loadID: owner.loadID,
                 bvid: bvid, cid: cid, entry: owner.entryIntent,
                 cacheMiss: source == "network" && cacheOwner == nil, foreground: foreground,
-                currentScope: api.foregroundLinkScope(), transportOwnerID:foregroundTransportOwnerID,
-                response: data.audioRecoveryLaneOrigin)
+                currentScope: api.foregroundLinkScope(),
+                requestedQuality:owner.context.preferredQuality
+                    ?? api.requestSnapshot(purpose:.playback).effectivePreferredVideoQuality
+                    ?? LibraryStore.defaultPreferredVideoQuality,
+                transportOwnerID:foregroundTransportOwnerID,response: data.audioRecoveryLaneOrigin)
         }()
         applyPlayerForLoadedPlayURL(resumeTime:resumeTime, foregroundGrant: foregroundGrant)
         let afterPlayerCreate = CACurrentMediaTime()
