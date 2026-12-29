@@ -1,5 +1,9 @@
 import Foundation
 import XCTest
+#if os(iOS)
+import AVFoundation
+import QuartzCore
+#endif
 #if os(macOS)
 @testable import CiliciliMac
 #else
@@ -83,5 +87,70 @@ import XCTest
         let expired=ReferenceCastPermit(expiresAt:.distantPast,ownerIsCurrent:{true})
         XCTAssertFalse(expired.isCurrent())
     }
+    #if DEBUG
+    private func localStagingFixture() async throws -> PlayerStreamSource {
+        // Original silent solid-color fixture. No remote request or user media.
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".mov")
+        let writer=try AVAssetWriter(outputURL:url,fileType:.mov)
+        let input=AVAssetWriterInput(mediaType:.video,outputSettings:[
+            AVVideoCodecKey:AVVideoCodecType.h264,AVVideoWidthKey:160,AVVideoHeightKey:90])
+        let adaptor=AVAssetWriterInputPixelBufferAdaptor(assetWriterInput:input,sourcePixelBufferAttributes:[
+            kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32ARGB,
+            kCVPixelBufferWidthKey as String:160,kCVPixelBufferHeightKey as String:90])
+        writer.add(input)
+        guard writer.startWriting() else{throw PlayerEngineError.unsupportedMedia}
+        writer.startSession(atSourceTime:.zero)
+        for index in 0..<24 {
+            let deadline=CACurrentMediaTime()+2
+            while !input.isReadyForMoreMediaData {
+                guard CACurrentMediaTime()<deadline else{writer.cancelWriting();throw PlayerEngineError.unsupportedMedia}
+                try await Task.sleep(for:.milliseconds(5))
+            }
+            var buffer:CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil,try XCTUnwrap(adaptor.pixelBufferPool),&buffer)
+            let pixel=try XCTUnwrap(buffer)
+            CVPixelBufferLockBaseAddress(pixel,[])
+            if let bytes=CVPixelBufferGetBaseAddress(pixel){memset(bytes,0x80,CVPixelBufferGetDataSize(pixel))}
+            CVPixelBufferUnlockBaseAddress(pixel,[])
+            XCTAssertTrue(adaptor.append(pixel,withPresentationTime:CMTime(value:Int64(index),timescale:12)))
+        }
+        input.markAsFinished();await writer.finishWriting()
+        XCTAssertEqual(writer.status,.completed)
+        return PlayerStreamSource(metricsID:"reference-cast-staged-fixture",videoURL:url,audioURL:nil,
+            videoStream:nil,audioStream:nil,alternateVideoRenditions:[],referer:"",httpHeaders:[:],
+            title:"Synthetic silent cast stage",durationHint:2,isLiveStream:false,isLiveHLS:false,liveHLSFormat:nil,
+            resumeTime:0,dynamicRange:.sdr,cdnPreference:.automatic)
+    }
+    func testReferenceCastActualStagedItemAndSeekPreservedAtCommit() async throws {
+        let source=try await localStagingFixture()
+        defer{if let url=source.videoURL{try? FileManager.default.removeItem(at:url)}}
+        let engine=AVPlayerHLSBridgeEngine(),owner=OwnerState()
+        defer{engine.discardStagedReferenceCastItem()}
+        let permit=ReferenceCastPermit(expiresAt:Date().addingTimeInterval(120),ownerIsCurrent:{owner.current})
+        XCTAssertFalse(engine.commitStagedReferenceCastItem(permit:permit,ownerID:UUID(),planGeneration:1))
+        try await engine.debugStageReferenceCastFixture(source,permit:permit,ownerCurrent:{owner.current})
+        let item=try XCTUnwrap(engine.debugCurrentPlayerItem)
+        XCTAssertEqual(item.status,.readyToPlay)
+        let different=ReferenceCastPermit(expiresAt:Date().addingTimeInterval(120),ownerIsCurrent:{true})
+        XCTAssertFalse(engine.commitStagedReferenceCastItem(permit:different,ownerID:UUID(),planGeneration:1))
+        try await engine.stageReferenceCastPosition(0.5,permit:permit,ownerCurrent:{owner.current})
+        XCTAssertTrue(engine.commitStagedReferenceCastItem(permit:permit,ownerID:UUID(),planGeneration:1))
+        XCTAssertTrue(item===engine.debugCurrentPlayerItem)
+        // A detached candidate is not an active native owner until VM binding.
+        XCTAssertNil(engine.currentReferenceCastPermit)
+    }
+    func testReferenceCastStagedItemRejectsRetiredPermitBeforeCommit() async throws {
+        let source=try await localStagingFixture()
+        defer{if let url=source.videoURL{try? FileManager.default.removeItem(at:url)}}
+        let engine=AVPlayerHLSBridgeEngine(),owner=OwnerState()
+        defer{engine.discardStagedReferenceCastItem()}
+        let permit=ReferenceCastPermit(expiresAt:Date().addingTimeInterval(120),ownerIsCurrent:{owner.current})
+        try await engine.debugStageReferenceCastFixture(source,permit:permit,ownerCurrent:{owner.current})
+        XCTAssertEqual(engine.debugCurrentPlayerItem?.status,.readyToPlay)
+        owner.current=false
+        XCTAssertFalse(engine.commitStagedReferenceCastItem(permit:permit,ownerID:UUID(),planGeneration:1))
+        XCTAssertNil(engine.currentReferenceCastPermit)
+    }
+    #endif
     #endif
 }
