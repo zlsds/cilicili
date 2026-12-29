@@ -1663,7 +1663,7 @@ extension VideoDetailViewModel {
         hasPendingNavigationInterruption = true
         if isMacReferenceRoute {
             if let player=stablePlayerViewModel {
-                _=player.saveReferenceHistoryProgress(resumeTime,duration:player.duration)
+                _=player.saveReferenceHistoryProgress(resumeTime,duration:player.duration,closing:true)
             }
         }else if playbackOptions.recordsPlaybackHistory {
             Self.flushPlaybackHistoryProgress(

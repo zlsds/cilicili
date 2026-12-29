@@ -1126,13 +1126,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         return binding.isCurrent && bvid == binding.movie.bvid && (cid == nil || cid == binding.cid)
     }
     @discardableResult func saveReferenceHistoryProgress(_ time: Double, duration: Double?,
-                                                         bvid: String? = nil, cid: Int? = nil) -> Bool {
+                                                         bvid: String? = nil, cid: Int? = nil,closing:Bool=false) -> Bool {
         // The shared reference route can never fall through to the old writer
         // even if its history binding was not yet configured.
         guard let binding = referenceHistoryBinding else { return referencePlaybackContext != nil }
         guard bvid == nil || bvid == binding.movie.bvid, cid == nil || cid == binding.cid else { return true }
         if hasPresentedPlayback { binding.recordPresented() }
-        binding.saveProgress(time, duration: duration)
+        binding.saveProgress(time,duration:duration,closing:closing)
         return true
     }
     private func invalidateReferenceHistoryResume() {

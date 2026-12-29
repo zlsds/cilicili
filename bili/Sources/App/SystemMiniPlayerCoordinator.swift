@@ -53,9 +53,9 @@ import UIKit
             return context
         }
         @MainActor func flushOwnedHistory() {
-            guard recordsPlaybackHistory else{return}
             if playerViewModel.saveReferenceHistoryProgress(playerViewModel.currentTime,
-                duration:playerViewModel.duration,bvid:video.bvid,cid:selectedCID) {return}
+                duration:playerViewModel.duration,bvid:video.bvid,cid:selectedCID,closing:true) {return}
+            guard recordsPlaybackHistory else{return}
             VideoDetailViewModel.flushPlaybackHistoryProgress(video:video,cid:selectedCID ?? video.cid,
                 resumeTime:playerViewModel.currentTime,libraryStore:libraryStore,api:api)
         }

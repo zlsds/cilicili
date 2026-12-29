@@ -203,3 +203,20 @@ import Foundation
                      authorization: { resume.lease.isActive && authorization() })
     }
 }
+
+/// One exact closing media lease used by both platform adapters. The lane
+/// remains retained until the successor starts (or privacy/owner scope changes),
+/// so a final sample need not depend on a deallocated presentation object.
+@MainActor final class SharedReferenceHistoryFinalizationLease {
+    private(set) var mediaID:UUID?
+    private var lane:SharedPlaybackHistoryProgressLane?
+    func begin(_ id:UUID,lane:SharedPlaybackHistoryProgressLane) {
+        if mediaID==id,self.lane===lane{return}
+        retire();mediaID=id;self.lane=lane
+        lane.cancel(preservingLast:true)
+    }
+    func owns(_ id:UUID)->Bool {mediaID==id}
+    func retire() {
+        mediaID=nil;lane?.cancel(preservingLast:true);lane=nil
+    }
+}

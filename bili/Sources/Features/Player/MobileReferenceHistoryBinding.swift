@@ -85,22 +85,33 @@ import Foundation
         recorded = local.record(movie: movie, cid: cid, playbackID: mediaID, scope: owner.scope)
     }
 
-    func saveProgress(_ time: Double, duration: Double?) {
+    func saveProgress(_ time: Double, duration: Double?,closing:Bool=false) {
         guard recorded, isCurrent, let owner = writeOwner,
               catalog.historyWriteOwner() == owner,
               !coordinator.hasLate,
               BiliSharedHistoryPolicy.isEligible(progress: time,
                 threshold: catalog.historySyncThreshold, incognito: false) else { return }
+        var savedLocal=false
         if let duration, duration.isFinite, duration > 0 {
-            _ = local.saveProgress(bvid: movie.bvid, cid: cid, playbackID: mediaID,
+            savedLocal = local.saveProgress(bvid: movie.bvid, cid: cid, playbackID: mediaID,
                                    elapsed: time, duration: duration, scope: owner.scope)
         }
+        if closing && !savedLocal{return}
         let report = SharedPlaybackHistoryReport(aid: movie.aid, cid: cid, progress: time,
             duration: duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }, bvid: movie.bvid,
             pgcSeasonID: movie.pgcSeasonID, pgcEpisodeID: movie.pgcEpisodeID)
         let catalog = self.catalog
-        let current: @MainActor @Sendable () -> Bool = { [weak self] in
-            self?.isCurrent == true && catalog.historyWriteOwner() == owner
+        let current:@MainActor @Sendable ()->Bool
+        if closing {
+            let lease=catalog.referenceHistoryFinalization,closingID=mediaID
+            lease.begin(closingID,lane:lane)
+            current={ [weak lease] in
+                catalog.historyWriteOwner()==owner && lease?.owns(closingID)==true
+            }
+        }else{
+            current={ [weak self] in
+                self?.isCurrent == true && catalog.historyWriteOwner() == owner
+            }
         }
         lane.submit(report, owner: owner, threshold: catalog.historySyncThreshold, force: true) { report, owner in
             try? await catalog.reportVideoHistory(report, owner: owner, playbackIsCurrent: current)

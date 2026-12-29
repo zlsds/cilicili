@@ -414,6 +414,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
     private var observedHistoryIncognito: Bool
     private var observedHistoryAccountPolicy:SharedReferenceCatalogAuthority.AccountPolicy
     private var historyPrivacyGeneration = 0
+    let referenceHistoryFinalization=SharedReferenceHistoryFinalizationLease()
     private var historyReadLease=StartupPlayURLRequestLease()
     private var cloudHistoryBroker=SharedCloudHistoryReadBroker()
     private let passportBase=URL(string:"https://passport.bilibili.com")!
@@ -871,6 +872,7 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
             observedHistoryIncognito = current
             observedHistoryAccountPolicy=policy
             historyPrivacyGeneration &+= 1
+            referenceHistoryFinalization.retire()
             historyReadLease.invalidate();historyReadLease=StartupPlayURLRequestLease()
             cloudHistoryBroker.cancelAll()
             credentialEpochs.invalidate(.historyWrite, retire: { $0.cancelAll() })

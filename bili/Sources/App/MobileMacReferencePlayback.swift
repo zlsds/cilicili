@@ -343,6 +343,9 @@ nonisolated enum MacReferencePlaybackMode {
         let foregroundScope=api.foregroundLinkScope()
         let wantsPlayback=entryDecision?.wantsPlayback ?? api.libraryStore.videoDetailAutoplayEnabled
         try Task.checkCancellation()
+        // Exactly as Mac successor playback: revoke the prior closing POST
+        // lease only after a new confirmed owner can actually be minted.
+        catalog.referenceHistoryFinalization.retire()
         activeAuthority?.retire();activeHistory?.invalidate();activeTask?.cancel()
         activeEarlyDASHReservation?.retire();activeEarlyDASHReservation=nil
         let owner=UUID(),confirmedAt=CACurrentMediaTime(),issuedAt=DispatchTime.now().uptimeNanoseconds
