@@ -3056,9 +3056,11 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         let aid,page,cid:Int?
         let confirmedAt:Double
         let issuedAt:UInt64
-        let scope:SharedForegroundLinkScope
+        let scope:SharedForegroundLinkScope?
         let startupScope:StartupWarmScope
         let ownerIsCurrent:@MainActor @Sendable ()->Bool
+        var wantsPlayback=true
+        var coldScopeIsCurrent:@MainActor @Sendable ()->Bool={true}
     }
     nonisolated struct ReferenceColdStartupProof:Sendable {
         let ownerID:UUID
@@ -3272,12 +3274,13 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         }
         var referenceProof:ReferenceColdStartupProof?
         if let demand=referenceDemand,referenceOwnerID==demand.ownerID,demand.ownerIsCurrent(),
+           demand.wantsPlayback,demand.coldScopeIsCurrent(),let authenticatedScope=demand.scope,
            demand.startupScope==key.scope,
            let actualOrigin=value.raw.audioRecoveryLaneOrigin,
            value.details.bvid==movie.bvid,
            actualOrigin.requestStartedAt>=demand.issuedAt,
-           demand.scope.requestedQuality==quality,
-           demand.scope.matches(actualOrigin.scope,bvid:movie.bvid,cid:value.cid) {
+           authenticatedScope.requestedQuality==quality,
+           authenticatedScope.matches(actualOrigin.scope,bvid:movie.bvid,cid:value.cid) {
             let exactInput=(demand.bvid==nil || demand.bvid==movie.bvid)
                 && (demand.aid==nil || demand.aid==value.details.aid)
                 && (demand.bvid != nil || demand.aid != nil)

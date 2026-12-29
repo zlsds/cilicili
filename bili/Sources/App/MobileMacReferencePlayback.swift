@@ -24,6 +24,7 @@ nonisolated enum MacReferencePlaybackMode {
     let plan:MacDeclaredPlaybackPlan
     let details:DesktopCatalog.Details
     let entryIntent:PlaybackLoadEntryIntent
+    let initialWantsPlayback:Bool
     let historyCoordinator:SharedReferenceHistoryCoordinator
     private let explicitHistoryRequest:CloudHistoryReadRequest?
     private(set) var initialResumeTarget:Double
@@ -33,19 +34,19 @@ nonisolated enum MacReferencePlaybackMode {
     let isCardDemand:Bool
     private let key:DesktopCatalog.StartupWarmKey
     private let capturedAuth:BiliAccountCredentialSnapshot
-    private let foregroundScope:SharedForegroundLinkScope
+    private let foregroundScope:SharedForegroundLinkScope?
     private let commit:DesktopCatalog.StartupCacheCommit?
     private weak var coordinator:MobileMacReferenceCoordinator?
     private var spent=false
     private var didCommit=false
 
     init(ownerID:UUID,ownerAuthority:SharedReferenceOwnerAuthority,movie:Movie,video:VideoItem,cid:Int,plan:MacDeclaredPlaybackPlan,
-        details:DesktopCatalog.Details,entryIntent:PlaybackLoadEntryIntent,historyCoordinator:SharedReferenceHistoryCoordinator,
+        details:DesktopCatalog.Details,entryIntent:PlaybackLoadEntryIntent,initialWantsPlayback:Bool,historyCoordinator:SharedReferenceHistoryCoordinator,
         explicitHistoryRequest:CloudHistoryReadRequest?,explicitResumeTime:Double,trace:DesktopCatalog.ReferenceTrace,confirmedAt:Double,key:DesktopCatalog.StartupWarmKey,
-        auth:BiliAccountCredentialSnapshot,foregroundScope:SharedForegroundLinkScope,
+        auth:BiliAccountCredentialSnapshot,foregroundScope:SharedForegroundLinkScope?,
         commit:DesktopCatalog.StartupCacheCommit?,coordinator:MobileMacReferenceCoordinator,isCardDemand:Bool) {
         id=ownerID;referenceOwnerAuthority=ownerAuthority;self.movie=movie;self.video=video;self.cid=cid;self.plan=plan
-        self.details=details;self.entryIntent=entryIntent;self.historyCoordinator=historyCoordinator
+        self.details=details;self.entryIntent=entryIntent;self.initialWantsPlayback=initialWantsPlayback;self.historyCoordinator=historyCoordinator
         self.explicitHistoryRequest=explicitHistoryRequest
         initialResumeTarget=explicitResumeTime
         self.trace=trace;self.confirmedAt=confirmedAt;self.isCardDemand=isCardDemand;self.key=key;capturedAuth=auth;self.foregroundScope=foregroundScope;self.commit=commit;self.coordinator=coordinator
@@ -53,7 +54,7 @@ nonisolated enum MacReferencePlaybackMode {
     nonisolated static func ==(lhs:MobileMacReferencePlaybackReceipt,rhs:MobileMacReferencePlaybackReceipt)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
     func isCurrentScope()->Bool {
-        guard referenceOwnerAuthority.isLive,let coordinator,coordinator.stillSupportsReference(id,expectedScope:foregroundScope) else{return false}
+        guard referenceOwnerAuthority.isLive,let coordinator,coordinator.stillSupportsReference(id) else{return false}
         let catalog=coordinator.catalog
         return !Task.isCancelled && catalog.snapshot()==capturedAuth &&
             catalog.startupSpeculationIdentity(movie)==key && catalog.isCurrentSelection(plan) &&
@@ -83,7 +84,9 @@ nonisolated enum MacReferencePlaybackMode {
     }
     var referenceStartupOwnerID:UUID{id}
     var referenceColdStartupAuthorized:Bool {
-        guard spent,isCurrent(),initialResumeTarget<=0.25,let proof=trace.coldStartupProof,
+        guard spent,isCurrent(),initialWantsPlayback,initialResumeTarget<=0.25,
+              let foregroundScope,coordinator?.matchesColdScope(foregroundScope)==true,
+              let proof=trace.coldStartupProof,
               proof.ownerID==id,proof.bvid==movie.bvid,proof.cid==cid,
               proof.requestedQuality==trace.requestedQuality,
               plan.manualManifest?.data.audioRecoveryLaneOrigin==proof.origin else{return false}
@@ -125,6 +128,7 @@ nonisolated enum MacReferencePlaybackMode {
     let requestedPGCEpisodeID:Int?
     let requestedPGCSeasonID:Int?
     let confirmedAt:Double
+    let initialWantsPlayback:Bool
     fileprivate nonisolated let task:Task<MobileMacReferencePlaybackReceipt,Error>
     nonisolated let ownerAuthority:SharedReferenceOwnerAuthority
     fileprivate weak var coordinator:MobileMacReferenceCoordinator?
@@ -136,9 +140,9 @@ nonisolated enum MacReferencePlaybackMode {
         func take()->Bool{lock.withLock{guard unclaimed else{return false};unclaimed=false;return true}}
     }
     fileprivate init(id:UUID,bvid:String?,requestedPGCEpisodeID:Int?,requestedPGCSeasonID:Int?,
-        confirmedAt:Double,task:Task<MobileMacReferencePlaybackReceipt,Error>,
+        confirmedAt:Double,initialWantsPlayback:Bool,task:Task<MobileMacReferencePlaybackReceipt,Error>,
         ownerAuthority:SharedReferenceOwnerAuthority,coordinator:MobileMacReferenceCoordinator) {
-        self.id=id;self.bvid=bvid;self.confirmedAt=confirmedAt;self.task=task;self.coordinator=coordinator
+        self.id=id;self.bvid=bvid;self.confirmedAt=confirmedAt;self.initialWantsPlayback=initialWantsPlayback;self.task=task;self.coordinator=coordinator
         self.requestedPGCEpisodeID=requestedPGCEpisodeID;self.requestedPGCSeasonID=requestedPGCSeasonID
         self.ownerAuthority=ownerAuthority
         retireUnclaimed={[weak coordinator] in
@@ -187,11 +191,12 @@ nonisolated enum MacReferencePlaybackMode {
             referenceAuthority:authority,risk:api.riskControl)
     }
     func owns(_ owner:UUID)->Bool {activeOwner==owner && activeAuthority?.id==owner && activeAuthority?.isLive==true}
-    func stillSupportsReference(_ owner:UUID,expectedScope:SharedForegroundLinkScope)->Bool {
-        owns(owner) && api.libraryStore.videoDetailAutoplayEnabled &&
-            api.libraryStore.playbackEnginePreference == .mpv &&
-            api.libraryStore.playbackCDNPreference == .automatic &&
-            api.foregroundLinkScope()==expectedScope
+    func stillSupportsReference(_ owner:UUID)->Bool {
+        owns(owner) && api.libraryStore.playbackEnginePreference == .mpv &&
+            api.libraryStore.playbackCDNPreference == .automatic
+    }
+    func matchesColdScope(_ scope:SharedForegroundLinkScope)->Bool {
+        api.foregroundLinkScope()==scope
     }
     func retire(_ owner:UUID) {
         guard activeOwner==owner,activeAuthority?.id==owner else{return}
@@ -254,12 +259,16 @@ nonisolated enum MacReferencePlaybackMode {
         pgcRoute:PgcSeasonRoute?=nil,requestedEntry:PlaybackLoadEntryIntent?=nil,requestedResume:Double?=nil,
         sourceHistoryRequest:CloudHistoryReadRequest?=nil,catalogHistoryRequest:CloudHistoryReadRequest?=nil,
         isCardDemand:Bool=false) throws->MobileMacReferencePending {
-        guard let foregroundScope=api.foregroundLinkScope(),
-              api.libraryStore.videoDetailAutoplayEnabled,
-              api.libraryStore.playbackEnginePreference == .mpv,
+        guard api.libraryStore.playbackEnginePreference == .mpv,
               api.libraryStore.playbackCDNPreference == .automatic else {
             throw CatalogError.unsupported
         }
+        // The Mac ordinary Catalog accepts the actual playback credential,
+        // including guest/separate roles and paused opens. Matching main +
+        // playback account is eligibility for the optional strict cold grant,
+        // never permission to fetch ordinary playback.
+        let foregroundScope=api.foregroundLinkScope()
+        let wantsPlayback=api.libraryStore.videoDetailAutoplayEnabled
         activeAuthority?.retire();activeHistory?.invalidate();activeTask?.cancel()
         let owner=UUID(),confirmedAt=CACurrentMediaTime(),issuedAt=DispatchTime.now().uptimeNanoseconds
         let ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
@@ -269,11 +278,14 @@ nonisolated enum MacReferencePlaybackMode {
         let confirmed=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:bvid,aid:aid,page:page,cid:cid,
             confirmedAt:confirmedAt,issuedAt:issuedAt,scope:foregroundScope,startupScope:admittedScope.scope,
             ownerIsCurrent:{[weak self] in
-                guard let self,self.stillSupportsReference(owner,expectedScope:foregroundScope) else{return false}
+                guard let self,self.stillSupportsReference(owner) else{return false}
                 if let sourceHistoryRequest,
                    self.api.cloudHistoryReadRequest() != sourceHistoryRequest ||
                        self.catalog.cloudHistoryReadRequest() != catalogHistoryRequest{return false}
                 return self.catalog.referenceStartupScopeIdentity()==admittedScope
+            },wantsPlayback:wantsPlayback,coldScopeIsCurrent:{[weak self] in
+                guard let self,let foregroundScope else{return false}
+                return self.owns(owner) && self.matchesColdScope(foregroundScope)
             })
         let task=Task<MobileMacReferencePlaybackReceipt,Error>(priority:.userInitiated){[self] in
             defer{
@@ -330,14 +342,14 @@ nonisolated enum MacReferencePlaybackMode {
                 stat:details.stat,cid:actualCID,pages:details.pages,dimension:details.dimension,
                 pgcSeasonID:movie.pgcSeasonID,pgcEpisodeID:movie.pgcEpisodeID,ugcSeason:details.ugcSeason)
             return MobileMacReferencePlaybackReceipt(ownerID:owner,ownerAuthority:ownerAuthority,movie:movie,video:video,cid:actualCID,
-                plan:plan,details:details,entryIntent:entry,historyCoordinator:history,
+                plan:plan,details:details,entryIntent:entry,initialWantsPlayback:wantsPlayback,historyCoordinator:history,
                 explicitHistoryRequest:catalogHistoryRequest,explicitResumeTime:explicitTime,
                 trace:trace,confirmedAt:confirmedAt,key:key,auth:auth,foregroundScope:foregroundScope,commit:cacheCommit,
                 coordinator:self,isCardDemand:isCardDemand)
         }
         activeTask=task
         return MobileMacReferencePending(id:owner,bvid:bvid,requestedPGCEpisodeID:pgcRoute?.episodeID,
-            requestedPGCSeasonID:pgcRoute?.seasonID,confirmedAt:confirmedAt,task:task,
+            requestedPGCSeasonID:pgcRoute?.seasonID,confirmedAt:confirmedAt,initialWantsPlayback:wantsPlayback,task:task,
             ownerAuthority:ownerAuthority,coordinator:self)
     }
     fileprivate func finish(_ pending:MobileMacReferencePending) async throws->MobileMacReferencePlaybackReceipt {

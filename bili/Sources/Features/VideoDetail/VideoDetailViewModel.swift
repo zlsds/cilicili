@@ -1307,7 +1307,7 @@ extension UIApplication {
         await loadFullDetailAndMetadata(priority: .userInitiated)
     }
     private func loadMacReferenceInitial(_ reference:MobileMacReferencePlaybackReceipt,
-        shouldResumePlayback:Bool=true,playbackRate:BiliPlaybackRate?=nil) {
+        shouldResumePlayback:Bool?=nil,playbackRate:BiliPlaybackRate?=nil) {
         guard !isPlaybackInvalidatedForNavigation else{return}
         if activeMacReferencePlan != nil {return}
         guard let cid=selectedCID,let plan=reference.take(bvid:detail.bvid,cid:cid),
@@ -1359,7 +1359,9 @@ extension UIApplication {
                 applyInitial:{[weak reference] target in reference?.setAutomaticInitialResumeTarget(target)})
         }
         let resume=reference.commitInitialResumeTarget()
-        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:resume,shouldResumePlayback:shouldResumePlayback,
+        let wantsPlayback=shouldResumePlayback ?? reference.initialWantsPlayback
+        isAwaitingInitialManualPlayback = !wantsPlayback
+        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:resume,shouldResumePlayback:wantsPlayback,
             playbackRateOverride:playbackRate)
         scheduleMacReferenceRenditionOptions(plan,receipt:reference)
     }
@@ -1389,7 +1391,7 @@ extension UIApplication {
         detail=target;selectedCID=preferredCID ?? target.cid
         hasResolvedDetailMetadata=false
         state = .loading;playURLState = .loading
-        let wantsPlayback=preservesPlaybackIntent ? priorIntent:true
+        let wantsPlayback=preservesPlaybackIntent ? priorIntent:(pendingAutomaticPlaybackIntent ?? pending.initialWantsPlayback)
         referenceContentSwitchTask=Task(priority:.userInitiated){[weak self] in
             guard let self else{return}
             defer{
