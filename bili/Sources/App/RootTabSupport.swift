@@ -364,11 +364,48 @@ struct RootMineNavigationDestination: View {
     }
 }
 
+/// Preserves the original route and its exact admission receipt through SwiftUI.
+enum StartupMeasuredVideoPayload: Hashable {
+    case video(VideoItem)
+    case portraitFeed(PortraitFeedRoute)
+    case portraitDetail(PortraitFeedDetailRoute)
+    case comment(VideoCommentRoute)
+    case part(PlaybackLinkVideoPartRoute)
+
+    var explicitCID:Int? { if case .part(let route)=self {return route.selectedCID};return nil }
+}
+struct StartupMeasuredVideoRoute: Hashable {
+    let payload:StartupMeasuredVideoPayload
+    let measurement:StartupRouteMeasurementReceipt
+}
+
 extension View {
     func videoDestinations(usesTransparentNavigationBar: Bool = false, navigationBarColorScheme: ColorScheme? = nil)
         -> some View
     {
-        navigationDestination(for: VideoItem.self) { video in
+        navigationDestination(for:StartupMeasuredVideoRoute.self) { admitted in
+            Group {
+                switch admitted.payload {
+                case .video(let video):
+                    VideoDetailView(seedVideo:video,startupRouteMeasurement:admitted.measurement)
+                case .portraitFeed(let route):
+                    VideoDetailView(seedVideo:route.startVideo,portraitFeed:route.session,
+                        startupRouteMeasurement:admitted.measurement)
+                case .portraitDetail(let route):
+                    VideoDetailView(seedVideo:route.video,returnsToPortraitSwipeFeedOnPop:true,
+                        initialPortraitDetailResumeTime:route.initialResumeTime,startupRouteMeasurement:admitted.measurement)
+                case .comment(let route):
+                    VideoDetailView(seedVideo:route.video,initialCommentAnchor:route.anchor,
+                        startupRouteMeasurement:admitted.measurement)
+                case .part(let route):
+                    VideoDetailView(seedVideo:route.video,
+                        playbackOptions:VideoDetailPlaybackOptions(initialSelectedPageCID:route.selectedCID, foregroundLinkReceipt:route.foregroundReceipt),
+                        initialCommentAnchor:route.commentAnchor,startupRouteMeasurement:admitted.measurement)
+                }
+            }.id(admitted.measurement.routeID).environment(
+                \.videoDetailUsesTransparentNavigationBar,usesTransparentNavigationBar
+            ).navigationHistoryRole(.video)
+        }.navigationDestination(for: VideoItem.self) { video in
             VideoDetailView(seedVideo: video).id(video.id).environment(
                 \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar
             ).navigationHistoryRole(.video)

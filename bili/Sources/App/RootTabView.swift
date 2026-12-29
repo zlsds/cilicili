@@ -141,6 +141,7 @@ struct RootTabView: View {
     @State var inAppBrowserItem: InAppBrowserItem?
     @State private var playbackLinkResolutionTask:Task<Void,Never>?
     @State private var playbackLinkResolutionID=UUID()
+    @State private var startupRouteMeasurementOwner=UUID()
     @State private var playbackLinkIssue:String?
     @State var recentPlaybackPreloadGate = RecentPlaybackPreloadGate()
     @State var homePortraitFeedOpenGate = HomePortraitFeedOpenGate()
@@ -977,7 +978,7 @@ struct RootTabView: View {
     }
     func openVideoDetailFromPortraitFeed(_ video: VideoItem, resumeTime: TimeInterval?) {
         openVideoPayload(
-            video: video, route: PortraitFeedDetailRoute(video: video, initialResumeTime: resumeTime),
+            video: video, route: .portraitDetail(PortraitFeedDetailRoute(video: video, initialResumeTime: resumeTime)),
             traceSource: "openVideoDetailFromPortraitFeed")
     }
     func openAppURL(_ url: URL) {
@@ -1003,10 +1004,10 @@ struct RootTabView: View {
     }
     func routeAppLinkDestination(_ destination: AppLinkDestination) {
         switch destination {
-        case .video(let video): openVideo(video)
+        case .video(let video): openVideoPayload(video:video,route:.video(video),traceSource:"directVideo",acceptsAction:false)
         case .videoPart(let route):
-            openVideoPayload(video:route.video,route:route,traceSource:"directVideoPart",prewarmsStartup:false)
-        case .videoComment(let route): openVideoComment(route)
+            openVideoPayload(video:route.video,route:.part(route),traceSource:"directVideoPart",prewarmsStartup:false,acceptsAction:false)
+        case .videoComment(let route): openVideoPayload(video:route.video,route:.comment(route),traceSource:"directVideoComment",acceptsAction:false)
         case .pgc(let route):openPgcSeasonRoute(route)
         case .playbackUnavailable(let message):playbackLinkIssue=message
         case .liveRoom(let room): openLiveRoomFromLink(room)
@@ -1058,7 +1059,7 @@ struct RootTabView: View {
     func openMineOverlayRoute(_ route: MineOverlayRoute) {
         withAnimation(.smooth(duration: 0.30)) { appendActiveRootRoute(route) }
     }
-    func openVideo(_ video: VideoItem) { openVideoPayload(video: video, route: video, traceSource: "openVideo") }
+    func openVideo(_ video: VideoItem) { openVideoPayload(video: video, route: .video(video), traceSource: "openVideo") }
     /// Taps in the home feed (Issue #78). Only "推荐" honors the home video playback mode; every other entry
     /// point, including "热门", deep links, startup restore and picture-in-picture restore, keeps `openVideo`.
     func openHomeFeedVideo(_ video: VideoItem, mode: HomeFeedMode) {
@@ -1225,17 +1226,18 @@ struct RootTabView: View {
             allowsVerticalPaging: allowsVerticalPaging, verticalOnlyFilter: verticalOnlyFilter,
             streamKind: streamKind, didFallbackFromStory: didFallbackFromStory)
         openVideoPayload(
-            video: video, route: PortraitFeedRoute(startVideo: video, session: session),
+            video: video, route: .portraitFeed(PortraitFeedRoute(startVideo: video, session: session)),
             traceSource: allowsVerticalPaging ? "openPortraitSwipeFeed" : "openPortraitSingleVideo",
             suppressTransitionAnimation: suppressTransitionAnimation)
     }
     func openVideoComment(_ route: VideoCommentRoute) {
-        openVideoPayload(video: route.video, route: route, traceSource: "openVideoComment")
+        openVideoPayload(video: route.video, route: .comment(route), traceSource: "openVideoComment")
     }
-    private func openVideoPayload<Route: Hashable>(
-        video: VideoItem, route: Route, traceSource: String, suppressTransitionAnimation: Bool = false,
-        prewarmsStartup:Bool=true
+    private func openVideoPayload(
+        video: VideoItem, route: StartupMeasuredVideoPayload, traceSource: String, suppressTransitionAnimation: Bool = false,
+        prewarmsStartup:Bool=true,acceptsAction:Bool=true
     ) {
+        let confirmedAdmissionAt = CACurrentMediaTime()
         homePortraitFeedOpenGate.cancel()
         AppOrientationLock.restorePortrait()
         InAppMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
@@ -1249,6 +1251,13 @@ struct RootTabView: View {
         let hasRetainedMiniPlayer =
             InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
             || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
+        let explicitCID=route.explicitCID
+        let measurement=StartupTapMeasurementLedger.shared.admitRoute(
+            bvid:video.bvid,expectedCID:explicitCID,
+            initialCID:explicitCID ?? video.historyCID ?? video.cid ?? video.pages?.first?.cid,
+            at:confirmedAdmissionAt,ownerID:startupRouteMeasurementOwner,
+            action:acceptsAction ? StartupAcceptedActionContext.intent:nil,
+            measure:!hasRetainedMiniPlayer && dependencies.libraryStore.videoDetailAutoplayEnabled)
         if !hasRetainedMiniPlayer && prewarmsStartup { beginPlaybackPreload(for: video) }
         else { recentPlaybackPreloadGate.cancelAdmission() }
         if !activeRootNavigationPathIsEmpty, !hasRetainedMiniPlayer {
@@ -1257,7 +1266,7 @@ struct RootTabView: View {
         let opensFromStartup = shouldStartDetail && !didConsumeStartupVideo
         let push = {
             if !didConsumeStartupVideo { didConsumeStartupVideo = true }
-            appendActiveRootRoute(route)
+            appendActiveRootRoute(StartupMeasuredVideoRoute(payload:route,measurement:measurement))
         }
         if opensFromStartup || suppressTransitionAnimation {
             var transaction = Transaction()

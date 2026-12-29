@@ -601,22 +601,22 @@ struct HomeFeedScreenContent: View {
         let dependencies = self.dependencies
         let feedVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onFeedVideoSelect.map { select in
             { [viewModel, actionStore] video in
-                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
+                let intent=StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
                 actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
-                select(video, viewModel.mode)
+                StartupAcceptedActionContext.$intent.withValue(intent){select(video,viewModel.mode)}
             }
         }
         let defaultVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onVideoSelect.map { select in
             { [actionStore] video in
-                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
+                let intent=StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
                 actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
-                select(video)
+                StartupAcceptedActionContext.$intent.withValue(intent){select(video)}
             }
         }
         return HomeFeedContentActions(
             onVideoSelect: feedVideoSelect ?? defaultVideoSelect,
             onVideoTap: { video in
-                StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"homeCard")
+                let intent=StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"homeCard")
                 actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
                 let liveContext = HomeFeedPreloadContext.current(from: dependencies)
                 // The root callback already owns confirmed demand; standalone navigation admits locally.
@@ -625,9 +625,11 @@ struct HomeFeedScreenContent: View {
                         intent: .confirmedDemand)
                 }
                 viewModel.recordRecommendClick(video)
-                actionStore.mode.openDetail(
-                    for: video, onVideoSelect: launchConfiguration.onVideoSelect,
-                    appendDetailPath: { detailPath.append($0) })
+                StartupAcceptedActionContext.$intent.withValue(intent) {
+                    actionStore.mode.openDetail(
+                        for: video,onVideoSelect:launchConfiguration.onVideoSelect,
+                        appendDetailPath:{detailPath.append($0)})
+                }
             }, onVideoPress: { video in
                 let liveContext = HomeFeedPreloadContext.current(from: dependencies)
                 actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext)

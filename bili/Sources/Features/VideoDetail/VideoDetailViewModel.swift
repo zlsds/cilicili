@@ -179,12 +179,13 @@ extension UIApplication {
         playbackOptions: VideoDetailPlaybackOptions = VideoDetailPlaybackOptions(),
         portraitFeed: PortraitFeedSession? = nil,
         returnsToPortraitSwipeFeedOnPop: Bool = false,
-        initialPortraitDetailResumeTime: TimeInterval? = nil
+        initialPortraitDetailResumeTime: TimeInterval? = nil,
+        startupRouteMeasurement:StartupRouteMeasurementReceipt?=nil
     ) {
         guard viewModel == nil else { return }
         let vm = VideoDetailViewModel(
             seedVideo: seedVideo, api: api, libraryStore: libraryStore, sessionStore: sessionStore,
-            sponsorBlockService: sponsorBlockService, playbackOptions: playbackOptions)
+            sponsorBlockService: sponsorBlockService, playbackOptions: playbackOptions,startupRouteMeasurement:startupRouteMeasurement)
         vm.returnsToPortraitSwipeFeedOnPop = returnsToPortraitSwipeFeedOnPop
         if let initialPortraitDetailResumeTime, initialPortraitDetailResumeTime > 0.25 {
             vm.pendingPlaybackHistoryResumeTime = initialPortraitDetailResumeTime
@@ -1019,7 +1020,8 @@ extension UIApplication {
         seedVideo: VideoItem, api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore,
         sponsorBlockService: SponsorBlockService,
         playbackOptions: VideoDetailPlaybackOptions = VideoDetailPlaybackOptions(),
-        videoListenPlaybackSessionStore: VideoListenPlaybackSessionStore? = nil
+        videoListenPlaybackSessionStore: VideoListenPlaybackSessionStore? = nil,
+        startupRouteMeasurement:StartupRouteMeasurementReceipt?=nil
     ) {
         self.detail = seedVideo
         let explicitCID=playbackOptions.initialSelectedPageCID
@@ -1046,10 +1048,13 @@ extension UIApplication {
         self.commentListState.selectedSort = libraryStore.defaultCommentSort
         self.isAwaitingInitialManualPlayback = !libraryStore.videoDetailAutoplayEnabled
         if libraryStore.videoDetailAutoplayEnabled {
-            let claimed = StartupTapMeasurementLedger.shared.claim(
-                bvid: seedVideo.bvid,
-                cid: selectedCID,
-                targetOwnerID: startupDiagnosticsOwnerID)
+            let ledger=StartupTapMeasurementLedger.shared
+            let claimed:StartupTapIntent?
+            if let receipt=startupRouteMeasurement {
+                claimed=ledger.claimRoute(receipt,bvid:seedVideo.bvid,cid:selectedCID,targetOwnerID:startupDiagnosticsOwnerID)
+            } else {
+                claimed=ledger.claim(bvid:seedVideo.bvid,cid:selectedCID,targetOwnerID:startupDiagnosticsOwnerID)
+            }
             self.startupTapIntent = claimed
             self.activeDiagnosticsTapID = claimed?.id
         }

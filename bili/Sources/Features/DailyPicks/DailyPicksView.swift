@@ -371,11 +371,11 @@ struct DailyPicksView: View {
             // performs demand promotion; do not launch a second confirmed preload beside it.
             onVideoSelect: nil,
             onVideoTap: { video in
-                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "dailyPicksCard")
+                let intent=StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "dailyPicksCard")
                 preloader.pauseVisiblePreload(preserving: video.bvid)
                 viewModel.markVideoOpened(video)
                 if let select {
-                    select(video)
+                    StartupAcceptedActionContext.$intent.withValue(intent){select(video)}
                 } else {
                     preloader.beginPressedPreloadIfNeeded(for: video,
                         context: HomeFeedPreloadContext.current(from: dependencies), intent: .confirmedDemand)

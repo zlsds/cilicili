@@ -69,6 +69,7 @@ nonisolated enum MacReadyAudioHandoffPolicy {
     }
     static func allowsEntry(entry:PlaybackLoadEntryIntent,tap:StartupTapIntent,cid:Int,
         requestedCID:Int?,consumedSearchReceipt:Bool)->Bool {
+        guard !tap.measurementOnly else{return false}
         if entry == .newOpen{return true}
         // Explicit CID Search/link is classified as manualPage to preserve
         // history semantics. Only its actual one-shot authoritative /view
@@ -1046,7 +1047,7 @@ nonisolated struct MacRelatedReturnStack {
         }
         guard let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
               manifest.bvid==movie.bvid,manifest.cid==cid,
-              let tap=startupTapIntent,tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
+              let tap=startupTapIntent,!tap.measurementOnly,tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
               let video=plan.variant.videoStream,let audio=plan.variant.audioStream,
               PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{
             record("manifestOrTapIneligible");return nil
@@ -1372,7 +1373,7 @@ nonisolated struct MacRelatedReturnStack {
               plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",!plan.scope.isUnknown,
               !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
               NetworkPathSnapshot.shared.networkUnavailable != true,
-              let movie=current,!movie.isPGC,let cid=currentCID,let tap=startupTapIntent,
+              let movie=current,!movie.isPGC,let cid=currentCID,let tap=startupTapIntent,!tap.measurementOnly,
               tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
               let manifest=plan.manualManifest,manifest.bvid==movie.bvid,manifest.cid==cid,
               PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),catalog.isCurrentSelection(plan)
@@ -1431,7 +1432,7 @@ nonisolated struct MacRelatedReturnStack {
         let pendingTrap=pendingPreNativeTrapSingleOpen
         pendingPreNativeTrapSingleOpen=nil
         if let pendingTrap,pendingTrap.mediaID==mediaID,pendingTrap.variantID==activePlan?.variant.id,
-           let newTapAttempt=startupTapAttempt {
+           startupTapIntent?.measurementOnly==false,let newTapAttempt=startupTapAttempt {
             preNativeTrapSingleOpenAllowed=(mediaID:mediaID,variantID:pendingTrap.variantID,tapAttemptID:newTapAttempt)
         } else {
             preNativeTrapSingleOpenAllowed=nil
@@ -1503,7 +1504,7 @@ nonisolated struct MacRelatedReturnStack {
                   !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime<=0.25,
                   let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
                   manifest.bvid==movie.bvid,manifest.cid==cid,
-                  let tap=startupTapIntent,let measurement=startupTapAttempt,
+                  let tap=startupTapIntent,!tap.measurementOnly,let measurement=startupTapAttempt,
                   (StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) || !excluded.isEmpty ||
                     audioRecoveryRefreshAttempts>0 || audioRecoveryCompatibilityAttempts>0),
                   StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid),
@@ -1754,7 +1755,7 @@ nonisolated struct MacRelatedReturnStack {
               plan.scope.networkClass=="wifi",!plan.scope.isUnknown,!NetworkPathSnapshot.shared.usesCellular,
               !NetworkPathSnapshot.shared.isLowDataModeEnabled,NetworkPathSnapshot.shared.networkUnavailable != true,
               !editingSeek,!manualSwitchPending,!nativeResumePaused,nativeResumeTime<=0.25,
-              let movie=current,!movie.isPGC,let cid=currentCID,let tap=startupTapIntent,
+              let movie=current,!movie.isPGC,let cid=currentCID,let tap=startupTapIntent,!tap.measurementOnly,
               tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
               let manifest=plan.manualManifest,manifest.bvid==movie.bvid,manifest.cid==cid,
               PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),catalog.isCurrentSelection(plan),
@@ -2800,7 +2801,7 @@ nonisolated struct MacRelatedReturnStack {
                     // The dedicated attempt event survives terminal failure or a
                     // successor, but only the active measurement may merge it.
                     var event=fields
-                    event["event"]="startupNativeTimingV1";event["clockBasis"]="tapMonotonic"
+                    event["event"]="startupNativeTimingV1";event["clockBasis"]=intent.measurementOnly ? "admissionMonotonic":"tapMonotonic"
                     event["bvid"]=intent.bvid;event["tapID"]=intent.id.uuidString
                     event["attemptID"]=measurementID.uuidString;event["nativeAttemptID"]=nativeID.uuidString
                     MacPlaybackDiagLogger.write(event.reduce(into:[String:Any]()){$0[$1.key]=$1.value})
@@ -2892,7 +2893,7 @@ nonisolated struct MacRelatedReturnStack {
                     if let readyAt=sample.readyAt{ledger.stage(intent,attempt:measurementID,name:"nativeReadyGateMs",at:readyAt)}
                     func offset(_ at:Double)->String {String(format:"%.1f",(at-intent.at)*1000)}
                     var fields:[String:Any]=[
-                        "event":"startupRawDrawableV1","clockBasis":"tapMonotonic","rawKind":sample.kind.rawValue,
+                        "event":"startupRawDrawableV1","clockBasis":intent.measurementOnly ? "admissionMonotonic":"tapMonotonic","rawKind":sample.kind.rawValue,
                         "bvid":bvid,"cid":cid,"tapID":intent.id.uuidString,"attemptID":measurementID.uuidString,
                         "mediaGeneration":mediaID.uuidString,"nativeAttemptID":attempt.uuidString,
                         "networkGeneration":String(measuredPlan.scope.networkGeneration),
@@ -2928,7 +2929,7 @@ nonisolated struct MacRelatedReturnStack {
             return { nativeID, timing in
                 var fields = timing.diagPayload(tapAt: capturedIntent?.at)
                 fields["event"] = "audioPostVerifyTimingV1"
-                fields["clockBasis"] = "tapMonotonic"
+                fields["clockBasis"] = capturedIntent?.measurementOnly == true ? "admissionMonotonic":"tapMonotonic"
                 fields["bvid"] = capturedBVID
                 fields["tapID"] = capturedTapID
                 fields["tapAttemptID"] = capturedTapAttempt
@@ -2943,7 +2944,7 @@ nonisolated struct MacRelatedReturnStack {
                 }
             }
         }()
-        if let relay,nativeRelay===relay,let plan=launchPlan,let intent=startupTapIntent,let measurementID=startupTapAttempt,
+        if let relay,nativeRelay===relay,let plan=launchPlan,let intent=startupTapIntent,!intent.measurementOnly,let measurementID=startupTapAttempt,
            StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
            nativeResumeTime<=0.25,!nativeResumePaused,!editingSeek {
             relay.admitNativeBodyHealthSample(sessionID:attempt.uuidString,planScope:plan.scope,playbackURL:url)
@@ -4308,7 +4309,7 @@ nonisolated struct MacRelatedReturnStack {
                 // need no frame-advance receipt, but still get a small utility delay.
                 try await Task.sleep(for:.milliseconds(250))
                 let deadline=ContinuousClock.now.advanced(by:.seconds(2))
-                while self.startupTapAttempt != nil || self.loadingPlayback {
+                while (self.startupTapAttempt != nil && self.startupTapIntent?.measurementOnly==false) || self.loadingPlayback {
                     guard ContinuousClock.now<deadline else{break}
                     try await Task.sleep(for:.milliseconds(100))
                     guard self.supplementalOwnership.owns(token),self.generation==context.mediaID else{return}
@@ -4576,7 +4577,7 @@ nonisolated struct MacRelatedReturnStack {
         let nextRate = rateOverride ?? (entryIntent == .recovery || playbackIntentOverride != nil ? speed : CiliPlaybackPreferenceStorage.readDefaultRate())
         let overlapClose=MacPlaybackOpenOrdering.permitsOverlap(entry:entryIntent,previousBVID:current?.bvid,nextBVID:movie.bvid,
             selectedCID:preferredCID,isPGC:movie.isPGC,explicitPlaybackIntent:playbackIntentOverride != nil)
-        let measurement:StartupTapIntent?
+        var measurement:StartupTapIntent?
         if let acceptedTap{measurement=acceptedTap}
         else if userTap,nextWantsPlayback {
             measurement=StartupTapMeasurementLedger.shared.begin(bvid:movie.bvid,cid:preferredCID,
@@ -4589,6 +4590,15 @@ nonisolated struct MacRelatedReturnStack {
         guard let loadID=playURLLoadCoordinator.begin(entryIntent:entryIntent) else {
             if let measurement{StartupTapMeasurementLedger.shared.invalidate(measurement,reason:"loadAdmissionRejected")}
             return
+        }
+        if measurement==nil,nextWantsPlayback,entryIntent != .recovery {
+            measurement=StartupTapMeasurementLedger.shared.beginConfirmedAdmissionOnly(
+                bvid:movie.bvid,cid:preferredCID,at:tapAt,ownerID:startupMeasurementOwner)
+        }
+        if let measurement,nextWantsPlayback {
+            StartupTapMeasurementLedger.shared.recordConfirmedAdmission(
+                bvid:movie.bvid,cid:preferredCID,at:tapAt,
+                ownerID:startupMeasurementOwner,expectedTapID:measurement.id)
         }
         speed = nextRate
         playbackPaused = !nextWantsPlayback

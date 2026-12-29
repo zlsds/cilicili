@@ -3115,7 +3115,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource,predictionAtClaim:predictionAtClaim)
         recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache,plan:plan,requestedQuality:quality,
             prefersBackupAudioURL:key.scope.backupAudio)
-        if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled,let tap=startupTapIntent {
+        if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled,let tap=startupTapIntent,!tap.measurementOnly {
             let decision=MacReadyAudioHandoffPolicy.coldDemandDisposition(entry:entryIntent,cache:measuredCache,
                 source:value.requestSource,response:value.responseOrigin,completedAt:value.completedAt,tap:tap,
                 bvid:movie.bvid,cid:value.cid,requestedCID:selectedCID,consumedSearchReceipt:resolvedDetails != nil)
@@ -3147,7 +3147,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func recordPreloadOutcome(_ intent:StartupTapIntent?,movie:Movie,cache:String,requestSource:StartupPlayURLRequestSource,predictionAtClaim:Bool){
         // Only measured user taps belong to the hit-rate denominator. API/byte counters are not observed here.
-        guard let intent else{return}
+        guard let intent,!intent.measurementOnly else{return}
         // Exact links and search-submit are measured, but are not card predictions.
         let predictionHit=predictionAtClaim && (cache=="ready" || cache=="joined")
         let telemetry=intent.source=="macCard" ? MacPreloadTelemetry.shared.recordOpen(bvid:movie.bvid,cacheOutcome:cache,speculativeHit:predictionHit)

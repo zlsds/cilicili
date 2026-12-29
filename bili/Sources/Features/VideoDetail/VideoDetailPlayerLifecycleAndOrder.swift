@@ -643,7 +643,7 @@ extension VideoDetailViewModel {
                 mpvEngine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
-                if (coldTap != nil || foregroundGrant != nil),let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                if (coldTap?.measurementOnly == false || foregroundGrant != nil),let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
                    !isAudioOnly {
                     mpvEngine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
                         tap:coldTap,foregroundGrant:foregroundGrant,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
@@ -667,7 +667,7 @@ extension VideoDetailViewModel {
                 engine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
-                if (coldTap != nil || foregroundGrant != nil),let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
+                if (coldTap?.measurementOnly == false || foregroundGrant != nil),let selectedURL=resolvedVideoURL,seededFailedVideoURLs.isEmpty,
                    !isAudioOnly {
                     engine.configureVideoStartupAuthorization(makeVideoStartupAuthorizationSeed(
                         tap:coldTap,foregroundGrant:foregroundGrant,variant:variant,selectedURL:selectedURL,resumeTime:resumeTime,scope:scope))
@@ -792,7 +792,7 @@ extension VideoDetailViewModel {
         guard !detail.isPGCEpisode,!isPlaybackInvalidatedForNavigation,!hasPendingNavigationInterruption,
               UIApplication.shared.applicationState == .active else{return reject("pgcOrInactive")}
         guard let cid=selectedCID,cid>0 else{return reject("missingCID")}
-        let measured = tap.map { $0.matches(bvid:detail.bvid,cid:cid,now:CACurrentMediaTime()) &&
+        let measured = tap.map { !$0.measurementOnly && $0.matches(bvid:detail.bvid,cid:cid,now:CACurrentMediaTime()) &&
             StartupTapMeasurementLedger.shared.matches($0,bvid:detail.bvid,cid:cid) } ?? false
         let playbackBVID = detail.bvid
         let direct = foregroundGrant?.permits(bvid: playbackBVID, cid: cid) == true
