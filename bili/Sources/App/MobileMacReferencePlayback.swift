@@ -125,6 +125,7 @@ nonisolated enum MacReferencePlaybackMode {
 @MainActor final class MobileMacReferencePending:Hashable {
     nonisolated let id:UUID
     let bvid:String?
+    nonisolated let requestedCID:Int?
     let requestedPGCEpisodeID:Int?
     let requestedPGCSeasonID:Int?
     let confirmedAt:Double
@@ -139,10 +140,10 @@ nonisolated enum MacReferencePlaybackMode {
         private var unclaimed=true
         func take()->Bool{lock.withLock{guard unclaimed else{return false};unclaimed=false;return true}}
     }
-    fileprivate init(id:UUID,bvid:String?,requestedPGCEpisodeID:Int?,requestedPGCSeasonID:Int?,
+    fileprivate init(id:UUID,bvid:String?,requestedCID:Int?,requestedPGCEpisodeID:Int?,requestedPGCSeasonID:Int?,
         confirmedAt:Double,initialWantsPlayback:Bool,task:Task<MobileMacReferencePlaybackReceipt,Error>,
         ownerAuthority:SharedReferenceOwnerAuthority,coordinator:MobileMacReferenceCoordinator) {
-        self.id=id;self.bvid=bvid;self.confirmedAt=confirmedAt;self.initialWantsPlayback=initialWantsPlayback;self.task=task;self.coordinator=coordinator
+        self.id=id;self.bvid=bvid;self.requestedCID=requestedCID;self.confirmedAt=confirmedAt;self.initialWantsPlayback=initialWantsPlayback;self.task=task;self.coordinator=coordinator
         self.requestedPGCEpisodeID=requestedPGCEpisodeID;self.requestedPGCSeasonID=requestedPGCSeasonID
         self.ownerAuthority=ownerAuthority
         retireUnclaimed={[weak coordinator] in
@@ -158,7 +159,7 @@ nonisolated enum MacReferencePlaybackMode {
     nonisolated static func ==(lhs:MobileMacReferencePending,rhs:MobileMacReferencePending)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
     func matches(_ receipt:MobileMacReferencePlaybackReceipt)->Bool {
-        guard receipt.id==id else{return false}
+        guard receipt.id==id,requestedCID==nil || requestedCID==receipt.cid else{return false}
         if let requestedPGCEpisodeID {
             return receipt.movie.pgcEpisodeID==requestedPGCEpisodeID &&
                 (requestedPGCSeasonID==nil || receipt.movie.pgcSeasonID==requestedPGCSeasonID)
@@ -205,10 +206,23 @@ nonisolated enum MacReferencePlaybackMode {
         activeOwner=nil;activeTask?.cancel();activeTask=nil
     }
     func open(bvid:String?,aid:Int?,page:Int?,cid:Int?,sourceURL:URL?) async throws->MobileMacReferencePlaybackReceipt {
+        try await beginLink(bvid:bvid,aid:aid,page:page,cid:cid,sourceURL:sourceURL).resolve()
+    }
+    func beginLink(bvid:String?,aid:Int?,page:Int?,cid:Int?,sourceURL:URL?) throws->MobileMacReferencePending {
         let resume=sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime
         let explicit=resume.flatMap{$0.isFinite && $0>0.25 ? $0:nil}
-        return try await beginOwned(bvid:bvid,aid:aid,page:page,cid:cid,seed:nil,
-            requestedEntry:explicit == nil ? nil:.historyContinuation,requestedResume:explicit).resolve()
+        return try beginOwned(bvid:bvid,aid:aid,page:page,cid:cid,seed:nil,
+            requestedEntry:explicit == nil ? nil:.historyContinuation,requestedResume:explicit)
+    }
+    func beginExplicitResume(video:VideoItem,target:Double,cid:Int) throws->MobileMacReferencePending {
+        guard target.isFinite,target>0.25,cid>0,video.cid==cid || video.pages?.contains(where:{$0.cid==cid})==true else{throw CatalogError.rejected}
+        if video.isPGCEpisode,let ep=video.pgcEpisodeID,ep>0 {
+            let route=PgcSeasonRoute(episodeID:ep,seasonID:video.pgcSeasonID,title:video.title,cover:video.pic)
+            return try beginOwned(bvid:nil,aid:nil,page:nil,cid:cid,seed:nil,pgcRoute:route,
+                requestedEntry:.historyContinuation,requestedResume:target,isCardDemand:true)
+        }
+        return try beginOwned(bvid:video.bvid,aid:video.aid,page:nil,cid:cid,seed:Movie(video),
+            requestedEntry:.historyContinuation,requestedResume:target,isCardDemand:true)
     }
     func openPGC(_ route:PgcSeasonRoute) async throws->MobileMacReferencePlaybackReceipt {
         try await beginOwned(bvid:nil,aid:nil,page:nil,cid:nil,seed:nil,pgcRoute:route,
@@ -269,6 +283,7 @@ nonisolated enum MacReferencePlaybackMode {
         // never permission to fetch ordinary playback.
         let foregroundScope=api.foregroundLinkScope()
         let wantsPlayback=entryDecision?.wantsPlayback ?? api.libraryStore.videoDetailAutoplayEnabled
+        try Task.checkCancellation()
         activeAuthority?.retire();activeHistory?.invalidate();activeTask?.cancel()
         let owner=UUID(),confirmedAt=CACurrentMediaTime(),issuedAt=DispatchTime.now().uptimeNanoseconds
         let ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
@@ -352,7 +367,7 @@ nonisolated enum MacReferencePlaybackMode {
                 coordinator:self,isCardDemand:isCardDemand)
         }
         activeTask=task
-        return MobileMacReferencePending(id:owner,bvid:bvid,requestedPGCEpisodeID:pgcRoute?.episodeID,
+        return MobileMacReferencePending(id:owner,bvid:bvid,requestedCID:cid,requestedPGCEpisodeID:pgcRoute?.episodeID,
             requestedPGCSeasonID:pgcRoute?.seasonID,confirmedAt:confirmedAt,initialWantsPlayback:wantsPlayback,task:task,
             ownerAuthority:ownerAuthority,coordinator:self)
     }

@@ -1001,6 +1001,7 @@ struct RootTabView: View {
                   identity==UploaderSpaceRequestIdentity(api.requestSnapshot(purpose:.playback)),
                   searchQuery==nil || searchViewModelHolder.viewModel?.query.trimmingCharacters(in:.whitespacesAndNewlines)==searchQuery else{
                 if case .videoPart(let route)=destination {route.macReferenceReceipt?.retire()}
+                if case .referencePending(_,let pending,_)=destination {pending.retire()}
                 return
             }
             playbackLinkResolutionTask=nil
@@ -1010,6 +1011,10 @@ struct RootTabView: View {
     func routeAppLinkDestination(_ destination: AppLinkDestination) {
         switch destination {
         case .video(let video): openVideoPayload(video:video,route:.video(video),traceSource:"directVideo",acceptsAction:false)
+        case .referencePending(let video,let pending,let anchor):
+            guard pending.ownerAuthority.isLive else{pending.retire();return}
+            openVideoPayload(video:video,route:.referenceCard(video,pending,anchor),traceSource:"macReferenceShared",
+                prewarmsStartup:false,acceptsAction:false,confirmedAdmissionOverride:pending.confirmedAt)
         case .videoPart(let route):
             if let reference=route.macReferenceReceipt {
                 guard reference.isCurrent(),
@@ -1295,7 +1300,7 @@ struct RootTabView: View {
                     let pending=try dependencies.api.macReferenceCoordinator.beginCard(video:seed)
                     // Push now, as in ordinary playback. The VM awaits the
                     // same owner while the side-window transition runs.
-                    openVideoPayload(video:seed,route:.referenceCard(seed,pending),traceSource:"macReferenceShared",
+                    openVideoPayload(video:seed,route:.referenceCard(seed,pending,nil),traceSource:"macReferenceShared",
                         suppressTransitionAnimation:suppressTransitionAnimation,prewarmsStartup:false,
                         acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
                 }catch{

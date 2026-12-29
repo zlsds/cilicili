@@ -20,6 +20,7 @@ struct InAppBrowserView: UIViewControllerRepresentable {
 enum AppLinkDestination {
     case video(VideoItem)
     case videoPart(PlaybackLinkVideoPartRoute)
+    case referencePending(VideoItem,MobileMacReferencePending,VideoCommentAnchor?)
     case videoComment(VideoCommentRoute)
     case pgc(PgcSeasonRoute)
     case playbackUnavailable(String)
@@ -119,6 +120,28 @@ nonisolated enum AppLinkRouter {
             case .video(let bvid,let aid,let page,let cid):
                 if MacReferencePlaybackMode.isEnabled {
                     do {
+                        let earlyDestination:AppLinkDestination?=try await MainActor.run {
+                            try Task.checkCancellation()
+                            let anchor=sourceURL.flatMap(VideoCommentAnchor.init(url:))
+                            let resume=sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime ?? 0
+                            // Only an exact current retained shared context may
+                            // bypass a new Catalog owner. An explicit time/page
+                            // must first resolve through the genuine shared backend.
+                            if page==nil,resume<=0.25,
+                               let retained=SystemMiniPlayerCoordinator.currentReferenceSession(bvid:bvid,aid:aid,explicitCID:cid),
+                               let retainedCID=retained.selectedCID {
+                                return .videoPart(.init(video:retained.video,selectedCID:retainedCID,commentAnchor:anchor))
+                            }
+                            guard let bvid,!bvid.isEmpty else{return nil}
+                            let pending=try api.macReferenceCoordinator.beginLink(bvid:bvid,aid:aid,page:page,cid:cid,sourceURL:sourceURL)
+                            // No unverified CID/aid metadata is exposed; the route
+                            // holds the nomination solely in the owned pending.
+                            let seed=VideoItem(bvid:bvid,aid:nil,title:"正在加载",pic:nil,desc:nil,duration:nil,pubdate:nil,
+                                owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil)
+                            return .referencePending(seed,pending,anchor)
+                        }
+                        if let earlyDestination{return earlyDestination}
+                        // Numeric AV with no known BVID first resolves identity.
                         let reference=try await api.macReferenceCoordinator.open(bvid:bvid,aid:aid,page:page,cid:cid,sourceURL:sourceURL)
                         return await MainActor.run {
                             .videoPart(.init(video:reference.video,selectedCID:reference.cid,

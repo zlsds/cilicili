@@ -1079,12 +1079,15 @@ extension UIApplication {
         self.isDanmakuEnabled = libraryStore.danmakuEnabled
         self.danmakuSettings = libraryStore.danmakuSettings
         self.commentListState.selectedSort = libraryStore.defaultCommentSort
-        self.isAwaitingInitialManualPlayback = !libraryStore.videoDetailAutoplayEnabled
-        if libraryStore.videoDetailAutoplayEnabled {
+        let startupWantsPlayback=playbackOptions.macReferencePending?.initialWantsPlayback ??
+            playbackOptions.macReferenceReceipt?.initialWantsPlayback ?? libraryStore.videoDetailAutoplayEnabled
+        self.isAwaitingInitialManualPlayback = !startupWantsPlayback
+        if startupWantsPlayback {
             let ledger=StartupTapMeasurementLedger.shared
             let claimed:StartupTapIntent?
             if let receipt=startupRouteMeasurement {
-                claimed=ledger.claimRoute(receipt,bvid:seedVideo.bvid,cid:selectedCID,targetOwnerID:startupDiagnosticsOwnerID)
+                claimed=ledger.claimRoute(receipt,bvid:seedVideo.bvid,
+                    cid:playbackOptions.macReferencePending?.requestedCID ?? selectedCID,targetOwnerID:startupDiagnosticsOwnerID)
             } else {
                 claimed=ledger.claim(bvid:seedVideo.bvid,cid:selectedCID,targetOwnerID:startupDiagnosticsOwnerID)
             }
