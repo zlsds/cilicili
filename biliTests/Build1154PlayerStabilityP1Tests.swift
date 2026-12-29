@@ -382,6 +382,114 @@ final class Build1154PlayerStabilityP1Tests: XCTestCase {
         XCTAssertEqual(cached,Data([2,2]))
         await cache.clear()
     }
+    func testScopedExternalFinishAfterRetirementCannotPublishOrWriteAndOrdinaryCanReadmit() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("standby-external-"+UUID().uuidString)
+        let cache=VideoRangeCache(rootURL:root),live=OSAllocatedUnfairLock(initialState:true)
+        let url=try XCTUnwrap(URL(string:"https://fixture.invalid/old-stream")),alias=try XCTUnwrap(URL(string:"https://fixture.invalid/alias-stream"))
+        let range=HTTPByteRange(start:0,endInclusive:1),oldBytes=Data([1,1]),newBytes=Data([2,2])
+        let admission=await ReferenceStandbyNetworkAuthorization.$current.withValue({live.withLockUnchecked{$0}}){
+            await cache.captureAdmissionReceipt(for:[url,alias])
+        }
+        // The request scope comes from its actual captured receipt, even
+        // when the external token is created/finished outside TaskLocal.
+        let reservation=try await cache.reserveExternalFetch(url:url,range:range,maxCacheBytes:4,admission:admission)
+        guard case .reserved(let token)=reservation else{return XCTFail("Expected scoped producer")}
+        let ordinary=await cache.reserveExternalFetch(url:url,range:range,maxCacheBytes:4)
+        guard case .pending(let waiter)=ordinary else{return XCTFail("Current ordinary consumer joins exact in-flight")}
+        live.withLockUnchecked{$0=false}
+        let accepted=await cache.finishExternalFetch(token,data:oldBytes,aliasURL:alias,aliasAdmission:admission)
+        XCTAssertFalse(accepted)
+        do{_ = try await waiter.value;XCTFail("Retired external data reached current waiter")}catch is CancellationError{}
+        let stalePrimary=await cache.data(url:url,range:range),staleAlias=await cache.data(url:alias,range:range)
+        XCTAssertNil(stalePrimary);XCTAssertNil(staleAlias)
+        await cache.waitForPendingDiskWrites()
+        let files=(try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []
+        XCTAssertTrue(files.isEmpty)
+        let retry=await cache.reserveExternalFetch(url:url,range:range,maxCacheBytes:4)
+        guard case .reserved(let current)=retry else{return XCTFail("Retired token did not release exact slot")}
+        let acceptedCurrent=await cache.finishExternalFetch(current,data:newBytes)
+        XCTAssertTrue(acceptedCurrent)
+        let result=await cache.data(url:url,range:range);XCTAssertEqual(result,newBytes)
+        let aliasResult=await cache.data(url:alias,range:range);XCTAssertNil(aliasResult)
+        await cache.clear()
+    }
+    func testScopedExternalLiveWaiterDeliversOnlyLiveBytesWithoutLegacyHotDiskAlias() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("standby-live-external-"+UUID().uuidString)
+        let cache=VideoRangeCache(rootURL:root),live=OSAllocatedUnfairLock(initialState:true)
+        let url=try XCTUnwrap(URL(string:"https://fixture.invalid/live")),alias=try XCTUnwrap(URL(string:"https://fixture.invalid/distinct"))
+        let range=HTTPByteRange(start:0,endInclusive:1),bytes=Data([4,5])
+        let admission=await ReferenceStandbyNetworkAuthorization.$current.withValue({live.withLockUnchecked{$0}}){
+            await cache.captureAdmissionReceipt(for:[url,alias])
+        }
+        let reservation=try await cache.reserveExternalFetch(url:url,range:range,maxCacheBytes:4,admission:admission)
+        guard case .reserved(let token)=reservation else{return XCTFail("Expected scoped producer")}
+        let pending=try await cache.reserveExternalFetch(url:url,range:range,maxCacheBytes:4,admission:admission)
+        guard case .pending(let waiter)=pending else{return XCTFail("Expected scoped waiter")}
+        let accepted=await cache.finishExternalFetch(token,data:bytes,aliasURL:alias,aliasAdmission:admission)
+        XCTAssertTrue(accepted,"Valid scoped completion may deliver to current waiters")
+        let received=try await waiter.value;XCTAssertEqual(received,bytes)
+        let primary=await cache.data(url:url,range:range),other=await cache.data(url:alias,range:range)
+        XCTAssertNil(primary);XCTAssertNil(other)
+        await cache.waitForPendingDiskWrites()
+        let files=(try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []
+        XCTAssertTrue(files.isEmpty,"Scoped producer never enters legacy hot/disk alias cache")
+        live.withLockUnchecked{$0=false}
+        do{_ = try await waiter.value;XCTFail("Already published bytes resurrected a retired scope")}catch is CancellationError{}
+        await cache.clear()
+    }
+    func testOrdinaryBufferedJoinCannotAliasPersistLiveScopedExternalBytes() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("standby-transitive-"+UUID().uuidString)
+        let cache=VideoRangeCache(rootURL:root),live=OSAllocatedUnfairLock(initialState:true)
+        let url=try XCTUnwrap(URL(string:"https://fixture.invalid/transitive")),range=HTTPByteRange(start:0,endInclusive:1)
+        let admission=await ReferenceStandbyNetworkAuthorization.$current.withValue({live.withLockUnchecked{$0}}){
+            await cache.captureAdmissionReceipt(for:url)
+        }
+        let reservation=try await cache.reserveExternalFetch(url:url,range:range,maxCacheBytes:4,admission:admission)
+        guard case .reserved(let token)=reservation else{return XCTFail("Expected scoped external producer")}
+        let joined=AsyncGate(),loads=OSAllocatedUnfairLock(initialState:0)
+        await cache.debugSetScopedPendingJoin{joined.open()}
+        let ordinary=Task{
+            try await cache.cachedOrFetchWithSource(url:url,range:range){
+                loads.withLockUnchecked{$0+=1};return Data([9,9])
+            }
+        }
+        await joined.wait()
+        let accepted=await cache.finishExternalFetch(token,data:Data([7,8]))
+        XCTAssertTrue(accepted)
+        let result=try await ordinary.value
+        XCTAssertEqual(result.source,.pending);XCTAssertEqual(result.data,Data([7,8]))
+        XCTAssertFalse(result.allowsLegacyCachePublication,"Current ordinary waiter cannot turn scoped bytes into an alias write")
+        live.withLockUnchecked{$0=false}
+        let cached=await cache.data(url:url,range:range);XCTAssertNil(cached)
+        XCTAssertEqual(loads.withLockUnchecked{$0},0)
+        await cache.clear()
+    }
+    func testCapturedUnreservedScopedReceiptNeverPersistsEvenOutsideTaskLocal() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("standby-unreserved-"+UUID().uuidString)
+        let cache=VideoRangeCache(rootURL:root),live=OSAllocatedUnfairLock(initialState:true)
+        let url=try XCTUnwrap(URL(string:"https://fixture.invalid/unreserved")),range=HTTPByteRange(start:0,endInclusive:1)
+        let admission=await ReferenceStandbyNetworkAuthorization.$current.withValue({live.withLockUnchecked{$0}}){
+            await cache.captureAdmissionReceipt(for:url)
+        }
+        let valid=await cache.store(Data([1,1]),url:url,range:range,admission:admission)
+        XCTAssertFalse(valid,"Scoped unreserved transfer is deliberately not a persistent store")
+        live.withLockUnchecked{$0=false}
+        let retired=await cache.store(Data([2,2]),url:url,range:range,admission:admission)
+        XCTAssertFalse(retired)
+        do {
+            _ = try await cache.reserveExternalFetch(url:url,range:range,maxCacheBytes:0,admission:admission)
+            XCTFail("Revoked scope cannot receive unreserved network permission")
+        }catch is CancellationError{}
+        let before=await cache.data(url:url,range:range);XCTAssertNil(before)
+        await cache.waitForPendingDiskWrites()
+        let files=(try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []
+        XCTAssertTrue(files.isEmpty)
+        let ordinary=await cache.captureAdmissionReceipt(for:url)
+        let accepted=await cache.store(Data([3,3]),url:url,range:range,admission:ordinary)
+        XCTAssertTrue(accepted)
+        let after=await cache.data(url:url,range:range);XCTAssertEqual(after,Data([3,3]))
+        await cache.clear()
+    }
     #endif
     func testHLSRoutePlanCacheStaleBuildDoesNotClearNewerPendingBuild() async throws {
         let cache = HLSRoutePlanCacheStore<String>(pendingJoinTimeoutNanoseconds: 500_000_000)

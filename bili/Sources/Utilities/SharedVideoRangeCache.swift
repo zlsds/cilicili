@@ -21,11 +21,29 @@ nonisolated private final class VideoRangeFetchWaiter: @unchecked Sendable {
     }
 }
 
+/// The exact range admission outlives detached loaders, actor hops and
+/// external fetch tokens. Absence of a new TaskLocal never revives it.
+nonisolated struct VideoRangeScopedAuthorization:Equatable,Sendable {
+    let id=UUID()
+    let authorization:@Sendable()->Bool
+    static func ==(lhs:Self,rhs:Self)->Bool{lhs.id==rhs.id}
+    static func effective(_ retained:Self?)->(@Sendable()->Bool)? {
+        let ambient=ReferenceStandbyNetworkAuthorization.current
+        switch (retained,ambient) {
+        case (nil,nil):return nil
+        case (let retained?,nil):return retained.authorization
+        case (nil,let ambient?):return ambient
+        case (let retained?,let ambient?):return {retained.authorization() && ambient()}
+        }
+    }
+}
+
 nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     private typealias Completion = @Sendable (Result<Data, Error>) async -> Void
     private let lock = NSLock()
     private let hasExternalOwner: Bool
-    private let networkAuthorization=ReferenceStandbyNetworkAuthorization.current
+    private let networkAuthorization:(@Sendable()->Bool)?
+    var isScopedProducer:Bool{networkAuthorization != nil}
     var hasRevokedScopedProducer:Bool {networkAuthorization?()==false}
     private var registeredLeases = Set<UUID>()
     private var waiters: [UUID: VideoRangeFetchWaiter] = [:]
@@ -35,7 +53,10 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     private var activeFinishingEpoch: UInt64?
     private var producerTask: Task<Void, Never>?
     private var completionHandler: Completion?
-    init(hasExternalOwner: Bool = false) { self.hasExternalOwner = hasExternalOwner }
+    init(hasExternalOwner: Bool = false,
+        networkAuthorization:(@Sendable()->Bool)?=ReferenceStandbyNetworkAuthorization.current) {
+        self.hasExternalOwner=hasExternalOwner;self.networkAuthorization=networkAuthorization
+    }
     var isJoinable: Bool {
         lock.withLock {
             publishedResult == nil && !cancellationRequested && !isInvalidated
@@ -45,14 +66,16 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     var isInvalidatedState: Bool {
         lock.withLock { isInvalidated || cancellationRequested }
     }
-    func makeLease(offset: Int = 0, length: Int? = nil) -> VideoRangeFetchLease {
+    func makeLease(offset: Int = 0, length: Int? = nil,
+        authorization:(@Sendable()->Bool)?=ReferenceStandbyNetworkAuthorization.current) -> VideoRangeFetchLease {
         let leaseID = UUID()
         lock.withLock {
             if publishedResult == nil, !cancellationRequested, !isInvalidated { registeredLeases.insert(leaseID) }
         }
-        return VideoRangeFetchLease(fetch: self, leaseID: leaseID, offset: offset, length: length)
+        return VideoRangeFetchLease(fetch:self,leaseID:leaseID,offset:offset,length:length,authorization:authorization)
     }
-    func joinLease(offset: Int = 0, length: Int? = nil) -> VideoRangeFetchLease? {
+    func joinLease(offset: Int = 0, length: Int? = nil,
+        authorization:(@Sendable()->Bool)?=ReferenceStandbyNetworkAuthorization.current) -> VideoRangeFetchLease? {
         let leaseID = UUID()
         let joined = lock.withLock { () -> Bool in
             guard publishedResult == nil, !cancellationRequested, !isInvalidated,
@@ -63,7 +86,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             registeredLeases.insert(leaseID)
             return true
         }
-        return joined ? VideoRangeFetchLease(fetch: self, leaseID: leaseID, offset: offset, length: length) : nil
+        return joined ? VideoRangeFetchLease(fetch:self,leaseID:leaseID,offset:offset,length:length,authorization:authorization) : nil
     }
     func start(loader: @escaping @Sendable () async throws -> Data,
         onComplete: @escaping @Sendable (Result<Data, Error>) async -> Void) {
@@ -361,20 +384,29 @@ nonisolated final class VideoRangeFetchLease: @unchecked Sendable {
     private let leaseID: UUID
     private let offset: Int
     private let length: Int?
-    fileprivate init(fetch: VideoRangeSharedFetch, leaseID: UUID, offset: Int, length: Int?) {
-        self.fetch = fetch
-        self.leaseID = leaseID
-        self.offset = offset
-        self.length = length
+    private let authorization:(@Sendable()->Bool)?
+    fileprivate init(fetch: VideoRangeSharedFetch, leaseID: UUID, offset: Int, length: Int?,
+        authorization:(@Sendable()->Bool)?) {
+        self.fetch=fetch;self.leaseID=leaseID;self.offset=offset;self.length=length;self.authorization=authorization
     }
     deinit { fetch.releaseLease(leaseID) }
     var hasRevokedScopedProducer:Bool {fetch.hasRevokedScopedProducer}
+    var isScopedProducer:Bool{fetch.isScopedProducer}
     var value: Data {
         get async throws {
+            guard authorization?() != false,ReferenceStandbyNetworkAuthorization.current?() != false else{
+                fetch.releaseLease(leaseID);throw CancellationError()
+            }
             let waiter = VideoRangeFetchWaiter(leaseID: leaseID, offset: offset, length: length)
             if fetch.prepare(waiter) { throw CancellationError() }
-            return try await withTaskCancellationHandler(
+            let data=try await withTaskCancellationHandler(
                 operation: { try await fetch.awaitValue(waiter) }, onCancel: { fetch.cancel(waiter) })
+            try Task.checkCancellation()
+            // Both producer and consumer must still be live at actual return,
+            // even if a successful publication raced owner retirement.
+            guard !fetch.hasRevokedScopedProducer,authorization?() != false,
+                  ReferenceStandbyNetworkAuthorization.current?() != false else{throw CancellationError()}
+            return data
         }
     }
 }
@@ -618,17 +650,19 @@ actor VideoRangeCache {
         return isStableMediaPath ? "bili-media:\(path)" : url.absoluteString
     }
     func data(url: URL, range: HTTPByteRange) -> Data? {
+        let authorization=ReferenceStandbyNetworkAuthorization.current
+        guard authorization?() != false else{return nil}
         let mHash = mediaHash(for: url)
         let rawHash = Self.stableCacheHash(url.absoluteString)
         let storageKey = "\(mHash)-\(range.start)-\(range.endInclusive)"
         let now = CFAbsoluteTimeGetCurrent()
         if let hot = hotMemoryEntries.value(forKey: storageKey) {
             hotMemoryHits += 1
-            return hot.data
+            return authorization?() != false ? hot.data:nil
         }
         if let hotSubrange = containingHotMemoryData(url: url, range: range, now: now) {
             hotMemoryHits += 1
-            return hotSubrange
+            return authorization?() != false ? hotSubrange:nil
         }
         let fileURL = cacheFileURL(forStorageKey: storageKey)
         let fileName = fileURL.lastPathComponent
@@ -649,7 +683,7 @@ actor VideoRangeCache {
             if let mapped = try? Data(contentsOf: fileURL, options: .mappedIfSafe), !mapped.isEmpty {
                 if Int64(mapped.count) == range.length {
                     storeInHotMemory(mapped, storageKey: storageKey, mediaHash: mHash, range: range, now: now)
-                    return mapped
+                    return authorization?() != false ? mapped:nil
                 } else {
                     let removedGen = diskCheck.writeGeneration
                     diskIndexLock.withLock { state in
@@ -671,7 +705,8 @@ actor VideoRangeCache {
                 }
             }
         }
-        return containingCachedData(url: url, range: range, now: now)
+        let contained=containingCachedData(url:url,range:range,now:now)
+        return authorization?() != false ? contained:nil
     }
     func cachedOrFetch(url: URL, range: HTTPByteRange, loader: @escaping @Sendable () async throws -> Data) async throws
         -> Data { try await cachedOrFetchWithSource(url: url, range: range, loader: loader).data }
@@ -681,7 +716,9 @@ actor VideoRangeCache {
         admission: VideoRangeCacheAdmissionReceipt? = nil,
         allowRevokedScopedRetry:Bool=true,
         loader: @escaping @Sendable () async throws -> Data
-    ) async throws -> (data: Data, source: VideoRangeCacheFetchSource) {
+    ) async throws -> (data:Data,source:VideoRangeCacheFetchSource,allowsLegacyCachePublication:Bool) {
+        let authorization=VideoRangeScopedAuthorization.effective(admission?.networkScope)
+        guard authorization?() != false else{throw CancellationError()}
         if let admission, !isAdmissionCurrent(admission, for: url) {
             throw CancellationError()
         }
@@ -692,13 +729,14 @@ actor VideoRangeCache {
             #if DEBUG && os(iOS)
                 recoveryContext?.record("rangeTaskCacheHit", url: url, range: range)
             #endif
-            return (cached, .cache)
+            guard authorization?() != false else{throw CancellationError()}
+            return (cached,.cache,authorization==nil)
         }
         try Task.checkCancellation()
         let capturedGlobalEpoch = cacheEpoch
         let capturedMediaGeneration = currentInvalidationGeneration(for: url)
         let key = pendingKey(url: url, range: range)
-        if let pendingFetch = pendingFetches[key], let lease = pendingFetch.joinLease() {
+        if let pendingFetch = pendingFetches[key], let lease = pendingFetch.joinLease(authorization:authorization) {
             #if DEBUG
             scopedPendingJoinHook?()
             #endif
@@ -710,7 +748,8 @@ actor VideoRangeCache {
                 let data=try await lease.value
                 try await validatePostAwaitBufferedLease(globalEpoch:capturedGlobalEpoch,mediaGeneration:capturedMediaGeneration,
                     url:url,admission:admission)
-                return (data,.pending)
+                guard !lease.hasRevokedScopedProducer else{throw CancellationError()}
+                return (data,.pending,authorization==nil && !lease.isScopedProducer)
             }catch{
                 // A now-retired scoped producer must not make a current
                 // confirmed consumer fail. Only retry once after that exact
@@ -723,12 +762,13 @@ actor VideoRangeCache {
                     allowRevokedScopedRetry:false,loader:loader)
             }
         }
-        if let pendingLease = containingPendingFetch(url: url, range: range) {
+        if let pendingLease = containingPendingFetch(url:url,range:range,authorization:authorization) {
             do {
                 let data=try await pendingLease.value
                 try await validatePostAwaitBufferedLease(globalEpoch:capturedGlobalEpoch,mediaGeneration:capturedMediaGeneration,
                     url:url,admission:admission)
-                return (data,.pending)
+                guard !pendingLease.hasRevokedScopedProducer else{throw CancellationError()}
+                return (data,.pending,authorization==nil && !pendingLease.isScopedProducer)
             }catch{
                 // A now-retired scoped producer must not make a current
                 // confirmed consumer fail. Only retry once after that exact
@@ -741,8 +781,8 @@ actor VideoRangeCache {
                     allowRevokedScopedRetry:false,loader:loader)
             }
         }
-        let pendingFetch = VideoRangeSharedFetch()
-        let lease = pendingFetch.makeLease()
+        let pendingFetch = VideoRangeSharedFetch(networkAuthorization:authorization)
+        let lease=pendingFetch.makeLease(authorization:authorization)
         #if DEBUG && os(iOS)
             let recoveryOwner = RecoveryRangeTaskOwner(context: recoveryContext)
             recoveryTaskOwners[key] = recoveryOwner
@@ -780,7 +820,8 @@ actor VideoRangeCache {
         try await validatePostAwaitBufferedLease(
             globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
             url: url, admission: admission)
-        return (data, .remote)
+        guard !lease.hasRevokedScopedProducer,authorization?() != false else{throw CancellationError()}
+        return (data,.remote,authorization==nil && !lease.isScopedProducer)
     }
     private func validatePostAwaitBufferedLease(
         globalEpoch: UInt64, mediaGeneration: UInt64,
@@ -791,7 +832,9 @@ actor VideoRangeCache {
                 await afterAwaitHook()
             }
         #endif
-        guard isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url) else {
+        try Task.checkCancellation()
+        guard ReferenceStandbyNetworkAuthorization.current?() != false,
+              isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url) else {
             throw CancellationError()
         }
         if let admission, !isAdmissionCurrent(admission, for: url) {
@@ -825,7 +868,10 @@ actor VideoRangeCache {
         let finalResult: Result<Data, Error>
         if canPublish {
             finalResult = fetch.publishCompletionResult(result)
-            if case .success(let data) = finalResult,!fetch.hasRevokedScopedProducer {
+            // Scoped preview/promoted bytes may satisfy authorized current
+            // waiters but cannot publish to the old path-alias cache (hot or
+            // delayed disk writes). Ordinary nil authorization is unchanged.
+            if case .success(let data) = finalResult,!fetch.isScopedProducer,admission?.networkScope==nil {
                 store(
                     data, url: url, range: range,
                     expectedGlobalEpoch: globalEpoch, expectedMediaGeneration: mediaGeneration)
@@ -855,11 +901,27 @@ actor VideoRangeCache {
         maxCacheBytes: Int64,
         admission: VideoRangeCacheAdmissionReceipt
     ) throws -> VideoRangeExternalFetchReservation {
-        guard isAdmissionCurrent(admission, for: url) else { throw CancellationError() }
-        return reserveExternalFetch(url: url, range: range, maxCacheBytes: maxCacheBytes)
+        guard isAdmissionCurrent(admission, for:url) else{throw CancellationError()}
+        let authorization=VideoRangeScopedAuthorization.effective(admission.networkScope)
+        guard authorization?() != false else{throw CancellationError()}
+        return reserveExternalFetch(url:url,range:range,maxCacheBytes:maxCacheBytes,authorization:authorization)
     }
     func reserveExternalFetch(url: URL, range: HTTPByteRange, maxCacheBytes: Int64)
         -> VideoRangeExternalFetchReservation {
+        reserveExternalFetch(url:url,range:range,maxCacheBytes:maxCacheBytes,
+            authorization:ReferenceStandbyNetworkAuthorization.current)
+    }
+    private func reserveExternalFetch(url:URL,range:HTTPByteRange,maxCacheBytes:Int64,
+        authorization:(@Sendable()->Bool)?) -> VideoRangeExternalFetchReservation {
+        // The legacy nonthrow overload must also fail closed rather than
+        // return an unreserved request that could launch without authority.
+        func retired()->VideoRangeExternalFetchReservation {
+            let denied=VideoRangeSharedFetch(networkAuthorization:authorization)
+            let lease=denied.makeLease(authorization:authorization)
+            denied.complete(.failure(CancellationError()))
+            return .pending(lease)
+        }
+        guard authorization?() != false else{return retired()}
         #if DEBUG && os(iOS)
             let recoveryContext = RecoveryRangeTaskContext.current
         #endif
@@ -867,17 +929,19 @@ actor VideoRangeCache {
             #if DEBUG && os(iOS)
                 recoveryContext?.record("rangeTaskCacheHit", url: url, range: range)
             #endif
+            guard authorization?() != false else{return retired()}
             return .cached(cached)
         }
+        guard authorization?() != false else{return retired()}
         let key = pendingKey(url: url, range: range)
-        if let pendingFetch = pendingFetches[key], let lease = pendingFetch.joinLease() {
+        if let pendingFetch = pendingFetches[key], let lease = pendingFetch.joinLease(authorization:authorization) {
             #if DEBUG && os(iOS)
                 recoveryContext?.record("rangeTaskJoined", owner: recoveryTaskOwners[key], url: url, range: range,
                     fields: ["joinKind": "exact"])
             #endif
             return .pending(lease)
         }
-        if let pendingFetch = containingPendingFetch(url: url, range: range) { return .pending(pendingFetch) }
+        if let pendingFetch=containingPendingFetch(url:url,range:range,authorization:authorization){return .pending(pendingFetch)}
         guard range.length <= maxCacheBytes else {
             #if DEBUG && os(iOS)
                 recoveryContext?.record(
@@ -888,7 +952,7 @@ actor VideoRangeCache {
         let capturedGlobalEpoch = cacheEpoch
         let capturedMediaGeneration = currentInvalidationGeneration(for: url)
         let capturedGeneration = nextGeneration
-        let pendingFetch = VideoRangeSharedFetch(hasExternalOwner: true)
+        let pendingFetch=VideoRangeSharedFetch(hasExternalOwner:true,networkAuthorization:authorization)
         #if DEBUG && os(iOS)
             let recoveryOwner = RecoveryRangeTaskOwner(context: recoveryContext)
             recoveryTaskOwners[key] = recoveryOwner
@@ -927,7 +991,8 @@ actor VideoRangeCache {
             token.completion.cancel()
             return false
         }
-        let nominalValid = !token.completion.isInvalidatedState
+        let nominalValid = !token.completion.isInvalidatedState && !token.completion.hasRevokedScopedProducer
+            && ReferenceStandbyNetworkAuthorization.current?() != false
             && isEpochCurrent(
                 globalEpoch: token.globalEpoch, mediaGeneration: token.mediaGeneration, url: token.url)
         let responderValid: Bool
@@ -960,14 +1025,30 @@ actor VideoRangeCache {
             removePendingRange(url: token.url, range: token.range)
             return false
         }
+        let accepted=token.completion.publishCompletionResult(result)
         #if DEBUG && os(iOS)
-            RecoveryRangeTaskContext.current?.record(debugEvent,
-                owner: recoveryTaskOwners.removeValue(forKey: token.key), url: token.url, range: token.range)
+            let event:String
+            switch accepted {
+            case .success:event=debugEvent
+            case .failure(let error):
+                event=RecoveryTraceDiagnostics.rangeFailureEvent(error)=="rangeCancelled" ? "rangeTaskCancelled":"rangeTaskFailed"
+            }
+            RecoveryRangeTaskContext.current?.record(event,
+                owner:recoveryTaskOwners.removeValue(forKey:token.key),url:token.url,range:token.range)
         #endif
-        token.completion.complete(result)
         pendingFetches[token.key] = nil
         removePendingRange(url: token.url, range: token.range)
-        guard case .success(let data) = result else { return true }
+        guard case .success(let data)=accepted else{
+            if case .success=result{return false}
+            return !token.completion.hasRevokedScopedProducer && ReferenceStandbyNetworkAuthorization.current?() != false
+        }
+        guard !token.completion.hasRevokedScopedProducer,
+              ReferenceStandbyNetworkAuthorization.current?() != false,
+              aliasAdmission.map({isAdmissionCurrent($0,for:aliasURL ?? token.url)}) != false else{return false}
+        // No scoped producer may add globally path-aliased memory/disk bytes.
+        // Completing its live waiters is successful without a persistent store.
+        if token.completion.isScopedProducer || aliasAdmission?.networkScope != nil ||
+            ReferenceStandbyNetworkAuthorization.current != nil{return true}
         let storedPrimary = store(
             data, url: token.url, range: token.range,
             expectedGlobalEpoch: token.globalEpoch, expectedMediaGeneration: token.mediaGeneration)
@@ -1002,8 +1083,8 @@ actor VideoRangeCache {
         }
         return VideoRangeCacheAdmissionReceipt(
             globalEpoch: cacheEpoch,
-            capturedGeneration: nextGeneration,
-            mediaGenerationByHash: generations)
+            capturedGeneration:nextGeneration,mediaGenerationByHash:generations,
+            networkScope:ReferenceStandbyNetworkAuthorization.current.map{VideoRangeScopedAuthorization(authorization:$0)})
     }
     @discardableResult
     func store(
@@ -1012,7 +1093,8 @@ actor VideoRangeCache {
         range: HTTPByteRange,
         admission: VideoRangeCacheAdmissionReceipt
     ) -> Bool {
-        guard isAdmissionCurrent(admission, for: url) else { return false }
+        guard isAdmissionCurrent(admission,for:url),admission.networkScope==nil,
+              ReferenceStandbyNetworkAuthorization.current==nil else{return false}
         return commitStore(data, url: url, range: range, expectedGlobalEpoch: admission.globalEpoch)
     }
     func store(_ data: Data, url: URL, range: HTTPByteRange) {
@@ -1035,7 +1117,8 @@ actor VideoRangeCache {
     private func commitStore(
         _ data: Data, url: URL, range: HTTPByteRange, expectedGlobalEpoch: UInt64
     ) -> Bool {
-        guard !data.isEmpty, Int64(data.count) == range.length else { return false }
+        guard ReferenceStandbyNetworkAuthorization.current==nil,
+              !data.isEmpty,Int64(data.count)==range.length else{return false}
         guard expectedGlobalEpoch == cacheEpoch else { return false }
         let now = CFAbsoluteTimeGetCurrent()
         let mHash = mediaHash(for: url)
@@ -1381,7 +1464,8 @@ actor VideoRangeCache {
             return cachedData.subdata(in: sliceStart..<(sliceStart + length))
         }
     }
-    private func containingPendingFetch(url: URL, range: HTTPByteRange) -> VideoRangeFetchLease? {
+    private func containingPendingFetch(url:URL,range:HTTPByteRange,
+        authorization:(@Sendable()->Bool)?=ReferenceStandbyNetworkAuthorization.current) -> VideoRangeFetchLease? {
         guard range.length > 0,
             let entries = pendingRangesByURLHash[mediaHash(for: url)], !entries.isEmpty,
             let candidate = entries.filter({
@@ -1396,7 +1480,7 @@ actor VideoRangeCache {
                     "joinKind": "containing", "ownerRangeStart": String(candidate.range.start),
                     "ownerRangeLength": String(candidate.range.length), ])
         #endif
-        return candidate.fetch.joinLease(offset: offset, length: length)
+        return candidate.fetch.joinLease(offset:offset,length:length,authorization:authorization)
     }
     private func indexCachedRange(
         mediaHash: String, range: HTTPByteRange, fileURL: URL, writeGeneration: UInt64
@@ -1475,7 +1559,8 @@ actor VideoRangeCache {
         globalEpoch == cacheEpoch && mediaGeneration >= currentInvalidationGeneration(for: url)
     }
     func isAdmissionCurrent(_ admission: VideoRangeCacheAdmissionReceipt, for url: URL) -> Bool {
-        guard admission.globalEpoch == cacheEpoch else { return false }
+        guard admission.globalEpoch==cacheEpoch,admission.networkScope?.authorization() != false,
+              ReferenceStandbyNetworkAuthorization.current?() != false else{return false}
         for (hash, capturedHashGeneration) in admission.mediaGenerationByHash {
             if (invalidatedGenerationByHash[hash] ?? 0) > capturedHashGeneration {
                 return false
@@ -1621,6 +1706,12 @@ nonisolated struct VideoRangeCacheAdmissionReceipt: Sendable, Equatable {
     let globalEpoch: UInt64
     let capturedGeneration: UInt64
     let mediaGenerationByHash: [String: UInt64]
+    let networkScope:VideoRangeScopedAuthorization?
+    init(globalEpoch:UInt64,capturedGeneration:UInt64,mediaGenerationByHash:[String:UInt64],
+        networkScope:VideoRangeScopedAuthorization?=nil) {
+        self.globalEpoch=globalEpoch;self.capturedGeneration=capturedGeneration
+        self.mediaGenerationByHash=mediaGenerationByHash;self.networkScope=networkScope
+    }
 }
 
 nonisolated enum VideoRangeExternalFetchReservation: Sendable {
