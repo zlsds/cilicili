@@ -1318,10 +1318,47 @@ actor VideoPreloadCenter {
         trimExpiredMediaWarmups()
         return mediaWarmupCache[key] != nil ? .ready : .missing
     }
+    private func startupPackageResultWithoutWaiting(key: WarmupKey) -> VideoStartupPackageWarmupWaitResult {
+        guard validatedScope(key.request.scope) != nil else { return .missing }
+        trimExpiredMediaWarmups()
+        if mediaWarmupCache[key] != nil { return .ready }
+        return mediaWarmupBroker.pending(for: key) == nil ? .missing : .deferred
+    }
+    private nonisolated static func recordStartupPackageAdmissionWithoutWaiting(bvid: String, message: String) {
+        // Admission evidence is not a tap performance event: the caller records
+        // the owner-scoped startupWarmWait/StartupWarmEarly result. Do not await
+        // MainActor or attach an admission log to whichever tap is active later.
+        PlayerMetricsLog.diagnostic("startupPackageAdmission bvid=\(bvid) \(message)")
+    }
+    private nonisolated static func supportsStartupPackage(_ source: PlayableMediaWarmupSource) -> Bool {
+        source.videoTrack != nil && source.audioTrack != nil && source.audioURL != nil
+    }
+    #if DEBUG
+    /// A non-networking test can seed a true pending owner and exercise the
+    /// normal zero/positive timeout branches without allowing packets to escape.
+    func seedPendingStartupPackageForTesting(variant: PlayVariant, bvid: String, cid: Int,
+        task: Task<Void, Never>) -> Bool {
+        guard cid > 0, variant.isPlayable, let source = PlayableMediaWarmupSource(variant: variant),
+            Self.supportsStartupPackage(source) else { return false }
+        let scope = currentScopeToken()
+        let key = startupWarmupKey(bvid: bvid, cid: cid, page: nil, preferredQuality: variant.quality,
+            targetPreferredQuality: variant.quality, cdnPreference: defaultCDNPreference,
+            routePlanOnly: false, source: source.identity, scope: scope)
+        guard validatedScope(scope) != nil, key.request.isAdmissible, mediaWarmupBroker.pending(for: key) == nil else {
+            return false
+        }
+        let record = MediaWarmupRecord(bvid: bvid, countsAgainstFullBudget: true, startedAt: Date())
+        mediaWarmupBroker.start(key: key, owner: UUID(), task: task, demand: true, context: record)
+        return true
+    }
+    #endif
     func prebuildStartupPackageAndWait(variant: PlayVariant, targetVariant: PlayVariant?, bvid: String, cid: Int,
         page: Int?, durationHint: TimeInterval?, cdnPreference: PlaybackCDNPreference, timeout: TimeInterval
     ) async -> VideoStartupPackageWarmupWaitResult {
-        guard cid > 0, variant.isPlayable, let source = PlayableMediaWarmupSource(variant: variant) else { return .missing }
+        // Both manifest and packet warmup require this exact DASH pair. Avoid
+        // queueing a task which can only fail for progressive/incomplete input.
+        guard cid > 0, variant.isPlayable, let source = PlayableMediaWarmupSource(variant: variant),
+            Self.supportsStartupPackage(source) else { return .missing }
         _ = currentScopeToken()
         let preferredQuality = variant.quality
         let targetPreferredQuality = targetVariant?.quality ?? variant.quality
@@ -1329,10 +1366,13 @@ actor VideoPreloadCenter {
             targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, routePlanOnly: false, source: source.identity)
         trimExpiredMediaWarmups()
         if mediaWarmupCache[key] != nil {
-            await PlayerMetricsLog.record(
-                .manifestStage, metricsID: bvid, message:
-                    "startupPrebuild=hit variant=q\(variant.quality) targetQ=q\(targetPreferredQuality) cdnPreference=\(cdnPreference.cacheKey) key=exact"
-            )
+            let message = "startupPrebuild=hit variant=q\(variant.quality) targetQ=q\(targetPreferredQuality) cdnPreference=\(cdnPreference.cacheKey) key=exact"
+            if timeout <= 0 {
+                let result = startupPackageResultWithoutWaiting(key: key)
+                Self.recordStartupPackageAdmissionWithoutWaiting(bvid: bvid, message: message)
+                return result
+            }
+            await PlayerMetricsLog.record(.manifestStage, metricsID: bvid, message: message)
             return validatedScope(key.request.scope) != nil && mediaWarmupCache[key] != nil ? .ready : .missing
         }
         let didCreateWarmup: Bool
@@ -1360,11 +1400,18 @@ actor VideoPreloadCenter {
         } else { didCreateWarmup = false }
         let effectiveTimeout =
             didCreateWarmup ? timeout : Self.joinedStartupPackageWarmupWait(for: variant, requestedTimeout: timeout)
-        await PlayerMetricsLog.record(
-            .manifestStage, metricsID: bvid, message: [
-                "startupPrebuild=\(didCreateWarmup ? "queued" : "join")", "variant=q\(variant.quality)",
-                "targetQ=q\(targetPreferredQuality)", "cdnPreference=\(cdnPreference.cacheKey)", "key=exact",
-                "wait=\(Int((effectiveTimeout * 1000).rounded()))ms", ].joined(separator: " "))
+        let message = [
+            "startupPrebuild=\(didCreateWarmup ? "queued" : "join")", "variant=q\(variant.quality)",
+            "targetQ=q\(targetPreferredQuality)", "cdnPreference=\(cdnPreference.cacheKey)", "key=exact",
+            "wait=\(Int((effectiveTimeout * 1000).rounded()))ms", ].joined(separator: " ")
+        if effectiveTimeout <= 0 {
+            // Snapshot while the actor still owns this request. No suspension
+            // can let a fast finishing task turn an admitted warmup into a miss.
+            let result = startupPackageResultWithoutWaiting(key: key)
+            Self.recordStartupPackageAdmissionWithoutWaiting(bvid: bvid, message: message)
+            return result
+        }
+        await PlayerMetricsLog.record(.manifestStage, metricsID: bvid, message: message)
         return await waitForStartupPackageWarmup(key: key, timeout: effectiveTimeout)
     }
     @discardableResult func warmVariantAroundSeek(_ variant: PlayVariant, bvid: String, cid: Int, page: Int?,
