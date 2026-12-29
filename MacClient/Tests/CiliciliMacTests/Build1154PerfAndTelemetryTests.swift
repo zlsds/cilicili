@@ -1309,35 +1309,45 @@ final class Build1154PerfAndTelemetryTests: XCTestCase {
         let details=DesktopCatalog.Details(cid:341,desc:nil,pages:pages,dimension:nil,aid:123,bvid:bvid)
         let exact=BiliPlaybackLinkAdmission(bvid:bvid,aid:123,page:2,cid:cid)
         let keys=WBIKeys(imgKey:String(repeating:"a",count:32),subKey:String(repeating:"b",count:32))
-        func claim(_ captured:DesktopCatalog.StartupWarmKey)->SharedVerifiedLinkPartClaim<DesktopCatalog.StartupWarmKey>? {
-            .verified(admission:exact,authoritativeBVID:bvid,authoritativeAID:123,defaultCID:341,
-                pages:pages,capturedScope:captured,currentScope:captured)
-        }
-        let queryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:112)
-        let handle=DesktopCatalog.PreloadedSearchWBI(cid:cid,queryQuality:queryQuality,keys:keys,key:key)
-        defer{handle.cancel()}
-        let receipt=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,requestedCID:cid,
-            expiresAt:Date().addingTimeInterval(20),preloadedWBI:handle,preflightClaim:try XCTUnwrap(claim(key)))
-        let adopted=try XCTUnwrap(receipt.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
-        XCTAssertTrue(adopted.preloadedWBI === handle)
-        XCTAssertNil(receipt.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
-
-        // A foreign or missing common proof may not expose even a live raw
-        // handle, and must cancel it exactly; verified /view remains usable.
-        for proof in [claim(otherQuality),nil] {
-            let foreign=DesktopCatalog.PreloadedSearchWBI(cid:cid,queryQuality:queryQuality,keys:keys,key:key)
-            let mockTask=Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never> {
+        typealias Reservation=SharedExplicitLinkRawReservation<DesktopCatalog.StartupWarmKey,DesktopCatalog.PreloadedSearchWBI>
+        typealias RawTask=Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>
+        func reservation(_ captured:DesktopCatalog.StartupWarmKey,verified:Bool)throws->(Reservation,RawTask) {
+            let r=try XCTUnwrap(Reservation(part:try XCTUnwrap(exact.overlapCandidate),scope:captured))
+            let query=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:112)
+            let handle=DesktopCatalog.PreloadedSearchWBI(cid:cid,queryQuality:query,keys:keys,key:key,rawOwnerID:r.ownerID)
+            XCTAssertTrue(r.attach(handle,cancel:{handle.cancel()}))
+            let raw=RawTask {
                 try? await Task.sleep(for:.seconds(5))
                 return (.failure(CancellationError()),0)
             }
-            defer { mockTask.cancel() }
-            foreign.attachHTTP(mockTask)
-            let rejected=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,requestedCID:cid,
-                expiresAt:Date().addingTimeInterval(20),preloadedWBI:foreign,preflightClaim:proof)
-            let result=try XCTUnwrap(rejected.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
+            handle.attachHTTP(raw)
+            if verified {
+                XCTAssertTrue(r.verify(admission:exact,authoritativeBVID:bvid,authoritativeAID:123,
+                    defaultCID:341,pages:pages,currentScope:captured))
+            }
+            return (r,raw)
+        }
+        let (accepted,raw)=try reservation(key,verified:true)
+        defer{raw.cancel()}
+        let receipt=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,requestedCID:cid,
+            expiresAt:Date().addingTimeInterval(20),preflightReservation:accepted)
+        let adopted=try XCTUnwrap(receipt.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
+        XCTAssertEqual(adopted.preloadedWBI?.rawOwnerID,accepted.ownerID)
+        XCTAssertNil(receipt.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
+        accepted.retire()
+        XCTAssertFalse(raw.isCancelled)
+        adopted.preloadedWBI?.cancel()
+        XCTAssertTrue(raw.isCancelled)
+        // A foreign or unverified reservation may not expose its raw handle.
+        for (rejected,raw) in [try reservation(otherQuality,verified:true),try reservation(key,verified:false)] {
+            defer{raw.cancel()}
+            let receipt=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,requestedCID:cid,
+                expiresAt:Date().addingTimeInterval(20),preflightReservation:rejected)
+            let result=try XCTUnwrap(receipt.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
             XCTAssertNil(result.preloadedWBI)
             XCTAssertEqual(result.details.bvid,bvid)
-            XCTAssertTrue(mockTask.isCancelled)
+            XCTAssertFalse(rejected.isReserved)
+            XCTAssertTrue(raw.isCancelled)
         }
     }
 
@@ -1361,7 +1371,7 @@ final class Build1154PerfAndTelemetryTests: XCTestCase {
         // 1. Receipt carries exact /view (start, end) window on one-shot matching consumption.
         let receipt = DesktopCatalog.ResolvedSearchDetailReceipt(
             details: details, key: key, account: auth, requestedCID: 9001,
-            expiresAt: Date().addingTimeInterval(20), preloadedWBI: nil,
+            expiresAt: Date().addingTimeInterval(20),
             viewNetworkWindow: (start: 200.015, end: 200.095))
         let taken = try XCTUnwrap(receipt.takeWithPreloadedWBI(expectedKey: key, account: auth, selectedCID: 9001))
         XCTAssertEqual(taken.details.cid, 9001)
@@ -1373,7 +1383,7 @@ final class Build1154PerfAndTelemetryTests: XCTestCase {
         // 2. Expired or mismatched receipt returns nil and drops window.
         let expiredReceipt = DesktopCatalog.ResolvedSearchDetailReceipt(
             details: details, key: key, account: auth, requestedCID: 9001,
-            expiresAt: Date().addingTimeInterval(-1), preloadedWBI: nil,
+            expiresAt: Date().addingTimeInterval(-1),
             viewNetworkWindow: (start: 200.015, end: 200.095))
         XCTAssertNil(expiredReceipt.takeWithPreloadedWBI(expectedKey: key, account: auth, selectedCID: 9001))
 

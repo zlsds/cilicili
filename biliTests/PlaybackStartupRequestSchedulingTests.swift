@@ -1,9 +1,59 @@
 import Foundation
+import os
 import XCTest
 
 @testable import bili
 
 final class PlaybackStartupRequestSchedulingTests: XCTestCase {
+    func testExplicitRawReservationPreservesActualOwnerUntilVerifiedAndRetiresUnclaimedTransport() throws {
+        let bvid="BV1xx411c7mD",cid=342
+        let pages=[VideoPage(cid:341,page:1,part:nil,duration:nil,dimension:nil),
+            VideoPage(cid:cid,page:2,part:nil,duration:nil,dimension:nil)]
+        let link=BiliPlaybackLinkAdmission(bvid:bvid,aid:123,page:2,cid:cid)
+        let part=try XCTUnwrap(link.overlapCandidate)
+        let scope=SharedForegroundLinkScope(accountMID:17,credentialVersion:9,networkGeneration:5,configured:.app,requestedQuality:112)
+        let wrong=SharedForegroundLinkScope(accountMID:17,credentialVersion:9,networkGeneration:6,configured:.app,requestedQuality:112)
+        typealias Reservation=SharedExplicitLinkRawReservation<SharedForegroundLinkScope,UUID>
+        func reservation() throws->Reservation {try XCTUnwrap(.init(part:part,scope:scope,intentAt:100))}
+        let accepted=try reservation(), handle=UUID()
+        let cancels=OSAllocatedUnfairLock(initialState:0)
+        XCTAssertFalse(accepted.permitsProducer(ownerID:accepted.ownerID,now:101))
+        XCTAssertTrue(accepted.attach(handle,cancel:{cancels.withLock{$0+=1}}))
+        XCTAssertTrue(accepted.permitsProducer(ownerID:accepted.ownerID,now:101))
+        XCTAssertFalse(accepted.permitsProducer(ownerID:UUID(),now:101))
+        XCTAssertFalse(accepted.permitsProducer(ownerID:accepted.ownerID,now:20_000_000_101))
+        XCTAssertTrue(accepted.verify(admission:link,authoritativeBVID:bvid,authoritativeAID:123,
+            defaultCID:341,pages:pages,currentScope:scope,now:120))
+        let adopted=try XCTUnwrap(accepted.take(ownerID:accepted.ownerID,bvid:bvid,cid:cid,currentScope:scope,now:130))
+        XCTAssertEqual(adopted.handle,handle)
+        XCTAssertEqual(adopted.ownerID,accepted.ownerID)
+        XCTAssertEqual(adopted.intentAt,100)
+        XCTAssertEqual(adopted.verifiedAt,120)
+        accepted.retire()
+        XCTAssertTrue(accepted.permitsProducer(ownerID:accepted.ownerID,now:130))
+        XCTAssertEqual(cancels.withLock{$0},0,"Old route retirement after real transfer does not cancel new owner.")
+        XCTAssertNil(accepted.take(ownerID:accepted.ownerID,bvid:bvid,cid:cid,currentScope:scope,now:130))
+
+        for arm in ["unverified","owner","scope","expiry"] {
+            let r=try reservation(), retired=OSAllocatedUnfairLock(initialState:0)
+            XCTAssertTrue(r.attach(handle,cancel:{retired.withLock{$0+=1}}))
+            if arm != "unverified" {
+                XCTAssertTrue(r.verify(admission:link,authoritativeBVID:bvid,authoritativeAID:123,
+                    defaultCID:341,pages:pages,currentScope:scope,now:120))
+            }
+            XCTAssertNil(r.take(ownerID:arm=="owner" ? UUID():r.ownerID,bvid:bvid,cid:cid,
+                currentScope:arm=="scope" ? wrong:scope,now:arm=="expiry" ? 20_000_000_101:130))
+            r.retire()
+            XCTAssertEqual(retired.withLock{$0},1)
+        }
+        let late=try reservation(), lateCancel=OSAllocatedUnfairLock(initialState:0)
+        late.retire()
+        XCTAssertFalse(late.attach(handle,cancel:{lateCancel.withLock{$0+=1}}))
+        XCTAssertEqual(lateCancel.withLock{$0},1)
+        XCTAssertFalse(late.verify(admission:link,authoritativeBVID:bvid,authoritativeAID:123,
+            defaultCID:341,pages:pages,currentScope:scope,now:120))
+    }
+
     func testSharedVerifiedExplicitPartClaimRejectsWrongQualityExpiryAndReplay() throws {
         let bvid="BV1xx411c7mD",cid=342
         let pages=[VideoPage(cid:341,page:1,part:nil,duration:nil,dimension:nil),
