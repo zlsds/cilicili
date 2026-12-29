@@ -391,6 +391,7 @@ extension UIApplication {
                         cid: nil,
                         reason: message)
                 }
+                pendingStartupPlayURLTrace = nil
                 finishPlaybackStartupWaiters(with: .failed)
             }
         }
@@ -492,6 +493,7 @@ extension UIApplication {
                             self.startupTapIntent = nil
                             self.activePlayURLLoadProvenance = nil
                             self.pendingStartupAPIReady = nil
+                            self.pendingStartupPlayURLTrace = nil
                             if self.activeDiagnosticsTapID == intent.id,
                                StartupTapMeasurementLedger.shared.snapshot(
                                    ownerID: self.startupDiagnosticsOwnerID,
@@ -565,6 +567,18 @@ extension UIApplication {
         let playURLSource: String
         let cacheDisposition: String
     }
+    struct PendingStartupPlayURLTraceEvidence: Equatable {
+        let tapID: UUID
+        let bvid: String
+        let cid: Int
+        let loadID: UInt64?
+        let loadStartedAt: CFTimeInterval
+        let playURLGeneration: Int
+        let playbackScope: PlaybackSourceContextScope
+        let attemptFields: [String: String]
+        let candidateFields: [String: String]
+        let candidateGeneration: Int?
+    }
     struct RecordedStartupAPIReadyKey: Equatable {
         let tapID: UUID
         let loadStartedAt: CFTimeInterval
@@ -579,6 +593,7 @@ extension UIApplication {
     var startupPlayerGeneration: UInt64 = 0
     var activePlayURLLoadProvenance: StartupPlayURLLoadProvenance?
     var pendingStartupAPIReady: PendingStartupAPIReadyEvidence?
+    var pendingStartupPlayURLTrace: PendingStartupPlayURLTraceEvidence?
     var recordedStartupAPIReadyKey: RecordedStartupAPIReadyKey?
     var startupTapCacheDisposition = "unknown"
     @Published var lastPlayURLSource: String? {
@@ -595,6 +610,7 @@ extension UIApplication {
         activeDiagnosticsTapID = nil
         activePlayURLLoadProvenance = nil
         pendingStartupAPIReady = nil
+        pendingStartupPlayURLTrace = nil
         recordedStartupAPIReadyKey = nil
         if clearLedgerSnapshot {
             StartupTapMeasurementLedger.shared.clearSnapshot(ownerID: startupDiagnosticsOwnerID)
@@ -707,6 +723,152 @@ extension UIApplication {
             playURLGeneration: pending.playURLGeneration)
         pendingStartupAPIReady = nil
     }
+    /// Stages bounded passive PlayURL trace fields locally by immutable exact
+    /// `(tapID, bvid, cid, loadID, loadStartedAt, generation, playbackScope)`
+    /// without prematurely binding a provisional CID in the ledger.
+    func stagePendingStartupPlayURLTrace(
+        bvid: String,
+        cid: Int?,
+        loadID: UInt64?,
+        loadStartedAt: CFTimeInterval?,
+        playURLGeneration: Int,
+        playbackScope: PlaybackSourceContextScope,
+        isCandidateCommit: Bool,
+        build: (Double) -> [String: String]
+    ) {
+        guard !isPlaybackInvalidatedForNavigation,
+              let cid, cid > 0,
+              let loadStartedAt,
+              let intent = startupTapIntent,
+              detail.bvid == bvid,
+              selectedCID == cid,
+              playURLLoadStartTime == loadStartedAt,
+              startupPlayURLGeneration == playURLGeneration,
+              currentPlaybackSourceContextScope() == playbackScope,
+              let provenance = activePlayURLLoadProvenance,
+              provenance.tapID == intent.id,
+              provenance.bvid == bvid,
+              provenance.cid == cid,
+              provenance.loadStartedAt == loadStartedAt,
+              StartupTapMeasurementLedger.shared.matches(intent, bvid: bvid, cid: cid)
+        else { return }
+        if let loadID, !playURLLoadCoordinator.owns(loadID) { return }
+        let fields = build(intent.at)
+        guard !fields.isEmpty else { return }
+
+        var attemptFields: [String: String] = [:]
+        var candidateFields: [String: String] = [:]
+        var candidateGeneration: Int? = nil
+        if let existing = pendingStartupPlayURLTrace,
+           existing.tapID == intent.id,
+           existing.bvid == bvid,
+           existing.cid == cid,
+           existing.loadID == loadID,
+           existing.loadStartedAt == loadStartedAt,
+           existing.playbackScope == playbackScope,
+           existing.playURLGeneration <= playURLGeneration
+        {
+            attemptFields = existing.attemptFields
+            candidateFields = existing.candidateFields
+            candidateGeneration = existing.candidateGeneration
+        }
+
+        if isCandidateCommit {
+            candidateFields = fields
+            candidateGeneration = playURLGeneration
+        } else {
+            for (key, value) in fields where !value.isEmpty {
+                if attemptFields[key] == nil || attemptFields[key] == "unknown" {
+                    attemptFields[key] = value
+                }
+            }
+        }
+
+        pendingStartupPlayURLTrace = PendingStartupPlayURLTraceEvidence(
+            tapID: intent.id,
+            bvid: bvid,
+            cid: cid,
+            loadID: loadID,
+            loadStartedAt: loadStartedAt,
+            playURLGeneration: playURLGeneration,
+            playbackScope: playbackScope,
+            attemptFields: attemptFields,
+            candidateFields: candidateFields,
+            candidateGeneration: candidateGeneration)
+    }
+    func clearPendingStartupPlayURLCandidateTraceIfMatching(
+        bvid: String,
+        cid: Int?,
+        loadID: UInt64?,
+        loadStartedAt: CFTimeInterval?,
+        playURLGeneration: Int
+    ) {
+        guard let pending = pendingStartupPlayURLTrace,
+              pending.bvid == bvid,
+              (cid == nil || pending.cid == cid),
+              pending.loadStartedAt == loadStartedAt,
+              (loadID == nil || pending.loadID == loadID),
+              pending.candidateGeneration == playURLGeneration
+        else { return }
+        if pending.attemptFields.isEmpty {
+            pendingStartupPlayURLTrace = nil
+        } else {
+            pendingStartupPlayURLTrace = PendingStartupPlayURLTraceEvidence(
+                tapID: pending.tapID,
+                bvid: pending.bvid,
+                cid: pending.cid,
+                loadID: pending.loadID,
+                loadStartedAt: pending.loadStartedAt,
+                playURLGeneration: pending.playURLGeneration,
+                playbackScope: pending.playbackScope,
+                attemptFields: pending.attemptFields,
+                candidateFields: [:],
+                candidateGeneration: nil)
+        }
+    }
+    /// Merges staged passive PlayURL trace fields into the ledger ONLY after
+    /// authoritative player CID `bind(...)` succeeds and resume exclusion has passed.
+    func commitPendingStartupPlayURLTrace(
+        for intent: StartupTapIntent,
+        bvid: String,
+        cid: Int,
+        variant: PlayVariant
+    ) {
+        guard let pending = pendingStartupPlayURLTrace else { return }
+        defer { pendingStartupPlayURLTrace = nil }
+        guard !isPlaybackInvalidatedForNavigation,
+              pending.tapID == intent.id,
+              pending.bvid == bvid,
+              pending.cid == cid,
+              pending.loadStartedAt == playURLLoadStartTime,
+              pending.playbackScope == currentPlaybackSourceContextScope(),
+              pending.playURLGeneration == startupPlayURLGeneration,
+              (pending.candidateFields.isEmpty || pending.candidateGeneration == startupPlayURLGeneration),
+              (pending.loadID.map { playURLLoadCoordinator.owns($0) } ?? true),
+              currentPlayURLData != nil,
+              variant.isPlayable,
+              variant.videoURL?.isFileURL != true,
+              variant.audioURL?.isFileURL != true,
+              lastPlayURLSource != "offline",
+              lastPlayURLSource != "portraitStandby"
+        else { return }
+        if !pending.attemptFields.isEmpty {
+            StartupTapMeasurementLedger.shared.recordPlayURLTrace(
+                intent,
+                bvid: bvid,
+                cid: cid,
+                values: pending.attemptFields,
+                overwriteExisting: false)
+        }
+        if !pending.candidateFields.isEmpty {
+            StartupTapMeasurementLedger.shared.recordPlayURLTrace(
+                intent,
+                bvid: bvid,
+                cid: cid,
+                values: pending.candidateFields,
+                overwriteExisting: true)
+        }
+    }
     var currentPlayURLData: PlayURLData? {
         didSet {
             currentPlayURLContextScope = nil
@@ -815,6 +977,7 @@ extension UIApplication {
     var playURLLoadStartTime: CFTimeInterval? {
         didSet {
             pendingStartupAPIReady = nil
+            pendingStartupPlayURLTrace = nil
             guard let admittedAt = playURLLoadStartTime,
                   !isPlaybackInvalidatedForNavigation,
                   let intent = startupTapIntent,

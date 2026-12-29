@@ -464,9 +464,11 @@ extension VideoDetailViewModel {
                 startupTapIntent = nil
                 activePlayURLLoadProvenance = nil
                 pendingStartupAPIReady = nil
+                pendingStartupPlayURLTrace = nil
                 return nil
             }
             commitPendingStartupAPIReady(for: intent, bvid: detail.bvid, cid: cid, variant: variant)
+            commitPendingStartupPlayURLTrace(for: intent, bvid: detail.bvid, cid: cid, variant: variant)
             StartupTapMeasurementLedger.shared.evidence(intent, values: [
                 "detailElapsedMs": detailLoadElapsedMilliseconds.map(String.init) ?? "unknown",
                 "playURLElapsedMs": playURLElapsedMilliseconds.map(String.init) ?? "unknown"

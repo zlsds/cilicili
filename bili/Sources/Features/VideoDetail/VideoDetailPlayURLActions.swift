@@ -356,6 +356,7 @@ extension VideoDetailViewModel {
                   isCurrentRecoveryLoad, isCurrentPlaybackContext(bvid: loadBVID, cid: cid, page: pageNumber)
             else { return true }
             discardStagedHistoryOnAccountChange()
+            pendingStartupPlayURLTrace = nil
             signpostMessage = "bvid=\(loadBVID) playback scope changed"
             guard playURLLoadCoordinator.consumeRestart(.scopeChange, for: loadID) else {
                 resetPlayURLStateForFailure("播放环境或账号已变更，请重试")
@@ -421,7 +422,15 @@ extension VideoDetailViewModel {
             }
             return
         }
-        recordStartupPlayURLTraceAssumingOwned(bvid: rootOwner.bvid, cid: rootOwner.cid) { tapAt in
+        stagePendingStartupPlayURLTrace(
+            bvid: rootOwner.bvid,
+            cid: rootOwner.cid,
+            loadID: rootOwner.loadID,
+            loadStartedAt: rootOwner.context.loadStartedAt,
+            playURLGeneration: rootOwner.generation,
+            playbackScope: rootOwner.context.playbackScope,
+            isCandidateCommit: false
+        ) { tapAt in
             ["apiScopeAcquiredMs": StartupTapMeasurementLedger.formatTraceOffset(scopeAcquiredAt, since: tapAt)]
         }
         do {
@@ -520,6 +529,7 @@ extension VideoDetailViewModel {
                   playURLLoadCoordinator.owns(loadID, entryIntent: entryIntent), playURLLoadStartTime == now,
                   startupPlayURLGeneration == networkGeneration, detail.bvid == loadBVID else { return }
             if redirected {
+                pendingStartupPlayURLTrace = nil
                 if restoreOriginalCIDAfterStaleHistoryRedirect(networkOwner) {
                     if !(await restartIfPageHydrated(networkGeneration)) {
                         _ = await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration)
@@ -667,23 +677,6 @@ extension VideoDetailViewModel {
             data.startupCIDBoundIdentity?.matches(bvid:identity.bvid,cid:identity.cid) != true{return false}
         return true
     }
-    /// Caller has already verified `ownsPlayURLLoad` or `validate()` on this exact
-    /// synchronous turn without any intervening `await`.
-    private func recordStartupPlayURLTraceAssumingOwned(
-        bvid: String,
-        cid: Int?,
-        overwriteExisting: Bool = false,
-        build: (Double) -> [String: String]
-    ) {
-        guard !isPlaybackInvalidatedForNavigation,
-              let cid, cid > 0,
-              let intent = startupTapIntent,
-              StartupTapMeasurementLedger.shared.matches(intent, bvid: bvid, cid: cid)
-        else { return }
-        let fields = build(intent.at)
-        StartupTapMeasurementLedger.shared.recordPlayURLTrace(
-            intent, bvid: bvid, cid: cid, values: fields, overwriteExisting: overwriteExisting)
-    }
     private func resolveCachedPlayURLForStartup(
         cid:Int,page:Int?,scopeToken:VideoPreloadCenter.ScopeToken,cacheContext:VideoDetailCacheApplyContext,
         loadOwner: PlayURLLoadOwner, deferredFallback:inout VideoDetailPlayURLFallback?
@@ -700,7 +693,15 @@ extension VideoDetailViewModel {
         let cacheLookupExitAt = CACurrentMediaTime()
         guard ownsPlayURLLoad(loadOwner) else{return nil}
         // Attempt-level cache lookup observation; kept separate from the eventually committed candidate.
-        recordStartupPlayURLTraceAssumingOwned(bvid: loadOwner.bvid, cid: loadOwner.cid) { tapAt in
+        stagePendingStartupPlayURLTrace(
+            bvid: loadOwner.bvid,
+            cid: loadOwner.cid,
+            loadID: loadOwner.loadID,
+            loadStartedAt: loadOwner.context.loadStartedAt,
+            playURLGeneration: loadOwner.generation,
+            playbackScope: loadOwner.context.playbackScope,
+            isCandidateCommit: false
+        ) { tapAt in
             [
                 "apiCacheLookupEnterMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupEnterAt, since: tapAt),
                 "apiCacheLookupExitMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupExitAt, since: tapAt),
@@ -953,6 +954,9 @@ extension VideoDetailViewModel {
             if !didCommitManifest {
                 clearPendingStartupAPIReadyIfMatching(
                     bvid: bvid, cid: cid, loadStartedAt: applyLoadStartedAt, playURLGeneration: applyGeneration)
+                clearPendingStartupPlayURLCandidateTraceIfMatching(
+                    bvid: bvid, cid: cid, loadID: loadOwner?.loadID, loadStartedAt: applyLoadStartedAt,
+                    playURLGeneration: applyGeneration)
             }
         }
         if !skipsHistoryResumeCheck {
@@ -978,6 +982,7 @@ extension VideoDetailViewModel {
                 allowsCIDRedirect: loadOwner?.entryIntent.allowsHistoryCIDRedirect ?? allowsHistoryCIDRedirect)
             historyGateElapsedMs=max(0,Int(((CACurrentMediaTime()-applyStageStart)*1_000).rounded()))
             if redirected {
+                pendingStartupPlayURLTrace = nil
                 // A scope change invalidates a history redirect as well as the URL.
                 if let loadOwner, restoreOriginalCIDAfterStaleHistoryRedirect(loadOwner) { return .discarded }
                 guard stillOwnsLoad() else{return .discarded}
@@ -1075,6 +1080,14 @@ extension VideoDetailViewModel {
         {
             pendingStartupAPIReady = nil
         }
+        if let pending = pendingStartupPlayURLTrace,
+           pending.bvid != bvid || pending.cid != cid
+               || pending.loadStartedAt != applyLoadStartedAt
+               || (loadOwner != nil && pending.loadID != loadOwner?.loadID)
+               || pending.playbackScope != currentPlaybackSourceContextScope()
+        {
+            pendingStartupPlayURLTrace = nil
+        }
         if historyGateElapsedMs>0{Self.recordStartupHistoryGateElapsed(historyGateElapsedMs,for:self)}
         let adoptAt = CACurrentMediaTime()
         currentPlayURLData=data
@@ -1125,7 +1138,16 @@ extension VideoDetailViewModel {
         }
         playVariants = variants
         selectedPlayVariant = selectedVariant
-        recordStartupPlayURLTraceAssumingOwned(bvid: bvid, cid: cid, overwriteExisting: true) { tapAt in
+        let traceScope = cacheOwner?.context.playbackScope ?? capturedContextScope ?? currentPlaybackSourceContextScope()
+        stagePendingStartupPlayURLTrace(
+            bvid: bvid,
+            cid: cid,
+            loadID: loadOwner?.loadID,
+            loadStartedAt: applyLoadStartedAt,
+            playURLGeneration: applyGeneration,
+            playbackScope: traceScope,
+            isCandidateCommit: true
+        ) { tapAt in
             if let candidateTrace {
                 return candidateTrace.committedFields(tapAt: tapAt, variantSelectAt: afterVariantSelection, adoptAt: adoptAt)
             }
@@ -1436,6 +1458,7 @@ extension VideoDetailViewModel {
                 return "bvid=\(bvid) noDeclaredCandidates stale"
             }
             if redirected {
+                pendingStartupPlayURLTrace = nil
                 if restoreOriginalCIDAfterStaleHistoryRedirect(payload.owner) {
                     if !(await restartIfPageHydrated(payload.owner.generation)) {
                         _ = await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation)
