@@ -10,6 +10,52 @@ import os
 #endif
 
 final class HLSPlaybackTransferSchedulerTests: XCTestCase {
+    func testConfirmedReferenceAudioReservationDoesNotAuthorizeLocalReadUntilActualPresentation() {
+        typealias Policy=MacReadyAudioHandoffPolicy
+        XCTAssertTrue(Policy.permitsReferenceOpenPreflight(confirmed:true,ownerCurrent:true,appActive:true,wantsPlayback:true))
+        XCTAssertFalse(Policy.permitsReferenceOpenPreflight(confirmed:false,ownerCurrent:true,appActive:true,wantsPlayback:true))
+        XCTAssertFalse(Policy.permitsReferenceOpenPreflight(confirmed:true,ownerCurrent:false,appActive:true,wantsPlayback:true))
+        XCTAssertFalse(Policy.permitsReferenceOpenPreflight(confirmed:true,ownerCurrent:true,appActive:false,wantsPlayback:true))
+        XCTAssertFalse(Policy.permitsReferenceOpenPreflight(confirmed:true,ownerCurrent:true,appActive:true,wantsPlayback:false))
+        let offer=Policy.PendingForegroundAdmission(requiresPresentationReady:true)
+        let native=SharedForegroundAudioAuthorization(securityOwner:{true},startupAdmission:{offer.permitsConsumption})
+        XCTAssertTrue(offer.isCurrent) // actual confirmed demand owns the preflight
+        XCTAssertFalse(native.permitsLocalStartup())
+        XCTAssertTrue(native.permitsRawFallback())
+        let mounted=Policy.permitsOpenForegroundReservation(surface:.ready,appActive:true,keyWindow:true,windowVisible:true,viewVisible:true,retirementObserved:true)
+        XCTAssertTrue(offer.confirmPresentation(eligible:mounted))
+        XCTAssertTrue(native.permitsLocalStartup())
+        offer.retire() // pause/seek/background/detach or owner replacement
+        XCTAssertFalse(offer.isCurrent)
+        XCTAssertFalse(native.permitsLocalStartup())
+        XCTAssertTrue(native.permitsRawFallback())
+        XCTAssertFalse(offer.confirmPresentation(eligible:true)) // cannot be revived by a late layout
+    }
+    func testReferenceAudioOfferRetiresOnActualForegroundLossBeforeFirstMount() {
+        let notification=Notification.Name("reference-audio-test-\(UUID().uuidString)")
+        let offer=MacReadyAudioHandoffPolicy.PendingForegroundAdmission(requiresPresentationReady:true,retirementNotification:notification)
+        XCTAssertTrue(offer.isCurrent);XCTAssertFalse(offer.permitsConsumption)
+        NotificationCenter.default.post(name:notification,object:nil)
+        XCTAssertFalse(offer.isCurrent)
+        XCTAssertFalse(offer.confirmPresentation(eligible:true))
+    }
+    func testReferenceAudioNoMountAtNativeGrantAndRejectedSurfaceNeverRevive() {
+        typealias Policy=MacReadyAudioHandoffPolicy
+        for candidate in [MacStartupSurfaceAdmissionState.missingHost,.detached,.invalidGeometry,.awaitingEarlyAdmissionOwner] {
+            let offer=Policy.PendingForegroundAdmission(requiresPresentationReady:true)
+            let gate=Policy.permitsOpenForegroundReservation(surface:candidate,appActive:true,keyWindow:true,windowVisible:true,viewVisible:true,retirementObserved:true)
+            XCTAssertFalse(gate);XCTAssertFalse(offer.confirmPresentation(eligible:gate))
+            XCTAssertFalse(offer.isCurrent);XCTAssertFalse(offer.permitsConsumption)
+            XCTAssertFalse(offer.confirmPresentation(eligible:true))
+        }
+        let earlyRetired=Policy.PendingForegroundAdmission(requiresPresentationReady:true)
+        earlyRetired.retire()
+        XCTAssertFalse(earlyRetired.confirmPresentation(eligible:true))
+        // Existing non-reference mechanism continues to require its old
+        // presentation gate at admission; its lifetime semantics are unchanged.
+        let legacy=Policy.PendingForegroundAdmission()
+        XCTAssertTrue(legacy.permitsConsumption);legacy.retire();XCTAssertFalse(legacy.permitsConsumption)
+    }
 #if DEBUG
     private struct ReferenceExecuteFixture: Sendable {
         let plan: MacDeclaredPlaybackPlan
