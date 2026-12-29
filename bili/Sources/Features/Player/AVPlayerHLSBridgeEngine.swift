@@ -93,6 +93,11 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         guard let receipt=currentReferenceNativeItem,referenceTerminalItem==receipt else{return nil}
         return receipt
     }
+    /// A real terminal item (or its already-observed terminal witness), not
+    /// a dead local bridge during ordinary OS/surface migration.
+    var hasCurrentReferenceFailedNativeItem:Bool {
+        currentReferenceNativeItem != nil && (playerItem?.status == .failed || currentReferenceTerminalItem != nil)
+    }
     private func markReferenceTerminalItem(_ item:AVPlayerItem) {
         guard isCurrentPlayerItem(item),let receipt=currentReferenceNativeItem else{return}
         referenceTerminalItem=receipt
