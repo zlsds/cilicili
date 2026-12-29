@@ -332,6 +332,7 @@ extension VideoDetailViewModel {
         defer { PlayerMetricsLog.endSignpostedInterval("VideoDetailPlayURL", signpostState, message: signpostMessage) }
         playURLState = .loading
         let now = CACurrentMediaTime()
+        var foregroundTiming = SharedForegroundPlayURLTiming(startedAt: now)
         if entryIntent.resetsStartupTiming && (playURLLoadStartTime != nil || playbackStartupRelease == .firstFrame) {
             detailLoadStartTime = now
             detailLoadElapsedMilliseconds = nil
@@ -462,9 +463,11 @@ extension VideoDetailViewModel {
             }
             return
         }
+        foregroundTiming.scopeBegin = CACurrentMediaTime()
         let preloadScopeToken = await VideoPreloadCenter.shared.foregroundScopeSnapshot(
             accountScope: cacheContext.playbackScope.accountScope, cdnPreference: cdnPreference)
         let scopeAcquiredAt = CACurrentMediaTime()
+        foregroundTiming.scopeEnd = scopeAcquiredAt
         guard ownsPlayURLLoad(rootOwner) else {
             if !(await restartIfPageHydrated(cacheLookupGeneration)) {
                 _ = await discardIfScopeChanged(cacheContext.playbackScope, generation: cacheLookupGeneration)
@@ -492,8 +495,16 @@ extension VideoDetailViewModel {
                 })
             if let cachedMessage = await resolveCachedPlayURLForStartup(
                 cid:cid,page:pageNumber,scopeToken:preloadScopeToken,cacheContext:cacheContext,
-                loadOwner: rootOwner, deferredFallback:&deferredPlayableFallback)
+                loadOwner: rootOwner, deferredFallback:&deferredPlayableFallback, timing:&foregroundTiming)
             {
+                if entryIntent == .newOpen {
+                    let readyAt = CACurrentMediaTime()
+                    let timing = foregroundTiming
+                    Task.detached(priority:.utility) {
+                        PlayerMetricsLog.diagnostic("foregroundPlayURLTimingV1 platform=mobile outcome=cachePathReturn " +
+                            "metricsID=\(loadBVID) load=\(loadID) cid=\(cid) " + timing.fields(readyAt: readyAt))
+                    }
+                }
                 signpostMessage = cachedMessage
                 return
             }
@@ -526,6 +537,7 @@ extension VideoDetailViewModel {
                     ])
             #endif
             let resolved:ScopedPlayURLPayload
+            foregroundTiming.requestBegin = CACurrentMediaTime()
             if let authoritativeDemand,entryIntent == .newOpen,
                authoritativeDemand.isEligible(identity:.init(bvid:loadBVID,cid:cid,page:pageNumber),
                     scope:currentMobileAuthoritativeDemandScope()) {
@@ -537,13 +549,20 @@ extension VideoDetailViewModel {
                     self.isPlaybackInvalidatedForNavigation ? nil:self.currentMobilePlaybackDemandScope()
                 },operation:{
                     try await self.requestScopedPlayURL(owner:rootOwner,scopeToken:preloadScopeToken,
-                        timeout:self.effectiveStartupPlayURLLoadTimeoutNanoseconds,didAdmit:{requestGeneration=$0})
+                        timeout:self.effectiveStartupPlayURLLoadTimeoutNanoseconds,useDirectDeadline:true,didAdmit:{
+                        requestGeneration=$0
+                        if foregroundTiming.requestAdmitted == nil { foregroundTiming.requestAdmitted = CACurrentMediaTime() }
+                    })
                 })
             } else {
                 resolved=try await requestScopedPlayURL(owner:rootOwner,scopeToken:preloadScopeToken,
-                    timeout:effectiveStartupPlayURLLoadTimeoutNanoseconds,didAdmit:{requestGeneration=$0})
+                    timeout:effectiveStartupPlayURLLoadTimeoutNanoseconds,useDirectDeadline:entryIntent == .newOpen,didAdmit:{
+                    requestGeneration=$0
+                    if foregroundTiming.requestAdmitted == nil { foregroundTiming.requestAdmitted = CACurrentMediaTime() }
+                })
             }
             let rawResultAt = CACurrentMediaTime()
+            foregroundTiming.resultAt = rawResultAt
             let networkGeneration = resolved.owner.generation
             let networkOwner = resolved.owner
             guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
@@ -575,6 +594,14 @@ extension VideoDetailViewModel {
                 throw BiliAPIError.emptyPlayURL
             }
             let networkResolvedAt = CACurrentMediaTime()
+            if entryIntent == .newOpen {
+                let origin = resolved.httpTrace?.coordinatorOrigin?.rawValue ?? "unknown"
+                let timing = foregroundTiming
+                Task.detached(priority:.utility) {
+                    PlayerMetricsLog.diagnostic("foregroundPlayURLTimingV1 platform=mobile outcome=networkReady coordinator=\(origin) " +
+                        "metricsID=\(loadBVID) load=\(loadID) cid=\(cid) " + timing.fields(readyAt: networkResolvedAt))
+                }
+            }
             recordPlayURLResolution(data, bvid: loadBVID, source: "network",
                 precomputedConfiguredVariants: configuredNetworkVariants)
             capturePendingStartupAPIReady(
@@ -744,7 +771,8 @@ extension VideoDetailViewModel {
     }
     private func resolveCachedPlayURLForStartup(
         cid:Int,page:Int?,scopeToken:VideoPreloadCenter.ScopeToken,cacheContext:VideoDetailCacheApplyContext,
-        loadOwner: PlayURLLoadOwner, deferredFallback:inout VideoDetailPlayURLFallback?
+        loadOwner: PlayURLLoadOwner, deferredFallback:inout VideoDetailPlayURLFallback?,
+        timing: inout SharedForegroundPlayURLTiming
     ) async -> String? {
         guard ownsPlayURLLoad(loadOwner), cacheContext.matches(scopeToken),
               playbackOptions.usesStartupCaches, loadOwner.entryIntent.allowsStartupCache else { return nil }
@@ -756,6 +784,10 @@ extension VideoDetailViewModel {
             maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace,
             scopeToken: scopeToken)
         let cacheLookupExitAt = CACurrentMediaTime()
+        timing.cacheBegin = cacheLookupEnterAt
+        timing.cacheEnd = cacheLookupExitAt
+        timing.pendingBegin = lookup.pendingJoinBeginAt
+        timing.pendingEnd = lookup.pendingJoinEndAt
         guard ownsPlayURLLoad(loadOwner) else{return nil}
         // Attempt-level cache lookup observation; kept separate from the eventually committed candidate.
         stagePendingStartupPlayURLTrace(
@@ -1920,13 +1952,20 @@ extension VideoDetailViewModel {
     }
     private func requestScopedPlayURL(
         owner: PlayURLLoadOwner, scopeToken: VideoPreloadCenter.ScopeToken, timeout: UInt64,
-        didAdmit: @escaping @MainActor (Int) -> Void
+        useDirectDeadline: Bool = false, didAdmit: @escaping @MainActor (Int) -> Void
     ) async throws -> ScopedPlayURLPayload {
         var generation = owner.generation
         do {
+            if useDirectDeadline {
+                // Register and fence the one real foreground owner directly.
+                // The old wrapper created a second MainActor task only to wait
+                // for this task. Recovery/manual requests retain the old path.
+                return try await startupPlayURLWithOwnerScope(owner: owner, scopeToken: scopeToken,
+                    timeout: timeout, didAdmit: { generation = $0; didAdmit($0) })
+            }
             return try await fetchPlayURLWithTimeout(timeout: timeout) { [self] in
                 try await startupPlayURLWithOwnerScope(owner: owner, scopeToken: scopeToken,
-                    didAdmit: { generation = $0; didAdmit($0) })
+                    timeout: nil, didAdmit: { generation = $0; didAdmit($0) })
             }
         } catch {
             if let timeoutError = error as? VideoDetailLoadTimeoutError, case .playURL = timeoutError,
@@ -1979,7 +2018,7 @@ extension VideoDetailViewModel {
     }
     private func startupPlayURLWithOwnerScope(
         owner: PlayURLLoadOwner, scopeToken: VideoPreloadCenter.ScopeToken,
-        didAdmit: @MainActor (Int) -> Void
+        timeout: UInt64?, didAdmit: @MainActor (Int) -> Void
     ) async throws -> ScopedPlayURLPayload {
         guard ownsPlayURLLoad(owner) else { throw CancellationError() }
         try Task.checkCancellation()
@@ -1988,7 +2027,7 @@ extension VideoDetailViewModel {
             cachePlatform: libraryStore.playbackStreamSourcePreference.cachePlatform, scope: owner.context.playbackScope)
         if let request = startupPlayURLRequest, request.key == key, request.owner == owner {
             didAdmit(request.owner.generation)
-            let data = try await waitForStartupPlayURLTask(request.task, requestLease: request.lease)
+            let data = try await waitForStartupPlayURLTask(request.task, requestLease: request.lease, timeout: timeout)
             guard ownsPlayURLLoad(request.owner), request.lease.isActive else { throw CancellationError() }
             return .init(data: data, owner: request.owner, scopeToken: scopeToken, httpTrace: request.traceContext?.snapshot())
         }
@@ -2017,16 +2056,22 @@ extension VideoDetailViewModel {
             }
             if startupPlayURLRequest?.owner == admittedOwner { startupPlayURLRequest = nil }
         }
-        let data = try await waitForStartupPlayURLTask(task, requestLease: lease)
+        let data = try await waitForStartupPlayURLTask(task, requestLease: lease, timeout: timeout)
         guard ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
         succeeded = true
         return .init(data: data, owner: admittedOwner, scopeToken: scopeToken, httpTrace: traceContext.snapshot())
     }
-    private func waitForStartupPlayURLTask(_ task: Task<PlayURLData, Error>, requestLease: StartupPlayURLRequestLease?)
-        async throws -> PlayURLData
+    private func waitForStartupPlayURLTask(_ task: Task<PlayURLData, Error>, requestLease: StartupPlayURLRequestLease?,
+        timeout: UInt64?) async throws -> PlayURLData
     {
         try await withTaskCancellationHandler {
-            try await task.value
+            guard let timeout else { return try await task.value }
+            guard let result = try await PendingTaskDeadline.result(of: task, within: timeout) else {
+                requestLease?.invalidate()
+                task.cancel()
+                throw VideoDetailLoadTimeoutError.playURL
+            }
+            return try result.get()
         } onCancel: {
             requestLease?.invalidate()
             task.cancel()
