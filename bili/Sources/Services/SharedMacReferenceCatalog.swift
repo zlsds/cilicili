@@ -2441,6 +2441,34 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
               let current=speculativePlanReceipt(for:receipt.movie,expectedCID:receipt.cid,now:now) else{return false}
         return receipt.matchesExactSpeculativeReceipt(current)
     }
+    /// Nonisolated actual account/key/environment witness for the already
+    /// validated READY receipt. The presentation lease separately owns the
+    /// broker/viewport admission and retirement. This never grants foreground
+    /// native ownership or queries the network.
+    func makeSpeculativeSecurityOwner(_ receipt:SharedSpeculativePlaybackPlanReceipt)->(@Sendable ()->Bool)? {
+        guard isCurrentSpeculativeReceipt(receipt) else{return nil}
+#if os(iOS)
+        guard PlaybackEnginePreference.stored(in:referenceAuthority.defaults) == .avPlayer else{return nil}
+#endif
+        let account=self.account,authority=referenceAuthority,expectedAuth=snapshot()
+        let key=receipt.key,bvid=receipt.movie.bvid,expiresAt=receipt.expiresAt,completedDate=receipt.completedDate
+        return {
+#if os(iOS)
+            guard PlaybackEnginePreference.stored(in:authority.defaults) == .avPlayer else{return false}
+#endif
+            let policy=authority.accountPolicy()
+            let current=account.requestAccountScope(for:.playback,multiAccountEnabled:policy.multiAccountEnabled,
+                guestModeEnabled:policy.guestModeEnabled).credential
+            let now=Date(),environment=PlaybackEnvironment.current
+            return current==expectedAuth &&
+                DesktopCatalog.referenceStartupKeyIsCurrent(bvid:bvid,auth:current,key:key,authority:authority) &&
+                now.timeIntervalSince(completedDate)>=0 && now.timeIntervalSince(completedDate)<=StartupSpeculationPolicy.readyTTL &&
+                PlayURLMediaExpiration.isReusable(expirationDate:expiresAt,now:now) &&
+                StartupSpeculationPolicy.allowsMetadata(wifi:environment.networkClass == .wifi,
+                    lowPower:environment.isLowPowerModeEnabled,thermal:environment.isThermallyConstrained,
+                    focusedOther:false,pressureUntil:nil,lowDataMode:environment.isLowDataModeEnabled,now:now)
+        }
+    }
     /// The actual foreground stream already made its exact claim. Its owner
     /// must still be current; only the adapter may transfer a matching native
     /// standby object once. No old speculative cache is kept alive here.
