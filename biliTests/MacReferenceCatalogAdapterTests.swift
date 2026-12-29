@@ -56,6 +56,12 @@ import XCTest
             else{UserDefaults.standard.removeObject(forKey:MacReferencePlaybackMode.enabledKey)}
         }
         let catalog=coordinator.catalog
+        let oldSeed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:nil,pubdate:nil,owner:nil,stat:nil,cid:Self.cid,pages:nil,dimension:nil)
+        let oldAdmission=await VideoPreloadCenter.shared.preloadSpeculativeStartup(oldSeed,api:api,
+            preferredQuality:80,cdnPreference:library.effectivePlaybackCDNPreference,intent:.visibleCandidate,
+            expectedAccountScope:PlaybackAccountScopeIdentity.make(libraryStore:library,sessionStore:account),source:"referenceFixture")
+        XCTAssertEqual(oldAdmission,.declined)
+        XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         #endif
         let auth=catalog.snapshot()
         XCTAssertTrue(auth.isLoggedIn)
@@ -110,6 +116,16 @@ import XCTest
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0,"actual old mobile transport must not run")
         #endif
 
+        // The real shared fresh-recovery executor may never issue a new
+        // request once the transport/UI attempt owner has been retired.
+        let recoveryMovie=Movie(bvid:Self.bvid,title:"fixture",pic:nil,owner:nil,startupCID:Self.cid)
+        do {
+            _=try await catalog.freshAudioRecoveryPlan(movie:recoveryMovie,cid:Self.cid,original:result.plan,
+                excludedAudioURLs:[],cdnConfiguration:result.plan.networkSelection,entryIntent:.recovery,
+                audioHasConfirmedExhaustion:true,ownerIsCurrent:{false})
+            XCTFail("retired owner unexpectedly got a fresh recovery plan")
+        }catch CatalogError.changedScope {}
+        XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"retired owner must not issue fresh HTTP")
         result.commit()
         // A normal card on iOS uses the same Mac default-entry cache claim,
         // not an old mobile foreground owner; its warm evidence is identical.
