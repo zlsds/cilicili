@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import bili
@@ -67,6 +68,30 @@ final class PlayerSeekUndoStateTests: XCTestCase {
         XCTAssertTrue(fits(220, row: 44, spacing: 8, overflow: 8))
         XCTAssertEqual(PlayerSeekUndoPlacementPolicy.touchHeight, 44)
         XCTAssertGreaterThanOrEqual(PlayerSeekUndoPlacementPolicy.fallbackClearance, 14)
+    }
+
+    @MainActor func testUndoGapKeepsSharedAdaptiveSelectorHitClearance() {
+        let rows: [PlayerNativeControlMetrics] = [
+            .portrait, .landscape,
+            .adaptive(for: CGSize(width: 390, height: 844)),
+            .adaptive(for: CGSize(width: 1194, height: 834), horizontalSizeClass: .regular),
+        ]
+        let enoughWidth = PlayerSeekUndoPlacementPolicy.minimumGapWidth
+        let sliderOverflow: CGFloat = 2
+        for metrics in rows {
+            // The selector now draws at the existing transport row height,
+            // but still reserves the same 44pt touch envelope around it.
+            let spacing = max(0, (PlayerSeekUndoPlacementPolicy.touchHeight - metrics.controlHeight) / 2) + sliderOverflow
+            XCTAssertTrue(PlayerSeekUndoPlacementPolicy.canUseControlRowGap(
+                width: enoughWidth, hasCenterAccessory: false, rowHeight: metrics.controlHeight,
+                verticalSpacing: spacing, sliderBottomHitOverflow: sliderOverflow))
+            XCTAssertFalse(PlayerSeekUndoPlacementPolicy.canUseControlRowGap(
+                width: enoughWidth - 1, hasCenterAccessory: false, rowHeight: metrics.controlHeight,
+                verticalSpacing: spacing, sliderBottomHitOverflow: sliderOverflow))
+            XCTAssertFalse(PlayerSeekUndoPlacementPolicy.canUseControlRowGap(
+                width: enoughWidth, hasCenterAccessory: false, rowHeight: metrics.controlHeight,
+                verticalSpacing: spacing - 1, sliderBottomHitOverflow: sliderOverflow))
+        }
     }
 
     func testScopeMismatchAndDurationShrinkFailClosedOrClamp() {

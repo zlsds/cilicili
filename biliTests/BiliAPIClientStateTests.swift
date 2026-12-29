@@ -3,6 +3,27 @@ import XCTest
 @testable import bili
 
 final class BiliAPIClientStateTests: XCTestCase {
+    func testRecommendScopeChangeRetiresOldCursorAndPrewarm() async throws {
+        let state=BiliAPIClientState()
+        let first=await state.admitRecommendScope("guest-A",isCurrent:{true})
+        let oldEpoch=try XCTUnwrap(first)
+        await state.setAppRecommendFeedIndex(42,expectedEpoch:oldEpoch)
+        let second=await state.admitRecommendScope("account-B",isCurrent:{true})
+        let newEpoch=try XCTUnwrap(second)
+        XCTAssertNotEqual(oldEpoch,newEpoch)
+        await state.setAppRecommendFeedIndex(77,expectedEpoch:newEpoch)
+        await state.setAppRecommendFeedIndex(99,expectedEpoch:oldEpoch)
+        let cursor=await state.appRecommendFeedIndex(defaulting:0)
+        XCTAssertEqual(cursor,77)
+        let stale=await state.admitRecommendScope("guest-A",isCurrent:{false})
+        XCTAssertNil(stale)
+        let deniedFallback=await state.ownedNextAppFallbackWebFreshIndex(for:1,scope:.home,epoch:oldEpoch)
+        XCTAssertNil(deniedFallback)
+        await state.clearHomeRecommendState()
+        let resetCursor=await state.appRecommendFeedIndex(defaulting:3)
+        XCTAssertEqual(resetCursor,3)
+    }
+
     func testPendingRequestClearOnlyRemovesMatchingID() async {
         let state = BiliAPIClientState()
         let key = makeRequestKey(bvid: "BVpending")

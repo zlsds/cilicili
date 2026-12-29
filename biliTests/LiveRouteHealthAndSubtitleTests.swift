@@ -302,20 +302,20 @@ final class LiveRouteHealthAndSubtitleTests: XCTestCase {
         defer { cleanup() }
         let rawURL = "//aisubtitle.hdslb.com/bfs/subtitle/test-ttl.json"
 
-        let first = try await api.fetchVideoSubtitleCues(subtitleURL: rawURL, cache: cache, coalescer: coalescer)
+        let first = try await fetchSubtitleCue(api:api,subtitleURL: rawURL, cache: cache, coalescer: coalescer)
         XCTAssertEqual(first.map(\.content), ["first"])
         XCTAssertEqual(requestCount.withLock { $0 }, 1)
         XCTAssertEqual(observedPolicies.withLock { $0 }, [.reloadIgnoringLocalCacheData])
 
         // Within TTL: served from cache with no network request.
         clock.withLock { $0 = Date(timeIntervalSince1970: 10_500) }
-        let second = try await api.fetchVideoSubtitleCues(subtitleURL: rawURL, cache: cache, coalescer: coalescer)
+        let second = try await fetchSubtitleCue(api:api,subtitleURL: rawURL, cache: cache, coalescer: coalescer)
         XCTAssertEqual(second.map(\.content), ["first"])
         XCTAssertEqual(requestCount.withLock { $0 }, 1)
 
         // Past 15-minute TTL: re-fetches fresh subtitle content.
         clock.withLock { $0 = Date(timeIntervalSince1970: 10_900) }
-        let third = try await api.fetchVideoSubtitleCues(subtitleURL: rawURL, cache: cache, coalescer: coalescer)
+        let third = try await fetchSubtitleCue(api:api,subtitleURL: rawURL, cache: cache, coalescer: coalescer)
         XCTAssertEqual(third.map(\.content), ["updated"])
         XCTAssertEqual(requestCount.withLock { $0 }, 2)
     }
@@ -346,7 +346,7 @@ final class LiveRouteHealthAndSubtitleTests: XCTestCase {
             label: "subtitle-test", attempts: 2, baseDelayNanoseconds: 10_000_000,
             maxDelayNanoseconds: 20_000_000, jitterNanoseconds: 0, retriesEmptyData: true)
 
-        let cues = try await api.fetchVideoSubtitleCues(
+        let cues = try await fetchSubtitleCue(api:api,
             subtitleURL: "https://aisubtitle.hdslb.com/bfs/subtitle/retry-503.json",
             cache: cache, coalescer: coalescer, retryPolicy: policy)
         XCTAssertEqual(cues.map(\.content), ["recovered"])
@@ -379,9 +379,9 @@ final class LiveRouteHealthAndSubtitleTests: XCTestCase {
 
         // Concurrent identical requests coalesce into a single network fetch.
         let url = "https://aisubtitle.hdslb.com/bfs/subtitle/dedup.json"
-        async let first = api.fetchVideoSubtitleCues(
+        async let first = fetchSubtitleCue(api:api,
             subtitleURL: url, cache: cache, coalescer: coalescer, retryPolicy: noRetry)
-        async let second = api.fetchVideoSubtitleCues(
+        async let second = fetchSubtitleCue(api:api,
             subtitleURL: url, cache: cache, coalescer: coalescer, retryPolicy: noRetry)
         let (r1, r2) = try await (first, second)
         XCTAssertEqual(r1.map(\.content), ["coalesced"])
@@ -392,19 +392,33 @@ final class LiveRouteHealthAndSubtitleTests: XCTestCase {
         let failURL = "https://aisubtitle.hdslb.com/bfs/subtitle/fail-then-recover.json"
         shouldFail.withLock { $0 = true }
         do {
-            _ = try await api.fetchVideoSubtitleCues(
+            _ = try await fetchSubtitleCue(api:api,
                 subtitleURL: failURL, cache: cache, coalescer: coalescer, retryPolicy: noRetry)
             XCTFail("Expected 503 error")
         } catch {
             // Expected failure
         }
-        XCTAssertNil(cache.cues(for: failURL))
+        XCTAssertNil(cache.cues(for:subtitleFixtureScope(api).cacheKey(url:URL(string:failURL)!)))
 
         shouldFail.withLock { $0 = false }
-        let recovered = try await api.fetchVideoSubtitleCues(
+        let recovered = try await fetchSubtitleCue(api:api,
             subtitleURL: failURL, cache: cache, coalescer: coalescer, retryPolicy: noRetry)
         XCTAssertEqual(recovered.map(\.content), ["coalesced"])
         XCTAssertEqual(requests.withLock { $0 }, 3)
+    }
+
+    private static let subtitleFixtureTransport=VideoSubtitleCueTransport(protocolClasses:[LiveAuditMockURLProtocol.self])
+    private func subtitleFixtureScope(_ api:BiliAPIClient)->VideoSubtitleCacheScope {
+        let auth=api.requestSnapshot(purpose:BiliRequestAccountUse.commentWeb.purpose)
+        return VideoSubtitleCacheScope(accountMID:auth.currentUserMID,credentialVersion:auth.playbackCredentialVersion,
+            guestMode:auth.guestModeEnabled,network:.current(),cid:1)
+    }
+    private func fetchSubtitleCue(api:BiliAPIClient,subtitleURL:String,cache:VideoSubtitleCueCache,
+        coalescer:BiliReadRequestCoalescer,retryPolicy:BiliNetworkRetryPolicy=BiliAPIClient.subtitleFetchRetryPolicy) async throws->[VideoSubtitleCue]{
+        let scope=subtitleFixtureScope(api)
+        return try await api.fetchVideoSubtitleCues(subtitleURL:subtitleURL,
+            declaredTrack:.init(lan:"zh",subtitleURL:subtitleURL),cid:scope.cid,expectedScope:scope,
+            cache:cache,coalescer:coalescer,retryPolicy:retryPolicy,transport:Self.subtitleFixtureTransport)
     }
 
     // MARK: - Helpers

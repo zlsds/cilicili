@@ -26,9 +26,7 @@ import XCTest
         let overlayContainer = UIView(frame: window.bounds)
         let anchor = PlayerSystemControlsAnchorView(coordinator: coordinator)
         let controller = PlayerSystemControlsController()
-        anchor.onAttachmentChange = { [weak controller] volumeView, hostWindow, screen in
-            controller?.attach(volumeView: volumeView, window: hostWindow, screen: screen)
-        }
+        controller.bind(to: anchor)
         overlayContainer.addSubview(anchor)
         inlineHome.addSubview(overlayContainer)
         rootVC.view.addSubview(inlineHome)
@@ -91,6 +89,96 @@ import XCTest
         anchor.detachFromCoordinator()
         XCTAssertNil(coordinator.activeHostView(in: window))
         XCTAssertNil(host.superview)
+    }
+
+    func testGestureActualReadbackOneRetryAndStaleAnchorFence() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let coordinator = PlayerWindowVolumeHostCoordinator()
+        let anchor = PlayerSystemControlsAnchorView(coordinator: coordinator)
+        window.rootViewController?.view.addSubview(anchor)
+        var actual: Float = 0.25
+        var writes: [(Float, Bool, ObjectIdentifier)] = []
+        let controller = PlayerSystemControlsController(readSystemVolume: { actual },
+            dispatchVolume: { view, target, retry in
+                writes.append((target, retry, ObjectIdentifier(view))); return true
+            }, windowIsEligible: { _ in true })
+        controller.bind(to: anchor)
+        defer { controller.endVolumeAdjustment(cooldown: 0); anchor.detachFromCoordinator() }
+        controller.beginVolumeAdjustment()
+        XCTAssertTrue(controller.setOutputVolume(0.65, requiresActiveGesture: true))
+        XCTAssertEqual(controller.outputVolume, 0.25, accuracy: 0.001, "HUD must not use requested thumb")
+        XCTAssertTrue(controller.setOutputVolume(0.80, requiresActiveGesture: true))
+        controller.debugObservePendingVolumeWrite()
+        XCTAssertEqual(writes.count, 3)
+        XCTAssertEqual(writes.last?.0 ?? 0, 0.80, accuracy: 0.001, "Retry latest user intent only")
+        XCTAssertTrue(writes.last?.1 == true)
+        XCTAssertNotEqual(writes[1].2, writes[2].2, "Renew stale MPVolumeView only on failed actual readback")
+        // Delayed KVO/readback is simulated by changing the fake system value.
+        actual = 0.8125
+        controller.debugObservePendingVolumeWrite()
+        XCTAssertEqual(controller.outputVolume, actual, accuracy: 0.001)
+        XCTAssertFalse(controller.volumeRequestUnconfirmed)
+        XCTAssertEqual(writes.count, 3)
+        // A later failure during the same gesture cannot dispatch another retry.
+        XCTAssertTrue(controller.setOutputVolume(0.40, requiresActiveGesture: true))
+        controller.debugObservePendingVolumeWrite()
+        XCTAssertTrue(controller.volumeRequestUnconfirmed)
+        XCTAssertEqual(writes.count, 4)
+        controller.endVolumeAdjustment(cooldown: 0)
+
+        controller.beginVolumeAdjustment()
+        XCTAssertTrue(controller.setOutputVolume(0.50, requiresActiveGesture: true))
+        anchor.detachFromCoordinator()
+        controller.debugObservePendingVolumeWrite()
+        XCTAssertFalse(controller.setOutputVolume(0.9, requiresActiveGesture: true))
+        XCTAssertFalse(controller.setOutputVolume(0.9))
+        XCTAssertEqual(writes.count, 5, "Detached current anchor cannot write system volume or retry")
+    }
+
+    func testGestureRouteChangeBeforeNotificationCancelsNewWriteAndPendingRetry() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let coordinator = PlayerWindowVolumeHostCoordinator()
+        let anchor = PlayerSystemControlsAnchorView(coordinator: coordinator)
+        window.rootViewController?.view.addSubview(anchor)
+        var route = ["speaker-fixture"]
+        var writes: [Float] = []
+        let controller = PlayerSystemControlsController(readSystemVolume: { 0.25 },
+            dispatchVolume: { _, target, _ in writes.append(target); return true },
+            windowIsEligible: { _ in true }, readRouteIdentity: { route })
+        controller.bind(to: anchor)
+        defer { controller.endVolumeAdjustment(cooldown: 0); anchor.detachFromCoordinator() }
+
+        controller.beginVolumeAdjustment()
+        XCTAssertTrue(controller.setOutputVolume(0.5, requiresActiveGesture: true))
+        route = ["headphone-fixture"] // No route notification delivered.
+        XCTAssertFalse(controller.setOutputVolume(0.8, requiresActiveGesture: true))
+        controller.debugObservePendingVolumeWrite()
+        XCTAssertEqual(writes, [0.5], "Old gesture cannot write the newly selected headset")
+        XCTAssertFalse(controller.setOutputVolume(0.9, requiresActiveGesture: true))
+
+        controller.beginVolumeAdjustment()
+        XCTAssertTrue(controller.setOutputVolume(0.7, requiresActiveGesture: true))
+        controller.endVolumeAdjustment()
+        route = ["speaker-fixture"] // Changed during bounded release readback.
+        controller.debugObservePendingVolumeWrite()
+        XCTAssertEqual(writes, [0.5, 0.7], "Original request cannot be retried on a different output")
+    }
+
+    func testVolumeReadbackDistinguishesQuantizationAndPartialResponse() {
+        let evidence = PlayerSystemVolumeWriteEvidence(before: 0.25, requested: 0.8)
+        XCTAssertEqual(evidence.result(observed: 0.8125), .reached)
+        XCTAssertEqual(evidence.result(observed: 0.25), .unchanged)
+        XCTAssertEqual(evidence.result(observed: 0.5), .changed)
     }
 
     func testWindowVolumeCoordinatorRefCountsMultipleAnchorsAndCleansUpOnLastDetach() throws {

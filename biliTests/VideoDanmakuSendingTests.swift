@@ -204,4 +204,146 @@ final class VideoDanmakuSendingTests: XCTestCase {
         XCTAssertFalse(text.contains("\r"))
         XCTAssertTrue(text.hasPrefix("已有第一行 第二行 "))
     }
+    @MainActor func testSplitDanmakuComposerQueuedOpenCloseAndReopenFencesOldSession() async throws {
+        let overlay = VideoDetailSplitColumnOverlayController()
+        overlay.isSplitColumnMode = true
+        let coordinator = VideoDetailDanmakuComposerPresenter.Coordinator()
+        let presenter = UIViewController()
+        let sample = VideoDetailDanmakuComposerTarget(
+            cid: 123, bvid: "BVTest", progressMilliseconds: 500, wasPlayingBeforeOpen: false)
+        var target: VideoDetailDanmakuComposerTarget?
+        var dismissCount = 0
+        var style = DanmakuSendStylePreference.default
+        func update() {
+            coordinator.update(
+                target: target, colorScheme: .dark, liquidGlassStylePreference: .current,
+                style: Binding(get: { style }, set: { style = $0 }), initialDraft: "",
+                isVIPAccount: false, isLoggedIn: true, horizontalPadding: 14,
+                onDraftChange: { _ in }, onSubmit: { _, _ in },
+                onDismiss: { _, _ in dismissCount += 1 }, presenter: presenter,
+                targetBinding: Binding(get: { target }, set: { target = $0 }),
+                splitColumnOverlay: overlay)
+        }
+        func drainMainQueue() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        defer { coordinator.dismantle() }
+        target = sample
+        update()
+        target = nil
+        update()
+        await drainMainQueue()
+        XCTAssertNil(overlay.inlineComposer, "queued presentation after close must not resurrect toolbar blocker")
+        XCTAssertEqual(dismissCount, 1)
+
+        target = sample
+        update()
+        await drainMainQueue()
+        let old = try XCTUnwrap(overlay.inlineComposer)
+        target = nil
+        update()
+        target = sample
+        update()
+        await drainMainQueue()
+        let reopened = try XCTUnwrap(overlay.inlineComposer)
+        XCTAssertNotEqual(old.targetID, reopened.targetID, "same target can be a different presentation session")
+        old.onDismiss()
+        XCTAssertEqual(target, sample, "old close callback must not close newer session")
+
+        // Other modal comment owners must retain independent toolbar ownership.
+        let commentOwner = NSObject()
+        overlay.setModalCommentComposerActive(true, ownerID: ObjectIdentifier(commentOwner))
+        reopened.onDismiss()
+        XCTAssertNil(target)
+        update()
+        await drainMainQueue()
+        XCTAssertNil(overlay.inlineComposer)
+        XCTAssertTrue(overlay.hasActiveModalCommentComposer)
+        overlay.setModalCommentComposerActive(false, ownerID: ObjectIdentifier(commentOwner))
+        XCTAssertFalse(overlay.hasActiveOverlay)
+        XCTAssertEqual(dismissCount, 3)
+    }
+
+    @MainActor func testSplitDanmakuComposerPendingPresentationCannotOutliveDismantle() async {
+        let overlay = VideoDetailSplitColumnOverlayController()
+        overlay.isSplitColumnMode = true
+        let coordinator = VideoDetailDanmakuComposerPresenter.Coordinator()
+        let target = VideoDetailDanmakuComposerTarget(
+            cid: 123, bvid: "BVTest", progressMilliseconds: 500, wasPlayingBeforeOpen: false)
+        coordinator.update(
+            target: target, colorScheme: .dark, liquidGlassStylePreference: .current,
+            style: .constant(.default), initialDraft: "", isVIPAccount: false, isLoggedIn: true,
+            horizontalPadding: 14, onDraftChange: { _ in }, onSubmit: { _, _ in }, onDismiss: { _, _ in },
+            presenter: UIViewController(), targetBinding: .constant(target), splitColumnOverlay: overlay)
+        coordinator.dismantle()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertNil(overlay.inlineComposer)
+    }
+
+    @MainActor func testComposerDelayedDismissalTransfersResumeOnlyToSamePlaybackOwner() async throws {
+        let playerOwner = NSObject()
+        let anotherPlayer = NSObject()
+        let initial = VideoDetailDanmakuComposerTarget(
+            cid: 123, bvid: "BVTest", progressMilliseconds: 500, wasPlayingBeforeOpen: true,
+            playbackOwnerID: ObjectIdentifier(playerOwner), navigationGeneration: 7)
+        var replacement = initial
+        replacement.wasPlayingBeforeOpen = false
+        // The player has already been paused by the first composer.
+        let otherScopes: [VideoDetailDanmakuComposerTarget] = [
+            .init(cid: 456, bvid: "BVTest", progressMilliseconds: 500, wasPlayingBeforeOpen: false,
+                playbackOwnerID: ObjectIdentifier(playerOwner), navigationGeneration: 7),
+            .init(cid: 123, bvid: "BVOther", progressMilliseconds: 500, wasPlayingBeforeOpen: false,
+                playbackOwnerID: ObjectIdentifier(playerOwner), navigationGeneration: 7),
+            .init(cid: 123, bvid: "BVTest", progressMilliseconds: 500, wasPlayingBeforeOpen: false,
+                playbackOwnerID: ObjectIdentifier(anotherPlayer), navigationGeneration: 7),
+            .init(cid: 123, bvid: "BVTest", progressMilliseconds: 500, wasPlayingBeforeOpen: false,
+                playbackOwnerID: ObjectIdentifier(playerOwner), navigationGeneration: 8),
+        ]
+        for (index, next) in ([replacement] + otherScopes).enumerated() {
+            var completions: [() -> Void] = []
+            let coordinator = VideoDetailDanmakuComposerPresenter.Coordinator(
+                deliverDismissal: { completions.append($0) })
+            let overlay = VideoDetailSplitColumnOverlayController()
+            overlay.isSplitColumnMode = true
+            let presenter = UIViewController()
+            var target: VideoDetailDanmakuComposerTarget? = initial
+            var dismissed: [VideoDetailDanmakuComposerTarget] = []
+            func update() {
+                coordinator.update(
+                    target: target, colorScheme: .dark, liquidGlassStylePreference: .current,
+                    style: .constant(.default), initialDraft: "", isVIPAccount: false, isLoggedIn: true,
+                    horizontalPadding: 14, onDraftChange: { _ in }, onSubmit: { _, _ in },
+                    onDismiss: { target, _ in dismissed.append(target) }, presenter: presenter,
+                    targetBinding: Binding(get: { target }, set: { target = $0 }), splitColumnOverlay: overlay)
+            }
+            defer { coordinator.dismantle() }
+            update()
+            target = nil
+            update()
+            update() // unrelated SwiftUI update must not replace the pending close session
+            XCTAssertEqual(completions.count, 1)
+            target = next
+            update()
+            // An old UIKit presentation delegate may arrive after this replacement.
+            coordinator.presentationControllerDidDismiss(
+                UIPresentationController(presentedViewController: UIViewController(), presenting: presenter))
+            XCTAssertEqual(target, next)
+            completions.removeFirst()()
+            XCTAssertTrue(dismissed.isEmpty, "old close must not resume during replacement")
+
+            target = nil
+            update()
+            XCTAssertEqual(completions.count, 1)
+            completions.removeFirst()()
+            XCTAssertEqual(dismissed.count, 1)
+            let result = try XCTUnwrap(dismissed.first)
+            XCTAssertEqual(result.wasPlayingBeforeOpen, index == 0,
+                "resume must transfer only to same BVID/CID/player/navigation owner")
+        }
+    }
+
 }

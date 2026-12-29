@@ -189,7 +189,9 @@ final class HomeColdStartLoadingOptimizationTests: XCTestCase {
 
         // 3. Tapping the capsule applies the pending batch immediately (preserving previous items below the divider)
         //    and clears next-launch standby so next launch won't repeat the already-consumed batch.
+        let bannerRevision = secondModel.requestRevision
         secondModel.applyPendingColdStartFreshVideos()
+        XCTAssertEqual(secondModel.requestRevision, bannerRevision + 1)
         XCTAssertEqual(secondModel.videos.map(\.bvid), ["BV1NextBatch", "BV1Fresh"])
         XCTAssertEqual(secondModel.lastSeenMarkerIndex, 1)
         XCTAssertTrue(secondModel.pendingColdStartFreshVideos.isEmpty)

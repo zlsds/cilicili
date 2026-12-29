@@ -6,6 +6,46 @@ import XCTest
 @testable import bili
 
 final class MPVPlayerRenderingEngineTests: XCTestCase {
+    @MainActor func testAdmittedBackupAudioPreferenceSurvivesResumeAndMatchesSharedMacPlanner() throws {
+        let primary = try XCTUnwrap(URL(string: "https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/audio.m4s"))
+        let backup = try XCTUnwrap(URL(string: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/audio.m4s"))
+        let video = try XCTUnwrap(URL(string: "https://upos-sz-mirrorbd.bilivideo.com/upgcxcode/video.m4s"))
+        let audio = DASHStream(id: 30280, url: primary, backupURLs: [backup], bandwidth: 128000, codecs: "mp4a.40.2")
+        let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", networkGeneration: 999)
+        func makeSource(_ preference: Bool) -> PlayerStreamSource {
+            PlayerStreamSource(metricsID: "audio-preference-test", videoURL: video, audioURL: primary,
+                videoStream: nil, audioStream: audio, alternateVideoRenditions: [],
+                referer: "", httpHeaders: [:], title: "Fixture", durationHint: 120,
+                isLiveStream: false, isLiveHLS: false, liveHLSFormat: nil, resumeTime: 0,
+                dynamicRange: .sdr, cdnPreference: .automatic, advertisedAudio: [audio],
+                prefersBackupAudioURL: preference)
+        }
+        func plan(_ preference: Bool, failedHosts: Set<String> = []) -> MPVDeclaredAudioCandidatePlanner.Plan {
+            MPVDeclaredAudioCandidatePlanner.plan(selectedStream: audio, selectedURL: primary,
+                advertised: [audio], isAutomaticSelection: true, scope: scope,
+                knownFailedHosts: failedHosts, preferredHealthyVideoHost: video.host,
+                prefersBackupAudioURL: preference, healthSummary: { host, _ in .empty(host: host) },
+                isCellularNetwork: false, excludeBiliMCDN: true, regionalPreference: .automatic)
+        }
+        var ownerSetting = true
+        let admitted = makeSource(ownerSetting)
+        ownerSetting = false
+        let next = makeSource(ownerSetting)
+        for (source, expected) in [(admitted, true), (next, false)] {
+            let resumed = source.withResumeTime(30)
+            XCTAssertEqual(source.prefersBackupAudioURL, expected)
+            XCTAssertEqual(resumed.prefersBackupAudioURL, expected)
+            XCTAssertEqual(resumed.resumeTime, 30)
+            // Same captured flag used by native mobile and Mac: no special route search.
+            XCTAssertEqual(plan(resumed.prefersBackupAudioURL), plan(expected))
+            XCTAssertEqual(plan(resumed.prefersBackupAudioURL).runnableURLs,
+                expected ? [backup, primary] : [primary, backup])
+            XCTAssertEqual(plan(resumed.prefersBackupAudioURL, failedHosts: [backup.host!]).runnableURLs, [primary])
+            XCTAssertEqual(plan(resumed.prefersBackupAudioURL, failedHosts: [backup.host!]).knownFailedURLs, [backup])
+        }
+        XCTAssertFalse(admitted.withDirectExternalStream(url: video, isLive: false).prefersBackupAudioURL)
+    }
+
     func testSurfaceResizeCropFallbackRemainsForUnpatchedOrIdleRenderer() {
         for native in [false, true] {
             for frames in [false, true] {

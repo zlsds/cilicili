@@ -87,7 +87,7 @@ func sharedAudioStartupTraceFixtures(_ check: (Bool, String) -> Void) {
     expect(s.reduce(.check(now:rejected,mediaMatches:true,exactReady:false,selected:false)),.retry(url:"fresh",reason:"err=-4"),"immediate reject retry")
     let cmd5=s.nextCommand()
     s.commitBackup(remaining:[],nextID:cmd5,attachedURL:"d",command:cmd5)
-    expect(s.reduce(.backupTimeout(id:cmd5)),.abort(id:cmd5,deadline:nil,failedURL:"d"),"backup timeout records exact candidate")
+    expect(s.reduce(.backupTimeout(id:cmd5)),.abort(id:cmd5,deadline:nil,failedURL:nil),"backup timeout is abort intent only")
     expect(s.reduce(.commandReply(id:cmd5,status:-2,now:rejected+0.1,verifiedBackup:nil,policy:.preserveTimeoutOnly)),.receipt(failedURL:"d",reason:"timeout",disposeLease:false,deadline:nil),"backup timeout reason retained")
     s.reset()
     expect(s.reduce(.commandReply(id:cmd5,status:0,now:rejected+0.2,verifiedBackup:nil,policy:.preserveTimeoutOnly)),.ignore,"cancel invalidates ACK")
@@ -96,5 +96,190 @@ func sharedAudioStartupTraceFixtures(_ check: (Bool, String) -> Void) {
     check(s.expectedURL=="manualAudio" && s.nextCommandID==cmd5,"manual fresh retains sequence only")
 }
 final class SharedAudioStartupStateTests: XCTestCase {
+    private func pendingSoleBackup() -> (SharedAudioStartupState,DispatchTime,UInt64,URL,Set<URL>) {
+        let clean=Set([
+            URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio?sign=old")!,
+            URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio?sign=old")!
+        ])
+        let old=URL(string:"https://xy1.mcdn.bilivideo.cn:8443/audio?sign=old")!
+        let receipt=SharedAudioAttemptReceipt(admitted:Array(clean)+[old],confirmed:clean,redirects:clean,unconfirmed:[old])
+        let now=DispatchTime(uptimeNanoseconds:20_000_000_000)
+        var state=SharedAudioStartupState()
+        state.begin(mediaURL:"video",primary:nil,deferred:nil,fallback:[old.absoluteString],outerBudget:6.7,isPrimary:false,receipt:receipt)
+        state.loadStart=now
+        _=state.reduce(.fileLoaded(selected:false,now:now))
+        let id=state.nextCommand()
+        state.commitBackup(remaining:[],nextID:id,attachedURL:old.absoluteString,command:id)
+        return (state,now,id,old,clean)
+    }
+
+    func testEarlySupersessionWaitsForOwnedNegativeACKWithoutPoisoningRoute() {
+        var (state,now,id,old,clean)=pendingSoleBackup()
+        XCTAssertEqual(state.reduce(.supersedeBackup(id:id+1,now:now+0.1,oldURL:old.absoluteString)),.ignore)
+        XCTAssertEqual(state.reduce(.supersedeBackup(id:id,now:now+0.1,oldURL:"different")),.ignore)
+        XCTAssertEqual(state.reduce(.supersedeBackup(id:id,now:now+0.1,oldURL:old.absoluteString)),.abort(id:id,deadline:nil,failedURL:nil))
+        XCTAssertEqual(state.reduce(.backupTimeout(id:id)),.ignore)
+        XCTAssertEqual(state.reduce(.commandReply(id:id+1,status:-12,now:now+0.2,verifiedBackup:nil,policy:.preserveRecordedReason)),.ignore)
+        XCTAssertEqual(state.pendingCommand,id)
+        XCTAssertEqual(state.attemptReceipt?.exactFailedURLs,clean)
+        XCTAssertEqual(state.reduce(.commandReply(id:id,status:-12,now:now+0.2,verifiedBackup:nil,policy:.preserveRecordedReason)),.superseded)
+        XCTAssertNil(state.pendingCommand)
+        XCTAssertEqual(state.attemptReceipt?.exactFailedURLs,clean)
+        XCTAssertEqual(state.attemptReceipt?.hasExhaustedEligible,false)
+        XCTAssertFalse(state.attemptReceipt!.nativeTerminalFailures.contains(old))
+    }
+
+    func testPositiveACKWinsEarlySupersessionAndResetRejectsLateACK() {
+        var (state,now,id,old,_)=pendingSoleBackup()
+        _=state.reduce(.supersedeBackup(id:id,now:now+0.1,oldURL:old.absoluteString))
+        XCTAssertEqual(state.reduce(.commandReply(id:id,status:0,now:now+0.2,verifiedBackup:nil,policy:.preserveRecordedReason)),
+            .receipt(failedURL:nil,reason:nil,disposeLease:false,deadline:nil))
+        XCTAssertEqual(state.reduce(.check(now:now+0.21,mediaMatches:true,exactReady:true,selected:true)),.ready(url:old.absoluteString,primary:false))
+        state.reset()
+        XCTAssertEqual(state.reduce(.commandReply(id:id,status:-12,now:now+0.3,verifiedBackup:nil,policy:.preserveRecordedReason)),.ignore)
+    }
+
+    func testFreshCandidateAndOwnerAreExactAndVerified() {
+        let old=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio?sign=old")!
+        let fresh=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio?sign=new")!
+        typealias Policy=MacEarlyAudioRefreshOwnership
+        XCTAssertFalse(Policy.maySupersede(verified:nil,previous:[old],admitted:[fresh]))
+        XCTAssertFalse(Policy.maySupersede(verified:old,previous:[old],admitted:[old]))
+        XCTAssertFalse(Policy.maySupersede(verified:fresh,previous:[old],admitted:[old]))
+        XCTAssertTrue(Policy.maySupersede(verified:fresh,previous:[old],admitted:[fresh]))
+        var owner=Policy()
+        let attempt=UUID(),newAttempt=UUID()
+        let token=owner.reserve(attempt:attempt)!
+        XCTAssertNil(owner.transfer(attempt:newAttempt))
+        XCTAssertTrue(owner.owns(token))
+        owner.cancelUntransferred()
+        XCTAssertFalse(owner.owns(token))
+        XCTAssertNil(owner.transfer(attempt:attempt))
+    }
+
+    func testCompatibilityPreparationIsNotProofOfExhaustionOrCommit() throws {
+        var (state,now,id,old,clean)=pendingSoleBackup()
+        let receipt=try XCTUnwrap(state.attemptReceipt)
+        let audioJSON=try JSONSerialization.data(withJSONObject:[
+            "id":30280,"baseUrl":old.absoluteString,"backupUrl":clean.map(\.absoluteString),
+            "bandwidth":192_000,"codecs":"mp4a.40.2","mimeType":"audio/mp4"])
+        let stream=try JSONDecoder.bili.decode(DASHStream.self,from:audioJSON)
+        typealias Budget=MacAudioCompatibilityRecoveryBudget
+        func prepare(first:Bool=true,fresh:Int=1,spent:Bool=false,url:URL?=nil)->Bool {
+            Budget.allowsPreparation(firstExhausted:first,freshAttempts:fresh,compatibilityAttempts:0,
+                spent:spent,receipt:receipt,stream:stream,pendingURL:url ?? old)
+        }
+        XCTAssertTrue(prepare())
+        XCTAssertFalse(prepare(first:false))
+        XCTAssertFalse(prepare(fresh:0))
+        XCTAssertFalse(prepare(spent:true))
+        XCTAssertFalse(prepare(url:clean.first))
+        // A positive compatible probe cannot authorize a downgrade while this
+        // high-spec command is pending. Only owned terminal evidence can.
+        func canCommit(_ evidence:SharedAudioAttemptReceipt)->Bool {
+            Budget.allows(freshAttempts:1,compatibilityAttempts:0,current:evidence.isValid,
+                automatic:true,networkUnavailable:false,runnable:Array(evidence.admittedURLs),
+                attemptedFailures:evidence.exactFailedURLs,knownFailed:[])
+        }
+        XCTAssertFalse(receipt.hasExhaustedEligible)
+        XCTAssertFalse(canCommit(receipt))
+        _=state.reduce(.backupTimeout(id:id))
+        XCTAssertFalse(canCommit(try XCTUnwrap(state.attemptReceipt)))
+        XCTAssertEqual(state.reduce(.commandReply(id:id+1,status:-12,now:now+0.2,verifiedBackup:nil,policy:.preserveRecordedReason)),.ignore)
+        XCTAssertFalse(canCommit(try XCTUnwrap(state.attemptReceipt)))
+        _=state.reduce(.commandReply(id:id,status:-12,now:now+0.3,verifiedBackup:nil,policy:.preserveRecordedReason))
+        let exhausted=try XCTUnwrap(state.attemptReceipt)
+        XCTAssertTrue(exhausted.hasExhaustedEligible)
+        XCTAssertTrue(canCommit(exhausted))
+        var stale=exhausted
+        stale.invalidate()
+        XCTAssertFalse(canCommit(stale))
+        state.reset()
+        XCTAssertEqual(state.reduce(.commandReply(id:id,status:-12,now:now+0.4,verifiedBackup:nil,policy:.preserveRecordedReason)),.ignore)
+    }
+
+    func testCompatibilityPreparationOwnerAndOldSuccessStaySeparate() {
+        let current=UUID(),other=UUID()
+        XCTAssertNotEqual(MacEarlyAudioRefreshOwnership.PreparedOwner.compatibility(current),.compatibility(other))
+        XCTAssertNotEqual(MacEarlyAudioRefreshOwnership.PreparedOwner.compatibility(current),.fresh(current))
+        var (state,now,id,old,_)=pendingSoleBackup()
+        _=state.reduce(.commandReply(id:id,status:0,now:now+0.1,verifiedBackup:nil,policy:.preserveRecordedReason))
+        XCTAssertEqual(state.reduce(.check(now:now+0.2,mediaMatches:true,exactReady:true,selected:true)),.ready(url:old.absoluteString,primary:false))
+        state.markReady()
+        XCTAssertFalse(state.attemptReceipt!.hasExhaustedEligible)
+    }
+
+    func testLateTransferredMetadataRemainsOwnedWithoutNewPreparation() {
+        var owner=MacEarlyAudioRefreshOwnership()
+        let attempt=UUID(),replacement=UUID()
+        let token=owner.reserve(attempt:attempt)!
+        XCTAssertTrue(owner.canStartOrConsume(attempt:attempt))
+        XCTAssertFalse(owner.canStartOrConsume(attempt:replacement))
+        XCTAssertEqual(owner.transfer(attempt:attempt),token)
+        // Late fresh metadata remains consumable by recovery, but cannot
+        // launch a new preparation task into the replacement's shared slot.
+        XCTAssertTrue(owner.owns(token))
+        XCTAssertFalse(owner.canStartOrConsume(attempt:attempt))
+        XCTAssertFalse(owner.canStartOrConsume(attempt:replacement))
+        owner.finish(token)
+        XCTAssertFalse(owner.owns(token))
+    }
+
     func testLegacyEventTrace() { sharedAudioStartupTraceFixtures { XCTAssertTrue($0, $1) } }
+
+    func testRetainedFirstAttachPreservesVerifiedPrimaryAndPromotesOnlyAfterFailure() throws {
+        let primary=try XCTUnwrap(URL(string:"https://primary.invalid/audio")),alternate=try XCTUnwrap(URL(string:"https://alternate.invalid/audio")),verified=try XCTUnwrap(URL(string:"https://verified.invalid/audio"))
+        let ordered=[primary,alternate,verified],urls=ordered.map(\.absoluteString)
+        let t=DispatchTime(uptimeNanoseconds:10_000_000_000)
+        var state=SharedAudioStartupState()
+        state.begin(mediaURL:"video",primary:nil,deferred:nil,fallback:urls,outerBudget:6.7,isPrimary:false,
+                    receipt:SharedAudioAttemptReceipt(admitted:ordered))
+        state.loadStart=t
+        _=state.reduce(.fileLoaded(selected:false,now:t))
+        XCTAssertEqual(state.reduce(.check(now:t,mediaMatches:true,exactReady:false,selected:false)),.retry(url:nil,reason:"noTrack"))
+        state.promoteVerifiedBackupAfterFailure(verified.absoluteString,failedURL:nil)
+        XCTAssertEqual(state.remaining,urls,"late verified backup must not jump ahead on the first attach")
+        XCTAssertTrue(state.attemptReceipt?.exactFailedURLs.isEmpty == true)
+
+        let id=state.nextCommand()
+        state.commitBackup(remaining:Array(urls.dropFirst()),nextID:id,attachedURL:primary.absoluteString,command:id)
+        state.promoteVerifiedBackupAfterFailure(verified.absoluteString,failedURL:primary.absoluteString)
+        XCTAssertEqual(state.remaining,Array(urls.dropFirst()),"pending ACK is not failure")
+        XCTAssertEqual(state.reduce(.commandReply(id:id+1,status:-1,now:t+0.1,verifiedBackup:nil,policy:.preserveRecordedReason)),.ignore)
+        XCTAssertTrue(state.attemptReceipt?.exactFailedURLs.isEmpty == true)
+        _=state.reduce(.commandReply(id:id,status:-1,now:t+0.2,verifiedBackup:nil,policy:.preserveRecordedReason))
+        XCTAssertEqual(state.reduce(.check(now:t+0.2,mediaMatches:true,exactReady:false,selected:false)),.retry(url:primary.absoluteString,reason:"err=-1"))
+        state.promoteVerifiedBackupAfterFailure(verified.absoluteString,failedURL:alternate.absoluteString)
+        XCTAssertEqual(state.remaining,Array(urls.dropFirst()),"foreign failure must not reorder current plan")
+        state.promoteVerifiedBackupAfterFailure(verified.absoluteString,failedURL:primary.absoluteString)
+        XCTAssertEqual(state.remaining,[verified.absoluteString,alternate.absoluteString])
+        XCTAssertEqual(state.attemptReceipt?.exactFailedURLs,Set([primary]))
+        state.begin(mediaURL:"another",primary:nil,deferred:nil,fallback:urls,outerBudget:6.7,isPrimary:false,
+                    receipt:SharedAudioAttemptReceipt(admitted:ordered))
+        state.promoteVerifiedBackupAfterFailure(verified.absoluteString,failedURL:primary.absoluteString)
+        XCTAssertEqual(state.remaining,urls,"stale receipt cannot reorder next attempt")
+    }
+
+    func testInitialAttachmentKeepsVerifiedProbeUntilFirstActualFailure() {
+        let first="primary",backup="verified"
+        XCTAssertTrue(SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:nil,firstCandidate:first,attachedURL:first))
+        XCTAssertFalse(SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:nil,firstCandidate:first,attachedURL:backup),"immediate submit failure skipped primary")
+        XCTAssertFalse(SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:first,firstCandidate:backup,attachedURL:backup),"actual prior failure")
+        XCTAssertFalse(SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:nil,firstCandidate:nil,attachedURL:backup),"no known first candidate")
+    }
+
+    func testSelectedReceiptIndexRequiresCurrentSubmittedCandidate() throws {
+        let first=try XCTUnwrap(URL(string:"https://first.invalid/audio")),second=try XCTUnwrap(URL(string:"https://second.invalid/audio"))
+        let ordered=[first,second]
+        var receipt=SharedAudioAttemptReceipt(admitted:ordered)
+        receipt.submitted(first.absoluteString)
+        XCTAssertNil(MacNativeAudioEvidence.selectedReceiptIndex(of:second.absoluteString,in:ordered,selected:true,receipt:receipt))
+        receipt.submitted(second.absoluteString)
+        XCTAssertEqual(MacNativeAudioEvidence.selectedReceiptIndex(of:first.absoluteString,in:ordered,selected:true,receipt:receipt),0)
+        XCTAssertEqual(MacNativeAudioEvidence.selectedReceiptIndex(of:second.absoluteString,in:ordered,selected:true,receipt:receipt),1)
+        XCTAssertNil(MacNativeAudioEvidence.selectedReceiptIndex(of:first.absoluteString,in:ordered,selected:false,receipt:receipt))
+        XCTAssertNil(MacNativeAudioEvidence.selectedReceiptIndex(of:"https://foreign.invalid/audio",in:ordered,selected:true,receipt:receipt))
+        receipt.invalidate()
+        XCTAssertNil(MacNativeAudioEvidence.selectedReceiptIndex(of:first.absoluteString,in:ordered,selected:true,receipt:receipt))
+    }
 }

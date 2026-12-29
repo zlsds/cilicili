@@ -70,9 +70,15 @@ import XCTest
         XCTAssertEqual(ipad11Landscape.doubleColumns.count, 4)
         let ipadLandscape = HomeFeedLayoutMetrics(
             mode: .doubleColumn, containerWidth: 1366, viewportHeight: 1024, horizontalSizeClass: .regular)
-        XCTAssertEqual(ipadLandscape.doubleColumns.count, 5)
+        XCTAssertEqual(ipadLandscape.doubleColumns.count, 4)
         XCTAssertEqual(ipadLandscape.feedHorizontalPadding, 32)
         XCTAssertEqual(ipadLandscape.maxContentWidth, AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
+        let ipadLandscapeCompact = HomeFeedLayoutMetrics(
+            mode: .doubleColumn, containerWidth: 1366, viewportHeight: 1024, horizontalSizeClass: .regular,
+            padGridColumnDensity: .compact)
+        XCTAssertEqual(ipadLandscapeCompact.doubleColumns.count, 5)
+        XCTAssertEqual(ipadLandscapeCompact.feedHorizontalPadding, 32)
+        XCTAssertEqual(ipadLandscapeCompact.maxContentWidth, AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
     }
     func testVideoDetailShellLayoutResolvesTwoColumnSplitAndRevertsToCompact() {
         let compact = VideoDetailShellLayout.resolve(
@@ -385,7 +391,9 @@ import XCTest
                 containerWidth: 951, containerHeight: 669, horizontalSizeClass: .regular), 4)
         XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1024), 4)
         XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1194), 4)
-        XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1366), 5)
+        XCTAssertEqual(AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1366), 4)
+        XCTAssertEqual(
+            AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(containerWidth: 1366, padGridColumnDensity: .compact), 5)
     }
     func testDynamicWaterfallLayoutPlannerPreservesColumnAssignmentsAcrossLoadMore() throws {
         func makeItem(id: String, width: Int? = nil, height: Int? = nil, text: String = "测试动态") throws
@@ -564,53 +572,82 @@ import XCTest
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 669, height: 951), to: CGSize(width: 951, height: 669),
                 isCurrentlyInPlaceFullscreen: false, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true), .enterInPlaceFullscreen)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: .portraitToLandscape), .enterInPlaceFullscreen)
         // iPad portrait -> landscape enters in-place fullscreen when enabled.
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 1024, height: 1366), to: CGSize(width: 1366, height: 1024),
                 isCurrentlyInPlaceFullscreen: false, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true), .enterInPlaceFullscreen)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: .portraitToLandscape), .enterInPlaceFullscreen)
         // Disabled setting preserves landscape split layout on portrait -> landscape rotation.
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 1024, height: 1366), to: CGSize(width: 1366, height: 1024),
                 isCurrentlyInPlaceFullscreen: false, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: false), .keepCurrent)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: false, orientationTransition: .portraitToLandscape), .keepCurrent)
         // Rotating back from landscape in-place fullscreen -> portrait exits in-place fullscreen.
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 951, height: 669), to: CGSize(width: 669, height: 951),
                 isCurrentlyInPlaceFullscreen: true, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true), .exitInPlaceFullscreen)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: .landscapeToPortrait), .exitInPlaceFullscreen)
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 1366, height: 1024), to: CGSize(width: 1024, height: 1366),
                 isCurrentlyInPlaceFullscreen: true, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: false), .exitInPlaceFullscreen)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: false, orientationTransition: .landscapeToPortrait), .exitInPlaceFullscreen)
         // Flipping 180 degrees while already in landscape split does not re-enter fullscreen.
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 1366, height: 1024), to: CGSize(width: 1366, height: 1024),
                 isCurrentlyInPlaceFullscreen: false, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true), .keepCurrent)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: .unverified), .keepCurrent)
         // Portrait-to-portrait resize or already in-place fullscreen stays untouched.
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 669, height: 951), to: CGSize(width: 744, height: 1133),
                 isCurrentlyInPlaceFullscreen: false, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true), .keepCurrent)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: .unverified), .keepCurrent)
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 1024, height: 1366), to: CGSize(width: 1366, height: 1024),
                 isCurrentlyInPlaceFullscreen: true, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true), .keepCurrent)
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: .portraitToLandscape), .keepCurrent)
         // Standard compact iPhone uses the standard phone rotation path, not split-detail in-place fullscreen.
         XCTAssertEqual(
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: CGSize(width: 440, height: 956), to: CGSize(width: 956, height: 440),
                 isCurrentlyInPlaceFullscreen: false, isCurrentlyPortraitFullscreen: false,
-                targetTreatsLandscapeAsSplitDetail: false, autoFullscreenEnabled: true), .keepCurrent)
+                targetTreatsLandscapeAsSplitDetail: false, autoFullscreenEnabled: true, orientationTransition: .portraitToLandscape), .keepCurrent)
+    }
+    func testSplitDetailResizeAndInterruptedOrientationCannotChangeFullscreenPresentation() {
+        let portrait = CGSize(width: 600, height: 850)
+        let landscape = CGSize(width: 850, height: 600)
+        func decision(_ evidence: SplitDetailOrientationTransition, alreadyFullscreen: Bool = false) -> SplitDetailRotationFullscreenAction {
+            AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
+                from: alreadyFullscreen ? landscape : portrait, to: alreadyFullscreen ? portrait : landscape,
+                isCurrentlyInPlaceFullscreen: alreadyFullscreen, isCurrentlyPortraitFullscreen: false,
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: evidence)
+        }
+        let resize = SplitDetailOrientationTransition.resolve(from: .landscapeLeft, to: .landscapeLeft,
+            completedInSameForegroundScene: true, presentationIntentUnchanged: true)
+        XCTAssertEqual(resize, .unverified)
+        XCTAssertEqual(decision(resize), .keepCurrent)
+        XCTAssertEqual(decision(resize, alreadyFullscreen: true), .keepCurrent)
+        XCTAssertEqual(SplitDetailOrientationTransition.resolve(from: .portrait, to: .landscapeRight,
+            completedInSameForegroundScene: false, presentationIntentUnchanged: true), .unverified)
+        XCTAssertEqual(SplitDetailOrientationTransition.resolve(from: .portrait, to: .landscapeRight,
+            completedInSameForegroundScene: true, presentationIntentUnchanged: false), .unverified)
+        XCTAssertEqual(SplitDetailOrientationTransition.resolve(from: nil, to: .landscapeRight,
+            completedInSameForegroundScene: true, presentationIntentUnchanged: true), .unverified)
+        XCTAssertEqual(SplitDetailOrientationTransition.resolve(from: .unknown, to: .landscapeRight,
+            completedInSameForegroundScene: true, presentationIntentUnchanged: true), .unverified)
+        let entered = SplitDetailOrientationTransition.resolve(from: .portrait, to: .landscapeRight,
+            completedInSameForegroundScene: true, presentationIntentUnchanged: true)
+        XCTAssertEqual(decision(entered), .enterInPlaceFullscreen)
+        let exited = SplitDetailOrientationTransition.resolve(from: .landscapeLeft, to: .portrait,
+            completedInSameForegroundScene: true, presentationIntentUnchanged: true)
+        XCTAssertEqual(decision(exited, alreadyFullscreen: true), .exitInPlaceFullscreen)
     }
     func testDynamicFeedLayoutModeDefaultsToListAndPersistsToggle() {
         let suite = "AdaptiveLayoutAndPlayerIdentityTests.\(UUID().uuidString)"
@@ -1400,6 +1437,85 @@ import XCTest
         XCTAssertFalse(container.view.isUserInteractionEnabled, "关闭内嵌输入框后容器视图必须立即停止接收触摸，保证简介与评论均可滑动")
         XCTAssertEqual(visibilityEvents, [true, false])
         XCTAssertTrue(container.view.subviews.isEmpty, "关闭内嵌输入框后必须彻底移除容器视图，否则会持续拦截底层评论区滚动事件")
+    }
+    @MainActor func testSplitComposerPublishesToolbarLeafRemovalAndRestorationWithoutOuterModelRefresh() async throws {
+        let dependencies = AppDependencies()
+        let video = try JSONDecoder.bili.decode(
+            VideoItem.self, from: Data("""
+            {"bvid":"BVToolbarLeaf","aid":54322,"cid":54323,"title":"Split toolbar leaf"}
+            """.utf8))
+        let viewModel = VideoDetailViewModel(
+            seedVideo: video, api: dependencies.api, libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        let runtime = VideoDetailRuntimeSettingsStore()
+        let rotation = PlaybackRotationCoordinator()
+        let model = VideoDetailSwiftUIContainerModel(
+            viewModel: viewModel, initialVideo: video, runtimeSettings: runtime,
+            rotationCoordinator: rotation, initialContentTab: .detail)
+        // Explicit split geometry makes this regression independent of the
+        // simulator hardware idiom. It exercises the real visibility writer.
+        let playerFrame = CGRect(x: 0, y: 0, width: 760, height: 428)
+        let commentsFrame = CGRect(x: 760, y: 0, width: 434, height: 834)
+        model.synchronize(layout: VideoDetailShellLayout(
+            adaptiveMode: .twoColumnSplit, playerStageFrame: playerFrame, playerFrame: playerFrame,
+            detailContentFrame: commentsFrame, danmakuCanvasSize: playerFrame.size, contentFrame: commentsFrame,
+            contentTopInset: nil, usesFullscreenLayout: false, usesDuoFoldedHorizontalBounds: false))
+        XCTAssertFalse(model.contentState.hidesBottomToolbar)
+
+        let shownInitially = expectation(description: "real toolbar initially mounted")
+        let hidden = expectation(description: "real toolbar unmounted while composer is active")
+        let restored = expectation(description: "nested publication remounts toolbar without rebuilding root")
+        var mounts = 0, removals = 0
+        let toolbar = UIHostingController(rootView:
+            VideoDetailSplitColumnToolbarVisibility(contentState: model.contentState) {
+                VideoDetailSplitColumnBottomToolbar(
+                    commentsStore: viewModel.commentsRenderStore, navigationHistory: nil,
+                    onNavigateBack: {}, onOpenCommentComposer: {}, onOpenDanmakuComposer: {})
+                    .onAppear {
+                        mounts += 1
+                        if mounts == 1 { shownInitially.fulfill() }
+                        if mounts == 2 { restored.fulfill() }
+                    }.onDisappear {
+                        removals += 1
+                        if removals == 1 { hidden.fulfill() }
+                    }
+            })
+        let overlay = VideoDetailSplitColumnOverlayController()
+        overlay.isSplitColumnMode = true
+        let container = VideoDetailSplitColumnSheetContainerController(
+            overlay: overlay, viewModel: viewModel, dependencies: dependencies, submitReply: { _, _, _ in },
+            onDismissCommentThreadRoute: {})
+        container.onOverlayVisibilityChange = { model.setHasActiveInlineOverlay($0) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let oldWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene), root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true; window.rootViewController = nil; oldWindow?.makeKey()
+        }
+        root.addChild(toolbar)
+        toolbar.view.frame = CGRect(x: 0, y: 0, width: 434, height: 76)
+        root.view.addSubview(toolbar.view)
+        toolbar.didMove(toParent: root)
+        root.addChild(container)
+        container.view.frame = CGRect(x: 0, y: 0, width: 434, height: 600)
+        root.view.addSubview(container.view)
+        container.didMove(toParent: root)
+        await fulfillment(of: [shownInitially], timeout: 5)
+        let owner = ObjectIdentifier(container)
+        overlay.presentInlineComposer(ownerID: owner,targetID: "toolbar-leaf-probe",
+            content: AnyView(Text("Inline composer")),onDismiss: {})
+        await fulfillment(of: [hidden], timeout: 5)
+        XCTAssertTrue(model.contentState.hidesBottomToolbar)
+        XCTAssertTrue(container.hasVisibleOverlay)
+        overlay.dismissInlineComposerIfOwned(by: owner)
+        await fulfillment(of: [restored], timeout: 5)
+        XCTAssertFalse(model.contentState.hidesBottomToolbar)
+        XCTAssertFalse(container.hasVisibleOverlay)
+        XCTAssertFalse(container.view.isUserInteractionEnabled)
+        XCTAssertEqual(mounts, 2)
+        XCTAssertEqual(removals, 1)
     }
     @MainActor func testVideoDetailContainerNotifiesOuterBottomToolbarHiddenForUnfoldedPortraitInlineOverlay() throws {
         let dependencies = AppDependencies()

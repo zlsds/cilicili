@@ -25,6 +25,37 @@ private final class PullRefreshMockURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+private final class PullRefreshIsolatedSnapshotStorage: HomeFeedSnapshotStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: HomeFeedSnapshotRestore?
+    private var standby: HomeFeedSnapshotRestore?
+    func save(videos: [VideoItem], context _: HomeFeedSnapshotContext, lastSeenMarkerIndex: Int?) {
+        lock.withLock {
+            stored = HomeFeedSnapshotRestore(videos: videos, lastSeenMarkerIndex: lastSeenMarkerIndex)
+        }
+    }
+    func load(context _: HomeFeedSnapshotContext) async -> HomeFeedSnapshotRestore? {
+        lock.withLock { stored }
+    }
+    func loadForColdStart(context _: HomeFeedSnapshotContext) async -> HomeFeedColdStartRestore? {
+        lock.withLock {
+            if let standby, !standby.videos.isEmpty {
+                return HomeFeedColdStartRestore(restore: standby, isFromNextLaunchStandby: true)
+            }
+            guard let stored, !stored.videos.isEmpty else { return nil }
+            return HomeFeedColdStartRestore(restore: stored, isFromNextLaunchStandby: false)
+        }
+    }
+    func saveNextLaunchStandby(videos: [VideoItem], context _: HomeFeedSnapshotContext) {
+        lock.withLock {
+            standby = videos.isEmpty ? nil : HomeFeedSnapshotRestore(videos: videos, lastSeenMarkerIndex: nil)
+        }
+    }
+    func clearNextLaunchStandby(context _: HomeFeedSnapshotContext) {
+        lock.withLock { standby = nil }
+    }
+}
+
 final class HomeConsecutivePullRefreshTests: XCTestCase {
     override func tearDown() {
         PullRefreshMockURLProtocol.reset()
@@ -85,7 +116,9 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
         }
 
         let api = makeAPI(recommendSource: .web)
-        let viewModel = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore)
+        let viewModel = HomeViewModel(
+            api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore,
+            snapshotStorage: PullRefreshIsolatedSnapshotStorage())
         await viewModel.loadInitial()
         XCTAssertEqual(viewModel.videos.first?.bvid, "BV1web1x1")
 
@@ -125,7 +158,9 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
         }
 
         let api = makeAPI(recommendSource: .app)
-        let viewModel = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore)
+        let viewModel = HomeViewModel(
+            api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore,
+            snapshotStorage: PullRefreshIsolatedSnapshotStorage())
         await viewModel.loadInitial()
         XCTAssertEqual(viewModel.videos.first?.bvid, "BV1app0x1")
 
@@ -166,7 +201,9 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
         }
 
         let api = makeAPI(recommendSource: .app)
-        let viewModel = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore)
+        let viewModel = HomeViewModel(
+            api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore,
+            snapshotStorage: PullRefreshIsolatedSnapshotStorage())
         await viewModel.loadInitial()
         XCTAssertEqual(viewModel.videos.first?.bvid, "BV1fb0x1")
 
@@ -211,7 +248,9 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
             return (200, Data(#"{"code":0,"data":{"item":[\#(items)]}}"#.utf8))
         }
         let api = makeAPI(recommendSource: .web)
-        let viewModel = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore)
+        let viewModel = HomeViewModel(
+            api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore,
+            snapshotStorage: PullRefreshIsolatedSnapshotStorage())
         await viewModel.loadInitial()
         viewModel.lastUserRefreshDate = nil
         await viewModel.refreshFromUserPull()

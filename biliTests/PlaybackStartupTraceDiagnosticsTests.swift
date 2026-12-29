@@ -3,6 +3,14 @@ import XCTest
 @testable import bili
 
 final class PlaybackStartupTraceDiagnosticsTests: XCTestCase {
+    @MainActor func testPostFrameProbeCandidatesFilterMCDNBeforeBoundedPrefix() throws {
+        let blocked=try XCTUnwrap(URL(string:"https://edge.mcdn.bilivideo.cn/video"))
+        let good=try XCTUnwrap(URL(string:"https://upos-sz-mirrorhw.bilivideo.com/video?os=mcdn"))
+        let other=try XCTUnwrap(URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video"))
+        XCTAssertEqual(PlaybackStartupURLProbeService.candidateURLs(primary:blocked,backups:[blocked,good,other,good],excludeBiliMCDN:true),[good,other])
+        XCTAssertEqual(PlaybackStartupURLProbeService.candidateURLs(primary:blocked,backups:[blocked,good,other,good],excludeBiliMCDN:false),[blocked,good,other])
+    }
+
     @MainActor func testRelatedCandidateTraceKeepsIdentityFromStartupWarmupThroughClick() {
         let bvid = "gate7-\(UUID().uuidString)"
         let cid = Int.random(in: 1_000_000...9_999_999)

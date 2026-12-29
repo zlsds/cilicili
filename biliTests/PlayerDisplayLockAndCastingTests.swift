@@ -812,6 +812,17 @@ final class PlayerDisplayLockAndCastingTests: XCTestCase {
         XCTAssertEqual(container.routePickerView.activeTintColor, .tintColor)
     }
 
+    func testCastCannotResurrectPolicyExcludedMCDN() throws {
+        let blocked="https://edge.mcdn.bilivideo.cn/video?sig=a",clean="https://upos-sz-mirrorhw.bilivideo.com/video?sig=b"
+        let allBlocked=PlayDURL(url:blocked,backupURL:["https://another.mcdn.bilivideo.com/video"])
+        XCTAssertNil(BiliAPIClient.resolvedCastURLs(from:allBlocked,cdnPreference:.baseURL,excludeBiliMCDN:true))
+        XCTAssertEqual(BiliAPIClient.resolvedCastURLs(from:allBlocked,cdnPreference:.baseURL,excludeBiliMCDN:false)?.primary.absoluteString,blocked)
+        let mixed=PlayDURL(url:blocked,backupURL:[clean])
+        let admitted=try XCTUnwrap(BiliAPIClient.resolvedCastURLs(from:mixed,cdnPreference:.baseURL,excludeBiliMCDN:true))
+        XCTAssertEqual(admitted.primary.absoluteString,clean)
+        XCTAssertTrue(admitted.backups.isEmpty)
+    }
+
     func testCastQualityOptionVODParsingDeduplicatesSortsAndFallsBack() throws {
         let json = """
         {

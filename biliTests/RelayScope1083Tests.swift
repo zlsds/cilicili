@@ -13,6 +13,24 @@ final class RelayScope1083Tests: XCTestCase {
             title: "fixture", durationHint: nil, isLiveStream: false, isLiveHLS: false, liveHLSFormat: nil,
             resumeTime: 0, dynamicRange: .sdr, cdnPreference: .hw08ct, requestedCDNPreference: user)
     }
+    func testStartupRangeShapePrefixOverlapIsGeometryNotCacheEvidence() {
+        let open = HTTPByteRange(start: 0, endInclusive: .max)
+        let entire = HTTPByteRange(start: 0, endInclusive: 999_999)
+        let shape = MPVRelayStartupRangeShape(range: entire, requested: open)
+        XCTAssertEqual(shape.kind, "openEnded")
+        XCTAssertEqual(shape.overlap(prefixBytes: 32 * 1024), 32 * 1024)
+        XCTAssertEqual(shape.overlap(prefixBytes: 64 * 1024), 64 * 1024)
+        let closed = HTTPByteRange(start: 32 * 1024, endInclusive: 40 * 1024 - 1)
+        let inside = MPVRelayStartupRangeShape(range: closed, requested: closed)
+        XCTAssertEqual(inside.kind, "closed")
+        XCTAssertEqual(inside.overlap(prefixBytes: 32 * 1024), 0)
+        XCTAssertEqual(inside.overlap(prefixBytes: 64 * 1024), 8 * 1024)
+        let suffix = MPVRelayStartupRangeShape(range: HTTPByteRange(start: 900_000, endInclusive: 999_999),
+            requested: HTTPByteRange(start: -100_000, endInclusive: -1))
+        XCTAssertEqual(suffix.kind, "suffix")
+        XCTAssertEqual(suffix.overlap(prefixBytes: 64 * 1024), 0)
+        XCTAssertEqual(MPVRelayStartupRangeShape(range: entire, requested: nil).kind, "whole")
+    }
     func testDeclaredPrimaryAndAlternateRemainExact() throws {
         let a = hw+"/video?opaque=1", b = ct+"/video?opaque=2"
         let stream = try source(a, [b], .automatic)

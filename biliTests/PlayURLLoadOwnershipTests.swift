@@ -45,6 +45,64 @@ private actor PlayURLFetchGate<Value: Sendable> {
             loadStartedAt: start)
     }
 
+    func testVisiblePreloadRollingBudgetRetriesWithoutUnboundedAdmission() {
+        var budget = StableVisiblePreloadBudget()
+        XCTAssertTrue(budget.record("a", now: 0))
+        budget.recordCompletion(for:"a",completed:false,now:0.5)
+        XCTAssertFalse(budget.canRecord("a",now:2))
+        XCTAssertTrue(budget.record("a",now:2.5))
+        XCTAssertFalse(budget.canRecord("a",now:33))
+        for key in ["b","c","d"] { XCTAssertTrue(budget.record(key,now:3)) }
+        XCTAssertFalse(budget.canRecord("e",now:4))
+        budget.invalidate(resetsBudget:false)
+        XCTAssertFalse(budget.canRecord("e",now:4))
+        XCTAssertTrue(budget.record("e",now:30))
+        XCTAssertTrue(budget.canRecord("a",now:90))
+    }
+
+    func testVisiblePreloadDeclineAdvancesAndReadyRechecksAfterExpiryWindow() {
+        var budget = StableVisiblePreloadBudget()
+        budget.recordAdmission(.declined,for:"a",now:0)
+        let ranked = StableVisiblePreloadWindow.topTwo(["a","b","c"])
+        XCTAssertEqual(ranked.first(where:{budget.canRecord($0,now:0.5)}),"b")
+        budget.recordAdmission(.joined,for:"b",now:0.5)
+        budget.recordCompletion(for:"b",completed:true,now:5)
+        XCTAssertFalse(budget.canRecord("b",now:9.99))
+        XCTAssertTrue(budget.canRecord("b",now:10))
+        XCTAssertEqual(ranked,["a","b"])
+    }
+
+    func testVisibleCancellationRefreshesCooldownAndLateAdmissionStillCounts() {
+        var budget = StableVisiblePreloadBudget()
+        XCTAssertTrue(budget.record("a",now:0))
+        // Cancellation after the original cooldown must start a new cooldown,
+        // but not refund the already admitted request.
+        budget.recordCompletion(for:"a",completed:false,now:4)
+        XCTAssertFalse(budget.canRecord("a",now:5.99))
+        XCTAssertTrue(budget.canRecord("a",now:6))
+        // A network admission that crossed cancellation is actual work even
+        // though the UI ticket no longer receives a completion.
+        budget.recordAdmission(.admitted,for:"a",now:6)
+        XCTAssertFalse(budget.canRecord("a",now:30))
+        XCTAssertTrue(budget.canRecord("a",now:90))
+        budget.recordAdmission(.ready,for:"b",now:100)
+        budget.recordAdmission(.admitted,for:"b",now:101)
+        XCTAssertFalse(budget.canRecord("b",now:104.99)) // preserve newer ready cooldown
+    }
+
+    func testRetiredVisiblePreloadTicketCannotFinishReplacement() throws {
+        var selection = StableVisiblePreloadSelection<String>()
+        let old = try XCTUnwrap(selection.select("a"))
+        XCTAssertTrue(selection.markAwaitingCompletion(old))
+        selection.clear()
+        let next = try XCTUnwrap(selection.select("a"))
+        XCTAssertNotEqual(old,next)
+        XCTAssertFalse(selection.finish(old))
+        XCTAssertTrue(selection.owns(next))
+        XCTAssertTrue(selection.markAwaitingCompletion(next))
+        XCTAssertTrue(selection.finish(next))
+    }
+
     func testScopeChangeDuringFetchAllowsOneOwnedRetryAndNoThirdRequest() async throws {
         var coordinator = PlayURLLoadCoordinator()
         let aID = try XCTUnwrap(coordinator.begin())
@@ -358,6 +416,71 @@ private actor PlayURLFetchGate<Value: Sendable> {
         XCTAssertTrue(vm.playURLState.isLoading, "Evicted intent for P2 must not reset P1 loading state")
         XCTAssertTrue(vm.playURLLoadCoordinator.owns(activeID),
             "Evicted intent for P2 must not launch an .evictedReturn load on P1")
+    }
+
+    func testSameMediaAudioCompatibilityRecoveryPreservesControlsOnNewPlayerOnly() throws {
+        ActivePlaybackCoordinator.shared.stopActivePlayback()
+        let (vm, _, _) = try makeVM()
+        defer { vm.stopPlaybackForNavigation(); ActivePlaybackCoordinator.shared.stopActivePlayback() }
+        vm.libraryStore.setPlaybackEnginePreference(.mpv)
+        vm.selectedCID = 88
+        let videoURL = try XCTUnwrap(URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video.m4s"))
+        let audioA = try XCTUnwrap(URL(string: "https://upos-sz-mirrorcos.bilivideo.com/audio-a.m4s"))
+        let audioB = try XCTUnwrap(URL(string: "https://upos-sz-mirrorcos.bilivideo.com/audio-b.m4s"))
+        func variant(_ audio: URL) -> PlayVariant {
+            .init(quality: 80, title: "1080P", videoURL: videoURL, audioURL: audio,
+                videoStream: nil, audioStream: nil, codec: "H.264", resolution: nil, frameRate: nil,
+                bandwidth: nil, isHDR: false, badge: nil)
+        }
+        let original = variant(audioA), compatible = variant(audioB)
+        XCTAssertEqual(original.id, compatible.id, "Audio compatibility intentionally preserves video identity")
+        vm.selectedPlayVariant = original
+        vm.updateStablePlayerViewModelIfNeeded(shouldResumePlayback: false)
+        let old = try XCTUnwrap(vm.stablePlayerViewModel)
+        old.setVolume(0.37)
+        old.setMuted(true)
+        let saved = try XCTUnwrap(PlaybackRecoveryLoad.AudioControls(old))
+        vm.stopAndClearStablePlayer()
+        XCTAssertTrue(old.isTerminated)
+        vm.selectedPlayVariant = compatible
+
+        // An obsolete recovery may not recreate this media or apply its audio
+        // controls to another part/route.
+        let generation = vm.playbackRecoveryReloadGeneration
+        let stale = PlaybackRecoveryLoad.Request(account: vm.playbackAccountScope,
+            bvid: vm.detail.bvid, cid: 99, generation: generation, autoplay: false,
+            resumeTime: 0, rate: 1, audioControls: saved)
+        PlaybackRecoveryLoad.$request.withValue(stale) {
+            vm.applyPlayerForLoadedPlayURL(resumeTime: nil)
+        }
+        XCTAssertNil(vm.stablePlayerViewModel)
+
+        // Owned fresh compatibility restores gain then explicit mute before
+        // installation/autoplay. The existing slider still updates the new VM.
+        let current = PlaybackRecoveryLoad.Request(account: vm.playbackAccountScope,
+            bvid: vm.detail.bvid, cid: 88, generation: generation, autoplay: false,
+            resumeTime: 0, rate: 1, audioControls: saved)
+        PlaybackRecoveryLoad.$request.withValue(current) {
+            vm.applyPlayerForLoadedPlayURL(resumeTime: nil)
+        }
+        let new = try XCTUnwrap(vm.stablePlayerViewModel)
+        XCTAssertFalse(new === old)
+        XCTAssertEqual(new.volume, 0.37, accuracy: 0.001)
+        XCTAssertTrue(new.isMuted)
+        new.setVolume(0.65)
+        XCTAssertEqual(new.volume, 0.65, accuracy: 0.001)
+        XCTAssertFalse(new.isMuted)
+        XCTAssertEqual(old.volume, 0.37, accuracy: 0.001)
+        XCTAssertTrue(old.isMuted)
+
+        // Immediate second-compatible rebuild uses the same optional override.
+        let fresh = try XCTUnwrap(PlaybackRecoveryLoad.AudioControls(new))
+        vm.stopAndClearStablePlayer()
+        vm.selectedPlayVariant = original
+        vm.updateStablePlayerViewModelIfNeeded(shouldResumePlayback: false, audioControlsOverride: fresh)
+        let latest = try XCTUnwrap(vm.stablePlayerViewModel)
+        XCTAssertEqual(latest.volume, 0.65, accuracy: 0.001)
+        XCTAssertFalse(latest.isMuted)
     }
 
     private func makeVM() throws -> (VideoDetailViewModel, SessionStore, String) {

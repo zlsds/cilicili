@@ -1,8 +1,136 @@
 import XCTest
+import os
 
 @testable import bili
 
 final class PlaybackCDNProbeIsolationTests: XCTestCase {
+    func testEphemeralDisplayIdentityDoesNotMutateOwnerAndSeparatesSameClassEpochs() {
+        let a=SharedPlaybackCDNLiveProbeOwner.Context(scope:.init(networkClass:"wifi",networkGeneration:1),
+            accountScope:"a",settingsConfigToken:"mode",usesAutomaticCDN:true)
+        let b=SharedPlaybackCDNLiveProbeOwner.Context(scope:.init(networkClass:"wifi",networkGeneration:2),
+            accountScope:"a",settingsConfigToken:"mode",usesAutomaticCDN:true)
+        var owner=SharedPlaybackCDNLiveProbeOwner()
+        let initial=owner.displayIdentity(context:a)
+        XCTAssertEqual(a.contextKey,b.contextKey)
+        XCTAssertNotEqual(initial,owner.displayIdentity(context:b))
+        XCTAssertEqual(initial,owner.displayIdentity(context:a))
+        let first=owner.begin(a),active=owner.displayIdentity(context:a)
+        XCTAssertNotEqual(initial,active)
+        XCTAssertTrue(owner.isCurrent(first,context:a))
+        // Merely computing a new identity must not synchronize or retire the live owner.
+        _ = owner.displayIdentity(context:b)
+        XCTAssertTrue(owner.isCurrent(first,context:a))
+        owner.invalidate()
+        XCTAssertNotEqual(active,owner.displayIdentity(context:a))
+        XCTAssertFalse(owner.isCurrent(first,context:a))
+    }
+    @MainActor func testSettingsRowsDoNotOverridePersistedHistoryAfterSameClassGenerationChange() throws {
+        let suite="ProbeDisplayGeneration.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:suite));defer{defaults.removePersistentDomain(forName:suite)}
+        let generation=OSAllocatedUnfairLock(initialState:UInt64(100))
+        let store=LibraryStore(userDefaults:defaults,networkGenerationProvider:{generation.withLock{$0}})
+        let token=store.beginPlaybackCDNProbeAttempt(),historical=snapshot(recommended:.cos,results:[result(.cos,elapsed:150)])
+        XCTAssertTrue(store.commitPlaybackCDNProbeSnapshot(historical,displaySnapshot:historical,token:token))
+        let vm=PlaybackCDNSelectionViewModel()
+        let old=store.currentPlaybackCDNProbeDisplayIdentity
+        vm.bindLiveResults(to:old)
+        XCTAssertTrue(vm.receiveLiveResult(result(.ali,elapsed:10),identity:old,current:old,authorized:true))
+        XCTAssertEqual(vm.fastestActionableResult(libraryStore:store)?.preference,.ali)
+        generation.withLock{$0+=1}
+        let current=store.currentPlaybackCDNProbeDisplayIdentity
+        XCTAssertNotEqual(old,current)
+        // Even before SwiftUI's onChange consumes it, the getter must not consult old live rows.
+        XCTAssertNil(vm.result(for:.ali,libraryStore:store))
+        let existing=store.playbackCDNProbeSnapshotForCurrentContext
+        XCTAssertEqual(vm.fastestActionableResult(libraryStore:store)?.preference,existing?.recommendedPreference)
+        vm.resetForChangedContext(current)
+        XCTAssertTrue(vm.currentLiveResults(libraryStore:store).isEmpty)
+        XCTAssertEqual(store.playbackCDNProbeSnapshotForCurrentContext,existing)
+    }
+    @MainActor func testHostAndAccountRoundTripCannotRebindOldRowsOrOverwriteSuccessor() throws {
+        let suite="ProbeDisplayABA.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:suite));defer{defaults.removePersistentDomain(forName:suite)}
+        let store=LibraryStore(userDefaults:defaults,networkGenerationProvider:{11})
+        store.setPlaybackCDNPreference(.automatic)
+        store.updatePlaybackCDNProbeSessionScope("a")
+        let oldToken=store.beginPlaybackCDNProbeAttempt(),old=store.currentPlaybackCDNProbeDisplayIdentity
+        let vm=PlaybackCDNSelectionViewModel();vm.bindLiveResults(to:old)
+        XCTAssertTrue(vm.receiveLiveResult(result(.ali,elapsed:10),identity:old,current:old,authorized:true))
+        store.setPlaybackCustomCDNHost("fixture.example.com")
+        store.setPlaybackCustomCDNHost(nil)
+        store.updatePlaybackCDNProbeSessionScope("b")
+        store.updatePlaybackCDNProbeSessionScope("a")
+        let nextToken=store.beginPlaybackCDNProbeAttempt(),next=store.currentPlaybackCDNProbeDisplayIdentity
+        XCTAssertNotEqual(old,next)
+        XCTAssertFalse(store.isPlaybackCDNProbeAttemptCurrent(oldToken))
+        XCTAssertTrue(store.isPlaybackCDNProbeAttemptCurrent(nextToken))
+        XCTAssertNil(vm.result(for:.ali,libraryStore:store))
+        vm.resetForChangedContext(next)
+        vm.bindLiveResults(to:next)
+        XCTAssertTrue(vm.receiveLiveResult(result(.hw,elapsed:200),identity:next,current:next,authorized:true))
+        // Simulate playback demand revoking the coordinator's manual lease before
+        // a child publishes a late completion. Scope and live issue may still match.
+        XCTAssertFalse(vm.receiveLiveResult(result(.cos,elapsed:0),identity:next,current:next,authorized:false))
+        XCTAssertNil(vm.result(for:.cos,libraryStore:store))
+        XCTAssertFalse(vm.receiveLiveResult(result(.ali,elapsed:1),identity:old,current:next,authorized:true))
+        vm.resetForChangedContext(next)
+        XCTAssertEqual(vm.fastestActionableResult(libraryStore:store)?.preference,.hw)
+        XCTAssertNil(vm.result(for:.ali,libraryStore:store))
+    }
+
+    @MainActor func testCommittedProbeSnapshotUsesCanonicalPolicyKeyAndRejectsOldOwner() throws {
+        let suite = "MCDNProbeContextTest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = LibraryStore(userDefaults: defaults, networkGenerationProvider: { 11 })
+        let blockedToken = store.beginPlaybackCDNProbeAttempt()
+        let data = snapshot(recommended: .cos, results: [result(.cos, elapsed: 150)])
+        XCTAssertEqual(blockedToken.capturedContextKey, store.currentPlaybackCDNProbeContextKey)
+        XCTAssertTrue(store.commitPlaybackCDNProbeSnapshot(data, displaySnapshot: data, token: blockedToken))
+        XCTAssertEqual(store.playbackCDNProbeSnapshotForCurrentContext, data)
+        store.setExcludeBiliMCDN(false)
+        XCTAssertNil(store.playbackCDNProbeSnapshotForCurrentContext)
+        XCTAssertFalse(store.commitPlaybackCDNProbeSnapshot(data, token: blockedToken))
+        let optedOutToken = store.beginPlaybackCDNProbeAttempt()
+        XCTAssertEqual(optedOutToken.capturedContextKey, store.currentPlaybackCDNProbeContextKey)
+        XCTAssertNotEqual(blockedToken.capturedContextKey, optedOutToken.capturedContextKey)
+        XCTAssertTrue(store.commitPlaybackCDNProbeSnapshot(data, displaySnapshot: data, token: optedOutToken))
+        XCTAssertEqual(store.playbackCDNProbeSnapshotForCurrentContext, data)
+    }
+
+    @MainActor func testMCDNPreferenceDefaultsToExcludedAndScopesProbeEvidence() throws {
+        let suite = "MCDNPreferenceTest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = LibraryStore(userDefaults: defaults)
+        XCTAssertTrue(store.excludeBiliMCDN)
+        let initialKey = store.currentPlaybackCDNProbeContextKey
+        let initialConfig = store.currentPlaybackCDNProbeSettingsConfigToken
+        store.setExcludeBiliMCDN(false)
+        XCTAssertFalse(SharedDeclaredPlaybackNetworkSelection.current(defaults: defaults).excludeBiliMCDN)
+        XCTAssertNotEqual(store.currentPlaybackCDNProbeContextKey, initialKey)
+        XCTAssertNotEqual(store.currentPlaybackCDNProbeSettingsConfigToken, initialConfig)
+        XCTAssertFalse(LibraryStore(userDefaults: defaults).excludeBiliMCDN)
+        store.setExcludeBiliMCDN(true)
+        XCTAssertEqual(store.currentPlaybackCDNProbeContextKey, initialKey)
+    }
+
+    func testMCDNPolicyChangeInvalidatesPreloadScopeWithoutChangingAccountOrNetwork() async {
+        let exclusion = OSAllocatedUnfairLock(initialState: true)
+        let center = VideoPreloadCenter(excludeMCDNProvider: { exclusion.withLock { $0 } }, networkEpochProvider: { 7 })
+        let blocked = await center.currentScopeToken(accountScope: "fixture")
+        exclusion.withLock { $0 = false }
+        let allowed = await center.currentScopeToken()
+        XCTAssertTrue(blocked.excludeBiliMCDN)
+        XCTAssertFalse(allowed.excludeBiliMCDN)
+        XCTAssertEqual(blocked.accountScope, allowed.accountScope)
+        XCTAssertEqual(blocked.networkEpoch, allowed.networkEpoch)
+        XCTAssertGreaterThan(allowed.scopeGeneration, blocked.scopeGeneration)
+        exclusion.withLock { $0 = true }
+        let blockedAgain = await center.currentScopeToken()
+        XCTAssertNotEqual(blocked, blockedAgain)
+    }
+
     func testNetworkTransitionAndABERejectStaleProbeContexts() {
         var gate = PlaybackCDNProbeEpochGate()
         let wifi = "wifi|automatic"

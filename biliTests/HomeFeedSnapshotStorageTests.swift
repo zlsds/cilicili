@@ -4,6 +4,32 @@ import XCTest
 @testable import bili
 
 @MainActor final class HomeFeedSnapshotStorageTests: XCTestCase {
+    func testCatalogSnapshotRoundTripRetainsPortraitAndPGCIdentity() throws {
+        let raw = #"{"bvid":"BV1demo","aid":17,"title":"episode","dimension":{"width":1080,"height":1920},"pgcSeasonID":41,"pgcEpisodeID":51}"#
+        let row = try JSONDecoder.bili.decode(VideoItem.self, from: Data(raw.utf8))
+        let restored = try JSONDecoder().decode(HomeFeedCachedVideo.self,
+            from: JSONEncoder().encode(HomeFeedCachedVideo(video: row))).videoItem
+        XCTAssertEqual(restored.dimension?.width, 1080)
+        XCTAssertEqual(restored.dimension?.height, 1920)
+        XCTAssertEqual(restored.pgcEpisodeID, 51)
+        XCTAssertEqual(restored.pgcSeasonID, 41)
+        let legacy = try JSONDecoder().decode(HomeFeedCachedVideo.self,
+            from: Data(#"{"bvid":"BV1demo","title":"legacy"}"#.utf8))
+        XCTAssertNil(legacy.videoItem.dimension)
+    }
+    func testRefreshedRowsKeepNewOrderingAndFillStaticMetadataOnlyFromMatchingRow() throws {
+        let decode = { (raw: String) in try JSONDecoder.bili.decode(VideoItem.self, from: Data(raw.utf8)) }
+        let old = try decode(#"{"bvid":"BV1demo","aid":17,"title":"old","duration":61,"pubdate":1700000010}"#)
+        let fresh = try decode(#"{"bvid":"BV1demo","aid":17,"title":"new","pubdate":1700000011}"#)
+        let first = try decode(#"{"bvid":"BV2demo","aid":18,"title":"first"}"#)
+        let rows = HomeFeedMergePolicy.refreshedFeed(fresh: [first, fresh], previousVideos: [old],
+            mode: .recommend, preservesExistingRecommendations: false, usesNativeReplacement: true).videos
+        XCTAssertEqual(rows.map(\.id), [first.id, fresh.id])
+        XCTAssertEqual(rows.last?.title, "new")
+        XCTAssertEqual(rows.last?.duration, 61)
+        XCTAssertEqual(rows.last?.pubdate, 1700000011)
+        XCTAssertNil(rows.first?.duration)
+    }
     func testAppRecommendationSecondCoverCountIsNeverUsedAsPlayCount() throws {
         let data = Data(#"{"bvid":"BV1demo","title":"视频","cover_left_text_2":"46"}"#.utf8)
         let video = try XCTUnwrap(JSONDecoder.bili.decode(RecommendFeedItem.self, from: data).asVideoItem())

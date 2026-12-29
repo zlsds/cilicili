@@ -26,5 +26,31 @@ func sharedPlayerChromeFixtures(_ check:(Bool,String)->Void) {
     check(PlayerClearGlassLegibilityPolicy.reducedTransparencyBorderOpacity==0.36,"shared high-contrast edge")
 }
 final class SharedPlayerChromeMigrationTests:XCTestCase {
+    func testEmbeddedControlsReturnToCanvasEdgesAfterWindowLayoutChanges() {
+        // A window can transiently report zero/narrow bounds on deactivation.
+        // Placement is derived from the new canvas every time, independent of
+        // playback/pause, and never retains an obsolete nested glass proposal.
+        let wide = CGSize(width: 850, height: 480)
+        let before = PlayerNativeControlMetrics.adaptiveDesktop(for: wide, isFullscreen:false)
+        let transient = PlayerNativeControlMetrics.adaptiveDesktop(for: .zero, isFullscreen:false)
+        let compact = PlayerNativeControlMetrics.adaptiveDesktop(for: CGSize(width: 420,height:260),isFullscreen:false)
+        let returned = PlayerNativeControlMetrics.adaptiveDesktop(for: wide,isFullscreen:false)
+        XCTAssertTrue(before.alignsEmbeddedTransportToContainer)
+        XCTAssertEqual(before.embeddedTransportContentWidth, 810)
+        XCTAssertNil(before.maxTransportChromeWidth)
+        XCTAssertTrue(transient.alignsEmbeddedTransportToContainer)
+        XCTAssertNil(transient.embeddedTransportContentWidth)
+        XCTAssertNil(transient.maxTransportChromeWidth)
+        XCTAssertTrue(compact.alignsEmbeddedTransportToContainer)
+        XCTAssertEqual(compact.embeddedTransportContentWidth, 380)
+        XCTAssertNil(compact.maxTransportChromeWidth)
+        XCTAssertEqual(returned,before)
+        let changed = PlayerNativeControlMetrics.adaptiveDesktop(for:CGSize(width:1000,height:550),isFullscreen:false)
+        XCTAssertEqual(changed.embeddedTransportContentWidth,960)
+        let fullscreen = PlayerNativeControlMetrics.adaptiveDesktop(for:wide,isFullscreen:true)
+        XCTAssertFalse(fullscreen.alignsEmbeddedTransportToContainer)
+        XCTAssertNil(fullscreen.embeddedTransportContentWidth)
+        XCTAssertNotNil(fullscreen.maxTransportChromeWidth)
+    }
     func testNativeMacAdapterUsesSharedMobileGeometry() { sharedPlayerChromeFixtures { XCTAssertTrue($0,$1) } }
 }

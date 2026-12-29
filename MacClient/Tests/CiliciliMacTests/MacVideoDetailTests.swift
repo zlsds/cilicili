@@ -6,6 +6,49 @@ final class MacVideoDetailTests: XCTestCase {
     private let aid = 170001
     private let bvid = "BV17x411w7KC"
 
+    @MainActor func testRelatedNavigationReturnsBThenAWithCIDProgressAndIntent() throws {
+        let catalog = try makeCatalog(responses: [:])
+        let auth = catalog.snapshot()
+        let a = Movie(bvid:"BVFixtureA",title:"A",pic:nil,owner:nil)
+        let b = Movie(bvid:"BVFixtureB",title:"B",pic:nil,owner:nil)
+        let aID = UUID(), bID = UUID()
+        var stack = MacRelatedReturnStack()
+        stack.push(.init(mediaID:aID,movie:a,cid:101,seconds:29,wantsPlayback:true,rate:1.5,auth:auth))
+        stack.push(.init(mediaID:bID,movie:b,cid:202,seconds:7,wantsPlayback:false,rate:1,auth:auth))
+        stack.updatePosition(mediaID:aID,seconds:30)
+        let returningB = try XCTUnwrap(stack.pop(auth:auth))
+        XCTAssertEqual(returningB.movie.bvid,b.bvid)
+        XCTAssertEqual(returningB.cid,202)
+        XCTAssertEqual(returningB.seconds,7)
+        XCTAssertFalse(returningB.wantsPlayback)
+        stack.updatePosition(mediaID:bID,seconds:999) // retired callback cannot mutate A
+        let returningA = try XCTUnwrap(stack.pop(auth:auth))
+        XCTAssertEqual(returningA.movie.bvid,a.bvid)
+        XCTAssertEqual(returningA.cid,101)
+        XCTAssertEqual(returningA.seconds,30)
+        XCTAssertTrue(returningA.wantsPlayback)
+        XCTAssertEqual(returningA.rate,1.5)
+        XCTAssertNil(stack.pop(auth:auth))
+    }
+
+    @MainActor func testRelatedNavigationAccountOrExplicitCloseClearsAllLogicalRoutes() throws {
+        let catalog = try makeCatalog(responses: [:])
+        let auth = catalog.snapshot()
+        let entry = MacRelatedReturnStack.Entry(mediaID:UUID(),movie:Movie(bvid:"BVFixtureA",title:"A",pic:nil,owner:nil),
+            cid:101,seconds:1,wantsPlayback:true,rate:1,auth:auth)
+        let newAuth = BiliAccountCredentialSnapshot(accountMID:auth.accountMID,cookieHeader:auth.cookieHeader,
+            anonymousCookieHeader:auth.anonymousCookieHeader,accessKey:auth.accessKey,credentialKind:auth.credentialKind,
+            isLoggedIn:auth.isLoggedIn,csrfToken:auth.csrfToken,version:auth.version+1,isPurposeEnabled:auth.isPurposeEnabled)
+        var stack = MacRelatedReturnStack()
+        for _ in 0..<40 { stack.push(entry) }
+        XCTAssertEqual(stack.entries.count,40)
+        XCTAssertNil(stack.pop(auth:newAuth))
+        XCTAssertTrue(stack.entries.isEmpty)
+        stack.push(entry)
+        stack.clear()
+        XCTAssertNil(stack.pop(auth:auth))
+    }
+
     @MainActor func testInteractionStateMapsServerValuesToButtonsAndCoinLimit() async throws {
         let catalog = try makeCatalog(responses: [
             "/x/web-interface/archive/relation": #"{"code":0,"data":{"like":1,"coin":1,"favorite":true,"attention":true}}"#
@@ -133,8 +176,8 @@ final class MacVideoDetailTests: XCTestCase {
         let latest = try await catalog.commentsPage(aid: aid, sort: .time, expectedAuth: auth)
         _ = try await catalog.commentsPage(aid: aid, sort: .time, expectedAuth: auth)
         _ = try await catalog.commentsPage(aid: aid, sort: .time,
-            cursor: try XCTUnwrap(latest.cursor?.effectiveNext), expectedAuth: auth)
-        let thread = try await catalog.commentReplies(aid: aid, rootID: 21, page: 2, expectedAuth: auth)
+            cursor: try XCTUnwrap(latest.nextOffset), expectedAuth: auth)
+        let thread = try await catalog.commentReplies(aid: aid, rootID: 21, page: 2, sort: .hot, expectedAuth: auth)
         XCTAssertEqual(thread.root?.id, 21)
         XCTAssertEqual(thread.replies?.map(\.id), [33])
         XCTAssertFalse(thread.hasMoreReplies(requestedPage: 2, mergedCount: 21, addedCount: 1))
@@ -172,7 +215,7 @@ final class MacVideoDetailTests: XCTestCase {
         XCTAssertTrue(page.items.isEmpty)
         XCTAssertTrue(page.inputDisabled)
         do {
-            _ = try await guest.commentReplies(aid: aid, rootID: 21, page: 1, expectedAuth: auth)
+            _ = try await guest.commentReplies(aid: aid, rootID: 21, page: 1, sort: .hot, expectedAuth: auth)
             XCTFail("A closed thread must be distinguishable from an empty thread")
         } catch BiliAPIError.api(let code, let message) {
             XCTAssertEqual(code, 12002)
@@ -217,7 +260,7 @@ final class MacVideoDetailTests: XCTestCase {
         XCTAssertFalse(detail.contains("ToolbarItemGroup(placement: .navigation)"))
         XCTAssertTrue(detail.contains("sharedBackgroundVisibility(.hidden)"))
         XCTAssertTrue(detail.contains("MacVideoDetailHeading("))
-        XCTAssertTrue(detail.contains("Button(action: state.close)"))
+        XCTAssertTrue(detail.contains("Button(action: state.popOrClose)"))
     }
 
     func testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry() throws {
@@ -260,7 +303,8 @@ final class MacVideoDetailTests: XCTestCase {
 
     func testCommentOwnerMIDIsForwardedToAuthorAndReplyPreview() throws {
         let comments = try source("MacVideoComments.swift")
-        XCTAssertTrue(comments.contains("state.currentDetail?.owner?.mid ?? state.current?.owner?.mid"))
+        XCTAssertTrue(comments.contains("var commentFeedOwnerMID: Int? { currentDetail?.owner?.mid ?? current?.owner?.mid }"))
+        XCTAssertTrue(comments.contains("private var contentOwnerMID: Int? {\n        state.commentFeedOwnerMID\n    }"))
         XCTAssertTrue(comments.contains("CommentAuthorIdentity(contentOwnerMID: contentOwnerMID,"))
         XCTAssertTrue(comments.contains("ReplyPreviewRow(contentOwnerMID: contentOwnerMID,"))
         XCTAssertTrue(comments.contains("contentOwnerMID: contentOwnerMID,"))
@@ -282,6 +326,17 @@ final class MacVideoDetailTests: XCTestCase {
         XCTAssertNotNil(gate.begin(reset: false))
     }
 
+    func testSuccessfulDirectResolutionClearsRelatedAncestorsOnlyAtOpenBoundary() throws {
+        let desktop = try source("Desktop.swift")
+        let submission = try block(in:desktop,after:"private func resolvePlaybackSubmission(",before:"// Independent content lanes.")
+        // All three success paths (episode, season, normal video) must reset immediately
+        // before open. Invalid/unsupported/cancelled/error paths cannot clear the stack.
+        let directClears = submission.components(separatedBy:"self.relatedReturnStack.clear()").dropFirst()
+        XCTAssertEqual(directClears.count,3)
+        for suffix in directClears {
+            XCTAssertTrue(suffix.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("self.open(movie,preferredCID:"))
+        }
+    }
     func testSearchSubmissionAcceptsOnlyVideoRoutes() {
         let bv = "BV1LuUyzREoJ"
         let expected = BiliSearchSubmission.video(bvid: bv, aid: nil, page: nil, cid: nil)
@@ -305,6 +360,57 @@ final class MacVideoDetailTests: XCTestCase {
         for (input, expectation) in samples {
             XCTAssertEqual(BiliSearchSubmission.classify(input), expectation, "unexpected classification: \(input)")
         }
+    }
+
+    @MainActor func testResolvedSearchDetailReceiptIsExactSingleUseAndAvoidsSecondViewRequest() async throws {
+        let catalog = try makeCatalog(responses: [
+            "/x/web-interface/view": #"{"code":0,"data":{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":10},{"cid":222,"page":2,"part":"P2","duration":10}]}}"#
+        ])
+        let auth = catalog.snapshot()
+        let (movie, selectedCID, rawReceipt) = try await catalog.resolveSearchVideo(bvid: bvid, aid: nil,
+            page: 2, cid: 222, expectedAuth: auth)
+        let receipt = try XCTUnwrap(rawReceipt)
+        let key = catalog.startupSpeculationIdentity(movie)
+        XCTAssertEqual(selectedCID, 222)
+        let details = try XCTUnwrap(receipt.take(expectedKey: key, account: auth, selectedCID: 222))
+        XCTAssertEqual(details.cid, 111)
+        XCTAssertEqual(details.pages?.map(\.cid), [111, 222])
+        XCTAssertNil(receipt.take(expectedKey: key, account: auth, selectedCID: 222))
+        XCTAssertEqual(InteractionURLProtocol.requests.count, 1)
+
+        let (_, _, wrongPart) = try await catalog.resolveSearchVideo(bvid: bvid, aid: nil,
+            page: 2, cid: 222, expectedAuth: auth)
+        let wrongPartReceipt = try XCTUnwrap(wrongPart)
+        XCTAssertNil(wrongPartReceipt.take(expectedKey: key, account: auth, selectedCID: 111))
+        XCTAssertNil(wrongPartReceipt.take(expectedKey: key, account: auth, selectedCID: 222))
+
+        let (_, _, expired) = try await catalog.resolveSearchVideo(bvid: bvid, aid: nil,
+            page: 2, cid: 222, expectedAuth: auth)
+        XCTAssertNil(try XCTUnwrap(expired).take(expectedKey: key, account: auth, selectedCID: 222, now: .distantFuture))
+
+        let (_, _, wrongAccount) = try await catalog.resolveSearchVideo(bvid: bvid, aid: nil,
+            page: 2, cid: 222, expectedAuth: auth)
+        let guest = try makeCatalog(responses: [:], login: .guest)
+        XCTAssertNil(try XCTUnwrap(wrongAccount).take(expectedKey: key, account: guest.snapshot(), selectedCID: 222))
+    }
+
+    func testStartupSidecarGateManualAdmissionAndStaleRelease() {
+        var gate = MacStartupSidecarGate()
+        let a = UUID(), b = UUID()
+        gate.begin(a)
+        XCTAssertFalse(gate.permits(a, explicit: false))
+        XCTAssertTrue(gate.permits(a, explicit: true))
+        gate.begin(b)
+        XCTAssertFalse(gate.release(a))
+        XCTAssertFalse(gate.permits(b, explicit: false))
+        XCTAssertTrue(gate.permits(b, explicit: true))
+        XCTAssertTrue(gate.release(b))
+        XCTAssertTrue(gate.permits(b, explicit: false))
+        XCTAssertFalse(gate.release(b))
+        gate.begin(a)
+        gate.cancel()
+        XCTAssertTrue(gate.permits(a, explicit: false))
+        XCTAssertFalse(gate.release(a))
     }
 
     private enum Login { case guest, missingCSRF, full }

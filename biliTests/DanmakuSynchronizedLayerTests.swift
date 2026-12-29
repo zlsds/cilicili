@@ -1901,7 +1901,7 @@ import XCTest
         let player = PlayerStateViewModel(
             videoURL: nil, audioURL: nil, title: "explicit seek standalone",
             referer: "https://www.bilibili.com", engine: spyEngine)
-        let surfaceView = UIView(frame: CGRect(x: 0, y: 0, width: 844, height: 390))
+        let surfaceView = VideoSurfaceContainerView(frame: CGRect(x: 0, y: 0, width: 844, height: 390))
         player.attachSurface(surfaceView)
         player.playbackClock.update(time: 10.0, duration: 120, force: true)
         player.duration = 120
@@ -1950,7 +1950,7 @@ import XCTest
         XCTAssertEqual(nativeRenderer.debugResolvedPlaybackTime, 0.0, accuracy: 0.01)
 
         controller.stop()
-        player.stop(reason: .userClosed)
+        player.stop(reason: .navigation)
 
         // 2. DanmakuOverlayView.Coordinator standalone 路径
         let hostView = DanmakuRendererHostView(frame: CGRect(x: 0, y: 0, width: 844, height: 390))

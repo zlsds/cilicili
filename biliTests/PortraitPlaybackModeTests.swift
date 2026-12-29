@@ -1693,7 +1693,7 @@ final class PortraitPlaybackModeTests: XCTestCase {
             AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
                 from: duoInnerPortrait, to: duoInnerLandscape,
                 isCurrentlyInPlaceFullscreen: false, isCurrentlyPortraitFullscreen: true,
-                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true),
+                targetTreatsLandscapeAsSplitDetail: true, autoFullscreenEnabled: true, orientationTransition: .portraitToLandscape),
             .keepCurrent)
     }
 

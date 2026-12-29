@@ -127,7 +127,7 @@ import XCTest
             owner: nil, stat: nil, cid: nil, pages: nil, dimension: nil)
         let merged = seed.mergingFilledValues(from: decoded)
         XCTAssertEqual(merged.effectiveStaffMembers.count, 2)
-        let statUpdated = merged.updatingStat(VideoStat(view: 1000, danmaku: 50, reply: 10, favorite: 20, coin: 30, share: 5, like: 80))
+        let statUpdated = merged.updatingStat(VideoStat(view: 1000, danmaku: 50, reply: 10, like: 80, coin: 30, favorite: 20))
         XCTAssertEqual(statUpdated.effectiveStaffMembers.count, 2)
 
         let store = VideoDetailDescriptionRenderStore()

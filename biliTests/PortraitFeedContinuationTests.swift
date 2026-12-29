@@ -1268,6 +1268,77 @@ final class PortraitFeedContinuationTests: XCTestCase {
         XCTAssertNil(vm.portraitFeedStandbyEntry)
         XCTAssertTrue(staleConsumeStandby.isTerminated)
     }
+    @MainActor func testPortraitStandbyRetiresChangedBackupAudioPreferenceAndConsumesFreshOwner() async throws {
+        let previousSettingsPreference = PlayerSettings.shared.playbackEnginePreference
+        let previousAirPlayOverride = PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride
+        PlayerSettings.shared.setPlaybackEnginePreference(.avPlayer)
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = false
+        let suiteName = "PortraitFeedBackupAudioPreferenceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer {
+            PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = previousAirPlayOverride
+            PlayerSettings.shared.setPlaybackEnginePreference(previousSettingsPreference)
+            defaults.removePersistentDomain(forName: suiteName)
+            coordinator.stopActivePlayback()
+        }
+
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        let dependencies = AppDependencies()
+        let videoA = video("BV1STANDBYA")
+        let videoB = video("BV1STANDBYB")
+        let vm = VideoDetailViewModel(
+            seedVideo: videoA, api: dependencies.api, libraryStore: libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        let session = PortraitFeedSession(
+            startVideo: videoA, candidates: [videoA, videoB], source: nil, providers: [], allowsVerticalPaging: true)
+        vm.portraitFeed = session
+        defer {
+            vm.clearPortraitFeedStandby()
+            vm.stopAndClearStablePlayer()
+        }
+
+        libraryStore.setPlaybackEnginePreference(.avPlayer)
+        XCTAssertTrue(vm.isPortraitFeedStandbyEngineEligible)
+        let variant = PlayVariant(
+            quality: 80, title: "1080P", videoURL: URL(string: "https://example.com/standby-b.m4s"), audioURL: nil,
+            videoStream: nil, audioStream: nil, codec: "HEVC", resolution: "1920x1080", frameRate: "60",
+            bandwidth: 4_000_000, isHDR: false, badge: nil)
+        let playURLData = PlayURLData(
+            code: 0, message: nil, durl: [], dash: nil, quality: 80, acceptQuality: [80], acceptDescription: nil,
+            supportFormats: [], lastPlayTime: nil, lastPlayCID: nil)
+        // A standby is a prospective owner, not an already admitted foreground
+        // player. A changed automatic DASH audio setting must force fresh admission.
+        libraryStore.setPlaybackCDNPreference(.automatic)
+        libraryStore.setPrefersBackupAudioURL(false)
+        let standbyAudioURL = try XCTUnwrap(URL(string: "https://upos-sz-mirrorbd.bilivideo.com/audio.m4s"))
+        let standbyAudio = DASHStream(id: 30280, url: standbyAudioURL, codecs: "mp4a.40.2")
+        let audioVariant = variant.replacingAudio(stream: standbyAudio, url: standbyAudioURL)
+        let oldAudioStandby = await makePrewarmedStandby(
+            for: videoB, videoURL: "https://example.com/standby-b-audio-old.m4s")
+        vm.portraitFeedStandbyEntry = PortraitFeedStandbyEntry(
+            bvid: videoB.bvid, cid: 7, playURLData: playURLData, playVariants: [audioVariant],
+            selectedVariant: audioVariant, playerViewModel: oldAudioStandby,
+            backupAudioPreferenceSnapshot: false)
+        libraryStore.setPrefersBackupAudioURL(true)
+        XCTAssertNil(vm.consumePortraitFeedStandby(for: videoB.bvid, cid: 7))
+        XCTAssertTrue(oldAudioStandby.isTerminated)
+        XCTAssertNil(vm.portraitFeedStandbyEntry)
+
+        let freshAudioStandby = await makePrewarmedStandby(
+            for: videoB, videoURL: "https://example.com/standby-b-audio-fresh.m4s")
+        vm.portraitFeedStandbyEntry = PortraitFeedStandbyEntry(
+            bvid: videoB.bvid, cid: 7, playURLData: playURLData, playVariants: [audioVariant],
+            selectedVariant: audioVariant, playerViewModel: freshAudioStandby,
+            backupAudioPreferenceSnapshot: true)
+        XCTAssertTrue(vm.consumePortraitFeedStandby(for: videoB.bvid, cid: 7)?.playerViewModel === freshAudioStandby)
+        XCTAssertFalse(freshAudioStandby.isTerminated)
+        freshAudioStandby.stop(reason: .replacedByAnotherPlayer)
+        libraryStore.setPrefersBackupAudioURL(false)
+
+    }
+
 }
 
 // MARK: - Fakes

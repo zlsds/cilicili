@@ -2,6 +2,18 @@ import XCTest
 @testable import CiliciliMac
 
 final class ContentAccountPolicyTests: XCTestCase {
+    @MainActor func testRestoredFeedDoesNotBecomeAnErrorOrDisablePagination() {
+        let state=WindowState()
+        let row=Movie(bvid:"BV17x411w7KC",title:"cached",pic:nil,owner:nil)
+        state.listing=[row];state.canLoadMore=false
+        state.applyBrowseFailure("fixture offline",restoredRecommendation:true)
+        XCTAssertEqual(state.listing.map(\.bvid),[row.bvid])
+        XCTAssertTrue(state.canLoadMore)
+        XCTAssertNil(state.listIssue)
+        state.applyBrowseFailure("explicit retry failed",restoredRecommendation:false)
+        XCTAssertEqual(state.listIssue,"explicit retry failed")
+    }
+
     func testSharedAccountLibraryPayloadsAndCursor() throws {
         let historyJSON = #"{"list":[{"title":"样本","history":{"bvid":"BV17x411w7KC","oid":1024,"cid":55,"business":"archive"},"duration":120,"progress":22,"view_at":1700000000}],"cursor":{"max":1024,"view_at":1700000000}}"#
         let data = try JSONDecoder.bili.decode(DynamicJSONValue.self, from: Data(historyJSON.utf8))
@@ -94,7 +106,11 @@ final class ContentAccountPolicyTests: XCTestCase {
 
     @MainActor func testRecommendationSnapshotFollowsMainAndRejectsStaleAuth() throws {
         let account = try makeTwoAccounts()
-        let catalog = DesktopCatalog(account: account)
+        let suite="CiliciliMacTests.RecommendSource.\(UUID())"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:suite))
+        defer{defaults.removePersistentDomain(forName:suite)}
+        defaults.set(HomeRecommendFeedSourcePreference.web.rawValue,forKey:HomeRecommendFeedSourcePreference.storageKey)
+        let catalog = DesktopCatalog(account:account,recommendationDefaults:defaults)
         let first = catalog.snapshot(.main)
         let context = try XCTUnwrap(catalog.recommendationSnapshotContext(expectedAuth: first))
         XCTAssertEqual(context.accountIdentityKey, account.recommendCacheIdentityKey(guestModeEnabled: false))

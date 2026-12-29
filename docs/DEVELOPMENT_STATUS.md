@@ -1,6 +1,6 @@
 # 开发接续状态
 
-更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-27（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
 ## 共用取流 race 的重复观察器等待（隔离未发布）
 
@@ -24,43 +24,6 @@
 
 - Mac 的 detached Range Relay 启动与取消流程移入两端同一份 Swift 源码；iOS MPV 不再另起一份 worker。仅处理既有授权的同一个 relay，不修改选流、账号、CID、质量、音频、MCDN、预加载或任何超时。平台负责原有的 generation/owner 校验、关闭和后续提交。
 - Swift 6 的隔离执行检查：正常、报错、启动前取消、等待中取消的 4 种输入各重复 30 次通过。iOS SDK 单文件 MainActor 类型检查及两端调用文件语法检查通过。待整包编译/回归；无首帧提速或真机结论。
-
-## 2026-12-29 · `2.2.3 (1152)` 三阶段稳定性/流畅度/架构补丁合入与实播验证（`refactor/player-shared-core-1112`）
-
-- **已合入**（`f9a7d186` → `6b4e92a5` → `607fe816` → `602a9e0d` → `5580824c`，已推 `fork`）：
-  - 顺序合入三阶段补丁（阶段 1 稳定性与生命周期修复、阶段 2 启动延迟/预加载与 UI 去重优化、阶段 3 路由降级解死锁/SHA-256 Range 缓存/流迭代器修复），并经 3 路 Gemini Helium High 审查及实编修复了 3 处编译错误、5 项实质 P1（`HomeView` 点卡片保留预加载、`SharedVideoRangeCache.invalidate` 串行队列防旧字节复活、`SharedPlaybackEnvironment` 冷启/断连防误重建连接池、`SharedAudioStartupState` 保留 `deferredFloor`、`fetchPlayURL` P1 `startupPage` 归一化）并撤回未接线半成品 `playbackGenerations`。
-- **已验证（单测门禁 `r4`）**：`mac-default-test` **124/124**、`mac-native-test` **124/124**、`ios-shared-test` **82/82**（`exitCode=0`）。
-- **已验证（Mac 正式版 `1152` 50 视频冷搜基准，Gemini Helium High 执行）**：
-  - 有效出帧 **`49/50` (98.0%)**（`fixed_22: 22/22` P50 `576.6 ms` 历史最佳、`hard_9: 9/9` max `846.1 ms`、`reserve_19: 18/19`，仅 `R-home-10` 上游坏 CID）。
-  - `qualifiedDrawableMs` **P50 `629.7 ms`**（48 对配对较 `1151` `-3.0 ms`、较 `1150` `-16.6 ms`）、**P90 `1184.9 ms`**、P95 `1312.3 ms`，总耗时 `240.748 s`；`audioCompatibilityFallback = 0/48`；`localVerifiedComplete = 40/48`（`winnerProof=42` / `published=41`）；`apiToLoadSubmitMs` P90 再降至 `325.5 ms`；`audioTimer` 25ms 与 `onResponseHeaders` 无系统回退（`R-home-01` 出现 1 次 `nativeRC=-12` 并安全恢复，待 05:09 Astra 排查）。
-- **已部署**：正式版 `2.2.3 (1152)`（`12ca2ec1`）已装至 Mac（Mach-O `caf6ea2ae449…`）、`Zeng’s iPhone` 与 `Duhan’s iPad`（IPA `147795dfff5d…`）。
-- **待验（`not measured`）**：iPhone / iPad 真机长播；约 05:09 自动触发 Codex Astra High 对 `1152` 完整取流与播放模块做全量审计。
-
-## 2026-12-29 · `2.2.3 (1151)` 长尾再压 118–199 ms 与稳定性 3 P1 / 4 P2 补齐（`refactor/player-shared-core-1112`）
-
-- **已合入**（`6d023920` / `0956ecdb`）：
-  1. **稳定性（3 P1 + 4 P2）**：双端单源音频二次续传跨 leg 保持已验证交付标志（`HLSRemoteRangeStreaming.swift`）；iOS 手动画质切换合并前核对旧 `currentPlayURLContextScope` 及预热前后作用域一致（`VideoDetailPlaybackVariantAndHLS.swift`）；iOS 普通 HLS Range 响应先验头再限长读取且禁非整对象 `200`，缓存写前核对长度（`HLSRemoteRangeStreaming.swift`、`AVPlayerHLSBridgeEngine.swift`、`SharedVideoRangeCache.swift`）；Mac 恢复总预算统一扣减、`seek` 失败结算 `submitted(succeeded: false)`、PiP 后台任务按 ID 清理、重定向头补删 `Proxy-Authorization`。
-  2. **严格冷启动提速（4 刀）**：视频 `probeAnchor` 150 ms 延迟单备线竞速（`MPVStableVideoRangeRelay.swift`）；Mac 首轮单开音频预检上限收至 250 ms（`Desktop.swift`）；诊断日志拼装与写入后移至 `launchNative` / `stagePreparedNative` 之后（`Desktop.swift`）；原生就绪后短间隔事件复核 `time-pos`（`MacMPVBackend.swift`）。
-- **已验证（单测门禁 `r2`）**：`mac-default-test` **124/124**、`mac-native-test` **124/124**、`ios-shared-test` **82/82**，全部 `exitCode=0`。
-- **已验证（Mac 正式版 `1151` 50 视频冷搜基准，Gemini Helium High 执行）**：
-  - 有效出帧 **`49/50` (98.0%)**（`fixed_22: 22/22`、`hard_9: 9/9`、`reserve_19: 18/19`，仅 `R-home-10` 上游坏 CID）。
-  - `qualifiedDrawableMs` **P50 `625.1 ms`**（较 `1150` 配对 48 对 `-12.3 ms`、较 `1141` `-407.8 ms`）、**P90 `1161.4 ms`**（较 `1150` **`-118.3 ms`**）、**P95 `1273.0 ms`**（较 `1150` **`-198.8 ms`**），总耗时 **`240.141 s`**（历史最快）。
-  - **`audioCompatibilityFallback = 0/48`**；`localVerifiedComplete = 40/48`（与 `1150` 持平）；`apiToLoadSubmitMs` P90 `452.3 → 349.3 ms`（`-103.0 ms`）；`fileToAudioMs` P90 `119.0 → 95.3 ms`（`-23.7 ms`）；`R-dynamic-05` 实测命中 `hedgedBackup: 1`（`-109.7 ms`）；`SF-19`/`R-home-03`/`SF-02`/`SF-13` 分别快 `1197.6`/`529.4`/`214.5`/`216.0 ms`；`R-home-11` 下探至 `382.7 ms`。
-- **已部署**：正式版 `2.2.3 (1151)`（`a0e6c67a`）已装至 Mac（Mach-O `3808e8df4a53…`）、`Zeng’s iPhone` 与 `Duhan’s iPad`（IPA `aad84f319030…`）。
-- **待验（`not measured`）**：iPhone / iPad 真机长播稳定性；约 05:09 定时触发 Codex Astra High 全模块复审。
-
-## 2026-12-29 · `2.2.3 (1150)` 稳定性收口与首帧红线全过（`refactor/player-shared-core-1112`）
-
-- **已合入**（基于 `1148` `7213805e`，经 `1149` `e120e84a` 到 `1150` `fd1e50f6`）：
-  1. `1149`（`37aa4843`、`2503ced6`、`3c8a28cc`）：放行官方签发 UPOS 合作边缘 302（`yirujs.com` / `nexitech.cn` / `smtcdns.com` / `smtcdns.net`，保持 MCDN/PCDN、HTTP、userinfo 与非 443 严格拦截）；修复 iOS/Mac 播中本地音频丢失、75s TTL 过期、单源跨代际续传、失败前播放意图清空、400ms `AVAudioSession` 宽限停用竞态、iPad 重建误判 `duplicateFailure` 及 Carbon High 全链路审计 8 项 P0/P1。
-  2. `1150`（`70bfc283`）：修复 Codex Astra Max 全量审计检出的 2 个 P0（iOS AVPlayer/HLSBridge 媒体请求剥离 Cookie 防自定义 CDN 泄露；`CiliSharedPlaybackModels` 3 处 `accept_quality` 重复键防崩溃）与 8 个实质 P1（`SharedStartupWebpageIdentity` 分 P 守卫与正常单 P 恢复、普通 HLS 重定向拦截、iOS `advanceExperimentalAudioSeek` 返回 `false` 受限恢复、单源音频首字节前瞬断重试、Mac 自动模式同清替代编码兜底、PlayURL 失败页手动重试完整重置、手动补取清晰度保留 `currentPlayURLContextScope`、待机 PiP 交接失败同步顺序修复）。
-- **已验证（单测门禁 `r1`）**：`mac-default-test` **124/124**、`mac-native-test` **124/124**、`ios-shared-test` **82/82**，全部 `exitCode=0`。
-- **已验证（Mac 正式版 `1150` 50 视频冷搜基准，Codex Sol 执行）**：
-  - 有效出帧 **`49/50` (98.0%)**（`fixed_22: 22/22` 含 `SF-02` `1386.5 ms`、`hard_9: 9/9` P50 `566.3 ms`、`reserve_19: 18/19`，仅上游坏 CID `R-home-10` 失败）。
-  - `qualifiedDrawableMs` **P50 `632.1 ms`**（≤780 ms PASS，较 `1141` `-400.8 ms`）、**P90 `1279.7 ms`**（≤1300 ms PASS，较 `1148` `-808.4 ms`）、P95 `1471.8 ms`，总耗时 `241.277 s`。
-  - **`audioCompatibilityFallback = 0/48`**（PASS）；`localVerifiedComplete = 40/48`；`MPVVideoOpenRangeHandoff` `positiveClaim = 47/48`（`decision 4/5/6/8` 均为 0）；`nativeRC=-12 = 0/0`。
-- **已部署**：正式版 `2.2.3 (1150)`（`fd1e50f6`）已安装至 Mac（`/Applications/Cilicili Dev.app`，Mach-O `947533603929…`）、`Zeng’s iPhone` 与 `Duhan’s iPad`（统一续签基线 `1150`，IPA `877e01c6ca16…`）。
-- **待真机实测（`not measured`）**：iPhone / iPad 真机长期播放断音率、PiP 异常恢复及 `relayAudioDiagV1`（Unified Log 隐私遮罩）。
 
 ## 2026-12-27 · `2.2.3 (1113)` 最终候选（`feat/1113-final-candidate`）
 

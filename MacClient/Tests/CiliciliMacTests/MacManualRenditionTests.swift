@@ -19,6 +19,45 @@ final class MacManualRenditionTests: XCTestCase {
             ]]
         return try JSONDecoder().decode(PlayURLData.self,from:JSONSerialization.data(withJSONObject:object))
     }
+    func testPreNativeRetentionRequiresIdenticalLiteralVideoAndManifestOwner() throws {
+        let data=try fixture()
+        let expiry=Date(timeIntervalSince1970:1_800_000_000),now=expiry.addingTimeInterval(-3600)
+        let manifest=MacRenditionManifest(bvid:"fixture",cid:7,data:data,expiresAt:expiry,backup:false,cellular:false)
+        func plan(version:Int=1,manifest:MacRenditionManifest,choice:MacRenditionKey?=nil) throws -> MacDeclaredPlaybackPlan {
+            let sourceData=try choice.map{try XCTUnwrap(manifest.exactData(for:$0))} ?? data
+            let resolved=try XCTUnwrap(MacDeclaredPlaybackPlan.resolve(data:sourceData,scope:scope,credentialVersion:version,accountMID:123,
+                codec:.forceHEVC,preferredQuality:choice?.quality ?? 120,requiresHardwareDecode:true,isCellularNetwork:false,exactRendition:choice))
+            if let choice{XCTAssertEqual(MacRenditionKey(resolved.variant),choice)}
+            return resolved.retaining(manifest)
+        }
+        let a=try plan(manifest:manifest)
+        let currentKey=try XCTUnwrap(MacRenditionKey(a.variant))
+        XCTAssertTrue(MacPreNativeVideoRetentionPolicy.sameDeclaration(a,a,bvid:"fixture",cid:7,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameDeclaration(a,a,bvid:"fixture",cid:8,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameDeclaration(a,a,bvid:"fixture",cid:7,now:expiry))
+        let differentCredential=try plan(version:2,manifest:manifest)
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameDeclaration(a,differentCredential,bvid:"fixture",cid:7,now:now))
+        let fresh=MacRenditionManifest(bvid:"fixture",cid:7,data:data,expiresAt:expiry.addingTimeInterval(1),backup:false,cellular:false)
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameDeclaration(a,try plan(manifest:fresh),bvid:"fixture",cid:7,now:now))
+        let options=manifest.options(plan:a)
+        let sameQualityOtherFPS=try XCTUnwrap(options.first(where:{$0.quality == currentKey.quality && $0.fps != currentKey.fps}))
+        let sameQualityOtherFPSPlan=try plan(manifest:manifest,choice:sameQualityOtherFPS)
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameDeclaration(a,sameQualityOtherFPSPlan,bvid:"fixture",cid:7,now:now))
+        let crossQuality=try XCTUnwrap(options.first(where:{$0.quality != currentKey.quality}))
+        let crossQualityPlan=try plan(manifest:manifest,choice:crossQuality)
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameDeclaration(a,crossQualityPlan,bvid:"fixture",cid:7,now:now))
+        // Same queued audio round can only consume its own still-live declaration.
+        XCTAssertTrue(MacPreNativeVideoRetentionPolicy.sameAudioRound(a,a,bvid:"fixture",cid:7,now:now))
+        XCTAssertTrue(MacPreNativeVideoRetentionPolicy.reusableManifest(a,bvid:"fixture",cid:7,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.reusableManifest(a,bvid:"fixture",cid:7,now:expiry))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.reusableManifest(a,bvid:"other",cid:7,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.reusableManifest(a,bvid:"fixture",cid:8,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameAudioRound(a,a,bvid:"fixture",cid:7,now:expiry))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameAudioRound(a,differentCredential,bvid:"fixture",cid:7,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameAudioRound(a,try plan(manifest:fresh),bvid:"fixture",cid:7,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameAudioRound(a,sameQualityOtherFPSPlan,bvid:"fixture",cid:7,now:now))
+        XCTAssertFalse(MacPreNativeVideoRetentionPolicy.sameAudioRound(a,crossQualityPlan,bvid:"fixture",cid:7,now:now))
+    }
     func testSameQualityTwoRatesAndLockedOrAbsentChoices() throws {
         let data=try fixture()
         let source=MacRenditionManifest(bvid:"test",cid:7,data:data,expiresAt:.distantFuture,backup:false,cellular:false)

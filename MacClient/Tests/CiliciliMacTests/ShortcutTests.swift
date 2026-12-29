@@ -282,6 +282,50 @@ final class ShortcutTests:XCTestCase {
         XCTAssertEqual(alt?.videoURL, backup)
     }
 
+    func testMCDNExclusionCannotBeReappendedByRelayOrRecovery() throws {
+        let good=try XCTUnwrap(URL(string:"https://upos-sz-mirrorhw.bilivideo.com/v?sig=1"))
+        let blocked=try XCTUnwrap(URL(string:"https://edge.mcdn.bilivideo.cn/v?sig=2"))
+        let queryMirror=try XCTUnwrap(URL(string:"https://upos-sz-mirrorcos.bilivideo.com/v?os=mcdn&sig=3"))
+        let stream=try JSONDecoder.bili.decode(DASHStream.self,from:Data(#"{"id":80,"baseUrl":"https://upos-sz-mirrorhw.bilivideo.com/v?sig=1","backupUrl":["https://edge.mcdn.bilivideo.cn/v?sig=2","https://upos-sz-mirrorcos.bilivideo.com/v?os=mcdn&sig=3"],"codecs":"avc1.640028","bandwidth":1000000}"#.utf8))
+        let scope=try MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:good,sessionID:"fixture",
+            cdnPreference:.automatic,usesAutomaticSelection:true,approvedDeclaredOrder:[good,blocked,queryMirror],excludeBiliMCDN:true).get()
+        XCTAssertEqual(scope.approvedURLs,[good,queryMirror])
+        XCTAssertFalse(stream.playbackURLCandidates(cdnPreference:.automatic,excludeBiliMCDN:true).contains(blocked))
+        XCTAssertTrue(stream.playbackURLCandidates(cdnPreference:.automatic,excludeBiliMCDN:false).contains(blocked))
+        XCTAssertThrowsError(try MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:blocked,sessionID:"fixture",
+            cdnPreference:.automatic,usesAutomaticSelection:true,excludeBiliMCDN:true).get())
+        let optOut=try MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:blocked,sessionID:"fixture",
+            cdnPreference:.automatic,usesAutomaticSelection:true,excludeBiliMCDN:false).get()
+        XCTAssertEqual(optOut.approvedURLs.first,blocked)
+        let variant=PlayVariant(quality:80,title:"1080P",videoURL:good,audioURL:nil,videoStream:stream,audioStream:nil,
+            codec:"avc1",resolution:"1920x1080",frameRate:"30",bandwidth:1000000,isHDR:false,badge:nil)
+        XCTAssertEqual(SharedCDNPlaybackProbeCandidates.urls(for:variant,excludeBiliMCDN:true),[good,queryMirror])
+        XCTAssertTrue(SharedCDNPlaybackProbeCandidates.urls(for:variant,excludeBiliMCDN:false).contains(blocked))
+        XCTAssertNil(SameRepresentationRouteCandidateSelector.selectAlternateVariant(for:variant,usesAutomaticCDNSelection:true,
+            excludedURLs:[queryMirror],excludeBiliMCDN:true))
+        XCTAssertEqual(SameRepresentationRouteCandidateSelector.selectAlternateVariant(for:variant,usesAutomaticCDNSelection:true,
+            excludedURLs:[queryMirror],excludeBiliMCDN:false)?.videoURL,blocked)
+        let failure=[good:MPVStableVideoRangeRelay.RelayStartCandidateEvidence(url:good,disposition:.confirmedUnplayable,reason:"fixture",statusCode:404)]
+        XCTAssertNil(MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:good,approvedURLs:[good,blocked],evidence:failure,excludeBiliMCDN:true))
+        XCTAssertEqual(MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:good,approvedURLs:[good,blocked],evidence:failure,excludeBiliMCDN:false),blocked)
+        XCTAssertEqual(SharedMediaProbeRedirectFence.redirectVerdict(original:good,target:blocked,excludeBiliMCDN:true),.excludedBiliMCDN)
+        XCTAssertTrue(SharedMediaProbeRedirectFence.permitsRedirect(original:good,target:blocked,excludeBiliMCDN:false))
+        XCTAssertTrue(SharedMediaProbeRedirectFence.permitsRedirect(original:good,target:queryMirror,excludeBiliMCDN:true))
+        XCTAssertFalse(SharedMediaProbeRedirectFence.permitsRedirect(original:good,target:URL(string:"https://bilivideo.cn.invalid/v"),excludeBiliMCDN:false))
+    }
+
+    func testMCDNPolicySkipDoesNotStartAudioProbeOrCountFailure() async throws {
+        let blocked=try XCTUnwrap(URL(string:"https://edge.mcdn.bilivideo.cn/audio"))
+        let excluded=await MPVAudioStartupPrecheck.run(runnableURLs:[blocked],knownFailedURLs:[blocked],excludeBiliMCDN:true,probe:{_ in .playable})
+        XCTAssertEqual(excluded.probedCount,0)
+        XCTAssertEqual(excluded.skippedDeadCount,0)
+        XCTAssertFalse(excluded.allConfirmedUnavailable)
+        XCTAssertTrue(excluded.confirmedFailedURLs.isEmpty)
+        let allowed=await MPVAudioStartupPrecheck.run(runnableURLs:[blocked],knownFailedURLs:[],excludeBiliMCDN:false,probe:{_ in .playable})
+        XCTAssertEqual(allowed.probedCount,1)
+        XCTAssertEqual(allowed.audioFiles,[blocked.absoluteString])
+    }
+
     func testDetailsDecodesOptionalUgcSeason() throws {
         let json = """
         {

@@ -8,28 +8,37 @@ import XCTest
 final class PlaybackDetailSharedLayoutTests: XCTestCase {
     @MainActor func testFullWidthAspectRatioUsesAspectHeightAndStableSixteenNineFloor() {
         let bounds = CGRect(x: 0, y: 0, width: 390, height: 844)
-        let minimum = VideoDetailShellLayout.standardPlayerHeight(forWidth: bounds.width)
-        // Height must not exceed width; only pictures taller than 16:9 apply.
+        let standard169 = VideoDetailShellLayout.standardPlayerHeight(forWidth: bounds.width)
+        // Full-width aspects (1 <= ratio < 16:9) keep minimum == expanded so
+        // shrinking the stage never introduces side bars (commit dbb18069).
         for ratio: CGFloat in [1, 4.0 / 3, 3.0 / 2, 1.77] {
             let expanded = bounds.width / ratio
+            let minimum = VideoDetailShellLayout.minimumPlayerHeight(
+                forWidth: bounds.width, isPlaybackActive: true, videoAspectRatio: ratio)
+            XCTAssertEqual(minimum, expanded, accuracy: 0.001)
             for playing in [false, true] {
-                XCTAssertEqual(
+                XCTAssertFalse(
                     VideoDetailShellLayout.supportsInteractiveCollapse(
-                        videoAspectRatio: ratio, isPlaybackActive: playing), playing)
-                for requested in [nil, expanded - 100, minimum, CGFloat(0)] as [CGFloat?] {
+                        videoAspectRatio: ratio, isPlaybackActive: playing))
+                for requested in [nil, expanded - 100, standard169, CGFloat(0)] as [CGFloat?] {
                     let layout = VideoDetailShellLayout.resolve(
                         bounds: bounds, safeAreaTop: 59, videoAspectRatio: ratio, currentPlayerHeight: requested,
                         isPlaybackActive: playing, isLandscape: false, isPortraitFullscreen: false)
                     XCTAssertEqual(layout.playerFrame.width, bounds.width)
-                    XCTAssertEqual(layout.playerFrame.height, max(minimum, requested ?? expanded), accuracy: 0.001)
+                    XCTAssertEqual(layout.playerFrame.height, expanded, accuracy: 0.001)
                     XCTAssertEqual(layout.playerFrame.minY, 59)
                     XCTAssertEqual(layout.contentTopInset, expanded)
                     XCTAssertEqual(layout.danmakuCanvasSize, CGSize(width: bounds.width, height: expanded))
                 }
                 let scrollHeight = VideoDetailShellLayout.scrollContentMinimumHeight(
                     viewportHeight: 785, expandedPlayerHeight: expanded, minimumPlayerHeight: minimum)
-                XCTAssertEqual(scrollHeight - 785, expanded - minimum, accuracy: 0.001)
+                XCTAssertEqual(scrollHeight - 785, 0, accuracy: 0.001)
             }
+        }
+        for playing in [false, true] {
+            XCTAssertEqual(
+                VideoDetailShellLayout.supportsInteractiveCollapse(
+                    videoAspectRatio: 9.0 / 16, isPlaybackActive: playing), playing)
         }
     }
     @MainActor func testFullWidthAspectRatioLeavesVerticalWidescreenAndFullscreenUnchanged() {
@@ -68,6 +77,37 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         let size = CGSize(width: 390, height: 844)
         let coordinator = model.rotationCoordinator
         let expanded = size.width * 3 / 4
+        let standard = VideoDetailShellLayout.standardPlayerHeight(forWidth: size.width)
+        let distance = expanded - standard
+        XCTAssertFalse(model.isInteractiveScrollCollapseActive)
+        XCTAssertEqual(
+            model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
+            accuracy: 0.001)
+        model.recordInteractiveScrollOffset(tab: .detail, offset: 20, selectedTab: .detail, bounds: size)
+        XCTAssertEqual(
+            model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
+            accuracy: 0.001)
+        model.recordInteractiveScrollOffset(tab: .detail, offset: distance + 120, selectedTab: .detail, bounds: size)
+        XCTAssertEqual(
+            model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
+            accuracy: 0.001)
+        XCTAssertFalse(model.isCollapsedChromeActive)
+        XCTAssertEqual(model.interactiveScrollContentMinimumPlayerHeight(forWidth: size.width), 0)
+        model.recordInteractiveScrollOffset(tab: .detail, offset: 0, selectedTab: .detail, bounds: size)
+        XCTAssertEqual(
+            model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
+            accuracy: 0.001)
+    }
+    @MainActor func testPortraitVideoModelScrollsCollapsesAndPreservesContentTabPositions() throws {
+        let dependencies = AppDependencies()
+        let previous = dependencies.libraryStore.videoDetailPortraitDefaultStandardAspectEnabled
+        dependencies.libraryStore.setVideoDetailPortraitDefaultStandardAspectEnabled(false)
+        defer { dependencies.libraryStore.setVideoDetailPortraitDefaultStandardAspectEnabled(previous) }
+        let model = try makeAspectRatioContainerModel(dependencies: dependencies, width: 900, height: 1200)
+        model.updatePlaybackActivityForTesting(true)
+        let size = CGSize(width: 390, height: 844)
+        let coordinator = model.rotationCoordinator
+        let expanded = VideoDetailShellLayout.expandedPlayerHeight(bounds: size, videoAspectRatio: 900.0 / 1200.0)
         let minimum = VideoDetailShellLayout.standardPlayerHeight(forWidth: size.width)
         let distance = expanded - minimum
         XCTAssertTrue(model.isInteractiveScrollCollapseActive)
@@ -109,7 +149,7 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         model.recordInteractiveScrollOffset(tab: .detail, offset: 1000, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: model.rotationCoordinator).playerFrame.height,
-            VideoDetailShellLayout.standardPlayerHeight(forWidth: size.width))
+            size.width * 2 / 3, accuracy: 0.001)
         let narrow = try makeAspectRatioContainerModel(dependencies: dependencies, width: 100, height: 2000)
         XCTAssertEqual(narrow.videoAspectRatio, VideoDetailInitialVideoGeometry.defaultAspectRatio)
         XCTAssertEqual(
@@ -168,28 +208,21 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
             model.updatePlaybackActivityForTesting(true)
             let width = model.playerFrame.width
             let expanded = width * CGFloat(sourceHeight) / CGFloat(sourceWidth)
-            let minimum = VideoDetailShellLayout.standardPlayerHeight(forWidth: width)
+            let standard = VideoDetailShellLayout.standardPlayerHeight(forWidth: width)
+            XCTAssertFalse(model.isInteractiveScrollCollapseActive)
             XCTAssertEqual(model.playerFrame.height, expanded, accuracy: 0.001)
             controller.view.layoutIfNeeded()
             let scrollView = try XCTUnwrap(detailScrollViews(in: controller.view).first)
-            XCTAssertGreaterThanOrEqual(
-                scrollView.contentSize.height + scrollView.contentInset.bottom - scrollView.bounds.height,
-                expanded - minimum)
-            // The production host deliberately ignores offsets until a user drag
-            // begins. Drive that public delegate lifecycle instead of bypassing it.
+            // Full-width stages stay pinned while detail content scrolls (commit dbb18069).
             scrollView.delegate?.scrollViewWillBeginDragging?(scrollView)
-            scrollView.setContentOffset(CGPoint(x: 0, y: expanded - minimum + 50), animated: false)
+            scrollView.setContentOffset(CGPoint(x: 0, y: expanded - standard + 50), animated: false)
             scrollView.delegate?.scrollViewDidEndDragging?(scrollView, willDecelerate: false)
-            try await waitUntil("collapse for \(sourceWidth)x\(sourceHeight)") {
-                abs(model.playerFrame.height - minimum) < 0.5
-            }
-            XCTAssertEqual(model.playerFrame.height, minimum)
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(model.playerFrame.height, expanded, accuracy: 0.001)
             XCTAssertEqual(model.contentState.topInset, expanded, accuracy: 0.001)
             XCTAssertFalse(model.isCollapsedChromeActive)
             scrollView.setContentOffset(.zero, animated: false)
-            try await waitUntil("expansion for \(sourceWidth)x\(sourceHeight)") {
-                abs(model.playerFrame.height - expanded) < 0.5
-            }
+            try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(model.playerFrame.height, expanded, accuracy: 0.001)
         }
     }
@@ -908,7 +941,7 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         XCTAssertEqual(
             visibilityChanges, [true, false, true, false], "Exiting mid-rotation must release hidden chrome")
     }
-    @MainActor func testDuoAndIPadPortraitToLandscapeRotationAutoEntersAndExitsInPlaceFullscreen() throws {
+    @MainActor func testIPadGeometryOnlyTransitionNeverEntersFullscreen() throws {
         let dependencies = AppDependencies()
         let libraryStore = dependencies.libraryStore
         let originalAutoFullscreen = libraryStore.videoDetailLandscapeRotationAutoFullscreenEnabled
@@ -940,32 +973,34 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         bridge.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
         bridge.loadViewIfNeeded()
         let transition = ToolbarRotationTestCoordinator()
-        // Default enabled: portrait -> landscape enters in-place fullscreen.
+        transition.completesImmediately = true
+        // No connected foreground scene or observed interface rotation: a
+        // portrait-shaped iPad window resized to landscape must stay embedded.
         bridge.viewWillTransition(to: CGSize(width: 1366, height: 1024), with: transition)
         bridge.view.frame = CGRect(x: 0, y: 0, width: 1366, height: 1024)
-        XCTAssertTrue(bridge.prefersStatusBarHidden)
-        // First back tap exits in-place fullscreen to landscape split instead of popping the route.
         bridge.navigateBackFromVideoDetail()
-        XCTAssertEqual(navigateBackCount, 0)
-        // Second back tap pops the route from landscape split.
-        bridge.navigateBackFromVideoDetail()
-        XCTAssertEqual(navigateBackCount, 1)
-        // Rotate back to portrait -> landscape again, then rotate back to portrait: must auto-exit fullscreen.
-        bridge.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
-        bridge.viewWillTransition(to: CGSize(width: 1366, height: 1024), with: transition)
-        bridge.view.frame = CGRect(x: 0, y: 0, width: 1366, height: 1024)
+        XCTAssertEqual(navigateBackCount, 1, "First back must pop, not exit phantom fullscreen")
+        // Reverse and resize again; neither direction can manufacture intent.
         bridge.viewWillTransition(to: CGSize(width: 1024, height: 1366), with: transition)
         bridge.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
-        XCTAssertFalse(bridge.prefersStatusBarHidden)
+        bridge.viewWillTransition(to: CGSize(width: 1366, height: 1024), with: transition)
+        bridge.view.frame = CGRect(x: 0, y: 0, width: 1366, height: 1024)
         bridge.navigateBackFromVideoDetail()
         XCTAssertEqual(navigateBackCount, 2)
-        // With toggle disabled, portrait -> landscape stays in landscape split (first back tap pops).
         libraryStore.setVideoDetailLandscapeRotationAutoFullscreenEnabled(false)
         bridge.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
         bridge.viewWillTransition(to: CGSize(width: 1366, height: 1024), with: transition)
         bridge.view.frame = CGRect(x: 0, y: 0, width: 1366, height: 1024)
         bridge.navigateBackFromVideoDetail()
         XCTAssertEqual(navigateBackCount, 3)
+        // A short iPad freeform window still has an explicit in-place enter
+        // and exit, even though its compact height uses stacked detail layout.
+        bridge.view.frame = CGRect(x: 0, y: 0, width: 600, height: 300)
+        bridge.requestVideoDetailFullscreen()
+        bridge.navigateBackFromVideoDetail()
+        XCTAssertEqual(navigateBackCount, 3, "First back exits requested in-place fullscreen")
+        bridge.navigateBackFromVideoDetail()
+        XCTAssertEqual(navigateBackCount, 4, "Second back pops the detail route")
     }
     @MainActor func testManualFullscreenDefersSystemChromeHidingUntilSystemTransitionBegins() throws {
         let dependencies = AppDependencies()
@@ -1148,6 +1183,22 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
             policy.resolvesLandscape(interfaceOrientation: .portrait, fallbackBounds: CGSize(width: 844, height: 390)))
         XCTAssertTrue(
             policy.resolvesLandscape(interfaceOrientation: .unknown, fallbackBounds: CGSize(width: 844, height: 390)))
+    }
+    func testAdaptiveRotationRecoveryPreservesExplicitPresentationAcrossPhysicalLandscape() {
+        let policy = VideoDetailRotationRecoveryPolicy()
+        let wide = CGSize(width: 850, height: 600)
+        XCTAssertFalse(policy.resolvesPresentationLandscape(interfaceOrientation: .landscapeLeft,
+            fallbackBounds: wide, preservesAdaptivePresentation: true, currentLandscape: false,
+            preservesPortraitFeed: false))
+        XCTAssertTrue(policy.resolvesPresentationLandscape(interfaceOrientation: .portrait,
+            fallbackBounds: wide, preservesAdaptivePresentation: true, currentLandscape: true,
+            preservesPortraitFeed: false))
+        XCTAssertFalse(policy.resolvesPresentationLandscape(interfaceOrientation: .landscapeRight,
+            fallbackBounds: wide, preservesAdaptivePresentation: true, currentLandscape: true,
+            preservesPortraitFeed: true))
+        XCTAssertTrue(policy.resolvesPresentationLandscape(interfaceOrientation: .landscapeLeft,
+            fallbackBounds: wide, preservesAdaptivePresentation: false, currentLandscape: false,
+            preservesPortraitFeed: false))
     }
     func testFullscreenStatusControlsOnlyAppearOutsidePortraitFullscreen() {
         XCTAssertTrue(
@@ -2063,6 +2114,7 @@ private struct PlaybackDetailLoadedStateHarness: View {
 
 /// Drives the real rotation callback without rotating the test runner's window.
 @MainActor private final class ToolbarRotationTestCoordinator: NSObject, UIViewControllerTransitionCoordinator {
+    var completesImmediately = false
     let isAnimated = true
     let presentationStyle = UIModalPresentationStyle.none
     let initiallyInteractive = false
@@ -2081,8 +2133,9 @@ private struct PlaybackDetailLoadedStateHarness: View {
         alongsideTransition animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,
         completion: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?
     ) -> Bool {
-        // Keep the transition pending so the test can drive consecutive targets.
-        true
+        // Other tests keep the transition pending to drive consecutive targets.
+        if completesImmediately { animation?(self); completion?(self) }
+        return true
     }
     func animateAlongsideTransition(
         in view: UIView?, animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,

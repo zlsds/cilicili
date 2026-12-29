@@ -10,7 +10,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
 
     func testNoHistoryKeepsExistingOrder() {
         var model = PlaybackCDNRouteHealthModel()
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(
             model.orderedURLs(urls, fallbackOrder: [urls[1], urls[0], urls[2]], networkClass: "wifi", now: now),
             [urls[1], urls[0], urls[2]])
@@ -20,7 +20,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         var model = PlaybackCDNRouteHealthModel()
         addSamples(&model, host: hosts[0], count: 6, startupMs: 480)
         addSamples(&model, host: hosts[1], count: 6, startupMs: 300)
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now).first, urls[0])
     }
 
@@ -30,14 +30,14 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         model.record(sample(hosts[0], minutesAgo: 2, succeeded: false))
         addSamples(&model, host: hosts[1], count: 4, startupMs: 320)
         addSamples(&model, host: hosts[2], count: 4, startupMs: 330)
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now).first, urls[1])
     }
 
     func testAllSlowKeepsExistingOrderWithoutThrash() {
         var model = PlaybackCDNRouteHealthModel()
         for host in hosts { addSamples(&model, host: host, count: 4, startupMs: 2_500, slow: true, buffered: true) }
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now), urls)
     }
 
@@ -45,7 +45,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         var model = PlaybackCDNRouteHealthModel()
         model.record(sample(hosts[0], minutesAgo: 1, succeeded: false))
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now), urls)
     }
 
@@ -53,7 +53,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         var model = PlaybackCDNRouteHealthModel()
         addSamples(&model, host: hosts[0], count: 4, startupMs: 2_400, slow: true, buffered: true)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, networkClass: "unknown", now: now), urls)
     }
 
@@ -61,7 +61,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         var model = PlaybackCDNRouteHealthModel()
         addSamples(&model, host: hosts[0], count: 4, startupMs: 350)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 280)
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertTrue(model.hasTrustedEvidence(urls, networkClass: "wifi", now: now))
         XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: now).first, urls[0])
         var empty = PlaybackCDNRouteHealthModel()
@@ -77,7 +77,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         }
         for index in 0..<2 { model.record(sample(hosts[0], minutesAgo: Double(index + 1), succeeded: false), now: now) }
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now).first, urls[1])
         let later = now.addingTimeInterval(90 * 60)
         for index in 0..<4 {
@@ -104,7 +104,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
             model.record(sample(hosts[0], minutesAgo: Double(index + 1), succeeded: false), now: now)
         }
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
-        let urls = hosts.map(url)
+        let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: now).first, urls[1])
         addSamples(&model, host: hosts[1], count: 3, startupMs: 2_400, slow: true, buffered: true)
         addSamples(&model, host: hosts[2], count: 4, startupMs: 320)

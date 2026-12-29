@@ -1,8 +1,13 @@
 import Foundation
+import QuartzCore
 import XCTest
 import os
 
+#if os(macOS)
+@testable import CiliciliMac
+#else
 @testable import bili
+#endif
 
 final class HLSPlaybackTransferSchedulerTests: XCTestCase {
     private let wifiEnv = PlaybackEnvironment(
@@ -14,6 +19,1381 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         thermalPressure: .nominal)
     private let lowPowerWifiEnv = PlaybackEnvironment(
         networkClass: .wifi, isLowPowerModeEnabled: true, isThermallyConstrained: false, thermalPressure: .nominal)
+
+    func testSharedRangeCancellationAfterHeaderOrBodyNeverOpensAnotherLeg() async throws {
+        let primary=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/range-fixture")!
+        let backup=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/range-fixture")!
+        let payload=Data(repeating:33,count:128*1024),header=Data("HEAD".utf8)
+        for firstSize in [128*1024,32*1024] {
+            let transport=ScriptedRangeTransport(fullPayload:payload,strongETags:["\"fixture\""]){_,_ in
+                .chunks([Data(payload.prefix(firstSize))],terminalError:URLError(.networkConnectionLost))
+            }
+            let sink=RecordingRangeSink(cancelAfterWrites:1)
+            let receipts=OSAllocatedUnfairLock(initialState:0)
+            let charges=OSAllocatedUnfairLock(initialState:0)
+            let task=Task {
+                try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:Int64(payload.count-1)),
+                    from:primary,fallbackURLs:[backup],headers:[:],responseHeader:header,sink:sink,cacheLimit:0,
+                    transport:transport,identityPolicy:.init(expectedTotalLength:Int64(payload.count),expectedStrongETag:"\"fixture\"",
+                        requireStrict206:true,currentNetworkGeneration:{7},nextAttemptSequence:{1},
+                        onBeforeResumeAttempt:{_ in charges.withLock{$0+=1};return true},
+                        onVerifiedLegDelivered:{_,_,_,_ in receipts.withLock{$0+=1}}))
+            }
+            do {_ = try await task.value;XCTFail("expected cancellation after response")}
+            catch HLSRangeStreamError.responseAlreadyStarted(let error) {
+                XCTAssertTrue(error is CancellationError)
+                XCTAssertFalse(HLSBridgeRemoteFailure.reason(for:error).shouldRecordSourceFailure)
+            } catch {XCTFail("unexpected failure \(error)")}
+            XCTAssertEqual(transport.recordedRanges,["bytes=0-131071"])
+            XCTAssertTrue(sink.wasClosed)
+            // Large direct chunks split the header; small chunks coalesce it.
+            let expected=firstSize>96*1024 ? header:header+Data(payload.prefix(firstSize))
+            XCTAssertEqual(sink.collectedData(),expected)
+            XCTAssertEqual(receipts.withLock{$0},0);XCTAssertEqual(charges.withLock{$0},0)
+        }
+    }
+
+    func testSharedRangeCancelledUpstreamCannotFlushBufferedTailOrRetry() async throws {
+        let primary=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/cancelled-fixture")!
+        let backup=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/cancelled-fixture")!
+        let payload=Data(repeating:71,count:64*1024),header=Data("HEAD".utf8)
+        let transport=ScriptedRangeTransport(fullPayload:payload){_,_ in
+            .chunks([Data(payload.prefix(32*1024)),Data(payload[32*1024..<40*1024])],terminalError:URLError(.cancelled))
+        }
+        let sink=RecordingRangeSink()
+        do {
+            _ = try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:Int64(payload.count-1)),
+                from:primary,fallbackURLs:[backup],headers:[:],responseHeader:header,sink:sink,cacheLimit:0,
+                startupChunkSize:32*1024,transport:transport)
+            XCTFail("expected cancelled upstream")
+        } catch HLSRangeStreamError.responseAlreadyStarted(let error) {
+            XCTAssertTrue(error is CancellationError)
+        } catch {XCTFail("unexpected failure \(error)")}
+        XCTAssertTrue(sink.wasClosed)
+        XCTAssertEqual(sink.collectedData(),header+Data(payload.prefix(32*1024)))
+        XCTAssertEqual(transport.recordedRanges.count,1)
+    }
+
+    func testSharedRangeCancellationAtRetryEdgeClosesStartedResponse() async throws {
+        let primary=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/retry-fixture")!
+        let payload=Data(repeating:67,count:64*1024),header=Data("HEAD".utf8)
+        let transport=ScriptedRangeTransport(fullPayload:payload){_,_ in
+            .chunks([Data(payload.prefix(32*1024))],terminalError:URLError(.networkConnectionLost))
+        }
+        let sink=RecordingRangeSink()
+        let task=Task {
+            try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:Int64(payload.count-1)),
+                from:primary,headers:[:],responseHeader:header,sink:sink,cacheLimit:0,transport:transport,
+                onStartupLegObservation:{observation in
+                    if observation.phase == .terminal {withUnsafeCurrentTask{$0?.cancel()}}
+                })
+        }
+        do {_ = try await task.value;XCTFail("expected retry cancellation")}
+        catch HLSRangeStreamError.responseAlreadyStarted(let error) {XCTAssertTrue(error is CancellationError)}
+        catch {XCTFail("unexpected failure \(error)")}
+        XCTAssertEqual(transport.recordedRanges.count,1)
+        XCTAssertEqual(sink.collectedData(),header+Data(payload.prefix(32*1024)))
+        XCTAssertTrue(sink.wasClosed)
+    }
+
+    func testSharedRangeLocalCacheErrorNeverReplaysAcceptedBytesOrScoresHost() async throws {
+        let primary=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/cache-fixture")!
+        let backup=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/cache-fixture")!
+        let payload=Data(repeating:90,count:64*1024),header=Data("HEAD".utf8)
+        for failFinish in [false,true] {
+            let transport=ScriptedRangeTransport(fullPayload:payload){_,_ in
+                .chunks([Data(payload.prefix(32*1024)),Data(payload.suffix(32*1024))],terminalError:nil)
+            }
+            let sink=RecordingRangeSink(),cache=ThrowingRangeCache(failFinish:failFinish)
+            do {
+                _ = try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:Int64(payload.count-1)),
+                    from:primary,fallbackURLs:[backup],headers:[:],responseHeader:header,sink:sink,cacheLimit:Int64(payload.count),
+                    transport:transport,cacheCollectorOverride:cache)
+                XCTFail("expected local cache error")
+            } catch HLSRangeStreamError.responseAlreadyStarted(let error) {
+                let reason=HLSBridgeRemoteFailure.reason(for:error)
+                XCTAssertEqual(reason.layer,.local);XCTAssertFalse(reason.shouldRecordSourceFailure)
+            } catch {XCTFail("unexpected failure \(error)")}
+            XCTAssertEqual(transport.recordedRanges.count,1);XCTAssertTrue(sink.wasClosed)
+            XCTAssertEqual(sink.collectedData(),header+(failFinish ? payload:Data(payload.prefix(32*1024))))
+            XCTAssertEqual(cache.appendCount,failFinish ? 2:1);XCTAssertTrue(cache.wasCancelled)
+        }
+        // Native cacheLimit=0 must not even consult the injected cache.
+        let transport=ScriptedRangeTransport(fullPayload:payload){_,_ in .chunks([payload],terminalError:nil)}
+        let sink=RecordingRangeSink(),cache=ThrowingRangeCache(failFinish:false)
+        let result=try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:Int64(payload.count-1)),
+            from:primary,headers:[:],responseHeader:header,sink:sink,cacheLimit:0,transport:transport,cacheCollectorOverride:cache)
+        XCTAssertEqual(result.bytesReceived,payload.count);XCTAssertEqual(sink.collectedData(),header+payload)
+        XCTAssertEqual(cache.appendCount,0);XCTAssertFalse(cache.wasCancelled)
+    }
+
+    func testSharedRangeLocalSinkTransportErrorIsNeverAttributedToCDN() async throws {
+        let primary=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/sink-fixture")!
+        let backup=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/sink-fixture")!
+        let payload=Data(repeating:9,count:128*1024),header=Data("HEAD".utf8)
+        let transport=ScriptedRangeTransport(fullPayload:payload){_,_ in .chunks([payload],terminalError:nil)}
+        let sink=RecordingRangeSink(failAfterWrites:1,failure:URLError(.networkConnectionLost))
+        do {
+            _ = try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:Int64(payload.count-1)),
+                from:primary,fallbackURLs:[backup],headers:[:],responseHeader:header,sink:sink,cacheLimit:0,transport:transport)
+            XCTFail("expected local sink error")
+        } catch HLSRangeStreamError.responseAlreadyStarted(let error) {
+            let reason=HLSBridgeRemoteFailure.reason(for:error)
+            XCTAssertEqual(reason.layer,.local);XCTAssertFalse(reason.shouldRecordSourceFailure)
+        } catch {XCTFail("unexpected failure \(error)")}
+        XCTAssertEqual(sink.collectedData(),header);XCTAssertTrue(sink.wasClosed)
+        XCTAssertEqual(transport.recordedRanges.count,1)
+    }
+
+    func testNativeVideoBodyHealthAdmissionIsOneInitialExactNativeRequest() {
+        let scope=PlaybackCDNRouteHealthScope(networkClass:"wifi",protocolFamily:"ipv4Only",networkGeneration:7)
+        let a=MPVNativeVideoBodyHealthAdmission(sessionID:"owner",scope:scope,deadline:5)
+        XCTAssertTrue(MPVNativeVideoBodyHealthAdmission.permitsSource(automatic:true,usedRescue:false))
+        XCTAssertFalse(MPVNativeVideoBodyHealthAdmission.permitsSource(automatic:true,usedRescue:true))
+        XCTAssertFalse(MPVNativeVideoBodyHealthAdmission.permitsSource(automatic:false,usedRescue:false))
+        func get(session:String="owner",epoch:UInt64=7,now:Double=4,count:Int=1,start:Int64=0,openEnded:Bool=true)->Bool {
+            a.permitsFirstGET(sessionID:session,epoch:epoch,now:now,getCount:count,start:start,openEnded:openEnded)
+        }
+        XCTAssertTrue(get());XCTAssertFalse(get(session:"next"));XCTAssertFalse(get(epoch:8))
+        XCTAssertFalse(get(now:5.01));XCTAssertFalse(get(now:.nan));XCTAssertFalse(get(count:2))
+        XCTAssertFalse(get(start:1));XCTAssertFalse(get(openEnded:false))
+        XCTAssertTrue(a.permitsDelivery(epoch:7,sequence:1,handoff:false,cancelled:false))
+        XCTAssertFalse(a.permitsDelivery(epoch:8,sequence:1,handoff:false,cancelled:false))
+        XCTAssertFalse(a.permitsDelivery(epoch:7,sequence:2,handoff:false,cancelled:false))
+        XCTAssertFalse(a.permitsDelivery(epoch:7,sequence:1,handoff:true,cancelled:false))
+        XCTAssertFalse(a.permitsDelivery(epoch:7,sequence:1,handoff:false,cancelled:true))
+    }
+    func testNativeVideoBodyReceiptRequiresActualPositiveStrictUnredirectedFirstLeg() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let payload=Data(repeating:17,count:8192)
+        struct Case: Sendable {
+            var failure:VideoHandoffFixture.Failure?=nil
+            var observedNoRedirects:Bool?=true
+            var collects=true
+            var sequence:UInt64=1
+            var sinkFailure=false
+            var cancel=false
+        }
+        let cases=[Case(),Case(failure:.empty),Case(failure:.negativeStatus),Case(failure:.foreignURL),
+                   Case(failure:.weakETag),Case(failure:.partialRange),Case(observedNoRedirects:false),
+                   Case(observedNoRedirects:nil),Case(collects:false),Case(sequence:2),Case(sinkFailure:true),Case(cancel:true)]
+        for (index,c) in cases.enumerated() {
+            let fixture=VideoHandoffFixture(payload:payload,failure:c.failure,observedNoRedirects:c.observedNoRedirects,
+                beforeResponse:{if c.cancel {withUnsafeCurrentTask{$0?.cancel()}}})
+            let observed=OSAllocatedUnfairLock(initialState:[Int?]())
+            let sink=RecordingRangeSink(failAfterWrites:c.sinkFailure ? 0:nil)
+            let task=Task {
+                try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:8191),from:url,
+                    headers:[:],responseHeader:Data("HEAD".utf8),sink:sink,cacheLimit:0,transport:fixture,
+                    identityPolicy:.init(expectedTotalLength:8192,expectedStrongETag:"\"video-proof\"",requireStrict206:true,
+                        maxResumes:0,currentNetworkGeneration:{7},nextAttemptSequence:{c.sequence},
+                        collectsInitialNativeVideoBody:c.collects,onVerifiedLegDelivered:{_,_,_,ms in observed.withLock{$0.append(ms)}}))
+            }
+            if index==0 {
+                let output=try await task.value
+                XCTAssertEqual(output.bytesReceived,8192)
+                let receipts=observed.withLock{$0}
+                XCTAssertEqual(receipts.count,1);XCTAssertNotNil(receipts.first ?? nil)
+                XCTAssertEqual(fixture.ranges,["bytes=0-8191"])
+            } else {
+                _ = try? await task.value
+                XCTAssertTrue(observed.withLock{$0.allSatisfy{$0==nil}},"case \(index)")
+            }
+        }
+    }
+    func testNativeVideoHealthOptionalFieldPreservesLegacyAndAllRankingInputs() throws {
+        let now=Date(timeIntervalSince1970:2_000_000)
+        let host="upos-sz-mirrorcos.bilivideo.com"
+        let scope=PlaybackCDNRouteHealthScope(networkClass:"wifi",networkGeneration:1)
+        let old=PlaybackCDNRouteHealthSample(host:host,networkClass:"wifi",recordedAt:now,
+            succeeded:true,isStartup:false,slowStartup:false,buffered:false,startupMilliseconds:nil)
+        let data=try JSONEncoder().encode(old)
+        XCTAssertNil((try JSONSerialization.jsonObject(with:data) as? [String:Any])?["nativeVideoLegToFirstObservedBodyMilliseconds"])
+        XCTAssertNil(try JSONDecoder().decode(PlaybackCDNRouteHealthSample.self,from:data).nativeVideoLegToFirstObservedBodyMilliseconds)
+        var sample=old;sample.nativeVideoLegToFirstObservedBodyMilliseconds=187
+        XCTAssertEqual(try JSONDecoder().decode(PlaybackCDNRouteHealthSample.self,from:JSONEncoder().encode(sample)),sample)
+        var baseline=PlaybackCDNRouteHealthModel(),observed=PlaybackCDNRouteHealthModel()
+        baseline.record(old,scope:scope,now:now);observed.record(sample,scope:scope,now:now)
+        XCTAssertEqual(baseline.summary(host:host,scope:scope,now:now),observed.summary(host:host,scope:scope,now:now))
+        XCTAssertEqual(observed.samplesByKey.values.first?.first?.nativeVideoLegToFirstObservedBodyMilliseconds,187)
+        XCTAssertEqual(observed.summary(host:host,scope:scope,now:now).trustedSamples,1)
+        XCTAssertEqual(observed.summary(host:host,scope:.init(networkClass:"wifi",networkGeneration:2),now:now).trustedSamples,0)
+        XCTAssertEqual(observed.rehydratedFromDisk(networkGeneration:1,now:now).summary(host:host,scope:scope,now:now).trustedSamples,0)
+        for invalid in [-1,60_001] {
+            sample.nativeVideoLegToFirstObservedBodyMilliseconds=invalid
+            observed.record(sample,scope:scope,now:now)
+            XCTAssertNil(observed.samplesByKey.values.first?.last?.nativeVideoLegToFirstObservedBodyMilliseconds)
+        }
+        for flags in [(true,true),(false,false)] {
+            let invalid=PlaybackCDNRouteHealthSample(host:host,networkClass:"wifi",recordedAt:now,
+                succeeded:flags.0,isStartup:flags.1,slowStartup:false,buffered:false,startupMilliseconds:nil,
+                nativeVideoLegToFirstObservedBodyMilliseconds:1)
+            // Failed or anchor/startup rows cannot carry native-body observations.
+            observed.record(invalid,scope:scope,now:now)
+            XCTAssertNil(observed.samplesByKey.values.first?.last?.nativeVideoLegToFirstObservedBodyMilliseconds)
+        }
+    }
+
+    func testVideoSingleRequestReleasePolicyKeepsDebugABAndRequiresActualSignedExpiry() {
+        XCTAssertFalse(MPVVideoOpenRangeHandoff.policyEnabled(debug:true,explicitDebug:false))
+        XCTAssertTrue(MPVVideoOpenRangeHandoff.policyEnabled(debug:true,explicitDebug:true))
+        XCTAssertTrue(MPVVideoOpenRangeHandoff.policyEnabled(debug:false,explicitDebug:false))
+        let now=Date(timeIntervalSince1970:2_000_000_000)
+        func allows(_ query:String)->Bool {
+            MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?"+query)!,now:now)
+        }
+        XCTAssertFalse(allows("opaque=fixture"))
+        XCTAssertFalse(allows("deadline=1999999999"))
+        XCTAssertFalse(allows("deadline=2000000090"))
+        XCTAssertTrue(allows("deadline=2000000091"))
+    }
+
+    #if DEBUG
+    private func audioOpenRangeOwner(generation:UInt64,expiry:Date,source:URL,backups:[URL]=[]) throws
+        -> (MPVAudioRelayBindingExperiment.Owner,MPVStableVideoRangeRelayScope) {
+        let audio=try JSONDecoder().decode(DASHStream.self,from:JSONSerialization.data(withJSONObject:[
+            "id":30280,"baseUrl":source.absoluteString,"backupUrl":backups.map(\.absoluteString),"codecs":"mp4a.40.2","bandwidth":198618,
+            "SegmentBase":["Initialization":"0-1023","indexRange":"1024-2047"]]))
+        let attempt=UUID(),account="fixture-account"
+        let scope=MPVStableVideoRangeRelayScope(sessionID:attempt.uuidString,accountScope:account,
+            representationID:MPVStableVideoRangeRelay.experimentalAudioRepresentationID(audio),
+            approvedURLs:[source],isAutomaticSelection:true)
+        let videoScope=MPVStableVideoRangeRelayScope(sessionID:attempt.uuidString,accountScope:account,
+            representationID:"fixture-video",approvedURLs:[source],isAutomaticSelection:true)
+        return(.init(attempt:.desktop(attempt),seekEpoch:0,mediaBVID:"fixture",cid:42,
+            sourceScope:.init(accountScope:account,networkGeneration:generation),relayScope:scope,
+            selectedAudio:audio,reusableUntil:expiry),videoScope)
+    }
+
+    func testAudioOpenRangeInitializerUsesOneActualProducerAndOneDeferredWinnerClaim() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let payload=Data((0..<8192).map{UInt8(65+($0%26))})
+        let fixture=VideoHandoffFixture(payload:payload)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let prepared=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .ready(let proof)=prepared else{return XCTFail("strict full initializer required")}
+        XCTAssertEqual(proof.requiredInitializationBytes,1024)
+        // Fixture initially emits only 64 bytes; must receive full declared init.
+        XCTAssertGreaterThanOrEqual(proof.receivedInitializationBytes,1024)
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        XCTAssertEqual(fixture.parkedLimits,[HLSAudioTailHandoffExperiment.maximumParkedBytes])
+        let repeated=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .spentUnconfirmed=repeated else{return XCTFail("cannot repeat spent primary")}
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        let receipt=SharedAudioAttemptReceipt(admitted:[url])
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:receipt))
+        XCTAssertNil(proof.take(currentOwner:owner,deferredWinner:url,receipt:receipt))
+        let header=Data("fixture-header\r\n".utf8),sink=RecordingRangeSink()
+        let result=try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:8191),
+            from:url,headers:[:],responseHeader:header,sink:sink,cacheLimit:0,transport:lease,
+            identityPolicy:.init(expectedTotalLength:8192,expectedStrongETag:"\"video-proof\"",
+                maxResumes:0,requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds))
+        XCTAssertEqual(result.bytesReceived,8192);XCTAssertTrue(lease.didClaim)
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        XCTAssertEqual(sink.collectedData(),header+payload)
+        let second=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),
+            headers:[:],ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,
+            requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        do{_=try await lease.start(request:second).response();XCTFail("no second open")}
+        catch{XCTAssertTrue(error is CancellationError)}
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+    }
+
+    func testAudioOpenRangeRejectsHeaderInsufficientBodyAndUsesNoSecondProbe() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        for failure in [VideoHandoffFixture.Failure.foreignURL,.weakETag,.partialRange,.empty,.oversized,.audioCapExceeded,.shortEOF,.negativeStatus] {
+            let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:failure)
+            let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+            let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+            if failure == .negativeStatus{
+                guard case .confirmedHTTP(302)=result else{return XCTFail("actual redirect refusal")}
+            }else{
+                guard case .spentUnconfirmed=result else{return XCTFail("never mint proof from incomplete/foreign body")}
+            }
+            XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+            let repeated=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+            guard case .spentUnconfirmed=repeated else{return XCTFail("spent candidate cannot be probed again")}
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        }
+        for (receipt,customURL) in [(Optional<Bool>.none,Optional<URL>.none),(Optional(false),URL(string:"https://unapproved.invalid/audio.m4s"))] {
+            let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192),observedNoRedirects:receipt,customResponderURL:customURL)
+            let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+            let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+            guard case .spentUnconfirmed=result else{return XCTFail("unknown or unapproved redirect proof must not be admitted")}
+            XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+        }
+    }
+
+    func testAudioOpenRangePrecheckDeadlineAndPostInitTruncatedEOFRemainSeparate() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:.stallHeader)
+        let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let started=CACurrentMediaTime()
+        let expired=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:started+0.08,enabled:true)
+        guard case .spentUnconfirmed=expired else{return XCTFail("bounded actual parked task should cancel")}
+        XCTAssertLessThan(CACurrentMediaTime()-started,1.0)
+        XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+
+        let truncated=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:.partialBodyAfterInitializer)
+        let next=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:next,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:truncated,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .ready(let proof)=result else{return XCTFail("complete init is not whole object EOF")}
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:.init(admitted:[url])))
+        let sink=RecordingRangeSink()
+        do{
+            _=try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:8191),
+                from:url,headers:[:],responseHeader:Data("fixture".utf8),sink:sink,cacheLimit:0,transport:lease,
+                identityPolicy:.init(expectedTotalLength:8192,expectedStrongETag:"\"video-proof\"",
+                    maxResumes:0,requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds))
+            XCTFail("initializer does not grant final EOF or a cold retry")
+        }catch{}
+        XCTAssertEqual(truncated.ranges,["bytes=0-"])
+    }
+
+    func testAudioOpenRangeLostWinnerOrStaleOwnerRetiresAndRangeMismatchDoesNotOpenAnotherLeg() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let other=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        for mode in 0..<4{
+            let live=OSAllocatedUnfairLock(initialState:true)
+            let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+                isCurrent:{live.withLock{$0}},isSecurityOwnerCurrent:{live.withLock{$0}})
+            let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+            let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+            let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+            guard case .ready(let proof)=result else{return XCTFail("valid fixture")}
+            if mode==1{live.withLock{$0=false}}
+            let receipt=SharedAudioAttemptReceipt(admitted:[url])
+            let admitted=proof.take(currentOwner:owner,deferredWinner:mode==0 ? other:url,receipt:receipt)
+            if mode<2 {
+                XCTAssertNil(admitted);XCTAssertEqual(fixture.cancels,1)
+            }else{
+                let lease=try XCTUnwrap(admitted)
+                if mode==3{live.withLock{$0=false}}
+                let req=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:mode==2 ? 1:0,endInclusive:8191),
+                    headers:[:],ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,
+                    requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+                do{_=try await lease.start(request:req).response();XCTFail("stale/mismatched cannot expose parked media")}
+                catch{XCTAssertTrue(error is CancellationError)}
+                XCTAssertFalse(lease.didClaim);XCTAssertEqual(fixture.cancels,1)
+            }
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        }
+    }
+    func testAudioOpenRangeClaimRevocationCannotExposeBufferedHeaderOrBody() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        for mode in 0..<4{
+            let security=OSAllocatedUnfairLock(initialState:true)
+            let claim=OSAllocatedUnfairLock(initialState:true)
+            let relay=OSAllocatedUnfairLock(initialState:true)
+            let path=OSAllocatedUnfairLock(initialState:true)
+            let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+                isCurrent:{path.withLock{$0}},isSecurityOwnerCurrent:{security.withLock{$0}},
+                claimIsCurrent:{claim.withLock{$0}},relayAlive:{relay.withLock{$0}})
+            let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+            let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+            let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+            guard case .ready(let proof)=result else{return XCTFail("valid actual initialization")}
+            let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:.init(admitted:[url])))
+            let req=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),
+                headers:[:],ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,
+                requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+            let stream=lease.start(request:req)
+            XCTAssertTrue(lease.didClaim)
+            if mode==0{security.withLock{$0=false}}
+            if mode==1{claim.withLock{$0=false}}
+            if mode==2{relay.withLock{$0=false}}
+            if mode<3{
+                do{_=try await stream.response();XCTFail("revoked claim must not expose buffered header")}
+                catch{XCTAssertTrue(error is CancellationError)}
+                // Retirement is absorbing even if a faulty transient snapshot
+                // later looks current. The exact claimed leg is not reusable.
+                security.withLock{$0=true};claim.withLock{$0=true};relay.withLock{$0=true}
+            }else{
+                path.withLock{$0=false}
+                // A completed claim survives loss of an optional optimization.
+                _=try await stream.response()
+                security.withLock{$0=false}
+            }
+            var iterator=stream.chunks.makeAsyncIterator()
+            do{_=try await iterator.next();XCTFail("revoked claim must not expose buffered body")}
+            catch{XCTAssertTrue(error is CancellationError)}
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+            XCTAssertEqual(fixture.cancels,1)
+        }
+    }
+
+    func testAudioOpenRangeChecksClaimAgainAfterAwaitingTailChunk() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let live=OSAllocatedUnfairLock(initialState:true)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{live.withLock{$0}})
+        let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192),
+            beforeTailRead:{live.withLock{$0=false}})
+        let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .ready(let proof)=result else{return XCTFail("valid initial bytes")}
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:.init(admitted:[url])))
+        let req=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),
+            headers:[:],ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,
+            requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        let stream=lease.start(request:req)
+        _=try await stream.response()
+        var iterator=stream.chunks.makeAsyncIterator()
+        let initial=try await iterator.next()
+        XCTAssertEqual(initial?.count,1024)
+        do{_=try await iterator.next();XCTFail("tail which arrived after owner change must not escape")}
+        catch{XCTAssertTrue(error is CancellationError)}
+        XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+    }
+    func testSingleOpenAudioSchedulerFreezesProofBeforeNativeConsumerWithoutObserver() async throws {
+        let primary=URL(string:"https://fixture.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let backup=URL(string:"https://backup-fixture.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:primary,backups:[backup])
+        let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+        let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:primary)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let backupGate=AsyncStream<Void>.makeStream()
+        let deadline=CACurrentMediaTime()+MPVAudioStartupPrecheck.budgetSeconds
+        let result=await MPVAudioStartupPrecheck.run(runnableURLs:[primary,backup],knownFailedURLs:[],
+            firstByteEvidence:.init(),sameTrackBackupURLs:[primary,backup],probe:{url in
+                if url==backup{
+                    var wait=backupGate.stream.makeAsyncIterator();_=await wait.next()
+                    return .unconfirmed
+                }
+                let prepared=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                    requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:deadline,enabled:true)
+                guard case .ready(let proof)=prepared,slot.offer(proof) else{return .unconfirmed}
+                return .playable
+            })
+        defer{backupGate.continuation.finish();result.backupProbeLease?.dispose()}
+        XCTAssertEqual(result.deferredInitialPrimary,primary.absoluteString)
+        XCTAssertNotNil(result.backupProbeLease)
+        let proof=try XCTUnwrap(slot.freeze(deferredWinner:result.deferredInitialPrimary))
+        XCTAssertNil(slot.freeze(deferredWinner:result.deferredInitialPrimary))
+        let receipt=SharedAudioAttemptReceipt(admitted:[primary,backup],confirmed:result.confirmedFailedURLs,
+            redirects:result.confirmedRedirectFailures,unconfirmed:result.unconfirmedProbeURLs)
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:primary,receipt:receipt))
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        XCTAssertEqual(fixture.parkedLimits,[HLSAudioTailHandoffExperiment.maximumParkedBytes])
+        XCTAssertTrue(result.confirmedFailedURLs.isEmpty)
+        lease.cancelUnused()
+        XCTAssertEqual(fixture.cancels,1)
+    }
+
+    func testSingleOpenAudioLateOfferAfterAnotherSchedulerWinnerCancelsWithoutClaim() async throws {
+        let primary=URL(string:"https://fixture.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let backup=URL(string:"https://backup-fixture.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:primary,backups:[backup])
+        let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+        let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:primary)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let prepared=AsyncStream<Void>.makeStream(),release=AsyncStream<Void>.makeStream(),finished=AsyncStream<Bool>.makeStream()
+        let deadline=CACurrentMediaTime()+MPVAudioStartupPrecheck.budgetSeconds
+        let result=await MPVAudioStartupPrecheck.run(runnableURLs:[primary,backup],knownFailedURLs:[],
+            firstByteEvidence:.init(),sameTrackBackupURLs:[primary,backup],probe:{url in
+                if url==backup {
+                    var wait=prepared.stream.makeAsyncIterator();_=await wait.next();return .playable
+                }
+                let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                    requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:deadline,enabled:true)
+                prepared.continuation.finish()
+                guard case .ready(let proof)=result else{finished.continuation.yield(false);finished.continuation.finish();return .unconfirmed}
+                var wait=release.stream.makeAsyncIterator();_=await wait.next()
+                let accepted=slot.offer(proof)
+                finished.continuation.yield(accepted);finished.continuation.finish()
+                return .playable // actual strict backup evidence, local leg retired
+            })
+        defer{prepared.continuation.finish();release.continuation.finish();finished.continuation.finish();result.backupProbeLease?.dispose()}
+        XCTAssertEqual(result.deferredInitialPrimary,backup.absoluteString)
+        XCTAssertNil(slot.freeze(deferredWinner:result.deferredInitialPrimary))
+        release.continuation.finish()
+        var done=finished.stream.makeAsyncIterator()
+        let accepted=await done.next()
+        XCTAssertEqual(accepted,false)
+        XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+    }
+
+    func testSingleOpenAudioTransportInitialAndAcceptedColdReadUseDifferentExactLegs() async throws {
+        let url=URL(string:"https://fixture.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let payload=Data(repeating:65,count:8192),fixture=VideoHandoffFixture(payload:payload)
+        let scope=OSAllocatedUnfairLock(initialState:true)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{scope.withLock{$0}},isSecurityOwnerCurrent:{scope.withLock{$0}})
+        let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let prepared=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .ready(let proof)=prepared else{return XCTFail("verified initialization")}
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:.init(admitted:[url])))
+        let initialTransport=MPVOpenAudioRequestTransport(lease:lease,base:fixture,initial:true,
+            ownsRequest:{scope.withLock{$0}},permitsNewRequest:{scope.withLock{$0}})
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),
+            headers:[:],ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,
+            requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        let header=Data("fixture-header".utf8),sink=RecordingRangeSink()
+        let policy=HLSRemoteIdentityPolicy(expectedTotalLength:8192,expectedStrongETag:"\"video-proof\"",
+            maxResumes:0,requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        let delivered=try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:8191),
+            from:url,headers:[:],responseHeader:header,sink:sink,cacheLimit:0,transport:initialTransport,identityPolicy:policy)
+        XCTAssertEqual(delivered.bytesReceived,8192);XCTAssertEqual(sink.collectedData(),header+payload)
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        do{_=try await initialTransport.start(request:request).response();XCTFail("no initial cold retry")}
+        catch{XCTAssertTrue(error is CancellationError)}
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        // The caller switches this arm only after the real native selected/decoded
+        // gate; new accepted demand is cold exact, not replayed startup bytes.
+        let cold=MPVOpenAudioRequestTransport(lease:lease,base:fixture,initial:false,
+            ownsRequest:{scope.withLock{$0}},permitsNewRequest:{scope.withLock{$0}})
+        _=try await cold.start(request:request).response()
+        XCTAssertEqual(fixture.ranges,["bytes=0-","bytes=0-8191"])
+        let foreign=VideoHandoffFixture(payload:payload,failure:.foreignURL)
+        let foreignCold=MPVOpenAudioRequestTransport(lease:lease,base:foreign,initial:false,
+            ownsRequest:{scope.withLock{$0}},permitsNewRequest:{scope.withLock{$0}})
+        do{_=try await foreignCold.start(request:request).response();XCTFail("different responder")}
+        catch{}
+        XCTAssertEqual(foreign.cancels,1)
+        scope.withLock{$0=false}
+        do{_=try await cold.start(request:request).response();XCTFail("stale owner")}
+        catch{XCTAssertTrue(error is CancellationError)}
+        XCTAssertEqual(fixture.ranges,["bytes=0-","bytes=0-8191"])
+    }
+
+    func testSingleOpenAudioMultiCandidateWinnerPublishesWinningMirrorAndDiscardsLosingSlots() async throws {
+        let primary=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let mirror1=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let mirror2=URL(string:"https://upos-sz-mirrorhwb.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner0,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:primary,backups:[mirror1,mirror2])
+        let owner1=MPVAudioRelayBindingExperiment.Owner(attempt:owner0.attempt,seekEpoch:0,mediaBVID:owner0.mediaBVID,cid:owner0.cid,
+            sourceScope:owner0.sourceScope,relayScope:.init(sessionID:owner0.relayScope.sessionID,accountScope:owner0.relayScope.accountScope,
+                representationID:owner0.relayScope.representationID,approvedURLs:[mirror1],isAutomaticSelection:true),
+            selectedAudio:owner0.selectedAudio,reusableUntil:expiry)
+        let owner2=MPVAudioRelayBindingExperiment.Owner(attempt:owner0.attempt,seekEpoch:0,mediaBVID:owner0.mediaBVID,cid:owner0.cid,
+            sourceScope:owner0.sourceScope,relayScope:.init(sessionID:owner0.relayScope.sessionID,accountScope:owner0.relayScope.accountScope,
+                representationID:owner0.relayScope.representationID,approvedURLs:[mirror2],isAutomaticSelection:true),
+            selectedAudio:owner0.selectedAudio,reusableUntil:expiry)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let slot0=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner0,source:primary)
+        let slot1=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner1,source:mirror1)
+        let slot2=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner2,source:mirror2)
+        let f0=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+        let f1=VideoHandoffFixture(payload:Data(repeating:66,count:8192),failure:.negativeStatus)
+        let f2=VideoHandoffFixture(payload:Data(repeating:67,count:8192))
+        let releasePrimary=AsyncStream<Void>.makeStream()
+        let mirror1Done=AsyncStream<Void>.makeStream()
+        let deadline=CACurrentMediaTime()+MPVAudioStartupPrecheck.budgetSeconds
+        let result=await MPVAudioStartupPrecheck.run(runnableURLs:[primary,mirror1,mirror2],knownFailedURLs:[],
+            firstByteEvidence:.init(),sameTrackBackupURLs:[primary,mirror1,mirror2],probe:{url in
+                if url==primary {
+                    var wait=releasePrimary.stream.makeAsyncIterator();_=await wait.next()
+                    let r=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot0,videoScope:videoScope,
+                        requiredBytes:1024,headers:[:],base:f0,authorization:auth,deadlineAt:deadline,enabled:true)
+                    guard case .ready(let p)=r,slot0.offer(p) else{return .unconfirmed}
+                    return .playable
+                }
+                if url==mirror1 {
+                    defer { mirror1Done.continuation.finish() }
+                    let r=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot1,videoScope:videoScope,
+                        requiredBytes:1024,headers:[:],base:f1,authorization:auth,deadlineAt:deadline,enabled:true)
+                    if case .confirmedHTTP(let code)=r{return .httpFailure(host:url.host ?? "unknown",statusCode:code)}
+                    return .unconfirmed
+                }
+                var waitMirror1=mirror1Done.stream.makeAsyncIterator();_=await waitMirror1.next()
+                let r=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot2,videoScope:videoScope,
+                    requiredBytes:1024,headers:[:],base:f2,authorization:auth,deadlineAt:deadline,enabled:true)
+                guard case .ready(let p)=r,slot2.offer(p) else{return .unconfirmed}
+                return .playable
+            })
+        defer{mirror1Done.continuation.finish();releasePrimary.continuation.finish();result.backupProbeLease?.dispose()}
+        XCTAssertEqual(result.deferredInitialPrimary,mirror2.absoluteString)
+        let winningProof=[slot0,slot1,slot2].compactMap{$0.freeze(deferredWinner:result.deferredInitialPrimary)}
+        XCTAssertEqual(winningProof.count,1)
+        let proof=try XCTUnwrap(winningProof.first)
+        XCTAssertEqual(proof.source.absoluteString,mirror2.absoluteString)
+        XCTAssertEqual(proof.owner,owner2)
+        // A sibling mirror's confirmed HTTP 302 must not block publishing the healthy winner.
+        let receipt=SharedAudioAttemptReceipt(admitted:[primary,mirror1,mirror2],confirmed:[mirror1],
+            redirects:[mirror1],unconfirmed:result.unconfirmedProbeURLs)
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner2,deferredWinner:mirror2,receipt:receipt))
+        XCTAssertEqual(f2.ranges,["bytes=0-"])
+        lease.cancelUnused()
+        XCTAssertEqual(f2.cancels,1)
+        XCTAssertEqual(f1.cancels,1)
+    }
+
+    func testAudioOpenRangeSpentUnconfirmedReportsTypedSafeRejectionReasons() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let expectations:[(VideoHandoffFixture.Failure,String)]=[
+            (.foreignURL,"foreignResponderURL"),
+            (.weakETag,"invalidIdentityOrETag"),
+            (.partialRange,"invalidContentRange"),
+            (.audioCapExceeded,"parkedLimitExceeded"),
+            (.shortEOF,"shortBody"),
+        ]
+        for (failure,expectedReason) in expectations {
+            let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:failure)
+            let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+            let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+            guard case .spentUnconfirmed(let reason)=result else{return XCTFail("expected spentUnconfirmed for \(failure)")}
+            XCTAssertEqual(reason,expectedReason,"unexpected reason for \(failure)")
+            let dup=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+            guard case .spentUnconfirmed(let dupReason)=dup else{return XCTFail("expected duplicateReserve")}
+            XCTAssertEqual(dupReason,"duplicateReserve")
+        }
+        let unverified=VideoHandoffFixture(payload:Data(repeating:65,count:8192),observedNoRedirects:nil)
+        let unverifiedSlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let unverifiedRes=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:unverifiedSlot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:unverified,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .spentUnconfirmed(let unverifiedReason)=unverifiedRes else{return XCTFail("expected unverifiedNoRedirects")}
+        XCTAssertEqual(unverifiedReason,"unverifiedNoRedirects")
+    }
+
+    func testSingleOpenAudioAdmitsPermittedPartnerRedirectAndResumesPostAcceptance() async throws {
+        let url=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let partnerURL=URL(string:"https://edge-01.yirujs.com/audio.m4s?deadline=4100000000")!
+        let evilURL=URL(string:"https://evil.example/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let payload=Data(repeating:77,count:8192)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+
+        // Permitted partner redirect (observedNoRedirects == false) succeeds for single-open audio.
+        let partnerFixture=VideoHandoffFixture(payload:payload,observedNoRedirects:false,customResponderURL:partnerURL)
+        let partnerSlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let prepared=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:partnerSlot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:partnerFixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .ready(let proof)=prepared else{return XCTFail("expected permitted partner redirect to succeed")}
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:.init(admitted:[url])))
+
+        // Unapproved external redirect (observedNoRedirects == false) is still rejected as foreignResponderURL.
+        let evilFixture=VideoHandoffFixture(payload:payload,observedNoRedirects:false,customResponderURL:evilURL)
+        let evilSlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let evilRes=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:evilSlot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:evilFixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,enabled:true)
+        guard case .spentUnconfirmed(let evilReason)=evilRes else{return XCTFail("expected foreignResponderURL for unapproved host")}
+        XCTAssertEqual(evilReason,"foreignResponderURL")
+
+        // Post-acceptance mid-stream resume: leg 1 consumes parked lease, leg 2 opens cold range via base across permitted redirect.
+        let consumed=OSAllocatedUnfairLock(initialState:false)
+        let transport=MPVOpenAudioRequestTransport(lease:lease,base:partnerFixture,initial:true,
+            ownsRequest:{true},permitsNewRequest:{true},
+            usesInitialLease:{consumed.withLock{v in guard !v else{return false};v=true;return true}},
+            allowPermittedRedirects:true)
+        let req1=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),
+            headers:[:],ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,
+            requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        let resp1=try await transport.start(request:req1).response() as? HTTPURLResponse
+        XCTAssertEqual(resp1?.url,partnerURL)
+        let req2=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:4096,endInclusive:8191),
+            headers:[:],ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,
+            requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        let resp2=try await transport.start(request:req2).response() as? HTTPURLResponse
+        XCTAssertEqual(resp2?.url,partnerURL)
+        XCTAssertEqual(partnerFixture.ranges,["bytes=0-","bytes=4096-8191"])
+
+        // Dynamic stall timeout relaxes cleanly once accepted so 0.55s mid-playback pause does not abort at 0.40s.
+        let accepted=OSAllocatedUnfairLock(initialState:false)
+        let slowFixture=VideoHandoffFixture(payload:payload,beforeTailRead:{
+            accepted.withLock{$0=true}
+            Thread.sleep(forTimeInterval:0.55)
+        })
+        let sink=RecordingRangeSink()
+        let dynamicStall:@Sendable ()->TimeInterval={accepted.withLock{$0} ? 1.6 : 0.40}
+        let expectedBytes:Int64=Int64(payload.count)
+        let dynamicPolicy=HLSRemoteIdentityPolicy(expectedTotalLength:expectedBytes,expectedStrongETag:"\"video-proof\"",
+            maxResumes:0,stallTimeoutSeconds:0.40,
+            dynamicStallTimeoutSeconds:dynamicStall,
+            requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        let streamResult=try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:expectedBytes-1),
+            from:url,headers:[:],responseHeader:Data("H".utf8),sink:sink,cacheLimit:0,
+            transport:slowFixture,stallCheckIntervalNanoseconds:50_000_000,identityPolicy:dynamicPolicy)
+        XCTAssertEqual(streamResult.bytesReceived,payload.count)
+
+        // Single-source post-acceptance transient resume survives a network generation tick and connection loss.
+        final class SplitEpochFixture: HLSRemoteRangeTransport, @unchecked Sendable {
+            let payload: Data
+            let epoch: OSAllocatedUnfairLock<UInt64>
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            init(payload: Data, epoch: OSAllocatedUnfairLock<UInt64>) { self.payload = payload; self.epoch = epoch }
+            private struct Leg: HLSRemoteRangeTransportStream {
+                let header: HTTPURLResponse
+                let chunks: AsyncThrowingStream<Data, Error>
+                func response() async throws -> URLResponse { header }
+                func cancel() {}
+            }
+            func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+                let call = calls.withLock { v in v += 1; return v }
+                let reqRange = HTTPByteRange(httpHeaderValue: request.value(forHTTPHeaderField: "Range")) ?? .init(start: 0, endInclusive: Int64(payload.count - 1))
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(reqRange.start)-\(reqRange.endInclusive)/\(payload.count)",
+                    "ETag": "\"video-proof\"",
+                ])!
+                let body = payload
+                let ep = epoch
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    if call == 1 {
+                        let firstHalf = Int(reqRange.start)..<min(Int(reqRange.start) + 2048, body.count)
+                        cont.yield(Data(body[firstHalf]))
+                        ep.withLock { $0 += 1 }
+                        cont.finish(throwing: URLError(.networkConnectionLost))
+                    } else {
+                        let rest = Int(reqRange.start)..<Int(reqRange.endInclusive + 1)
+                        cont.yield(Data(body[rest]))
+                        cont.finish()
+                    }
+                }
+                return Leg(header: resp, chunks: stream)
+            }
+        }
+        let netEpoch = OSAllocatedUnfairLock<UInt64>(initialState: 1)
+        let splitFixture = SplitEpochFixture(payload: payload, epoch: netEpoch)
+        let resumeSink = RecordingRangeSink()
+        let singleResumePolicy = HLSRemoteIdentityPolicy(
+            expectedTotalLength: expectedBytes,
+            expectedStrongETag: "\"video-proof\"",
+            maxResumes: 3,
+            stallTimeoutSeconds: 1.6,
+            allowSingleSourceTransientResume: true,
+            requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
+            currentNetworkGeneration: { netEpoch.withLock { $0 } })
+        let resumedResult = try await HLSRemoteRangeStreamer.streamResilient(
+            range: .init(start: 0, endInclusive: expectedBytes - 1),
+            from: url, headers: [:], responseHeader: Data("H".utf8), sink: resumeSink, cacheLimit: 0,
+            transport: splitFixture, identityPolicy: singleResumePolicy)
+        XCTAssertEqual(resumedResult.bytesReceived, payload.count)
+        XCTAssertEqual(resumedResult.resumedCount, 1)
+        XCTAssertEqual(splitFixture.calls.withLock { $0 }, 2)
+
+        // Single-source post-acceptance transient error BEFORE first byte (e.g. seek right across network switch)
+        // also retries within the resume budget.
+        final class PreFirstByteDropFixture: HLSRemoteRangeTransport, @unchecked Sendable {
+            let payload: Data
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            init(payload: Data) { self.payload = payload }
+            private struct Leg: HLSRemoteRangeTransportStream {
+                let failBeforeResponse: Bool
+                let header: HTTPURLResponse
+                let chunks: AsyncThrowingStream<Data, Error>
+                func response() async throws -> URLResponse {
+                    if failBeforeResponse { throw URLError(.networkConnectionLost) }
+                    return header
+                }
+                func cancel() {}
+            }
+            func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+                let call = calls.withLock { v in v += 1; return v }
+                let reqRange = HTTPByteRange(httpHeaderValue: request.value(forHTTPHeaderField: "Range")) ?? .init(start: 0, endInclusive: Int64(payload.count - 1))
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(reqRange.start)-\(reqRange.endInclusive)/\(payload.count)",
+                    "ETag": "\"video-proof\"",
+                ])!
+                let body = payload
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    let slice = Int(reqRange.start)..<Int(reqRange.endInclusive + 1)
+                    cont.yield(Data(body[slice]))
+                    cont.finish()
+                }
+                return Leg(failBeforeResponse: call == 1, header: resp, chunks: stream)
+            }
+        }
+        let preDropFixture = PreFirstByteDropFixture(payload: payload)
+        let preDropSink = RecordingRangeSink()
+        let preDropResult = try await HLSRemoteRangeStreamer.streamResilient(
+            range: .init(start: 0, endInclusive: expectedBytes - 1),
+            from: url, headers: [:], responseHeader: Data("H".utf8), sink: preDropSink, cacheLimit: 0,
+            transport: preDropFixture, identityPolicy: singleResumePolicy)
+        XCTAssertEqual(preDropResult.bytesReceived, payload.count)
+        XCTAssertEqual(preDropResult.resumedCount, 1)
+        XCTAssertEqual(preDropFixture.calls.withLock { $0 }, 2)
+
+        // Mid-stream drop followed by a pre-first-byte retry failure must still consume a 2nd resume within budget.
+        final class DoubleDropFixture: HLSRemoteRangeTransport, @unchecked Sendable {
+            let payload: Data
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            init(payload: Data) { self.payload = payload }
+            private struct Leg: HLSRemoteRangeTransportStream {
+                let failBeforeResponse: Bool
+                let header: HTTPURLResponse
+                let chunks: AsyncThrowingStream<Data, Error>
+                func response() async throws -> URLResponse {
+                    if failBeforeResponse { throw URLError(.timedOut) }
+                    return header
+                }
+                func cancel() {}
+            }
+            func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+                let call = calls.withLock { v in v += 1; return v }
+                let reqRange = HTTPByteRange(httpHeaderValue: request.value(forHTTPHeaderField: "Range")) ?? .init(start: 0, endInclusive: Int64(payload.count - 1))
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(reqRange.start)-\(reqRange.endInclusive)/\(payload.count)",
+                    "ETag": "\"video-proof\"",
+                ])!
+                let body = payload
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    if call == 1 {
+                        let firstHalf = Int(reqRange.start)..<min(Int(reqRange.start) + 2048, body.count)
+                        cont.yield(Data(body[firstHalf]))
+                        cont.finish(throwing: URLError(.networkConnectionLost))
+                    } else {
+                        let rest = Int(reqRange.start)..<Int(reqRange.endInclusive + 1)
+                        cont.yield(Data(body[rest]))
+                        cont.finish()
+                    }
+                }
+                return Leg(failBeforeResponse: call == 2, header: resp, chunks: stream)
+            }
+        }
+        let doubleDropFixture = DoubleDropFixture(payload: payload)
+        let doubleDropSink = RecordingRangeSink()
+        let doubleDropResult = try await HLSRemoteRangeStreamer.streamResilient(
+            range: .init(start: 0, endInclusive: expectedBytes - 1),
+            from: url, headers: [:], responseHeader: Data("H".utf8), sink: doubleDropSink, cacheLimit: 0,
+            transport: doubleDropFixture, identityPolicy: singleResumePolicy)
+        XCTAssertEqual(doubleDropResult.bytesReceived, payload.count)
+        XCTAssertEqual(doubleDropResult.resumedCount, 2)
+        XCTAssertEqual(doubleDropFixture.calls.withLock { $0 }, 3)
+
+        // Range validator must reject HTTP 200 when Content-Length does not match the requested range length.
+        let oversized200 = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+            "Content-Length": "1048576",
+        ])!
+        XCTAssertThrowsError(try HLSRemoteRangeResponseValidator.validate(oversized200, requestedRange: .init(start: 0, endInclusive: 1023), url: url))
+    }
+    #endif
+
+    func testDuplicateAcceptQualityDoesNotCrashPlayVariantsOrMerge() throws {
+        let json = """
+        {
+          "quality": 80,
+          "accept_quality": [80, 80, 64],
+          "accept_description": ["1080P 高清", "1080P 重复", "720P 高清"],
+          "dash": {
+            "video": [{
+              "id": 80,
+              "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/v.m4s",
+              "bandwidth": 2000000,
+              "codecs": "avc1.640028",
+              "codecid": 7,
+              "width": 1920,
+              "height": 1080
+            }],
+            "audio": [{
+              "id": 30280,
+              "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/a.m4s",
+              "bandwidth": 128000,
+              "codecs": "mp4a.40.2"
+            }]
+          }
+        }
+        """
+        let data = try JSONDecoder().decode(PlayURLData.self, from: Data(json.utf8))
+        let variants = data.playVariants(cdnPreference: .automatic)
+        XCTAssertEqual(variants.first(where: { $0.quality == 80 })?.title, "1080P 高清")
+        let merged = data.mergingPlayableStreams(from: data)
+        XCTAssertEqual(merged.acceptQuality, [80, 64])
+        XCTAssertEqual(merged.acceptDescription, ["1080P 高清", "720P 高清"])
+    }
+
+    func testVideoRedirectHostAvoidanceDemotesHostOnFirst302AndExpiresByTTL() {
+        MPVVideoRedirectHostAvoidance.shared.reset()
+        defer { MPVVideoRedirectHostAvoidance.shared.reset() }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 42)
+        let badMirror = URL(string: "https://upos-sz-mirroraliov.bilivideo.com/v6-test.m4s")!
+        let goodMirror = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/v6-test.m4s")!
+
+        let before = MPVDeclaredAutoRoutePlan.resolve(
+            primary: badMirror, backups: [goodMirror], scope: scope,
+            healthSummary: { host, _ in .empty(host: host) }, excludeBiliMCDN: true, now: now)
+        XCTAssertEqual(before.primaryURL, badMirror)
+
+        MPVVideoRedirectHostAvoidance.shared.markAvoided(host: badMirror.host, scope: scope, ttl: 180, now: now)
+        let demoted = MPVDeclaredAutoRoutePlan.resolve(
+            primary: badMirror, backups: [goodMirror], scope: scope,
+            healthSummary: { host, _ in .empty(host: host) }, excludeBiliMCDN: true, now: now.addingTimeInterval(30))
+        XCTAssertEqual(demoted.primaryURL, goodMirror)
+        XCTAssertEqual(demoted.orderedURLs, [goodMirror, badMirror])
+
+        // Even when a stale CDN speed hint matches the redirect-demoted host,
+        // hintPreference must never re-promote the avoided 302 host back to ordered[0].
+        let hinted = MPVDeclaredAutoRoutePlan.resolve(
+            primary: badMirror, backups: [goodMirror],
+            hint: .init(preference: .aliov, isFresh: true, ageSeconds: 10, isVerifiedRealURL: true),
+            scope: scope,
+            healthSummary: { host, _ in .empty(host: host) }, excludeBiliMCDN: true, now: now.addingTimeInterval(30))
+        XCTAssertEqual(hinted.primaryURL, goodMirror)
+        XCTAssertEqual(hinted.orderedURLs, [goodMirror, badMirror])
+
+        let expired = MPVDeclaredAutoRoutePlan.resolve(
+            primary: badMirror, backups: [goodMirror], scope: scope,
+            healthSummary: { host, _ in .empty(host: host) }, excludeBiliMCDN: true, now: now.addingTimeInterval(181))
+        XCTAssertEqual(expired.primaryURL, badMirror)
+
+        let nextGen = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 43)
+        let rotated = MPVDeclaredAutoRoutePlan.resolve(
+            primary: badMirror, backups: [goodMirror], scope: nextGen,
+            healthSummary: { host, _ in .empty(host: host) }, excludeBiliMCDN: true, now: now.addingTimeInterval(10))
+        XCTAssertEqual(rotated.primaryURL, badMirror)
+    }
+
+    func testV6HandoffBufferCapsAndOpenAudioLeaseTTL() {
+        XCTAssertEqual(MPVVideoOpenRangeHandoff.maximumInitialBytes, 1024 * 1024)
+        XCTAssertEqual(HLSAudioTailHandoffExperiment.maximumParkedBytes, 512 * 1024)
+    }
+
+    func testStreamHandlerPreservesImmutableObservedNoRedirectsAfterCompletion() {
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let url = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/v7-test.m4s")!
+        let task1 = session.dataTask(with: url)
+        let handler1 = HLSRemoteRangeStreamHandler(task: task1)
+        XCTAssertNil(handler1.observedNoRedirects)
+        handler1.recordObservedNoRedirects(true)
+        handler1.recordObservedNoRedirects(false)
+        XCTAssertEqual(handler1.observedNoRedirects, true)
+
+        let task2 = session.dataTask(with: url)
+        let handler2 = HLSRemoteRangeStreamHandler(task: task2)
+        handler2.recordObservedNoRedirects(false)
+        handler2.recordObservedNoRedirects(true)
+        XCTAssertEqual(handler2.observedNoRedirects, false)
+    }
+
+    func testVideoHandoffRequiresAffirmativeNoRedirectReceiptAndCurrentOfferOwner() async {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let generation=await settledNetworkGeneration()
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,isCurrent:{true})
+        // Untracked transport (observedNoRedirects == nil) is always rejected.
+        let untracked=VideoHandoffFixture(payload:Data(repeating:1,count:8192),observedNoRedirects:nil)
+        let untrackedLease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:untracked,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertNil(untrackedLease);XCTAssertEqual(untracked.ranges,["bytes=0-"]);XCTAssertEqual(untracked.cancels,1)
+        // Redirected response to an unapproved host is rejected even when delegate tracked redirects.
+        let evilRedirect=VideoHandoffFixture(payload:Data(repeating:1,count:8192),observedNoRedirects:false,
+            customResponderURL:URL(string:"https://unapproved.invalid/video.m4s")!)
+        let evilLease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:evilRedirect,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertNil(evilLease);XCTAssertEqual(evilRedirect.ranges,["bytes=0-"]);XCTAssertEqual(evilRedirect.cancels,1)
+        // Redirected response to a policy-approved Bilibili edge partner is admitted cleanly.
+        let partnerRedirect=VideoHandoffFixture(payload:Data(repeating:1,count:8192),observedNoRedirects:false,
+            customResponderURL:URL(string:"https://edge-01.yirujs.com/video.m4s?opaque=fixture")!)
+        let partnerLease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:partnerRedirect,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertNotNil(partnerLease);partnerLease?.cancelUnused()
+        let offered=OSAllocatedUnfairLock(initialState:true)
+        let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192),beforeResponse:{offered.withLock{$0=false}})
+        var lateAuth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,isCurrent:{true})
+        lateAuth.canOffer={offered.withLock{$0}}
+        let late=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:lateAuth,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertNil(late);XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+    }
+
+    func testVideoTrialFailureRequiresAffirmativeDirectOriginReceipt() async {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let generation=await settledNetworkGeneration()
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,isCurrent:{true})
+        for provenance in [Optional(true),Optional(false),nil] {
+            for failure in [VideoHandoffFixture.Failure.forbidden,.unavailable,.negativeStatus,.transportError] {
+                let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192),failure:failure,observedNoRedirects:provenance)
+                let count=OSAllocatedUnfairLock(initialState:0)
+                let redirects=OSAllocatedUnfairLock(initialState:0)
+                let lease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,
+                    deadlineAt:CACurrentMediaTime()+1,onDisallowedRedirect:{_ in redirects.withLock{$0+=1}},
+                    onFailure:{_,_ in count.withLock{$0+=1}})
+                XCTAssertNil(lease);XCTAssertEqual(count.withLock{$0},provenance==true ? 1:0)
+                XCTAssertEqual(redirects.withLock{$0},provenance==true && failure == .negativeStatus ? 1:0)
+                XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+            }
+        }
+    }
+
+    func testVideoClaimRevokedBeforeReleaseCannotDeliverOrStartAnotherLeg() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let generation=await settledNetworkGeneration()
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),headers:[:],
+            ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        for retireClaim in [false,true] {
+            let owner=OSAllocatedUnfairLock(initialState:true),claim=OSAllocatedUnfairLock(initialState:true)
+            var auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,isCurrent:{owner.withLock{$0}})
+            auth.claim={if retireClaim{claim.withLock{$0=false}}else{owner.withLock{$0=false}};return true}
+            auth.claimIsCurrent={claim.withLock{$0}}
+            let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192))
+            let prepared=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+            let lease=try XCTUnwrap(prepared)
+            let stream=lease.start(request:request)
+            do {_ = try await stream.response();XCTFail("retired claim cannot expose response")}catch{XCTAssertTrue(error is CancellationError)}
+            XCTAssertFalse(lease.didClaim);XCTAssertEqual(fixture.ranges,["bytes=0-"]);XCTAssertEqual(fixture.cancels,1)
+        }
+    }
+
+    func testVideoClaimCrossingOnlyLeaseDeadlineFallsBackToCurrentExactRequest() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let generation=await settledNetworkGeneration()
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),headers:[:],
+            ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        for crossingAtRelease in [false,true] {
+            let clock=OSAllocatedUnfairLock(initialState:10.0)
+            var auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,isCurrent:{true})
+            auth.leaseClock={clock.withLock{$0}}
+            auth.claim={if !crossingAtRelease{clock.withLock{$0=11.001}};return true}
+            let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192),
+                beforeRelease:{if crossingAtRelease{clock.withLock{$0=11.001}}})
+            let decisions=OSAllocatedUnfairLock(initialState:[Int64]())
+            let prepared=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,
+                onDecision:{value in decisions.withLock{$0.append(value)}})
+            let lease=try XCTUnwrap(prepared)
+            let stream=lease.start(request:request)
+            let response=try await stream.response() as? HTTPURLResponse
+            XCTAssertEqual(response?.statusCode,206);XCTAssertFalse(lease.didClaim)
+            XCTAssertEqual(fixture.ranges,["bytes=0-","bytes=0-8191"])
+            XCTAssertEqual(decisions.withLock{$0},[0,3]);stream.cancel()
+        }
+    }
+
+    func testVideoUnclaimedFallbackNeverOpensRetiredOrSecurityRevokedOwner() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let generation=await settledNetworkGeneration()
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),headers:[:],
+            ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        // Before claim mismatch/retirement, inside rejected claim, and after
+        // unused offer cleanup. Current signed owner losing only path can fall back.
+        for mode in 0..<6 {
+            let owner=OSAllocatedUnfairLock(initialState:true),path=OSAllocatedUnfairLock(initialState:true)
+            let available=OSAllocatedUnfairLock(initialState:true)
+            var auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,
+                isCurrent:{path.withLock{$0}},isSecurityOwnerCurrent:{owner.withLock{$0}})
+            auth.canOffer={available.withLock{$0}}
+            auth.claim={
+                if mode==3 {owner.withLock{$0=false};return false}
+                if mode==4 {available.withLock{$0=false};return false}
+                return true
+            }
+            let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192))
+            let prepared=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+            let lease=try XCTUnwrap(prepared)
+            switch mode {
+            case 0:path.withLock{$0=false}  // legitimate path-only fallback
+            case 1:owner.withLock{$0=false}
+            case 2:available.withLock{$0=false}
+            case 5:lease.cancelUnused(reason:3);owner.withLock{$0=false}
+            default:break
+            }
+            let stream=lease.start(request:request)
+            if mode==0 {
+                let response=try await stream.response() as? HTTPURLResponse
+                XCTAssertEqual(response?.statusCode,206)
+                XCTAssertEqual(fixture.ranges,["bytes=0-","bytes=0-8191"])
+            } else {
+                do {_ = try await stream.response();XCTFail("retired first delivery cannot start raw media")}catch{XCTAssertTrue(error is CancellationError)}
+                XCTAssertEqual(fixture.ranges,["bytes=0-"])
+            }
+            XCTAssertFalse(lease.didClaim);stream.cancel()
+        }
+    }
+
+    func testVideoHandoffRejectedClaimUsesOrdinaryColdPathOnlyForCurrentOwner() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let generation=await settledNetworkGeneration()
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),headers:[:],
+            ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        for closed in [false,true] {
+            let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192))
+            let alive=OSAllocatedUnfairLock(initialState:true)
+            var auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,isCurrent:{true})
+            // An inconclusive claim refusal is eligible for cold fallback only while the owner stays open.
+            auth.claim={false};auth.relayAlive={alive.withLock{$0}}
+            let prepared=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+            let lease=try XCTUnwrap(prepared)
+            alive.withLock{$0 = !closed}
+            lease.start(request:request).cancel()
+            XCTAssertFalse(lease.didClaim)
+            XCTAssertEqual(fixture.ranges,closed ? ["bytes=0-"]:["bytes=0-","bytes=0-8191"])
+        }
+        let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192))
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,isCurrent:{true})
+        let prepared=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        let lease=try XCTUnwrap(prepared)
+        await Task {
+            withUnsafeCurrentTask{$0?.cancel()}
+            lease.start(request:request).cancel()
+        }.value
+        XCTAssertFalse(lease.didClaim);XCTAssertEqual(fixture.ranges,["bytes=0-"])
+    }
+
+    @MainActor func testSingleVideoHandoffRequiresInitialAttemptNotRetryOrStaleTap() throws {
+        let now=CACurrentMediaTime()
+        let ledger=StartupTapMeasurementLedger(clock:{now+1},eventSink:{_ in})
+        let tap=try XCTUnwrap(ledger.begin(bvid:"fixture",cid:1,source:"fixture",at:now))
+        _=ledger.claim(bvid:"fixture",cid:1,at:now+1)
+        XCTAssertTrue(ledger.bind(tap,bvid:"fixture",cid:1))
+        let first=try XCTUnwrap(ledger.beginAttempt(tap,bvid:"fixture"))
+        XCTAssertTrue(ledger.isInitialAttempt(tap,attempt:first))
+        let retry=try XCTUnwrap(ledger.beginAttempt(tap,bvid:"fixture"))
+        XCTAssertFalse(ledger.isInitialAttempt(tap,attempt:first));XCTAssertFalse(ledger.isInitialAttempt(tap,attempt:retry))
+        ledger.invalidate(tap,reason:"fixture")
+        XCTAssertFalse(ledger.isInitialAttempt(tap,attempt:retry))
+    }
+
+    #if !os(macOS)
+    func testMobileSingleVideoSeedRequiresExactTapCIDRepresentationURLRangeAndCurrentScope() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration()
+        let representation=try JSONDecoder().decode(DASHStream.self,from:Data("""
+            {"id":80,"baseUrl":"\(url.absoluteString)","codecs":"hvc1","bandwidth":2000000}
+            """.utf8))
+        let scope=PlaybackCDNRouteHealthScope(networkClass:"wifi",networkGeneration:generation)
+        let owner=OSAllocatedUnfairLock(initialState:true),path=OSAllocatedUnfairLock(initialState:true),tap=UUID()
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:.distantFuture,
+            isCurrent:{owner.withLock{$0} && path.withLock{$0}})
+        let seed=MPVMobileVideoStartupAuthorizationSeed(bvid:"fixture",cid:1,tapID:tap,video:representation,
+            selectedURL:url,dynamicRange:.hdr10,accountScope:"fixture",scope:scope,selection:.automatic,authorization:auth,isSecurityOwnerCurrent:{owner.withLock{$0}})
+        func matches(bvid:String="fixture",cid:Int=1,tapID:UUID?=nil,includeVideo:Bool=true,
+                     selectedURL:URL?=nil,dynamicRange:BiliVideoDynamicRange = .hdr10,
+                     network:PlaybackCDNRouteHealthScope?=nil)->Bool {
+            seed.matches(bvid:bvid,cid:cid,tapID:tapID ?? tap,video:includeVideo ? representation:nil,
+                url:selectedURL ?? url,dynamicRange:dynamicRange,scope:network ?? scope)
+        }
+        XCTAssertTrue(matches());XCTAssertFalse(matches(bvid:"next"));XCTAssertFalse(matches(cid:2))
+        XCTAssertFalse(matches(tapID:UUID()));XCTAssertFalse(matches(includeVideo:false))
+        XCTAssertFalse(matches(selectedURL:URL(string:url.absoluteString+"2")!));XCTAssertFalse(matches(dynamicRange:.sdr))
+        XCTAssertFalse(matches(network:.init(networkClass:"wifi",networkGeneration:generation+1)))
+        let key=MPVChainFailedVideoURLMemory.Key.make(bvid:"fixture",cid:1,videoStream:representation,
+            accountScope:"fixture",networkGeneration:generation)
+        XCTAssertTrue(seed.matchesChain(key));XCTAssertTrue(seed.securityPermits(url,chain:key))
+        for wrong in [
+            MPVChainFailedVideoURLMemory.Key.make(bvid:"next",cid:1,videoStream:representation,accountScope:"fixture",networkGeneration:generation),
+            .make(bvid:"fixture",cid:2,videoStream:representation,accountScope:"fixture",networkGeneration:generation),
+            .make(bvid:"fixture",cid:1,videoStream:nil,accountScope:"fixture",networkGeneration:generation),
+            .make(bvid:"fixture",cid:1,videoStream:representation,accountScope:"other",networkGeneration:generation),
+            .make(bvid:"fixture",cid:1,videoStream:representation,accountScope:"fixture",networkGeneration:generation+1)] {
+            XCTAssertFalse(seed.matchesChain(wrong));XCTAssertFalse(seed.securityPermits(url,chain:wrong))
+        }
+        XCTAssertFalse(seed.matchesChain(nil));XCTAssertFalse(seed.securityPermits(url,chain:nil))
+        XCTAssertFalse(seed.securityPermits(url,chain:key,now:Date(timeIntervalSince1970:4100000000)))
+        XCTAssertFalse(seed.securityPermits(URL(string:url.absoluteString+"&changed=1")!,chain:key))
+        // Loss of optimization eligibility is not itself loss of current
+        // signed security identity; ordinary declared fallback may continue.
+        path.withLock{$0=false};XCTAssertFalse(matches());XCTAssertTrue(seed.securityPermits(url,chain:key))
+        owner.withLock{$0=false};XCTAssertFalse(seed.securityPermits(url,chain:key))
+    }
+    #endif
+
+    func testConfirmedVideoHandoffUsesOneOriginalUpstreamAndReplaysFirstChunkExactlyOnce() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let payload=Data((0..<8192).map{UInt8($0%251)})
+        let fixture=VideoHandoffFixture(payload:payload)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:NetworkPathSnapshot.shared.networkGeneration,
+            reusableUntil:.distantFuture,isCurrent:{true})
+        let decisions=OSAllocatedUnfairLock(initialState:[Int64]())
+        let prepared=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,
+            onDecision:{decision in decisions.withLock{$0.append(decision)}})
+        let lease=try XCTUnwrap(prepared)
+        XCTAssertEqual(decisions.withLock{$0},[0])
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        let header=Data("fixture-header\r\n".utf8),sink=RecordingRangeSink()
+        let result=try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:Int64(payload.count-1)),
+            from:url,headers:[:],responseHeader:header,sink:sink,cacheLimit:0,transport:lease,
+            identityPolicy:.init(expectedTotalLength:Int64(payload.count),expectedStrongETag:"\"video-proof\"",requireStrongETagForResume:true,
+                requireStrict206:true,requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds))
+        XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        XCTAssertTrue(lease.didClaim)
+        XCTAssertEqual(decisions.withLock{$0},[0,1])
+        XCTAssertEqual(sink.collectedData(),header+payload)
+        XCTAssertEqual(result.bytesReceived,payload.count)
+        // Subsequent native GET or seek opens a cold leg; there is no reusable token.
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:2,endInclusive:3),headers:[:],
+            ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        lease.start(request:request).cancel()
+        XCTAssertEqual(fixture.ranges,["bytes=0-","bytes=2-3"])
+    }
+
+    func testConfirmedVideoHandoffRefusesHeaderAndBodyIdentityFailures() async {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=one")!
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:NetworkPathSnapshot.shared.networkGeneration,
+            reusableUntil:.distantFuture,isCurrent:{true})
+        let payload=Data(repeating:7,count:8192)
+        for failure in [VideoHandoffFixture.Failure.foreignURL,.weakETag,.partialRange,.empty,.oversized,.negativeStatus] {
+            let fixture=VideoHandoffFixture(payload:payload,failure:failure)
+            let denied=OSAllocatedUnfairLock(initialState:0)
+            let lease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,
+                onDisallowedRedirect:{_ in denied.withLock{$0+=1}})
+            XCTAssertEqual(denied.withLock{$0},failure == .negativeStatus ? 1:0)
+            XCTAssertNil(lease,"\(failure)")
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+            XCTAssertEqual(fixture.cancels,1)
+        }
+    }
+
+    func testParkedVideoCumulativeCapAndClaim() async throws {
+        let task=URLSession.shared.dataTask(with:URL(string:"https://invalid.invalid/fixture")!)
+        // No task resume or external connection. Delegate bytes are delivered deterministically by fixture.
+        let handler=HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:256)
+        handler.receive(data:Data(repeating:1,count:96))
+        var iterator=handler.chunks.makeAsyncIterator()
+        let first=try await iterator.next()
+        XCTAssertEqual(first?.count,96)
+        handler.receive(data:Data(repeating:2,count:161))
+        XCTAssertFalse(handler.releaseParkedLimit())
+        do{_ = try await iterator.next();XCTFail("overflow cannot expose buffered data")}catch{}
+        let secondTask=URLSession.shared.dataTask(with:URL(string:"https://invalid.invalid/fixture2")!)
+        let second=HLSRemoteRangeStreamHandler(task:secondTask,maximumParkedBytes:256)
+        second.receive(data:Data(repeating:3,count:32))
+        XCTAssertTrue(second.releaseParkedLimit())
+        second.receive(data:Data(repeating:4,count:300))
+        var consumer=second.chunks.makeAsyncIterator()
+        let body=try await consumer.next()
+        XCTAssertEqual(body?.count,332)
+        second.cancelStream()
+    }
+    func testVideoTrialAuthoritativeHTTPFailureHasExactLegAndNoSecondProbe() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:NetworkPathSnapshot.shared.networkGeneration,
+            reusableUntil:.distantFuture,isCurrent:{true})
+        for failure in [VideoHandoffFixture.Failure.forbidden,.unavailable,.negativeStatus] {
+            let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192),failure:failure)
+            let traced=MPVRelayHealthTransport(upstream:fixture)
+            let statuses=OSAllocatedUnfairLock(initialState:[Int]())
+            let result=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1,
+                probeTransport:traced,onFailure:{error,_ in
+                    let status=(error as? HLSBridgeRemoteFailure)?.statusCode ?? (error as? MPVStableVideoRangeRelay.HLSRemoteDisallowedRedirectError)?.statusCode
+                    if let status{statuses.withLock{$0.append(status)}}
+                })
+            XCTAssertNil(result)
+            XCTAssertEqual(statuses.withLock{$0},[failure == .forbidden ? 403:(failure == .unavailable ? 503:302)])
+            XCTAssertEqual(traced.probeLeg(url:url,requiresDelivery:false)?.responderEvidence,.sameEndpoint)
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+        }
+    }
+
+    func testLateFailedVideoHandoffCannotPublishFailureAfterOwnerRetires() async {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        for failure in [VideoHandoffFixture.Failure.forbidden,.unavailable,.negativeStatus] {
+            let current=OSAllocatedUnfairLock(initialState:true)
+            let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:NetworkPathSnapshot.shared.networkGeneration,
+                reusableUntil:.distantFuture,isCurrent:{current.withLock{$0}})
+            let fixture=VideoHandoffFixture(payload:Data(repeating:1,count:8192),failure:failure,
+                beforeResponse:{current.withLock{$0=false}})
+            let failures=OSAllocatedUnfairLock(initialState:0)
+            let redirects=OSAllocatedUnfairLock(initialState:0)
+            let lease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,
+                deadlineAt:CACurrentMediaTime()+1,onDisallowedRedirect:{_ in redirects.withLock{$0+=1}},
+                onFailure:{_,_ in failures.withLock{$0+=1}})
+            XCTAssertNil(lease)
+            XCTAssertEqual(failures.withLock{$0},0)
+            XCTAssertEqual(redirects.withLock{$0},0)
+            XCTAssertEqual(fixture.ranges,["bytes=0-"])
+            XCTAssertEqual(fixture.cancels,1)
+        }
+    }
+
+    private func settledNetworkGeneration(timeoutSeconds: Double = 1.0) async -> UInt64 {
+        let snapshot = NetworkPathSnapshot.shared
+        if snapshot.diagnosticPathStatus != "unknown" {
+            return snapshot.networkGeneration
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let tokens = OSAllocatedUnfairLock<[NSObjectProtocol]>(initialState: [])
+            let timeout = DispatchWorkItem {
+                let toRemove = tokens.withLock { list in let copy = list; list.removeAll(); return copy }
+                toRemove.forEach { NotificationCenter.default.removeObserver($0) }
+                if resumed.withLock({ done in guard !done else { return false }; done = true; return true }) {
+                    continuation.resume()
+                }
+            }
+            let finishIfSettled: @Sendable () -> Void = {
+                guard snapshot.diagnosticPathStatus != "unknown" else { return }
+                timeout.cancel()
+                let toRemove = tokens.withLock { list in let copy = list; list.removeAll(); return copy }
+                toRemove.forEach { NotificationCenter.default.removeObserver($0) }
+                if resumed.withLock({ done in guard !done else { return false }; done = true; return true }) {
+                    continuation.resume()
+                }
+            }
+            let names: [Notification.Name] = [.biliPlaybackNetworkClassDidChange, .biliPlaybackConnectivityDidChange]
+            let registered = names.map { name in
+                NotificationCenter.default.addObserver(forName: name, object: snapshot, queue: nil) { _ in
+                    finishIfSettled()
+                }
+            }
+            tokens.withLock { $0 = registered }
+            if snapshot.diagnosticPathStatus != "unknown" {
+                finishIfSettled()
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
+        }
+        return snapshot.networkGeneration
+    }
+
+    func testConfirmedVideoHandoffInvalidationAndPartialEOFNeverProveComplete() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?opaque=fixture")!
+        let current=OSAllocatedUnfairLock(initialState:true)
+        let settledGeneration=await settledNetworkGeneration()
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:settledGeneration,
+            reusableUntil:.distantFuture,isCurrent:{current.withLock{$0}},isSecurityOwnerCurrent:{true})
+        let fixture=VideoHandoffFixture(payload:Data(repeating:9,count:8192))
+        let prepared=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:fixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        let lease=try XCTUnwrap(prepared,"settledGen=\(settledGeneration) currentGen=\(NetworkPathSnapshot.shared.networkGeneration) pathStatus=\(NetworkPathSnapshot.shared.diagnosticPathStatus)")
+        current.withLock{$0=false}
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),headers:[:],
+            ifRangeStrongETag:"\"video-proof\"",forceIdentityEncoding:true,requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        lease.start(request:request).cancel()
+        XCTAssertEqual(fixture.ranges,["bytes=0-","bytes=0-8191"])
+        XCTAssertEqual(fixture.cancels,2)
+        current.withLock{$0=true}
+        let partial=VideoHandoffFixture(payload:Data(repeating:1,count:8192),failure:.shortEOF)
+        let admitted=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:partial,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        let short=try XCTUnwrap(admitted,"settledGen=\(settledGeneration) currentGen=\(NetworkPathSnapshot.shared.networkGeneration) pathStatus=\(NetworkPathSnapshot.shared.diagnosticPathStatus)")
+        let sink=RecordingRangeSink()
+        do {
+            _ = try await HLSRemoteRangeStreamer.streamResilient(range:.init(start:0,endInclusive:8191),from:url,
+                headers:[:],responseHeader:Data("HEAD".utf8),sink:sink,cacheLimit:0,transport:short,
+                identityPolicy:.init(expectedTotalLength:8192,expectedStrongETag:"\"video-proof\"",requireStrongETagForResume:true,
+                    requireStrict206:true,maxResumes:0,requestTimeoutSeconds:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds))
+            XCTFail("partial EOF cannot become full success")
+        }catch{}
+        XCTAssertEqual(partial.ranges,["bytes=0-"])
+        XCTAssertLessThan(sink.collectedData().count,8196)
+    }
 
     func testEffectiveDeadlineScalesWithPlaybackRateAndZeroesDuringStartupOrSeek() {
         let startup = HLSPlaybackTransferSnapshot(
@@ -44,15 +1424,27 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             meter.shouldTriggerSteadyStateHedge(
                 snapshot: healthy, sourceURLCount: 3, environment: cellularEnv, isAudio: false))
 
-        // 10 s buffered at 2x speed => 5 s effective deadline => activates Wi-Fi video hedge, keeps cellular silent.
+        // 10 s buffered at 2x speed => 5 s effective deadline => stays silent on both Wi-Fi (<= 1.6 s) and cellular (<= 3.5 s).
         let fastRateTightBuffer = HLSPlaybackTransferSnapshot(
             bufferAheadSeconds: 10, playbackRate: 2.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
-        XCTAssertTrue(
+        XCTAssertFalse(
             meter.shouldTriggerSteadyStateHedge(
                 snapshot: fastRateTightBuffer, sourceURLCount: 2, environment: wifiEnv, isAudio: false))
         XCTAssertFalse(
             meter.shouldTriggerSteadyStateHedge(
                 snapshot: fastRateTightBuffer, sourceURLCount: 2, environment: cellularEnv, isAudio: false))
+
+        // 3.0 s buffered at 2x speed => 1.5 s effective deadline => activates Wi-Fi video hedge (<= 1.6 s).
+        let wifiVideoTight = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 3.0, playbackRate: 2.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertTrue(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: wifiVideoTight, sourceURLCount: 2, environment: wifiEnv, isAudio: false))
+        let wifiVideoJustAboveThreshold = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 3.4, playbackRate: 2.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: wifiVideoJustAboveThreshold, sourceURLCount: 2, environment: wifiEnv, isAudio: false))
 
         // Cellular triggers only when buffer gets genuinely tight (<= 3.5 s for video, <= 4.5 s for audio).
         let cellularTight = HLSPlaybackTransferSnapshot(
@@ -61,15 +1453,20 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             meter.shouldTriggerSteadyStateHedge(
                 snapshot: cellularTight, sourceURLCount: 2, environment: cellularEnv, isAudio: false))
 
-        // Audio enjoys a wider 8 s Wi-Fi protection window so video bursts don't cause audio silence.
+        // Audio enjoys a wider 2.2 s Wi-Fi protection window (vs 1.6 s for video) so video bursts don't cause audio silence.
         let audioWarning = HLSPlaybackTransferSnapshot(
-            bufferAheadSeconds: 7.5, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+            bufferAheadSeconds: 2.0, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
         XCTAssertTrue(
             meter.shouldTriggerSteadyStateHedge(
                 snapshot: audioWarning, sourceURLCount: 2, environment: wifiEnv, isAudio: true))
         XCTAssertFalse(
             meter.shouldTriggerSteadyStateHedge(
                 snapshot: audioWarning, sourceURLCount: 2, environment: wifiEnv, isAudio: false))
+        let audioJustAboveThreshold = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 2.3, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: audioJustAboveThreshold, sourceURLCount: 2, environment: wifiEnv, isAudio: true))
 
         // Seeking activates hedge on Wi-Fi and Cellular, but stays off on constrained or Low Power Mode.
         let seeking = HLSPlaybackTransferSnapshot(
@@ -326,18 +1723,99 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
 
         let header = Data("HTTP/1.1 200 OK\r\nContent-Length: \(totalLength)\r\n\r\n".utf8)
         let sink = RecordingRangeSink()
+        let diagnostic = StartupLegRecorder()
 
         let result = try await HLSRemoteRangeStreamer.streamResilient(
             range: range, from: cdnA, fallbackURLs: [], headers: [:], responseHeader: header,
             sink: sink, cacheLimit: 4 * 1024 * 1024, startupChunkSize: 32 * 1024,
             closesConnection: false, transferSnapshot: .startupDefault, environment: wifiEnv,
-            paceMeter: HLSTransferPaceMeter(), transport: transport, stallCheckIntervalNanoseconds: 25_000_000)
+            paceMeter: HLSTransferPaceMeter(), transport: transport, stallCheckIntervalNanoseconds: 25_000_000,
+            onStartupLegObservation: { diagnostic.append($0) })
 
         XCTAssertEqual(result.resumedCount, 1)
+        let terminals = diagnostic.observations.filter { $0.phase == .terminal }
+        XCTAssertEqual(terminals.count, 2)
+        XCTAssertEqual(terminals.first?.range, range)
+        XCTAssertEqual(terminals.first?.receivedBytes, Int64(64 * 1024))
+        XCTAssertEqual(terminals.first?.shortEOF, true)
+        XCTAssertEqual(terminals.first?.cleanExactEOF, false)
+        XCTAssertEqual(terminals.last?.cleanExactEOF, true)
+        XCTAssertEqual(terminals.last?.shortEOF, false)
+        XCTAssertTrue(terminals.allSatisfy { $0.headerValidatedMilliseconds != nil })
         XCTAssertEqual(result.finalSourceURL, cdnA)
         XCTAssertEqual(Data(sink.collectedData().dropFirst(header.count)), payload)
         XCTAssertEqual(try result.cachePayload?.loadData(), payload)
         result.cachePayload?.cleanup()
+    }
+
+    func testStartupLegObservationCapsThirdStrictRelayLegAndRejectsUnverifiedHeader() async throws {
+        let totalLength = 96 * 1024
+        let prefixLength = 32 * 1024
+        let payload = makeDeterministicPayload(length: totalLength)
+        let range = HTTPByteRange(start: 0, endInclusive: Int64(totalLength - 1))
+        let cdnA = URL(string: "https://upos-sz-mirrorali.bilivideo.com/fixture.m4s")!
+        let cdnB = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/fixture.m4s")!
+        // A responds with the wrong strong ETag (its body must never be read).
+        // B has the correct identity but its body ends early. B retries the exact tail.
+        let transport = ScriptedRangeTransport(fullPayload: payload,
+            strongETags: ["\"wrong\"", "\"expected\"", "\"expected\""]) { request, attempt in
+            switch attempt {
+            case 0:
+                XCTAssertEqual(request.url, cdnA)
+                XCTAssertEqual(Self.parseRequestRange(request), range)
+                return .chunks([payload], terminalError: nil)
+            case 1:
+                XCTAssertEqual(request.url, cdnB)
+                XCTAssertEqual(Self.parseRequestRange(request), range)
+                return .chunks([Data(payload.prefix(prefixLength))], terminalError: nil)
+            default:
+                XCTAssertEqual(attempt, 2)
+                XCTAssertEqual(request.url, cdnB)
+                XCTAssertEqual(Self.parseRequestRange(request),
+                    HTTPByteRange(start: Int64(prefixLength), endInclusive: range.endInclusive))
+                return .chunks([Data(payload.dropFirst(prefixLength))], terminalError: nil)
+            }
+        }
+        let header = Data("HTTP/1.1 206 Partial Content\r\nContent-Length: \(totalLength)\r\n\r\n".utf8)
+        let sink = RecordingRangeSink()
+        let diagnostic = StartupLegRecorder()
+        let rejectedPrimary = OSAllocatedUnfairLock(initialState: false)
+        let identity = HLSRemoteIdentityPolicy(
+            expectedTotalLength: Int64(totalLength), expectedStrongETag: "\"expected\"",
+            isCandidateRejectedInEpoch: { url, _ in url == cdnA && rejectedPrimary.withLock { $0 } },
+            onDeterministicIdentityFailure: { url, _ in
+                if url == cdnA { rejectedPrimary.withLock { $0 = true } }
+            })
+        let result = try await HLSRemoteRangeStreamer.streamResilient(
+            range: range, from: cdnA, fallbackURLs: [cdnB], headers: [:],
+            responseHeader: header, sink: sink, cacheLimit: 0, closesConnection: true,
+            transferSnapshot: .startupDefault, environment: wifiEnv,
+            paceMeter: HLSTransferPaceMeter(), transport: transport,
+            identityPolicy: identity,
+            onStartupLegObservation: { diagnostic.append($0) })
+
+        XCTAssertEqual(result.resumedCount, 2)
+        XCTAssertEqual(result.finalSourceURL, cdnB)
+        XCTAssertTrue(rejectedPrimary.withLock { $0 })
+        XCTAssertEqual(transport.recordedRanges.count, 3)
+        XCTAssertEqual(result.bytesReceived, totalLength)
+        XCTAssertEqual(sink.collectedData(), header + payload)
+
+        let observed = diagnostic.observations
+        XCTAssertEqual(observed.map(\.legIndex), [1, 2, 2])
+        XCTAssertEqual(observed.map(\.phase), [.terminal, .firstByte, .terminal])
+        let rejected = try XCTUnwrap(observed.first)
+        XCTAssertNil(rejected.headerValidatedMilliseconds)
+        XCTAssertEqual(rejected.receivedBytes, 0)
+        XCTAssertFalse(rejected.observedEOF)
+        XCTAssertFalse(rejected.succeeded)
+        XCTAssertFalse(rejected.cleanExactEOF)
+        XCTAssertFalse(rejected.shortEOF)
+        let shortBody = try XCTUnwrap(observed.last)
+        XCTAssertNotNil(shortBody.headerValidatedMilliseconds)
+        XCTAssertEqual(shortBody.receivedBytes, Int64(prefixLength))
+        XCTAssertTrue(shortBody.shortEOF)
+        XCTAssertFalse(shortBody.cleanExactEOF)
     }
 
     func testStreamResilientAbortsImmediatelyWhenLocalSinkDisconnects() async {
@@ -452,6 +1930,31 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
                 snapshot: startupSnap, environment: constrainedEnv, isAudio: false))
     }
 
+    func testParallelRangePolicyExclusionRetriesAllowedAlternateWithoutStallPenalty() async throws {
+        let payload=makeDeterministicPayload(length:1024)
+        let range=HTTPByteRange(start:0,endInclusive:1023)
+        let plan=HLSParallelChunkPlan(pieces:[range],maxConcurrency:1)
+        let first=try XCTUnwrap(URL(string:"https://upos-sz-mirrorali.bilivideo.com/fixture"))
+        let next=try XCTUnwrap(URL(string:"https://upos-sz-mirrorhw.bilivideo.com/fixture"))
+        let transport=ScriptedRangeTransport(fullPayload:payload){request,attempt in
+            if attempt==0 {
+                XCTAssertEqual(request.url,first)
+                return .chunks([],terminalError:HLSBridgeRemoteFailure.excludedMCDN(statusCode:302))
+            }
+            XCTAssertEqual(request.url,next)
+            return .chunks([payload],terminalError:nil)
+        }
+        let sink=RecordingRangeSink(),header=Data("fixture-header".utf8)
+        let result=try await HLSRemoteRangeStreamer.streamParallel(range:range,plan:plan,from:[first,next],headers:[:],responseHeader:header,
+            sink:sink,cacheLimit:4096,closesConnection:false,transferSnapshot:.startupDefault,environment:wifiEnv,
+            paceMeter:HLSTransferPaceMeter(),transport:transport,stallCheckIntervalNanoseconds:25_000_000)
+        XCTAssertEqual(result.finalSourceURL,next)
+        XCTAssertEqual(result.resumedCount,1)
+        XCTAssertTrue(result.stalledURLs.isEmpty,"policy-denied redirect is not a host stall")
+        XCTAssertEqual(Data(sink.collectedData().dropFirst(header.count)),payload)
+        result.cachePayload?.cleanup()
+    }
+
     func testStreamParallelDeliversOutOfOrderPiecesInExactOrderAndRetriesFailedPieceAcrossCDNs() async throws {
         let totalLength = 512 * 1024
         let payload = makeDeterministicPayload(length: totalLength)
@@ -514,6 +2017,102 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         result.cachePayload?.cleanup()
     }
 
+    func testVideoOpenRangeHandoffPermitsFairThermalAndRejectsElevatedOrCritical() {
+        let selection = SharedDeclaredPlaybackNetworkSelection(
+            mode: "automatic", customHost: nil, protocolFamily: "http2", excludeBiliMCDN: true)
+        let scope = PlaybackCDNRouteHealthScope(
+            networkClass: "wifi", networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+        let fairEnv = PlaybackEnvironment(
+            networkClass: .wifi, isLowPowerModeEnabled: false,
+            isThermallyConstrained: false, thermalPressure: .fair)
+        let seriousEnv = PlaybackEnvironment(
+            networkClass: .wifi, isLowPowerModeEnabled: false,
+            isThermallyConstrained: true, thermalPressure: .elevated)
+        let criticalEnv = PlaybackEnvironment(
+            networkClass: .wifi, isLowPowerModeEnabled: false,
+            isThermallyConstrained: true, thermalPressure: .critical)
+
+        if !NetworkPathSnapshot.shared.usesCellular && NetworkPathSnapshot.shared.networkUnavailable != true {
+            XCTAssertTrue(MPVVideoOpenRangeHandoff.permitsPath(scope: scope, selection: selection, environment: fairEnv))
+        }
+        XCTAssertFalse(MPVVideoOpenRangeHandoff.permitsPath(scope: scope, selection: selection, environment: seriousEnv))
+        XCTAssertFalse(MPVVideoOpenRangeHandoff.permitsPath(scope: scope, selection: selection, environment: criticalEnv))
+    }
+
+    func testSharedAudioStartupStateAcceptsMobileExperimentalRelayOwner() throws {
+        let expiry = Int(Date().timeIntervalSince1970) + 3600
+        let rawAudio = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/audio-mobile-1145.m4s?deadline=\(expiry)")!
+        let segBase = try JSONDecoder().decode(
+            DASHSegmentBase.self,
+            from: Data("{\"initialization\":\"0-999\",\"index_range\":\"1000-2000\"}".utf8))
+        let stream = DASHStream(
+            id: 30280,
+            url: rawAudio,
+            backupURLs: [],
+            bandwidth: 192_000,
+            codecs: "mp4a.40.2",
+            codecid: nil,
+            width: nil,
+            height: nil,
+            frameRate: nil,
+            mimeType: "audio/mp4",
+            segmentBase: segBase)
+        let sourceScope = PlaybackSourceContextScope(accountScope: "mid:1", networkGeneration: 1)
+        let relayScope = MPVStableVideoRangeRelayScope(
+            sessionID: "BV1MobileTest-42", accountScope: "mid:1",
+            representationID: MPVStableVideoRangeRelay.experimentalAudioRepresentationID(stream),
+            approvedURLs: [rawAudio], isAutomaticSelection: true, routeSummary: nil)
+        let owner = MPVAudioRelayBindingExperiment.Owner(
+            attempt: .mobile(42), seekEpoch: 0, mediaBVID: "BV1MobileTest", cid: 12345,
+            sourceScope: sourceScope, relayScope: relayScope, selectedAudio: stream,
+            reusableUntil: Date().addingTimeInterval(3600))
+        let receipt = SharedAudioAttemptReceipt(admitted: [rawAudio])
+        var state = SharedAudioStartupState()
+        state.begin(
+            mediaURL: "http://127.0.0.1:50000/video.m4s", primary: nil,
+            deferred: rawAudio.absoluteString, fallback: [], outerBudget: 6.7,
+            isPrimary: true, receipt: receipt)
+        let now = DispatchTime.now()
+        state.loadStart = now
+        state.markInitialLoadSubmitted()
+        guard case .attachDeferred(let deferred) = state.reduce(.fileLoaded(selected: false, now: now)) else {
+            return XCTFail("Expected attachDeferred")
+        }
+        XCTAssertEqual(deferred, rawAudio.absoluteString)
+        let localToken = URL(string: "http://127.0.0.1:50000/mpv-audio/mobile-token.m4s")!
+        let effect = state.beginExperimentalRelay(
+            owner: owner, current: owner, token: localToken, now: now, enabled: true,
+            authorizesAudioToken: { url, candidate in url == localToken && candidate == owner })
+        guard case .submitLocal(let admittedToken, let cmdID) = effect else {
+            return XCTFail("Expected submitLocal for mobile owner, got \(effect)")
+        }
+        XCTAssertEqual(admittedToken, localToken)
+        XCTAssertGreaterThan(cmdID, 0)
+    }
+
+    func testPrecheckPreservesDeferredPrimaryForOpenAudioWhenPeerFinishedFirst() async {
+        let first = URL(string: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/sf12-peer-a.m4s")!
+        let second = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/sf12-peer-b.m4s")!
+        let evidence = MPVAudioStartupPrecheck.FirstByteEvidence()
+        let outcome = await MPVAudioStartupPrecheck.run(
+            runnableURLs: [first, second],
+            knownFailedURLs: [],
+            firstByteEvidence: evidence,
+            sameTrackBackupURLs: Set([first, second]),
+            excludeBiliMCDN: true,
+            preferDeferredPrimaryForOpenAudio: true,
+            probe: { url in
+                if url == first {
+                    return .unconfirmed
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+                return .playable
+            })
+        XCTAssertEqual(outcome.deferredInitialPrimary, second.absoluteString)
+        XCTAssertTrue(outcome.audioFiles.isEmpty)
+        XCTAssertFalse(outcome.allConfirmedUnavailable)
+    }
+
     private func makeDeterministicPayload(length: Int) -> Data {
         var bytes = [UInt8](repeating: 0, count: length)
         for index in 0..<length {
@@ -567,9 +2166,11 @@ private final class RecordingRangeSink: HLSRangeOutputSink, @unchecked Sendable 
     }
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let failAfterWrites: Int?
+    private let cancelAfterWrites:Int?
+    private let failure:Error
 
-    init(failAfterWrites: Int? = nil) {
-        self.failAfterWrites = failAfterWrites
+    init(failAfterWrites:Int?=nil,cancelAfterWrites:Int?=nil,failure:Error=HLSRangeLocalConnectionFailure.brokenPipe) {
+        self.failAfterWrites=failAfterWrites;self.cancelAfterWrites=cancelAfterWrites;self.failure=failure
     }
 
     func write(_ data: Data) async throws {
@@ -579,9 +2180,8 @@ private final class RecordingRangeSink: HLSRangeOutputSink, @unchecked Sendable 
             state.data.append(data)
             return false
         }
-        if shouldFail {
-            throw HLSRangeLocalConnectionFailure.brokenPipe
-        }
+        if shouldFail {throw failure}
+        if let cancelAfterWrites,lock.withLock({$0.writes==cancelAfterWrites}) {withUnsafeCurrentTask{$0?.cancel()}}
     }
 
     func close() {
@@ -590,6 +2190,20 @@ private final class RecordingRangeSink: HLSRangeOutputSink, @unchecked Sendable 
 
     func collectedData() -> Data { lock.withLock { $0.data } }
     var wasClosed: Bool { lock.withLock { $0.closed } }
+}
+
+private final class ThrowingRangeCache:HLSRangeCacheCollecting,@unchecked Sendable {
+    private let state=OSAllocatedUnfairLock(initialState:(appends:0,cancelled:false))
+    private let failFinish:Bool
+    init(failFinish:Bool){self.failFinish=failFinish}
+    func append(_ chunk:Data)throws {
+        state.withLock{$0.appends+=1}
+        if !failFinish {throw URLError(.networkConnectionLost)}
+    }
+    func finish()throws->VideoRangeStreamCachePayload? {throw URLError(.networkConnectionLost)}
+    func cancel(){state.withLock{$0.cancelled=true}}
+    var appendCount:Int{state.withLock{$0.appends}}
+    var wasCancelled:Bool{state.withLock{$0.cancelled}}
 }
 
 private enum HLSRangeLocalConnectionFailure: Error { case brokenPipe }
@@ -676,14 +2290,16 @@ private final class ScriptedRangeTransport: HLSRemoteRangeTransport, @unchecked 
 
     private let fullPayload: Data
     private let baseOffset: Int64
+    private let strongETags: [String]
     private let handler: @Sendable (URLRequest, Int) -> Behavior
     private let stateLock = OSAllocatedUnfairLock(initialState: (attempts: 0, ranges: [String]()))
 
     var recordedRanges: [String] { stateLock.withLock { $0.ranges } }
 
-    init(fullPayload: Data, baseOffset: Int64 = 0, handler: @escaping @Sendable (URLRequest, Int) -> Behavior) {
+    init(fullPayload: Data, baseOffset: Int64 = 0, strongETags: [String] = [], handler: @escaping @Sendable (URLRequest, Int) -> Behavior) {
         self.fullPayload = fullPayload
         self.baseOffset = baseOffset
+        self.strongETags = strongETags
         self.handler = handler
     }
 
@@ -698,11 +2314,117 @@ private final class ScriptedRangeTransport: HLSRemoteRangeTransport, @unchecked 
         let raw = rangeHeader.replacingOccurrences(of: "bytes=", with: "")
         let reqRange = HTTPByteRange(rawValue: raw) ?? HTTPByteRange(start: 0, endInclusive: 0)
         let total = baseOffset + Int64(fullPayload.count)
+        var headers = ["Content-Range": "bytes \(reqRange.start)-\(reqRange.endInclusive)/\(total)"]
+        if strongETags.indices.contains(attempt) { headers["ETag"] = strongETags[attempt] }
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: 206,
             httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Range": "bytes \(reqRange.start)-\(reqRange.endInclusive)/\(total)"])!
+            headerFields: headers)!
         return ScriptedStream(response: response, behavior: handler(request, attempt))
+    }
+}
+
+
+// Observation is asynchronous and Sendable; the fixture does not retain media bodies.
+private final class StartupLegRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [HLSRemoteRangeStreamer.StartupLegObservation] = []
+    func append(_ value: HLSRemoteRangeStreamer.StartupLegObservation) {
+        lock.lock(); defer { lock.unlock() }
+        storage.append(value)
+    }
+    var observations: [HLSRemoteRangeStreamer.StartupLegObservation] {
+        lock.lock(); defer { lock.unlock() }
+        return storage
+    }
+}
+
+private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Sendable {
+    enum Failure:Sendable,Equatable {case foreignURL,weakETag,partialRange,empty,oversized,negativeStatus,forbidden,unavailable,shortEOF,transportError,stallHeader,partialBodyAfterInitializer,audioCapExceeded}
+    let payload:Data
+    let failure:Failure?
+    let observedNoRedirects:Bool?
+    let customResponderURL:URL?
+    let beforeResponse:@Sendable ()->Void
+    let beforeRelease:@Sendable ()->Void
+    let beforeTailRead:(@Sendable ()->Void)?
+    private let state=OSAllocatedUnfairLock(initialState:(ranges:[String](),cancels:0,parked:[Int]()))
+    var ranges:[String]{state.withLock{$0.ranges}}
+    var cancels:Int{state.withLock{$0.cancels}}
+    var parkedLimits:[Int]{state.withLock{$0.parked}}
+    init(payload:Data,failure:Failure?=nil,observedNoRedirects:Bool?=true,customResponderURL:URL?=nil,beforeResponse:@escaping @Sendable ()->Void={},
+         beforeRelease:@escaping @Sendable ()->Void={},beforeTailRead:(@Sendable ()->Void)?=nil){
+        self.payload=payload;self.failure=failure;self.observedNoRedirects=observedNoRedirects;self.customResponderURL=customResponderURL
+        self.beforeResponse=beforeResponse;self.beforeRelease=beforeRelease;self.beforeTailRead=beforeTailRead
+    }
+    private struct Stream:HLSRemoteRangeTransportStream {
+        let header:HTTPURLResponse
+        let observedNoRedirects:Bool?
+        let chunks:AsyncThrowingStream<Data,Error>
+        let beforeResponse:@Sendable ()->Void
+        let beforeRelease:@Sendable ()->Void
+        let responseError:URLError?
+        let headerGate:AsyncStream<Void>?
+        let cancellation:@Sendable ()->Void
+        func response() async throws -> URLResponse{
+            beforeResponse()
+            if let headerGate{var wait=headerGate.makeAsyncIterator();_=await wait.next();throw CancellationError()}
+            if let responseError{throw responseError}
+            return header
+        }
+        func releaseParkedLimit()->Bool{beforeRelease();return true}
+        func cancel(){cancellation()}
+    }
+    func startParked(request:URLRequest,maximumBytes:Int)->(any HLSRemoteRangeTransportStream)? {
+        state.withLock{$0.parked.append(maximumBytes)}
+        return start(request:request)
+    }
+    func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
+        let range=request.value(forHTTPHeaderField:"Range") ?? ""
+        state.withLock{$0.ranges.append(range)}
+        let responseURL = failure == .foreignURL
+            ? URL(string:"https://upos-sz-mirrorhw.bilivideo.com/foreign")!
+            : (customResponderURL ?? request.url!)
+        let response=HTTPURLResponse(url:responseURL,
+            statusCode:failure == .negativeStatus ? 302:(failure == .forbidden ? 403:(failure == .unavailable ? 503:206)),httpVersion:"HTTP/1.1",headerFields:[
+                "Content-Range":"bytes 0-\(failure == .partialRange ? payload.count-2:payload.count-1)/\(payload.count)",
+                "ETag":failure == .weakETag ? "W/\"video-proof\"":"\"video-proof\"",
+                "Location":"https://unapproved.invalid/fixture"])!
+        let chunks:AsyncThrowingStream<Data,Error>
+        if let beforeTailRead {
+            let reads=OSAllocatedUnfairLock(initialState:0)
+            chunks=AsyncThrowingStream(unfolding:{[payload] in
+                let read=reads.withLock{value in value+=1;return value}
+                switch read{
+                case 1:return Data(payload.prefix(64))
+                case 2:return Data(payload.dropFirst(64).prefix(960))
+                case 3:
+                    await Task.yield()
+                    beforeTailRead()
+                    return Data(payload.dropFirst(1024))
+                default:return nil
+                }
+            })
+        }else{chunks=AsyncThrowingStream<Data,Error>{cont in
+            if failure == .oversized{cont.yield(Data(repeating:0,count:MPVVideoOpenRangeHandoff.maximumInitialBytes+1))}
+            else if failure == .audioCapExceeded{cont.yield(Data(repeating:0,count:HLSAudioTailHandoffExperiment.maximumParkedBytes+1))}
+            else if failure != .empty{
+                cont.yield(Data(payload.prefix(64)))
+                if failure == .partialBodyAfterInitializer {
+                    cont.yield(Data(payload.dropFirst(64).prefix(2048-64)))
+                }else if failure != .shortEOF{cont.yield(Data(payload.dropFirst(64)))}
+            }
+            cont.finish()
+        }}
+        let cancelled=OSAllocatedUnfairLock(initialState:false)
+        let headerGate=AsyncStream<Void>.makeStream()
+        return Stream(header:response,observedNoRedirects:observedNoRedirects,chunks:chunks,beforeResponse:beforeResponse,beforeRelease:beforeRelease,
+            responseError:failure == .transportError ? URLError(.cannotConnectToHost):nil,
+            headerGate:failure == .stallHeader ? headerGate.stream:nil,cancellation:{[state] in
+            if cancelled.withLock({v in guard !v else{return false};v=true;return true}){
+                state.withLock{$0.cancels+=1};headerGate.continuation.finish()
+            }
+        })
     }
 }

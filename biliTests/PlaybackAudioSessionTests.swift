@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import os
 
 @testable import bili
 
@@ -135,6 +136,35 @@ import XCTest
         try await wait { completed }
         XCTAssertFalse(flag.ranOnMainThread)
     }
+    func testGraceDeactivationClearsIsActiveForPlaybackSoQuickResumeCancelsDeactivation() async throws {
+        let deactivateCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = PlaybackAudioSession(
+            deactivate: {
+                deactivateCount.withLock { $0 += 1 }
+                return true
+            },
+            activate: { true },
+            deactivationGraceNanoseconds: 250_000_000)
+        var activated = false
+        session.activate(when: { true }) { activated = $0 }
+        XCTAssertTrue(activated)
+        XCTAssertTrue(session.isActiveForPlayback)
+
+        session.deactivate(immediate: false) { _, _ in }
+        // While grace deactivation is pending, isActiveForPlayback must be false so
+        // configureAudioSession() calls activate() and cancels the queued deactivation.
+        XCTAssertFalse(session.isActiveForPlayback)
+
+        var resumed = false
+        session.activate(when: { true }) { resumed = $0 }
+        XCTAssertTrue(resumed)
+        XCTAssertTrue(session.isActiveForPlayback)
+
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(deactivateCount.withLock { $0 }, 0)
+        XCTAssertTrue(session.isActiveForPlayback)
+    }
+
     private func wait(_ predicate: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(3)
         while !predicate(), Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }

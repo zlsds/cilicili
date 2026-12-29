@@ -7,6 +7,40 @@ import XCTest
 @testable import bili
 
 final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
+    @MainActor func testPopularFeedScopeDoesNotChangeWithRecommendationSource() async throws {
+        let api = try makeAPI(cookieHeader: "", recommendSource: .app)
+        let model = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore, initialMode: .popular)
+        let row = try JSONDecoder.bili.decode(VideoItem.self,
+            from: Data(#"{"bvid":"BVPopularFixture","aid":31,"title":"popular"}"#.utf8))
+        model.updateFeed([row])
+        model.state = .loaded
+        let revision = model.requestRevision
+        let scope = model.snapshotCoordinator.context(mode: .popular)
+        api.libraryStore.setHomeRecommendFeedSourcePreference(.web)
+        // Switching source publishes synchronously; allow any accidentally launched reload to run.
+        await Task.yield()
+        XCTAssertEqual(model.snapshotCoordinator.context(mode: .popular), scope)
+        XCTAssertEqual(model.requestRevision, revision)
+        XCTAssertEqual(model.videos, [row])
+        XCTAssertEqual(model.state, .loaded)
+    }
+
+    @MainActor func testUnvisitedPopularDoesNotLoadOnAccountChange() async throws {
+        let api = try makeAPI(cookieHeader: "", recommendSource: .app)
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            return Self.response(for: request, body: #"{"code":0,"data":{"list":[]}}"#)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let model = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore, initialMode: .popular)
+        let revision = model.requestRevision
+        await model.reloadForRecommendContextChange()
+        XCTAssertEqual(model.requestRevision, revision + 1)
+        XCTAssertFalse(model.isRefreshing)
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
+
     @MainActor func testDuplicateRecommendMetadataHydrationResultsDoNotCrashOrDuplicateFeed() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         RequestContractURLProtocol.install { request in
@@ -31,6 +65,28 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertEqual(model.videos.first?.pubdate, 1_700_000_000)
         XCTAssertTrue(model.recommendMetadataHydrationTasks.isEmpty)
     }
+    @MainActor func testHydrationAdmitsSingleOwnerAndCancelledOwnerCannotEraseReplacement() async throws {
+        let api = try makeAPI(cookieHeader: "", recommendSource: .app)
+        let seed = try JSONDecoder.bili.decode(VideoItem.self,
+            from: Data(#"{"bvid":"BVFixture","aid":31,"title":"card","pubdate":1700000010}"#.utf8))
+        let model = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore)
+        model.updateFeed([seed])
+        model.scheduleRecommendMetadataHydration(for: [seed], revision: model.requestRevision, reason: "first")
+        let first = try XCTUnwrap(model.recommendMetadataHydrationTasks.first)
+        model.scheduleRecommendMetadataHydration(for: [seed], revision: model.requestRevision, reason: "overlap")
+        XCTAssertEqual(Array(model.recommendMetadataHydrationTasks.keys), [first.key])
+        model.cancelRecommendMetadataHydrationTasks()
+        model.scheduleRecommendMetadataHydration(for: [seed], revision: model.requestRevision, reason: "replacement")
+        let next = try XCTUnwrap(model.recommendMetadataHydrationTasks.first)
+        XCTAssertNotEqual(first.key, next.key)
+        // Leave both workers pending until the fake transport is installed.
+        RequestContractURLProtocol.install { request in Self.response(for: request, body:
+            #"{"code":0,"data":{"bvid":"BVFixture","aid":31,"title":"card","duration":77}}"#) }
+        defer { RequestContractURLProtocol.reset() }
+        await first.value.value
+        await next.value.value
+        XCTAssertEqual(model.videos.first?.duration, 77)
+    }
     @MainActor func testRecommendMetadataLookaheadHydratesTailCardsBeyondInitialLimitWithoutDuplicates() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let recorder = RequestContractRecorder()
@@ -44,7 +100,7 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             return Self.response(
                 for: request,
                 body:
-                    #"{"code":0,"data":{"bvid":"BVTail\#(aid)","aid":\#(aid),"title":"标题\#(aid)","pubdate":\#(pubdate),"owner":{"mid":9,"name":"UP","face":"https://fixture.invalid/face.png"}}}"#
+                    #"{"code":0,"data":{"bvid":"BVTail\#(aid)","aid":\#(aid),"title":"标题\#(aid)","pubdate":\#(pubdate),"duration":60,"owner":{"mid":9,"name":"UP","face":"https://fixture.invalid/face.png"}}}"#
             )
         }
         defer { RequestContractURLProtocol.reset() }
@@ -62,9 +118,11 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertLessThan(hydratedAfterRefresh, seeds.count)
 
         model.scheduleImageLookahead(visibleIndex: hydratedAfterRefresh)
+        await model.recommendMetadataLookaheadTask?.value
         for task in Array(model.recommendMetadataHydrationTasks.values) { await task.value }
         if model.videos.contains(where: { $0.pubdate == nil }) {
             model.scheduleImageLookahead(visibleIndex: seeds.count - 1)
+            await model.recommendMetadataLookaheadTask?.value
             for task in Array(model.recommendMetadataHydrationTasks.values) { await task.value }
         }
 
@@ -3407,6 +3465,54 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertEqual(request.url?.path, "/x/web-interface/popular")
         XCTAssertEqual(Self.queryValues(for: request), ["pn": "3", "ps": "20"])
     }
+    @MainActor func testPopularAndDetailNeverSendAccountCookieInGuestMode() async throws {
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let recorder=RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            if request.url?.path=="/x/web-interface/popular" {
+                return Self.response(for:request,body:#"{"code":0,"data":{"list":[{"bvid":"BV1popular","aid":1001,"title":"guest"}]}}"#)
+            }
+            return Self.response(for:request,body:Self.videoItemResponse(bvid:"BV1guestDetail",aid:1003))
+        }
+        defer{RequestContractURLProtocol.reset()}
+        let api=try makeAPI(cookieHeader:"SESSDATA=synthetic; DedeUserID=1001")
+        _=try await api.fetchPopularVideos(page:3)
+        _=try await api.fetchVideoDetail(aid:1003)
+        api.libraryStore.setGuestModeEnabled(true)
+        _=try await api.fetchPopularVideos(page:3)
+        _=try await api.fetchVideoDetail(aid:1003)
+        _=try await api.fetchVideoDetail(bvid:"BV1guestDetail")
+        let requests=recorder.requests.filter{$0.url?.path=="/x/web-interface/view" || $0.url?.path=="/x/web-interface/popular"}
+        XCTAssertEqual(requests.count,5)
+        for request in requests.prefix(2){XCTAssertEqual(cookieValues(in:request.value(forHTTPHeaderField:"Cookie"))["SESSDATA"],"synthetic")}
+        for request in requests.suffix(3){XCTAssertNil(cookieValues(in:request.value(forHTTPHeaderField:"Cookie"))["SESSDATA"])}
+    }
+
+    @MainActor func testDelayedAccountNotificationDoesNotCancelNewRecommendationRequest() async throws {
+        let started=expectation(description:"new account recommendation entered")
+        let gate=DispatchSemaphore(value:0)
+        RequestContractURLProtocol.install { request in
+            if request.url?.path=="/x/v2/feed/index" {
+                started.fulfill()
+                _=gate.wait(timeout:.now()+5)
+                return Self.response(for:request,body:#"{"code":0,"data":{"item":[{"id":321,"bvid":"BV1NewAccount","title":"new account","goto":"av","idx":8}]}}"#)
+            }
+            return Self.response(for:request,body:#"{"code":0,"data":null}"#)
+        }
+        defer{gate.signal();RequestContractURLProtocol.reset()}
+        let api=try makeAPI(cookieHeader:"SESSDATA=synthetic-a; DedeUserID=1001",recommendSource:.app)
+        await api.reconcileHomeRecommendScope()
+        try api.sessionStore.saveLoginCookies(["SESSDATA":"synthetic-b","DedeUserID":"2002"],credentialKind:.web)
+        let newRequest=Task{try await api.fetchRecommendFeed(freshIndex:0,limit:1)}
+        await fulfillment(of:[started],timeout:2)
+        // AppDependencies' delayed notification arrives after B already owns the request.
+        await api.reconcileHomeRecommendScope()
+        gate.signal()
+        let items=try await newRequest.value
+        XCTAssertEqual(items.map(\.bvid),["BV1NewAccount"])
+    }
+
     @MainActor func testFetchVideoDetailBVIDCoalescesConcurrentRequests() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let recorder = RequestContractRecorder()
@@ -4112,7 +4218,9 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         defer { RequestContractURLProtocol.reset() }
         let api = try makeAPI(
             cookieHeader: "SESSDATA=session-value; DedeUserID=1001; bili_jct=csrf-value; buvid3=buvid-value")
-        try await api.reportVideoHistory(aid: 123, cid: 456, progress: 12.9, duration: 300.8, bvid: "  BV1TEST  ")
+        try await api.reportVideoHistory(.init(aid: 123, cid: 456, progress: 12.9, duration: 300.8,
+            bvid: "  BV1TEST  ", pgcSeasonID: nil, pgcEpisodeID: nil),
+            owner: try XCTUnwrap(api.playbackHistoryWriteOwner()))
         await fulfillment(of: [requestExpectation], timeout: 2)
         let request = try XCTUnwrap(recorder.request)
         XCTAssertEqual(request.url?.path, "/x/click-interface/web/heartbeat")
@@ -4133,9 +4241,9 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         defer { RequestContractURLProtocol.reset() }
         let api = try makeAPI(
             cookieHeader: "SESSDATA=session-value; DedeUserID=1001; bili_jct=csrf-value; buvid3=buvid-value")
-        try await api.reportVideoHistory(
+        try await api.reportVideoHistory(.init(
             aid: 1157500000, cid: 3488000000, progress: 95, duration: 1248, bvid: "BV1PGCTest",
-            pgcSeasonID: 48729, pgcEpisodeID: 1234567)
+            pgcSeasonID: 48729, pgcEpisodeID: 1234567), owner: try XCTUnwrap(api.playbackHistoryWriteOwner()))
         await fulfillment(of: [requestExpectation], timeout: 2)
         let request = try XCTUnwrap(recorder.request)
         XCTAssertEqual(request.url?.path, "/x/click-interface/web/heartbeat")
@@ -4184,7 +4292,8 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         }
         defer { RequestContractURLProtocol.reset() }
         let api = try makeAPI(cookieHeader: "SESSDATA=session-value; DedeUserID=1001; bili_jct=csrf-value")
-        try await api.reportVideoHistory(aid: 123, cid: 456, progress: 42, duration: 120)
+        try await api.reportVideoHistory(.init(aid: 123, cid: 456, progress: 42, duration: 120,
+            bvid: nil, pgcSeasonID: nil, pgcEpisodeID: nil), owner: try XCTUnwrap(api.playbackHistoryWriteOwner()))
         await fulfillment(of: [requestExpectation], timeout: 2)
         XCTAssertEqual(
             recorder.requests.map { $0.url?.path }, ["/x/click-interface/web/heartbeat", "/x/v2/history/report"])
@@ -4207,7 +4316,8 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         defer { RequestContractURLProtocol.reset() }
         let api = try makeAPI(
             cookieHeader: "SESSDATA=session-value; DedeUserID=1001; buvid3=buvid-value", accessKey: "app-access-key")
-        try await api.reportVideoHistory(aid: 123, cid: 456, progress: 7, duration: 80)
+        try await api.reportVideoHistory(.init(aid: 123, cid: 456, progress: 7, duration: 80,
+            bvid: nil, pgcSeasonID: nil, pgcEpisodeID: nil), owner: try XCTUnwrap(api.playbackHistoryWriteOwner()))
         await fulfillment(of: [requestExpectation], timeout: 2)
         let request = try XCTUnwrap(recorder.request)
         XCTAssertEqual(request.url?.path, "/x/v2/history/report")
@@ -4222,6 +4332,76 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertEqual(fields["type"], "3")
         XCTAssertNotNil(fields["sign"])
         XCTAssertNotNil(fields["ts"])
+    }
+    @MainActor func testHistoryWriteOwnerStopsOldAccountBeforeAnyPOST() async throws {
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            return Self.response(for: request, body: #"{"code":0}"#)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let api = try makeAPI(cookieHeader: "SESSDATA=main; DedeUserID=1001; bili_jct=csrf-main")
+        let owner = try XCTUnwrap(api.playbackHistoryWriteOwner())
+        try api.sessionStore.saveLoginCookies(
+            ["SESSDATA": "other", "DedeUserID": "2002", "bili_jct": "csrf-other"], credentialKind: .web)
+        try api.sessionStore.selectMainAccount(mid: 2002)
+        do {
+            try await api.reportVideoHistory(.init(aid: 123, cid: 456, progress: 10, duration: 100,
+                bvid: nil, pgcSeasonID: nil, pgcEpisodeID: nil), owner: owner)
+            XCTFail("stale history write owner must cancel")
+        } catch is CancellationError {}
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
+    @MainActor func testHistoryWriteOwnerStopsFallbackAfterAccountSwitchDuringHeartbeat() async throws {
+        let recorder = RequestContractRecorder()
+        let started = expectation(description: "heartbeat started")
+        let gate = DispatchSemaphore(value: 0)
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            if request.url?.path == "/x/click-interface/web/heartbeat" {
+                started.fulfill()
+                _ = gate.wait(timeout: .now() + 2)
+            }
+            return Self.response(for: request, body: #"{"code":-1,"data":null}"#)
+        }
+        defer { RequestContractURLProtocol.reset(); gate.signal() }
+        let api = try makeAPI(cookieHeader: "SESSDATA=main; DedeUserID=1001; bili_jct=csrf-main")
+        let owner = try XCTUnwrap(api.playbackHistoryWriteOwner())
+        let report = SharedPlaybackHistoryReport(aid: 123, cid: 456, progress: 10, duration: 100,
+            bvid: nil, pgcSeasonID: nil, pgcEpisodeID: nil)
+        let pending = Task { try await api.reportVideoHistory(report, owner: owner) }
+        await fulfillment(of: [started], timeout: 2)
+        try api.sessionStore.saveLoginCookies(
+            ["SESSDATA": "other", "DedeUserID": "2002", "bili_jct": "csrf-other"], credentialKind: .web)
+        try api.sessionStore.selectMainAccount(mid: 2002)
+        gate.signal()
+        do { try await pending.value; XCTFail("stale fallback must cancel") } catch is CancellationError {}
+        XCTAssertEqual(recorder.requests.map { $0.url?.path }, ["/x/click-interface/web/heartbeat"])
+    }
+    @MainActor func testHistoryWriteOwnerInvalidatesOnPrivacyToggleAndRejectsRiskFallback() async throws {
+        let recorder = RequestContractRecorder()
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            return Self.response(for: request, body: #"{"code":-352,"data":null}"#)
+        }
+        defer { RequestContractURLProtocol.reset() }
+        let api = try makeAPI(cookieHeader: "SESSDATA=main; DedeUserID=1001; bili_jct=csrf-main")
+        let old = try XCTUnwrap(api.playbackHistoryWriteOwner())
+        api.libraryStore.setGuestModeEnabled(true)
+        XCTAssertNil(api.playbackHistoryWriteOwner())
+        api.libraryStore.setGuestModeEnabled(false)
+        api.libraryStore.setIncognitoModeEnabled(true)
+        XCTAssertNil(api.playbackHistoryWriteOwner())
+        api.libraryStore.setIncognitoModeEnabled(false)
+        let owner = try XCTUnwrap(api.playbackHistoryWriteOwner())
+        XCTAssertNotEqual(old, owner)
+        let report = SharedPlaybackHistoryReport(aid: 123, cid: 456, progress: 10, duration: 100,
+            bvid: nil, pgcSeasonID: nil, pgcEpisodeID: nil)
+        do { try await api.reportVideoHistory(report, owner: owner); XCTFail("risk must stop fallback") }
+        catch let error as BiliAPIError { guard case .api(code: -352, message: _) = error else { return XCTFail("unexpected risk code") } }
+        XCTAssertEqual(recorder.requests.count, 1)
+        try api.sessionStore.setHistoryAccountPolicy(.disabled)
+        XCTAssertNil(api.playbackHistoryWriteOwner())
     }
     @MainActor func testOfficialVideoListenPlaylistBuildsCursorQualityAndSortRequest() async throws {
         let requestExpectation = expectation(description: "official listen playlist request captured")

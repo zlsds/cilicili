@@ -102,6 +102,33 @@ final class HLSBridgeRemoteFailureTests: XCTestCase {
 }
 
 final class HLSRemoteRangeResponseValidatorTests: XCTestCase {
+    func testExcludedMCDNRedirectHasNoHealthPenaltyAndIsNotCancellation() throws {
+        let url=try XCTUnwrap(URL(string:"https://upos-sz-mirrorhw.bilivideo.com/video"))
+        let http=try XCTUnwrap(HTTPURLResponse(url:url,statusCode:302,httpVersion:nil,headerFields:["Location":"https://edge.mcdn.bilivideo.cn/video"]))
+        let range=HTTPByteRange(start:0,endInclusive:99)
+        XCTAssertThrowsError(try HLSRemoteRangeResponseValidator.validate(http,requestedRange:range,url:url,excludeBiliMCDN:true)){error in
+            let policy=error as? HLSBridgeRemoteFailure
+            XCTAssertTrue(policy?.isPolicyExclusion == true)
+            XCTAssertFalse(error is CancellationError)
+            let reason=HLSBridgeRemoteFailure.reason(for:error)
+            XCTAssertEqual(reason.layer,.local)
+            XCTAssertEqual(reason.statusCode,302)
+            XCTAssertFalse(reason.shouldRecordSourceFailure)
+            XCTAssertFalse(HLSBridgeRemoteFailure.shouldRecordSourceFailure(reason,forRequestedURL:url))
+        }
+        XCTAssertThrowsError(try HLSRemoteRangeResponseValidator.validate(http,requestedRange:range,url:url,excludeBiliMCDN:false)){error in
+            XCTAssertEqual((error as? HLSBridgeRemoteFailure)?.isPolicyExclusion,false)
+            XCTAssertEqual(HLSBridgeRemoteFailure.reason(for:error).layer,.remoteRange)
+        }
+        let direct=HLSBridgeRemoteFailure.excludedMCDN()
+        XCTAssertFalse(direct.reason.shouldRecordSourceFailure)
+        XCTAssertFalse(direct.reason.category == .cancelled)
+        for alternate in [false,true] {
+            XCTAssertEqual(HLSMidStreamResumePolicy.canResumeMidStream(didStartResponse:true,totalBodyBytesSent:1,expectedLength:2,
+                transform:nil,didApplyTransform:false,resumeCount:0,elapsedSinceStart:0,hasAlternateSource:alternate,isLocalConnectionError:false,error:direct),alternate)
+        }
+    }
+
     @MainActor func testRejectsCDNResponseThatIgnoresNonZeroRange() throws {
         let url = try XCTUnwrap(URL(string: "https://upos.example.test/video.m4s"))
         let response = try XCTUnwrap(
@@ -212,11 +239,11 @@ final class SIDXParserTests: XCTestCase {
 }
 
 final class BiliHLSManifestBuilderHeaderTests: XCTestCase {
-    @MainActor func testPlaybackHeadersIncludeCookieWhenProvided() {
+    @MainActor func testPlaybackHeadersExcludeCookieEvenWhenProvided() {
         let headers = BiliHLSManifestBuilder.httpHeaders(
             referer: "https://www.bilibili.com/video/BV1xx", cookieHeader: "buvid3=abc; SESSDATA=def")
         XCTAssertEqual(headers["Referer"], "https://www.bilibili.com/video/BV1xx")
-        XCTAssertEqual(headers["Cookie"], "buvid3=abc; SESSDATA=def")
+        XCTAssertNil(headers["Cookie"])
         XCTAssertNotNil(headers["User-Agent"])
     }
 }

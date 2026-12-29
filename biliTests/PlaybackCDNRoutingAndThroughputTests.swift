@@ -65,7 +65,7 @@ final class PlaybackCDNRoutingAndThroughputTests: XCTestCase {
         XCTAssertEqual(twoCleanMirrors.backups, [cosov])
     }
     func testBackupURLRescuesWhenAllCandidatesArePCDNOrMCDN() {
-        let onlyMCDNResource = PlaybackCDNPreference.backupURL.preferredURLs(primary: mcdnResource, backups: [])
+        let onlyMCDNResource = PlaybackCDNPreference.backupURL.preferredURLs(primary: mcdnResource, backups: [], excludeBiliMCDN: false)
         XCTAssertEqual(onlyMCDNResource.primary?.host, "proxy-tf-all-ws.bilivideo.com")
         XCTAssertTrue(onlyMCDNResource.backups.contains(mcdnResource))
         let onlyMCDNQuery = PlaybackCDNPreference.backupURL.preferredURLs(primary: mcdnQueryMirror, backups: [])
@@ -76,17 +76,167 @@ final class PlaybackCDNRoutingAndThroughputTests: XCTestCase {
     }
     func testAutomaticDemotesPCDNAndRescuesAllPCDNOnFirstPlay() {
         let mixed = PlaybackCDNPreference.automatic.preferredURLs(
-            primary: mcdnResource, backups: [mcdnQueryMirror, hwMirror])
+            primary: mcdnResource, backups: [mcdnQueryMirror, hwMirror], excludeBiliMCDN: false)
         XCTAssertEqual(mixed.primary, hwMirror)
         XCTAssertTrue(mixed.backups.contains(mcdnResource))
-        let onlyPCDN = PlaybackCDNPreference.automatic.preferredURLs(primary: mcdnResource, backups: [])
+        let onlyPCDN = PlaybackCDNPreference.automatic.preferredURLs(primary: mcdnResource, backups: [], excludeBiliMCDN: false)
         XCTAssertEqual(onlyPCDN.primary?.host, "proxy-tf-all-ws.bilivideo.com")
         XCTAssertTrue(onlyPCDN.backups.contains(mcdnResource))
     }
     func testBaseURLRetainsRawOrderEvenWhenPrimaryIsMCDN() {
-        let base = PlaybackCDNPreference.baseURL.preferredURLs(primary: mcdnResource, backups: [cosov, akamai])
+        let base = PlaybackCDNPreference.baseURL.preferredURLs(primary: mcdnResource, backups: [cosov, akamai], excludeBiliMCDN: false)
         XCTAssertEqual(base.primary, mcdnResource)
     }
+    func testExplicitBiliMCDNPolicyIsDNSBoundAndDefaultsToExcluded() throws {
+        for raw in ["https://mcdn.bilivideo.cn/x",
+                    "https://a.MCDN.BILIVIDEO.CN.:8082/x",
+                    "https://a.mcdn.bilivideo.com/x"] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertTrue(SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(url))
+            XCTAssertFalse(SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url, excludeBiliMCDN: true))
+            XCTAssertTrue(SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url, excludeBiliMCDN: false))
+        }
+        for url in [hwMirror, mcdnQueryMirror, mountainToysPCDN, szbdyd,
+                    URL(string: "https://mcdn.bilivideo.cn.example.invalid/x")!,
+                    URL(string: "https://10.1.2.3/x")!] {
+            XCTAssertFalse(SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(url))
+            XCTAssertTrue(SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url, excludeBiliMCDN: true))
+        }
+        let suite = "CiliMCDNPolicyTest." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let excluded = SharedDeclaredPlaybackNetworkSelection.current(defaults: defaults)
+        XCTAssertTrue(excluded.excludeBiliMCDN)
+        defaults.set(false, forKey: SharedDeclaredPlaybackNetworkSelection.excludeBiliMCDNStorageKey)
+        let allowed = SharedDeclaredPlaybackNetworkSelection.current(defaults: defaults)
+        XCTAssertFalse(allowed.excludeBiliMCDN)
+        XCTAssertNotEqual(allowed, excluded)
+        XCTAssertFalse(excluded.permitsDeclaredMediaURL(mcdnResource))
+        XCTAssertTrue(allowed.permitsDeclaredMediaURL(mcdnResource))
+    }
+
+    func testExcludedMCDNNeverReentersViaBaseBackupOrDeclaredAutoRoutes() {
+        for preference in [PlaybackCDNPreference.automatic, .baseURL, .backupURL] {
+            let blocked = preference.preferredURLs(primary: mcdnResource, backups: [], excludeBiliMCDN: true)
+            XCTAssertNil(blocked.primary)
+            XCTAssertTrue(blocked.backups.isEmpty)
+            let mixed = preference.preferredURLs(primary: mcdnResource, backups: [hwMirror], excludeBiliMCDN: true)
+            XCTAssertEqual(mixed.primary, hwMirror)
+            XCTAssertTrue(mixed.backups.isEmpty)
+        }
+        let strict = MPVDeclaredAutoRoutePlan.resolve(primary: mcdnResource, backups: [hwMirror],
+            excludeBiliMCDN: true)
+        XCTAssertEqual(strict.orderedURLs, [hwMirror])
+        XCTAssertEqual(strict.relayEligibleURLs, [hwMirror])
+        XCTAssertEqual(strict.declaredCount, 2)
+        let none = MPVDeclaredAutoRoutePlan.resolve(primary: mcdnResource, backups: [], excludeBiliMCDN: true)
+        XCTAssertNil(none.primaryURL)
+        XCTAssertEqual(none.mode, .noDeclaredCandidates)
+        let permissive = MPVDeclaredAutoRoutePlan.resolve(primary: mcdnResource, backups: [], excludeBiliMCDN: false)
+        XCTAssertEqual(permissive.primaryURL, mcdnResource)
+        let manual = SharedDeclaredPlaybackNetworkSelection(mode: "baseURL", customHost: nil,
+            protocolFamily: "automatic", excludeBiliMCDN: true)
+        XCTAssertNil(manual.declaredManualURL(primary: mcdnResource, backups: [], isCellularNetwork: false))
+        XCTAssertEqual(manual.declaredManualURL(primary: mcdnResource, backups: [hwMirror], isCellularNetwork: false), hwMirror)
+    }
+
+    func testExcludedAudioRoutesAreNotFailedEvidenceAndDoNotReenterBackup() throws {
+        let data: [String: Any] = ["id": 30280, "bandwidth": 192000, "codecs": "mp4a.40.2",
+            "baseUrl": mcdnResource.absoluteString, "backupUrl": [hwMirror.absoluteString]]
+        let stream = try JSONDecoder().decode(DASHStream.self, from: JSONSerialization.data(withJSONObject: data))
+        let plan = MPVDeclaredAudioCandidatePlanner.plan(selectedStream: stream, selectedURL: mcdnResource,
+            advertised: [stream], isAutomaticSelection: true, scope: .current(),
+            knownFailedHosts: [mcdnResource.host!], preferredHealthyVideoHost: nil, excludeBiliMCDN: true)
+        XCTAssertEqual(plan.runnableURLs, [hwMirror])
+        XCTAssertTrue(plan.knownFailedURLs.isEmpty)
+        let pinned = MPVDeclaredAudioCandidatePlanner.plan(selectedStream: stream, selectedURL: mcdnResource,
+            advertised: [stream], isAutomaticSelection: false, scope: .current(),
+            knownFailedHosts: [], preferredHealthyVideoHost: nil, excludeBiliMCDN: true)
+        XCTAssertTrue(pinned.runnableURLs.isEmpty)
+        XCTAssertTrue(pinned.knownFailedURLs.isEmpty)
+        let backup = MPVDeclaredAutoVariantBuilder.orderedAudioURLs(for: stream, hint: .none,
+            prefersBackupAudioURL: true, excludeBiliMCDN: true)
+        XCTAssertEqual(backup, [hwMirror])
+        let permitted = MPVDeclaredAutoVariantBuilder.orderedAudioURLs(for: stream, hint: .none,
+            prefersBackupAudioURL: true, excludeBiliMCDN: false)
+        XCTAssertTrue(permitted.contains(mcdnResource))
+    }
+
+    func testFreshExactAudioRecheckCannotReadmitPolicyExcludedCandidates() throws {
+        func stream(_ url: URL, backups: [URL] = []) throws -> DASHStream {
+            let payload: [String: Any] = ["id": 30280, "bandwidth": 192000, "codecs": "mp4a.40.2",
+                "baseUrl": url.absoluteString, "backupUrl": backups.map(\.absoluteString)]
+            return try JSONDecoder().decode(DASHStream.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let previous = try stream(hwMirror)
+        let current = try stream(mcdnResource, backups: [cosov])
+        let existing = MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs: [], knownFailedURLs: [mcdnResource, cosov])
+        let strict = existing.recheckingOneFreshExactURL(previous: previous, current: current, excludeBiliMCDN: true)
+        XCTAssertEqual(strict.runnableURLs, [cosov])
+        XCTAssertTrue(strict.knownFailedURLs.isEmpty)
+        let onlyExcluded = MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs: [], knownFailedURLs: [mcdnResource])
+        let forbidden = onlyExcluded.recheckingOneFreshExactURL(previous: previous, current: current, excludeBiliMCDN: true)
+        XCTAssertTrue(forbidden.runnableURLs.isEmpty)
+        XCTAssertTrue(forbidden.knownFailedURLs.isEmpty)
+        let permitted = onlyExcluded.recheckingOneFreshExactURL(previous: previous, current: current, excludeBiliMCDN: false)
+        XCTAssertEqual(permitted.runnableURLs, [mcdnResource])
+    }
+
+    func testFreshSameSpecOnlyExcludedRoutesAllowsConfirmedCompatibleAudioPlanning() throws {
+        func stream(_ id: Int, _ rate: Int, _ url: URL, backups: [URL] = []) throws -> DASHStream {
+            let payload: [String: Any] = ["id": id, "bandwidth": rate, "codecs": "mp4a.40.2",
+                "baseUrl": url.absoluteString, "backupUrl": backups.map(\.absoluteString)]
+            return try JSONDecoder().decode(DASHStream.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let previous = try stream(30280, 192000, cosov)
+        let blocked = try stream(30280, 192000, mcdnResource)
+        let validExact = try stream(30280, 192000, mcdnResource, backups: [cosov])
+        let compatible = try stream(30232, 128000, hwMirror)
+
+        // Both fresh recovery adapters must bypass the exact branch only when no
+        // permitted exact route exists. A later duplicate same-spec row is valid.
+        XCTAssertNil(MPVAudioCompatibilityPolicy.firstPermittedSameSpecAudio(in: [blocked, compatible],
+            matching: previous, excludeBiliMCDN: true))
+        XCTAssertEqual(MPVAudioCompatibilityPolicy.firstPermittedSameSpecAudio(in: [blocked, validExact, compatible],
+            matching: previous, excludeBiliMCDN: true), validExact)
+        XCTAssertEqual(MPVAudioCompatibilityPolicy.permittedDeclaredURLs(for: validExact, excludeBiliMCDN: true), [cosov])
+        XCTAssertEqual(MPVAudioCompatibilityPolicy.firstPermittedSameSpecAudio(in: [blocked, compatible],
+            matching: previous, excludeBiliMCDN: false), blocked)
+
+        // This is candidate planning, not authorization: the existing confirmed
+        // audio-exhaustion guard still owns consumption on iOS and Mac.
+        let payload: [String: Any] = ["quality": 80, "dash": ["audio": [
+            ["id": 30280, "baseUrl": mcdnResource.absoluteString, "bandwidth": 192000, "codecs": "mp4a.40.2"],
+            ["id": 30232, "baseUrl": hwMirror.absoluteString, "bandwidth": 128000, "codecs": "mp4a.40.2"]]]]
+        let data = try JSONDecoder().decode(PlayURLData.self, from: JSONSerialization.data(withJSONObject: payload))
+        let replacement = try XCTUnwrap(MPVAudioCompatibilityPolicy.candidate(in: data, excluding: previous,
+            scope: .current(), knownFailedHosts: [], preferredVideoHost: nil, excludeBiliMCDN: true))
+        XCTAssertEqual(replacement.stream.id, compatible.id)
+        XCTAssertEqual(replacement.url, hwMirror)
+    }
+
+    func testExcludedCodecUsesAllowedSameQualityAndRoutableAudioBeforeLowerQuality() throws {
+        let blocked = mcdnResource.absoluteString
+        let normal = hwMirror.absoluteString
+        let payload: [String: Any] = ["quality": 80, "accept_quality": [80, 64],
+            "dash": ["video": [
+                ["id": 80, "baseUrl": blocked, "bandwidth": 2000000, "codecs": "hvc1", "codecid": 12, "width": 1920, "height": 1080],
+                ["id": 80, "baseUrl": normal, "bandwidth": 1800000, "codecs": "avc1", "codecid": 7, "width": 1920, "height": 1080],
+                ["id": 64, "baseUrl": normal, "bandwidth": 600000, "codecs": "avc1", "codecid": 7, "width": 1280, "height": 720]],
+                "audio": [
+                    ["id": 30280, "baseUrl": blocked, "bandwidth": 192000, "codecs": "mp4a.40.2"],
+                    ["id": 30232, "baseUrl": normal, "bandwidth": 128000, "codecs": "mp4a.40.2"]]]]
+        let data = try JSONDecoder().decode(PlayURLData.self, from: JSONSerialization.data(withJSONObject: payload))
+        try XCTSkipUnless(data.dash?.video?.prefix(2).allSatisfy(\.isHardwareDecodingCompatibleVideo) == true)
+        let variants = MPVDeclaredAutoVariantBuilder.playVariants(from: data, hint: .none,
+            codecPreference: .fallbackWithoutAV1, requiresHardwareDecode: true, prefersBackupAudioURL: false,
+            excludeBiliMCDN: true)
+        let chosen = try XCTUnwrap(variants.first { $0.quality == 80 && $0.isPlayable })
+        XCTAssertEqual(chosen.videoStream?.codecid, 7)
+        XCTAssertEqual(chosen.videoURL, hwMirror)
+        XCTAssertEqual(chosen.audioStream?.id, 30232)
+    }
+
     func testThroughputAwareSortingDemotesThrottledNodeAndPrefersHighBandwidth() {
         let throttledLowRTT = PlaybackCDNProbeResult(
             preference: .cos, elapsedMilliseconds: 25, didSucceed: true, errorDescription: nil,
