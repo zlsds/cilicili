@@ -139,6 +139,13 @@ nonisolated struct PlayURLLoadOwner: Equatable, Sendable {
             && self.context == context && self.generation == generation
     }
 }
+nonisolated struct MobileAuthoritativeDemandScope: Equatable, Sendable {
+    let playback: PlaybackSourceContextScope
+    let requestedQuality: Int?
+    let credentialVersion: Int
+}
+typealias MobileAuthoritativeDemandOwner = SharedAuthoritativeDemandOwner<MobileAuthoritativeDemandScope>
+
 nonisolated struct VideoDetailCachePlaybackOwner:Sendable {
     let receipt:StartupPlayURLCacheReceipt
     let context:VideoDetailCacheApplyContext
@@ -224,15 +231,34 @@ extension VideoDetailViewModel {
         resetPlaybackRecoveryBudgetsForExplicitUserRetry()
         await loadPlayURL()
     }
-    func loadPlayURLIfNeeded() async {
+    func loadPlayURLIfNeeded(authoritativeDemand:MobileAuthoritativeDemandOwner?=nil) async {
         guard !isPlaybackTerminatedForNavigation, !isPlaybackInvalidatedForNavigation, selectedPlayVariant == nil,
             !playURLState.isLoading
         else { return }
-        await loadPlayURL()
+        await loadPlayURL(authoritativeDemand:authoritativeDemand)
     }
-    func schedulePlayURLLoadIfNeeded() {
+    func schedulePlayURLLoadIfNeeded(authoritativeDemand:MobileAuthoritativeDemandOwner?=nil) {
         guard !isPlaybackInvalidatedForNavigation, selectedPlayVariant == nil, !playURLState.isLoading else { return }
-        trackBackgroundTask(Task(priority: .userInitiated) { [weak self] in await self?.loadPlayURLIfNeeded() })
+        trackBackgroundTask(Task(priority: .userInitiated) { [weak self] in
+            await self?.loadPlayURLIfNeeded(authoritativeDemand:authoritativeDemand)
+        })
+    }
+    /// Prove the actual content (/view) and playback API contexts agree. They
+    /// remain separate adapters, particularly for guest/multi-account policy.
+    func currentMobileAuthoritativeDemandScope() -> MobileAuthoritativeDemandScope? {
+        let content=api.requestSnapshot(purpose:.main)
+        let playback=api.requestSnapshot(purpose:.playback)
+        guard content.isLoggedIn,playback.isLoggedIn,!content.guestModeEnabled,!playback.guestModeEnabled,
+              playback.isAccountPurposeEnabled,let mid=playback.currentUserMID,mid>0,
+              content.currentUserMID==mid,content.playbackCredentialVersion==playback.playbackCredentialVersion else{return nil}
+        return .init(playback:currentPlaybackSourceContextScope(),requestedQuality:adaptiveStartupPreferredQuality,
+            credentialVersion:playback.playbackCredentialVersion)
+    }
+    private func currentMobilePlaybackDemandScope()->MobileAuthoritativeDemandScope? {
+        let playback=api.requestSnapshot(purpose:.playback)
+        guard playback.isLoggedIn,!playback.guestModeEnabled,playback.isAccountPurposeEnabled else{return nil}
+        return .init(playback:currentPlaybackSourceContextScope(),requestedQuality:adaptiveStartupPreferredQuality,
+            credentialVersion:playback.playbackCredentialVersion)
     }
     @MainActor private static let startupHistoryGateElapsedMap =
         NSMapTable<VideoDetailViewModel, NSNumber>.weakToStrongObjects()
@@ -252,7 +278,7 @@ extension VideoDetailViewModel {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "-" : String(trimmed.map { $0.isWhitespace || $0 == "|" ? "_" : $0 })
     }
-    func loadPlayURL(entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil) async {
+    func loadPlayURL(entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil,authoritativeDemand:MobileAuthoritativeDemandOwner?=nil) async {
         let entryIntent = requestedEntry ?? (hasEvictedNavigationPage ? .evictedReturn
             : (manuallySelectedPageCID != nil && manuallySelectedPageCID == selectedCID) ? .manualPage : .newOpen)
         #if DEBUG
@@ -264,12 +290,14 @@ extension VideoDetailViewModel {
             let relatedClickContext: PlayerMetricsLog.RelatedCandidateClickContext? = nil
         #endif
         await loadPlayURL(
-            entryIntent: entryIntent, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext)
+            entryIntent: entryIntent, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
+            authoritativeDemand:authoritativeDemand)
     }
     private func loadPlayURL(
         entryIntent: PlaybackLoadEntryIntent, startupTraceID: String,
         relatedClickContext: PlayerMetricsLog.RelatedCandidateClickContext? = nil,
-        continuingLoadID: UInt64? = nil
+        continuingLoadID: UInt64? = nil,
+        authoritativeDemand:MobileAuthoritativeDemandOwner?=nil
     ) async {
         guard !isPlaybackInvalidatedForNavigation, !Task.isCancelled,
               let loadID = playURLLoadCoordinator.begin(entryIntent: entryIntent, continuing: continuingLoadID) else { return }
@@ -476,8 +504,24 @@ extension VideoDetailViewModel {
                         "candidateTraceSource": relatedClickContext?.source ?? "other",
                     ])
             #endif
-            let resolved = try await requestScopedPlayURL(owner: rootOwner, scopeToken: preloadScopeToken,
-                timeout: effectiveStartupPlayURLLoadTimeoutNanoseconds, didAdmit: { requestGeneration = $0 })
+            let resolved:ScopedPlayURLPayload
+            if let authoritativeDemand,entryIntent == .newOpen,
+               authoritativeDemand.isEligible(identity:.init(bvid:loadBVID,cid:cid,page:pageNumber),
+                    scope:currentMobileAuthoritativeDemandScope()) {
+                // Cache hit above never consumes this proof or starts a raw request.
+                resolved=try await authoritativeDemand.request(current:{
+                    (self.selectedCID.map{.init(bvid:self.detail.bvid,cid:$0,page:self.selectedPageNumber)},
+                     self.isPlaybackInvalidatedForNavigation ? nil:self.currentMobileAuthoritativeDemandScope())
+                },resultScope:{
+                    self.isPlaybackInvalidatedForNavigation ? nil:self.currentMobilePlaybackDemandScope()
+                },operation:{
+                    try await self.requestScopedPlayURL(owner:rootOwner,scopeToken:preloadScopeToken,
+                        timeout:self.effectiveStartupPlayURLLoadTimeoutNanoseconds,didAdmit:{requestGeneration=$0})
+                })
+            } else {
+                resolved=try await requestScopedPlayURL(owner:rootOwner,scopeToken:preloadScopeToken,
+                    timeout:effectiveStartupPlayURLLoadTimeoutNanoseconds,didAdmit:{requestGeneration=$0})
+            }
             let rawResultAt = CACurrentMediaTime()
             let networkGeneration = resolved.owner.generation
             let networkOwner = resolved.owner

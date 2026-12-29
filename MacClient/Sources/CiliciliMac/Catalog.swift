@@ -2085,8 +2085,24 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:cid,authoritativeBVID:details.bvid,pages:details.pages)
                 let authority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?
                 if let page{authority={page}}else{authority=nil}
-                (raw,playURLWorkMs,responseOrigin,wbiNetworkWindow,wbiWindowScope)=try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
-                    knownPage:page,pageAuthority:authority,preloadedSearchWBI:preloadedSearchWBI)
+                if hintedCID==nil,selectedCID==nil,resolvedSearchDetails==nil,requestSource == .foreground,
+                    let sharedOwner=SharedAuthoritativeDemandOwner(bvid:movie.bvid,authoritativeBVID:details.bvid,
+                        defaultCID:details.cid,selectedCID:cid,pages:details.pages,scope:key) {
+                    do {
+                        (raw,playURLWorkMs,responseOrigin,wbiNetworkWindow,wbiWindowScope)=try await sharedOwner.request(current:{
+                            (.init(bvid:movie.bvid,cid:cid,page:page?.page),
+                             self.isPlayURLRequestCurrent(movie,auth:auth,key:key) ? key:nil)
+                        },operation:{
+                            try await self.fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
+                                knownPage:page,pageAuthority:authority,preloadedSearchWBI:preloadedSearchWBI)
+                        })
+                    } catch is CancellationError where !Task.isCancelled && !isPlayURLRequestCurrent(movie,auth:auth,key:key) {
+                        throw CatalogError.changedScope
+                    }
+                } else {
+                    (raw,playURLWorkMs,responseOrigin,wbiNetworkWindow,wbiWindowScope)=try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
+                        knownPage:page,pageAuthority:authority,preloadedSearchWBI:preloadedSearchWBI)
+                }
             }
             try Task.checkCancellation()
             guard snapshot()==auth,scope.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}

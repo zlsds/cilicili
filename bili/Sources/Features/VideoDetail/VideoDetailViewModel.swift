@@ -1356,6 +1356,8 @@ extension UIApplication {
     func loadFullDetailAndMetadata(priority: TaskPriority = .userInitiated) async {
         guard !isPlaybackInvalidatedForNavigation else { return }
         let detailIdentity = detailLoadIdentity
+        let coldDemandScope:MobileAuthoritativeDemandScope? = selectedCID==nil && isInitialLoadInFlight
+            && !detail.isPGCEpisode && priority == .userInitiated ? currentMobileAuthoritativeDemandScope():nil
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
             "VideoDetailDetailLoad",
             message: "\(detailIdentity.metricsMessage) priority=\(String(describing: priority))")
@@ -1410,8 +1412,16 @@ extension UIApplication {
                 recordDetailLoadedIfNeeded(source: "network")
                 scheduleRelatedLoadIfNeeded()
             }
+            let sharedDemand:MobileAuthoritativeDemandOwner?
+            if let captured=coldDemandScope,captured==currentMobileAuthoritativeDemandScope(),
+                case .bvid(let bvid)=detailIdentity,!detail.isPGCEpisode,
+                let candidate=MobileAuthoritativeDemandOwner(bvid:bvid,authoritativeBVID:fullDetail.bvid,
+                    defaultCID:fullDetail.cid,selectedCID:selectedCID,pages:fullDetail.pages,scope:captured),
+                candidate.identity.page==selectedPageNumber {
+                sharedDemand=candidate
+            } else {sharedDemand=nil}
             beginCloudHistoryResumeFetchIfNeeded()
-            schedulePlayURLLoadIfNeeded()
+            schedulePlayURLLoadIfNeeded(authoritativeDemand:sharedDemand)
             scheduleUploaderAndInteractionLoadIfNeeded()
             beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
             if isCurrentDetailTask { detailLoadingTask = nil }

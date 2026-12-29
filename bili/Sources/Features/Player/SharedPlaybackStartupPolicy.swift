@@ -252,6 +252,63 @@ nonisolated enum SharedStartupSeedCID {
     }
 }
 
+/// One same-tap foreground operation authorized by authoritative ordinary UGC detail.
+/// Does not start a task, cache, new transport, or speculative request.
+nonisolated final class SharedAuthoritativeDemandOwner<Scope: Equatable & Sendable>: @unchecked Sendable {
+    let identity: StartupPlayURLLookupIdentity
+    let scope: Scope
+    private let issuedAt: TimeInterval
+    private let lock=NSLock()
+    private var spent=false
+
+    /// Only the canonical no-seed default, with exact BVID. Noncanonical or
+    /// ambiguous existing selectors keep their platform's compatibility path.
+    init?(bvid:String,authoritativeBVID:String?,defaultCID:Int?,selectedCID:Int?,pages:[VideoPage]?,
+        scope:Scope,now:TimeInterval=ProcessInfo.processInfo.systemUptime) {
+        guard authoritativeBVID==bvid,BiliVideoID.extractBVID(from:bvid)==bvid,
+              let cid=defaultCID,cid>0,selectedCID==cid,now.isFinite else{return nil}
+        let page=SharedStartupWebpageIdentity.resolve(bvid:bvid,cid:cid,authoritativeBVID:authoritativeBVID,pages:pages)
+        identity = .init(bvid:bvid,cid:cid,page:page?.page)
+        self.scope=scope
+        issuedAt=now
+    }
+
+    func isEligible(identity expected:StartupPlayURLLookupIdentity?,scope current:Scope?,
+        now:TimeInterval=ProcessInfo.processInfo.systemUptime)->Bool {
+        lock.withLock { !spent && expected==identity && current==scope && now>=issuedAt && now-issuedAt<=20 && !Task.isCancelled }
+    }
+    private func take(identity expected:StartupPlayURLLookupIdentity?,scope current:Scope?,now:TimeInterval)->Bool {
+        lock.withLock {
+            guard !spent else{return false}
+            spent=true
+            return expected==identity && current==scope && now>=issuedAt && now-issuedAt<=20 && !Task.isCancelled
+        }
+    }
+
+    /// Inline in the preexisting foreground task. The adapter supplies its real
+    /// account/network/risk-fenced request and the current identity/scope.
+    /// Neither the proof nor the operation can be replayed by a later owner.
+    func request<Result:Sendable>(
+        isolation: isolated (any Actor)? = #isolation,
+        current: () -> (StartupPlayURLLookupIdentity?,Scope?),
+        // Existing platform post-response validators may have narrower purpose
+        // scope than authority detail. They must still fence their playback epoch.
+        resultScope: (() -> Scope?)? = nil,
+        now:TimeInterval=ProcessInfo.processInfo.systemUptime,
+        operation: () async throws -> Result
+    ) async throws -> Result {
+        let before=current()
+        guard take(identity:before.0,scope:before.1,now:now) else{throw CancellationError()}
+        let result=try await operation()
+        try Task.checkCancellation()
+        let after=current()
+        let finalScope:Scope?
+        if let resultScope {finalScope=resultScope()} else {finalScope=after.1}
+        guard after.0==identity,finalScope==scope else{throw CancellationError()}
+        return result
+    }
+}
+
 nonisolated final class RootPlaybackDemandFence: @unchecked Sendable {
     struct Identity: Equatable, Sendable {
         let bvid: String

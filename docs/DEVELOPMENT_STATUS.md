@@ -2,6 +2,12 @@
 
 更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 权威详情后的共用前台需求所有者（隔离未发布）
+
+- 仅在普通初始无 seed、真实详情 BVID 与 canonical 默认 CID 一致时，建立单次有效的前台 owner；Mac `Catalog.fetchStartupData` 实际 `fetchStartupRaw` 和 iOS `VideoDetailViewModel.loadFullDetailAndMetadata→loadPlayURL→requestScopedPlayURL` 的 network miss 均调用同一个 `SharedAuthoritativeDemandOwner.request`。它不创建 Task、缓存、队列、传输或预加载；只核验权威身份、调用前作用域、一次性消费、20s admission 有效期和调用后播放作用域。
+- iOS 保持原 `pages.first`/default 选择兼容：只有恰好等于权威 default 时纳入 owner；其他选择/PGC/访客/账号或设置不吻合仍走既有兼容路径。/view 与 PlayURL 用各自现有账号适配器，只有二者同一登录 MID/credential version 才采用共享 owner。READY 命中不消耗 owner、不触发网络；历史重定向、retry、选集仍用原策略。若 owner 在真正请求前不再可用，则不复用该凭证，沿既有合法需求；现有平台取消/所有权和风险处理仍决定结果。
+- 本轮真实共用的是权威详情后到实际前台输送的 owner 边界，不是把两个传输层强行合并；不修改日常预加载默认，不增加任何延迟收益主张。五组共用策略独立 XCTest 通过；Swift 源码语法检查通过；完整编译/实播待验证。
+
 ## 1155 隔离实验：共享播放链接入口（未发布）
 
 - `AppLinkRouter.playbackDestination` 与 `DesktopCatalog.resolveSearchVideo` 共用同一份查询/身份/分 P 准入，Mac 通过现有 symlink 编译这份代码。裸 BV 仍交给后续播放器；显式 AV、P 或 CID 必须经权威详情确认；页码与 CID 冲突时拒绝，绝不换集。
