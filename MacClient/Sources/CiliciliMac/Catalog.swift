@@ -441,11 +441,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let queryQuality:Int
         let keys:WBIKeys
         let key:StartupWarmKey
+        let rawOwnerID:UUID?
         private let state=OSAllocatedUnfairLock(initialState:(cancelled:false,
             preflight:Optional<Task<PreflightResult,Never>>.none,
             httpCancel:Optional<@Sendable () -> Void>.none))
-        init(cid:Int,queryQuality:Int,keys:WBIKeys,key:StartupWarmKey) {
-            self.cid=cid;self.queryQuality=queryQuality;self.keys=keys;self.key=key
+        init(cid:Int,queryQuality:Int,keys:WBIKeys,key:StartupWarmKey,rawOwnerID:UUID?=nil) {
+            self.cid=cid;self.queryQuality=queryQuality;self.keys=keys;self.key=key;self.rawOwnerID=rawOwnerID
         }
         func attachPreflight(_ task:Task<PreflightResult,Never>) {
             let shouldCancel=state.withLock{s -> Bool in
@@ -455,6 +456,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             if shouldCancel{task.cancel()}
         }
         func attachHTTP(_ flight:OffMainWBIFlight) {
+            if let rawOwnerID,flight.id != rawOwnerID { flight.retire();cancel();return }
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
                 s.httpCancel={flight.retire()};return false
@@ -462,7 +464,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             if shouldCancel{flight.retire()}
         }
         func attachHTTP(_ task:Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never>) {
-            let flight=SharedPlaybackTransportFlight(task:task)
+            let flight=SharedPlaybackTransportFlight(id:rawOwnerID ?? UUID(),task:task)
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
                 s.httpCancel={flight.retire()};return false
@@ -501,18 +503,17 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         private let requestedCID:Int?
         private let expiresAt:Date
         private var details:Details?
-        private var preloadedWBI:PreloadedSearchWBI?
-        private var preflightClaim:SharedVerifiedLinkPartClaim<StartupWarmKey>?
+        private var preflightReservation:SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>?
         private var viewNetworkWindow:(start:Double,end:Double)?
         init(details:Details,key:StartupWarmKey,account:BiliAccountCredentialSnapshot,
-             requestedCID:Int?,expiresAt:Date,preloadedWBI:PreloadedSearchWBI?=nil,
-             preflightClaim:SharedVerifiedLinkPartClaim<StartupWarmKey>?=nil,
+             requestedCID:Int?,expiresAt:Date,
+             preflightReservation:SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>?=nil,
              viewNetworkWindow:(start:Double,end:Double)?=nil) {
             self.details=details;self.key=key;self.account=account
             self.requestedCID=requestedCID;self.expiresAt=expiresAt
-            self.preloadedWBI=preloadedWBI;self.preflightClaim=preflightClaim;self.viewNetworkWindow=viewNetworkWindow
+            self.preflightReservation=preflightReservation;self.viewNetworkWindow=viewNetworkWindow
         }
-        deinit { preloadedWBI?.cancel() }
+        deinit { preflightReservation?.retire() }
         func take(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?,
                   now:Date=Date())->Details? {
             let taken=takeWithPreloadedWBI(expectedKey:expectedKey,account:account,selectedCID:selectedCID,now:now)
@@ -522,30 +523,29 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         func takeWithPreloadedWBI(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,
                   selectedCID:Int?,now:Date=Date())->(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)? {
             // Invalid consumers cannot retain or replay this receipt.
-            let pendingWBI=preloadedWBI
-            let verifiedClaim=preflightClaim
+            let reservation=preflightReservation
             let recordedViewWindow=viewNetworkWindow
-            preloadedWBI=nil;preflightClaim=nil
+            preflightReservation=nil
             defer{details=nil;viewNetworkWindow=nil}
             guard key==expectedKey,self.account==account,requestedCID==selectedCID,
                   now<expiresAt,let value=details,value.bvid==key.bvid,
                   selectedCID==nil || selectedCID==value.cid || value.pages?.contains(where:{$0.cid==selectedCID})==true
             else{
-                pendingWBI?.cancel()
+                reservation?.retire()
                 return nil
             }
-            // Both adapters use the same exact part/scope/time one-shot
-            // claim. The detail receipt remains usable without preflight.
+            // Only the exact reserved owner can transfer its real handle;
+            // /view is still usable if no raw flight survived verification.
             let adoptedWBI:PreloadedSearchWBI?
-            if let pendingWBI,let selectedCID,pendingWBI.cid==selectedCID,pendingWBI.key==expectedKey,
-               pendingWBI.queryQuality==SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(
-                requestedQuality:expectedKey.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred),
-               verifiedClaim?.take(bvid:value.bvid,cid:selectedCID,currentScope:expectedKey)==true {
-                adoptedWBI=pendingWBI
-            }else{
-                pendingWBI?.cancel()
-                adoptedWBI=nil
-            }
+            if let reservation,let selectedCID,
+               let transfer=reservation.take(ownerID:reservation.ownerID,bvid:value.bvid,cid:selectedCID,currentScope:expectedKey) {
+                let handle=transfer.handle
+                if handle.cid==selectedCID,handle.key==expectedKey,handle.rawOwnerID==transfer.ownerID,
+                   handle.queryQuality==SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(
+                    requestedQuality:expectedKey.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred) {
+                    adoptedWBI=handle
+                }else{handle.cancel();adoptedWBI=nil}
+            }else{reservation?.retire();adoptedWBI=nil}
             return (value,adoptedWBI,recordedViewWindow)
         }
     }
@@ -2414,7 +2414,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     nonisolated private static func executeOffMainStartupPreflight(
         routeOwner:StartupRouteOwner,hintKey:StartupWBIRouteHintKey,canSuppressWBI:Bool,
         networkClass:PlaybackEnvironment.NetworkClass,
-        initialRequest:OffMainStartupWBIRequest?,
+        initialRequest:OffMainStartupWBIRequest?,rawOwnerID:UUID?=nil,
+        rawAdmissionCurrent:(@Sendable ()->Bool)?=nil,
         onHTTPTask:(@Sendable (PreloadedSearchWBI.OffMainWBIFlight)->Void)?=nil
     ) async -> PreloadedSearchWBI.PreflightResult {
         let suppression=await routeOwner.health.suppressionStatus()
@@ -2422,13 +2423,13 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let shouldRaceWBI = !canSuppressWBI || (suppression==nil && hint != .webpageOnly)
         let decision=await routeOwner.performance.decision(networkClass:networkClass,wbiAvailable:shouldRaceWBI)
             .preferringWBIForPiliPlus(piliPlusStyleEnabled:true,wbiAvailable:shouldRaceWBI)
-        guard shouldRaceWBI,let initial=initialRequest else {
+        guard shouldRaceWBI,let initial=initialRequest,rawAdmissionCurrent?() ?? true else {
             return (suppression,hint,decision,nil)
         }
         let startedAt=CACurrentMediaTime()
         let task=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) { () -> PreloadedSearchWBI.OffMainWBIHTTPOutcome in
             let isScopeCurrent:()->Bool = {
-                guard !initial.epoch.isRetired else{return false}
+                guard !initial.epoch.isRetired,rawAdmissionCurrent?() ?? true else{return false}
                 let liveAuth=initial.account.threadSafeCredentialSnapshot(for:.playback,multiAccountEnabled:true)
                 guard liveAuth==initial.auth,
                       initial.account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false)==initial.epoch.scope,
@@ -2490,7 +2491,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             return (result,requestStartedAt,networkWindowBox.withLock{$0})
         }
-        let flight=PreloadedSearchWBI.OffMainWBIFlight(task:task)
+        let flight=PreloadedSearchWBI.OffMainWBIFlight(id:rawOwnerID ?? UUID(),task:task)
         onHTTPTask?(flight)
         return (suppression,hint,decision,(startedAt,flight))
     }
@@ -2908,24 +2909,29 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         // off-MainActor WBI PlayURL request in parallel with /view and adopt it ONLY after
         // /view confirms exact (bvid, cid), non-PGC, and unchanged scope.
         let viewNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
-        let resolved=try await admission.resolve(begin:{ candidate -> BiliPlaybackLinkAdmission.Pending<PreloadedSearchWBI>? in
+        let resolved=try await admission.resolve(begin:{ candidate -> BiliPlaybackLinkAdmission.Pending<SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>>? in
             guard scope.network.isCurrent() else{return nil}
             let bvid=candidate.bvid, explicitCID=candidate.cid
             let provisionalKey=Self.buildStartupKey(bvid:bvid,auth:auth)
             let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
-            if let prepared=buildOffMainStartupWBIRequest(bvid:bvid,cid:explicitCID,queryQuality:initialQueryQuality,auth:auth,key:provisionalKey) {
-                let handle=PreloadedSearchWBI(cid:explicitCID,queryQuality:initialQueryQuality,keys:prepared.keys,key:provisionalKey)
+            if let prepared=buildOffMainStartupWBIRequest(bvid:bvid,cid:explicitCID,queryQuality:initialQueryQuality,auth:auth,key:provisionalKey),
+               let reservation=SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>(part:candidate,scope:provisionalKey) {
+                let handle=PreloadedSearchWBI(cid:explicitCID,queryQuality:initialQueryQuality,keys:prepared.keys,key:provisionalKey,
+                    rawOwnerID:reservation.ownerID)
+                guard reservation.attach(handle,cancel:{handle.cancel()}) else{return nil}
                 let routeOwner=routeOwner(for:provisionalKey.scope)
                 let hintKey=StartupWBIRouteHintKey(bvid:bvid,cid:explicitCID,requestedQuality:quality,accountMID:auth.accountMID,credentialVersion:auth.version)
                 let networkClass=PlaybackEnvironment.current.networkClass
+                let rawOwnerID=reservation.ownerID
                 let preflightTask=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) {
                     await Self.executeOffMainStartupPreflight(
                         routeOwner:routeOwner,hintKey:hintKey,canSuppressWBI:true,
-                        networkClass:networkClass,initialRequest:prepared.request,
+                        networkClass:networkClass,initialRequest:prepared.request,rawOwnerID:rawOwnerID,
+                        rawAdmissionCurrent:{reservation.permitsProducer(ownerID:rawOwnerID)},
                         onHTTPTask:{ handle.attachHTTP($0) })
                 }
                 handle.attachPreflight(preflightTask)
-                return .init(handle:handle,cancel:{handle.cancel()})
+                return .init(handle:reservation,cancel:{reservation.retire()})
             }
             return nil
         },fetch:{
@@ -2940,9 +2946,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             catch is BiliPlaybackLinkAdmission.IdentityMismatch { throw CatalogError.rejected }
         })
         let item=resolved.detail.item, movie=resolved.detail.movie, selected=resolved.part?.cid
-        let parallelWBI=resolved.pending?.handle
+        let parallelReservation=resolved.pending?.handle
         var adoptedParallelWBI=false
-        defer { if !adoptedParallelWBI { parallelWBI?.cancel() } }
+        defer { if !adoptedParallelWBI { parallelReservation?.retire() } }
         let key=startupKey(movie,auth:auth)
         // A changed environment, absent default CID, or PGC route is not
         // eligible for this UGC receipt; preserve the normal fetch path.
@@ -2950,22 +2956,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
               let defaultCID=item.cid,defaultCID>0 else{return(movie,selected,nil)}
         let details=Details(cid:defaultCID,desc:item.desc,pages:item.pages,dimension:item.dimension,aid:item.aid,
             ugcSeason:item.ugcSeason,title:item.title,owner:item.owner,stat:item.stat,bvid:item.bvid)
-        let verifiedParallelWBI:PreloadedSearchWBI?
-        let preflightClaim:SharedVerifiedLinkPartClaim<StartupWarmKey>?
-        if let parallelWBI,let selected,parallelWBI.cid==selected,
-           let claim=SharedVerifiedLinkPartClaim.verified(admission:admission,authoritativeBVID:item.bvid,
-               authoritativeAID:item.aid,defaultCID:item.cid,pages:item.pages,
-               capturedScope:parallelWBI.key,currentScope:key) {
+        let verifiedReservation:SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>?
+        if let parallelReservation,let selected,parallelReservation.part.cid==selected,
+           parallelReservation.verify(admission:admission,authoritativeBVID:item.bvid,
+               authoritativeAID:item.aid,defaultCID:item.cid,pages:item.pages,currentScope:key) {
             adoptedParallelWBI=true
-            verifiedParallelWBI=parallelWBI
-            preflightClaim=claim
-        }else{
-            verifiedParallelWBI=nil
-            preflightClaim=nil
-        }
+            verifiedReservation=parallelReservation
+        }else{verifiedReservation=nil}
         return (movie,selected,ResolvedSearchDetailReceipt(details:details,key:key,account:auth,
-            requestedCID:selected,expiresAt:Date().addingTimeInterval(20),preloadedWBI:verifiedParallelWBI,
-            preflightClaim:preflightClaim,viewNetworkWindow:viewNetworkWindowBox.withLock{$0}))
+            requestedCID:selected,expiresAt:Date().addingTimeInterval(20),
+            preflightReservation:verifiedReservation,viewNetworkWindow:viewNetworkWindowBox.withLock{$0}))
     }
     func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil,
         resolvedSearchReceipt:ResolvedSearchDetailReceipt?=nil,
