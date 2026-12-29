@@ -82,4 +82,24 @@ final class LiveHLSSteadyBufferPolicyTests:XCTestCase {
         XCTAssertFalse(LiveHLSSteadyBufferPolicy.canUpdate(isLiveHLS: true, hasPresentedFirstFrame: true,
             isCurrentItemReady: true, isStartupFastStartActive: true, isStandbyPrewarm: false))
     }
+
+    func testFrameBeforeReadyStillAdmitsOnlyTheSameItemOnLaterReadiness() {
+        let wifi = env()
+        let actualFrameItem = UUID(), replacement = UUID()
+        let presented = actualFrameItem
+        func update(current: UUID, ready: Bool, span: Double? = nil,
+                    environment: PlaybackEnvironment) -> Double {
+            target(environment,firstFrame: presented == current,itemReady:ready,span:span)
+        }
+        // Real frame is accepted for identity before the AV item reports ready.
+        // Readiness still fences the applied preference, independent of identity.
+        XCTAssertEqual(update(current:actualFrameItem,ready:false,environment:wifi),1.15,accuracy:0.001)
+        XCTAssertEqual(update(current:actualFrameItem,ready:true,span:0.7,environment:wifi),1.15,accuracy:0.001)
+        XCTAssertEqual(update(current:actualFrameItem,ready:true,span:2,environment:wifi),2,accuracy:0.001)
+        XCTAssertEqual(update(current:actualFrameItem,ready:true,span:6,environment:wifi),3,accuracy:0.001)
+        // Old frame proof does not grant an otherwise ready replacement item.
+        XCTAssertEqual(update(current:replacement,ready:true,span:6,environment:wifi),1.15,accuracy:0.001)
+        // Environment changes may revoke the increment for the original item.
+        XCTAssertEqual(update(current:actualFrameItem,ready:true,span:6,environment:env(.cellular)),0.45,accuracy:0.001)
+    }
 }

@@ -35,7 +35,23 @@ final class DeterministicAVPlayerTransportTests: XCTestCase {
                 let row=try await observeExternalLiveArm(name:name,upstream:upstream,usesProxy:usesProxy,override:steadyOverride,seconds:seconds)
                 if candidate {
                     XCTAssertEqual(try XCTUnwrap(row["startupBuffer"] as? Double),0.06,accuracy:0.001)
-                    XCTAssertEqual(try XCTUnwrap(row["defaultSteady"] as? Double),3,accuracy:0.001)
+                    let trace = try XCTUnwrap(row["steadyPolicyTrace"] as? [[String:Any]])
+                    let first = try XCTUnwrap(trace.first(where:{$0["phase"] as? String == "firstFrameCallbackBeforeRestore"}))
+                    XCTAssertEqual(first["firstFrameMarker"] as? String,"sameItem",
+                        "actual first-frame identity must survive an initially unknown AVItem status")
+                    XCTAssertEqual(first["didReportFirstFrame"] as? Bool,true)
+                    XCTAssertEqual(first["currentAVItem"] as? Bool,true)
+                    XCTAssertEqual(first["managedItem"] as? String,"sameItem")
+                    let after = try XCTUnwrap(trace.first(where:{$0["phase"] as? String == "afterRestore"}))
+                    if after["itemStatus"] as? Int != AVPlayerItem.Status.readyToPlay.rawValue {
+                        XCTAssertEqual(after["canUpdate"] as? Bool,false)
+                        XCTAssertEqual(try XCTUnwrap(row["defaultSteady"] as? Double),1.15,accuracy:0.001)
+                    }
+                    let final = try XCTUnwrap(trace.last)
+                    XCTAssertEqual(final["itemStatus"] as? Int,AVPlayerItem.Status.readyToPlay.rawValue)
+                    XCTAssertEqual(final["firstFrameMarker"] as? String,"sameItem")
+                    XCTAssertEqual(final["canUpdate"] as? Bool,true)
+                    XCTAssertEqual(try XCTUnwrap(final["predictedPreferenceS"] as? Double),3,accuracy:0.001)
                     XCTAssertEqual(try XCTUnwrap(row["finalSteady"] as? Double),3,accuracy:0.001)
                 }
                 let bytes=try JSONSerialization.data(withJSONObject:row,options:[.sortedKeys])
