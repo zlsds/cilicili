@@ -11,61 +11,164 @@ import os
 
 final class HLSPlaybackTransferSchedulerTests: XCTestCase {
 #if DEBUG
-    @MainActor func testActualMacReferenceOwnerRunsOneHTTPAudioAndVideoProducerBeforeSingleNativeGrant() async throws {
+    private struct ReferenceExecuteFixture: Sendable {
+        let plan: MacDeclaredPlaybackPlan
+        let catalog: DesktopCatalog
+        let movie: Movie
+        let cid: Int
+        let videoURL: URL
+        let audioURL: URL
+        let config: @Sendable (URLSessionConfiguration) -> Void
+    }
+
+    @MainActor private func referenceExecuteFixture() throws -> ReferenceExecuteFixture {
         let videoURL=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/reference-fixture-video.m4s?deadline=4100000000")!
         let audioURL=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/reference-fixture-audio.m4s?deadline=4100000000")!
         func stream(_ obj:[String:Any])throws->DASHStream {
             try JSONDecoder().decode(DASHStream.self,from:JSONSerialization.data(withJSONObject:obj))
         }
-        let video=try stream(["id":80,"baseUrl":videoURL.absoluteString,"codecs":"avc1.640028","bandwidth":1000000])
+        let video=try stream(["id":80,"baseUrl":videoURL.absoluteString,"codecs":"avc1.640028","codecid":7,"bandwidth":1000000])
         let audio=try stream(["id":30280,"baseUrl":audioURL.absoluteString,"codecs":"mp4a.40.2","bandwidth":128000])
         let variant=PlayVariant(quality:80,title:"reference fixture",videoURL:videoURL,audioURL:audioURL,
             videoStream:video,audioStream:audio,codec:"AVC",resolution:"1080",frameRate:nil,bandwidth:1000000,isHDR:false,badge:nil)
+        let namespace="cc.bili.tests.reference-execute.\(UUID().uuidString)"
+        #if os(macOS)
+        let account=SessionStore(keychain:.inMemoryOnly(service:namespace))
+        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"],credentialKind:.web)
+        #else
+        let account=SessionStore(keychain:.inMemory(service:namespace))
+        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"])
+        #endif
+        let config:@Sendable(URLSessionConfiguration)->Void={config in config.protocolClasses=[ReferenceDASHAudioFixtureProtocol.self]}
+        let apiConfig=URLSessionConfiguration.ephemeral
+        config(apiConfig) // All accidental API requests fail locally; never issue real network.
+        let catalog=DesktopCatalog(account:account,configuration:apiConfig,referenceAuthority:.init(defaults:.standard,accountPolicy:{
+            .init(multiAccountEnabled:true,guestModeEnabled:false,privacyGeneration:0)
+        }))
+        let auth=catalog.snapshot(),network=SharedDeclaredPlaybackNetworkSelection.current()
         let scope=PlaybackCDNRouteHealthScope.current()
-        let network=SharedDeclaredPlaybackNetworkSelection.current()
-        let plan=MacDeclaredPlaybackPlan(scope:scope,credentialVersion:1,accountMID:17,videoCandidates:[videoURL],
+        XCTAssertTrue(auth.isLoggedIn)
+        let movie=Movie(bvid:"BV17x411w7KC",title:"reference fixture",pic:nil,owner:nil,startupCID:111)
+        let raw=PlayURLData(code:nil,message:nil,durl:nil,dash:.init(duration:10,video:[video],audio:[audio]),
+            quality:80,acceptQuality:[80],acceptDescription:nil,supportFormats:nil,lastPlayTime:nil,lastPlayCID:nil)
+        let manifest=MacRenditionManifest(bvid:movie.bvid,cid:111,data:raw,expiresAt:Date().addingTimeInterval(600),
+            backup:PlaybackAudioURLPolicy.stored(),cellular:CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
+        let plan=MacDeclaredPlaybackPlan(scope:scope,credentialVersion:auth.version,accountMID:auth.accountMID,videoCandidates:[videoURL],
             audioCandidates:[audioURL],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:true,
-            variant:variant,networkSelection:network)
+            variant:variant,manualManifest:manifest,networkSelection:network,streamSource:.stored())
+        XCTAssertTrue(catalog.isCurrentSelection(plan))
+        return .init(plan:plan,catalog:catalog,movie:movie,cid:111,videoURL:videoURL,audioURL:audioURL,config:config)
+    }
+
+    @MainActor private func referenceSessionID(_ attempt:MPVDirectVideoOpenReceipt.Attempt,bvid:String)->String {
+        switch attempt {case .desktop(let id):return id.uuidString;case .mobile(let generation):return "\(bvid)-\(generation)"}
+    }
+
+    @MainActor func testActualMacReferenceOwnerRunsOneHTTPAudioAndVideoProducerBeforeSingleNativeGrant() async throws {
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
         for nativeAttempt in [MPVDirectVideoOpenReceipt.Attempt.desktop(UUID()),.mobile(13)] {
             ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
-            let relayScope=try MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:video,selectedVideoURL:videoURL,
-                sessionID:UUID().uuidString,accountScope:"17|1",cdnPreference:network.preference,
-                usesAutomaticSelection:network.isAutomatic,approvedDeclaredOrder:[videoURL]).get()
+            let session=referenceSessionID(nativeAttempt,bvid:fixture.movie.bvid)
+            let relayScope=try SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:fixture.videoURL,
+                sessionID:session,excluded:[]).get()
             let upstream=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
                 handler:{_,_ in .chunks([Data([65])],terminalError:nil)})
             let relay=try MPVStableVideoRangeRelay(scope:relayScope,httpHeaders:[:],transport:upstream)
             defer{relay.stop()}
             let owner=SharedReferenceDASHPreparation(plan:plan,mediaID:UUID(),attempt:UUID(),nativeAttempt:nativeAttempt)
-            let configure:@Sendable(URLSessionConfiguration)->Void={config in config.protocolClasses=[ReferenceDASHAudioFixtureProtocol.self]}
-            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:configure))
-            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:configure),"Repeated admission cannot start another HTTP")
+            let recovery=SharedReferenceDASHRecoveryOwner(mediaID:owner.mediaID,movie:fixture.movie,cid:fixture.cid,catalog:fixture.catalog)
+            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:fixture.config))
+            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:fixture.config),"Repeated admission cannot start another HTTP")
             XCTAssertNotNil(owner.beginVideo(relay))
             XCTAssertNotNil(owner.beginVideo(relay),"Repeated admission cannot start another video preflight")
-            let join=await owner.collect(observeEarlyAudio:false,ownerCurrent:{true},onEarlyAudio:{_ in .wait})
-            guard case .video(let videoResult,_)=join else{return XCTFail("Actual video producer did not complete")}
-            let local=try XCTUnwrap(videoResult.url)
-            guard case .ready(let selectedVideo)=owner.resolveVideo(local:local,excluded:[],ownerCurrent:true,cleanAlternate:{nil})
-            else{return XCTFail("Actual strict local relay was not admitted")}
-            let actualAudio=await owner.awaitOwnedAudio(ownerCurrent:{true})
-            let checked=try XCTUnwrap(actualAudio)
-            XCTAssertEqual(checked.outcome.audioFiles,[audioURL.absoluteString])
+            let prepared=try await owner.execute(recovery:recovery,initialDirectURL:nil,initialExcludedVideo:[],
+                relaySessionID:session,metricsID:fixture.movie.bvid,deadline:CACurrentMediaTime()+2,
+                ownerCurrent:{fixture.catalog.isCurrentSelection($0)},foregroundProof:{false},securityOwner:{true},
+                nativeOwner:{_ in nil},onPlanCommit:{_,_ in XCTFail("No recovery permitted on healthy fixture");return false},
+                onRound:{_ in XCTFail("Unexpected replacement producer")},onRelay:{_ in XCTFail("Unexpected relay replacement")},
+                onVideoFailures:{_ in XCTFail("Healthy fixture cannot publish an excluded route")})
+            XCTAssertTrue(prepared.owner===owner)
+            XCTAssertTrue(prepared.relay===relay)
+            XCTAssertEqual(prepared.anchor,fixture.videoURL)
+            XCTAssertEqual(prepared.selection.audioFiles,[fixture.audioURL])
+            XCTAssertEqual(prepared.audio.outcome.audioFiles,[fixture.audioURL.absoluteString])
+            XCTAssertEqual(recovery.refreshAttempts,0)
             XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
             XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"])
-            let actualReceipt=SharedReferenceDASHPreparation.audioReceipt(plan,checked)
             let foreign=SharedAudioAttemptReceipt(admitted:[])
-            guard case .stale=owner.prepare(video:selectedVideo,receipt:foreign,ownerCurrent:true)
-            else{return XCTFail("A foreign receipt cannot stage this owner")}
-            guard case .submit(let grant)=owner.prepare(video:selectedVideo,receipt:actualReceipt,ownerCurrent:true)
-            else{return XCTFail("Exact producer results did not stage a grant")}
-            XCTAssertFalse(owner.take(selection:grant,ownerCurrent:false,actualRelay:relay))
-            XCTAssertFalse(owner.take(selection:grant,ownerCurrent:true,actualRelay:nil))
-            XCTAssertTrue(owner.take(selection:grant,ownerCurrent:true,actualRelay:relay))
-            XCTAssertFalse(owner.take(selection:grant,ownerCurrent:true,actualRelay:relay))
-            XCTAssertNil(owner.beginAudio(debugConfigureSession:configure))
+            guard case .stale=owner.prepare(video:prepared.selection.video,receipt:foreign,ownerCurrent:true)
+            else{return XCTFail("A foreign receipt cannot read this owner's existing grant")}
+            XCTAssertFalse(owner.take(selection:prepared.selection,ownerCurrent:false,actualRelay:relay))
+            XCTAssertFalse(owner.take(selection:prepared.selection,ownerCurrent:true,actualRelay:nil))
+            XCTAssertTrue(owner.take(selection:prepared.selection,ownerCurrent:true,actualRelay:relay))
+            XCTAssertFalse(owner.take(selection:prepared.selection,ownerCurrent:true,actualRelay:relay))
+            XCTAssertNil(owner.beginAudio(debugConfigureSession:fixture.config))
             XCTAssertNil(owner.beginVideo(relay))
-            owner.retire()
         }
     }
+
+    @MainActor func testActualReferenceExecuteRejectsExcludedInitialDirectAndRetiresWithoutHTTP() async throws {
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
+        for nativeAttempt in [MPVDirectVideoOpenReceipt.Attempt.desktop(UUID()),.mobile(14)] {
+            ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+            let session=referenceSessionID(nativeAttempt,bvid:fixture.movie.bvid)
+            guard case .failure=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:fixture.videoURL,
+                    sessionID:session,excluded:[fixture.videoURL]) else{return XCTFail("Excluded exact primary must not resolve relay scope")}
+            let owner=SharedReferenceDASHPreparation(plan:plan,mediaID:UUID(),attempt:UUID(),nativeAttempt:nativeAttempt)
+            let recovery=SharedReferenceDASHRecoveryOwner(mediaID:owner.mediaID,movie:fixture.movie,cid:fixture.cid,catalog:fixture.catalog)
+            do {
+                _=try await owner.execute(recovery:recovery,initialDirectURL:fixture.videoURL,initialExcludedVideo:[fixture.videoURL],
+                    relaySessionID:session,metricsID:fixture.movie.bvid,deadline:CACurrentMediaTime()+2,
+                    ownerCurrent:{fixture.catalog.isCurrentSelection($0)},foregroundProof:{false},securityOwner:{true},nativeOwner:{_ in nil},
+                    onPlanCommit:{_,_ in XCTFail("Rejected scope cannot replace plan");return false},onRound:{_ in XCTFail("Rejected scope cannot start another producer")},
+                    onRelay:{_ in XCTFail("Rejected scope cannot publish relay")},onVideoFailures:{_ in XCTFail("Local policy is not transport failure")})
+                XCTFail("Excluded direct seed unexpectedly returned a native grant")
+            }catch SharedReferenceDASHPreparation.Failure.noVideoDeclaration {}
+            XCTAssertEqual(recovery.refreshAttempts,0)
+            XCTAssertTrue(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0}.isEmpty)
+            XCTAssertNil(owner.beginAudio(debugConfigureSession:fixture.config),"Rejected owner must retire")
+        }
+    }
+
+    @MainActor func testActualReferenceExecuteRetiresOwnerDuringHeldRangeWithoutRecoveryOrGrant() async throws {
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
+        for nativeAttempt in [MPVDirectVideoOpenReceipt.Attempt.desktop(UUID()),.mobile(15)] {
+            ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+            let session=referenceSessionID(nativeAttempt,bvid:fixture.movie.bvid)
+            let relayScope=try SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:fixture.videoURL,
+                sessionID:session,excluded:[]).get()
+            let upstream=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+                handler:{_,_ in .delayedChunks([Data([65])],delayMilliseconds:200,terminalError:nil)})
+            let relay=try MPVStableVideoRangeRelay(scope:relayScope,httpHeaders:[:],transport:upstream)
+            defer{relay.stop()}
+            let owner=SharedReferenceDASHPreparation(plan:plan,mediaID:UUID(),attempt:UUID(),nativeAttempt:nativeAttempt)
+            let recovery=SharedReferenceDASHRecoveryOwner(mediaID:owner.mediaID,movie:fixture.movie,cid:fixture.cid,catalog:fixture.catalog)
+            let current=OSAllocatedUnfairLock(initialState:true)
+            XCTAssertNotNil(owner.beginAudio(debugConfigureSession:fixture.config))
+            XCTAssertNotNil(owner.beginVideo(relay))
+            let task=Task { @MainActor in
+                try await owner.execute(recovery:recovery,initialDirectURL:nil,initialExcludedVideo:[],
+                    relaySessionID:session,metricsID:fixture.movie.bvid,deadline:CACurrentMediaTime()+2,
+                    ownerCurrent:{ _ in current.withLock{$0} },foregroundProof:{false},securityOwner:{current.withLock{$0}},nativeOwner:{_ in nil},
+                    onPlanCommit:{_,_ in XCTFail("Retired owner cannot replace plan");return false},onRound:{_ in XCTFail("Retired owner cannot open another producer")},
+                    onRelay:{_ in XCTFail("Retired owner cannot publish relay")},onVideoFailures:{_ in XCTFail("Retirement is not route failure")})
+            }
+            for _ in 0..<100 {
+                if !upstream.recordedRanges.isEmpty { break }
+                try await Task.sleep(nanoseconds:5_000_000)
+            }
+            XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"],"Observe actual first Range before retirement")
+            current.withLock{$0=false}
+            do {_=try await task.value;XCTFail("Retired owner cannot publish a native grant")}
+            catch SharedReferenceDASHPreparation.Failure.ownerRetired {}
+            XCTAssertEqual(recovery.refreshAttempts,0)
+            XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+            XCTAssertNil(owner.beginAudio(debugConfigureSession:fixture.config))
+            XCTAssertNil(owner.beginVideo(relay))
+            XCTAssertNil(relay.preNativeRetainedPlaybackURL(networkGeneration:plan.scope.networkGeneration))
+        }
+    }
+
 #endif
 
     private let wifiEnv = PlaybackEnvironment(
