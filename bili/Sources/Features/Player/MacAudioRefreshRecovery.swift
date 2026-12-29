@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 
 extension MacDeclaredPlaybackPlan {
     /// Exact signed URLs from confirmed probes or bounded attempted native audio opens, scoped to one media owner.
@@ -68,6 +69,13 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
     }
     static func matchesPreparedPlan(_ prepared:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan,
         compatibility:Bool=false)->Bool {
+        matchesPlanIdentity(prepared,next,compatibility:compatibility) &&
+            next.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true
+    }
+    /// Compare the exact old declaration for owner/recovery, including an
+    /// expired signature. Reuse still requires matchesPreparedPlan instead.
+    static func matchesPlanIdentity(_ prepared:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan,
+        compatibility:Bool=false)->Bool {
         prepared.variant==next.variant && prepared.scope==next.scope
             && prepared.credentialVersion==next.credentialVersion && prepared.accountMID==next.accountMID
             && prepared.networkSelection==next.networkSelection && prepared.streamSource==next.streamSource
@@ -78,7 +86,6 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
             && prepared.manualManifest?.bvid==next.manualManifest?.bvid
             && prepared.manualManifest?.cid==next.manualManifest?.cid
             && prepared.manualManifest?.expiresAt==next.manualManifest?.expiresAt
-            && next.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true
             && prepared.audioCompatibilityFallbackStreamIDs==next.audioCompatibilityFallbackStreamIDs
             && prepared.audioContinuitySettings==next.audioContinuitySettings
             && prepared.usesAudioCompatibilityFallback==compatibility && next.usesAudioCompatibilityFallback==compatibility
@@ -111,7 +118,7 @@ nonisolated enum MacRetainedAudioCompatibilityPolicy {
 /// before video preflight finishes. No incomplete/timeout/native evidence.
 nonisolated enum MacEarlyTerminalAudioFirstPolicy {
     static var enabled:Bool {
-#if os(macOS) && !DEBUG
+#if !DEBUG
         true
 #elseif DEBUG
         UserDefaults.standard.bool(forKey:"experimentalEarlyTerminalAudioFirst")
@@ -359,5 +366,188 @@ nonisolated enum MacMPVRecoveryPolicy {
                 SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(
                     candidates, healthSummary: healthSummary)
             })
+    }
+}
+
+
+/// Reference media-owner recovery. This is the Mac WindowState decision order,
+/// budget and exact Catalog routes, executed by either native adapter. It owns
+/// one refresh, the actual compatibility history and the separately proved
+/// alternate lane; no other caller can reserve another recovery while pending.
+@MainActor final class SharedReferenceDASHRecoveryOwner {
+    enum Action {
+        case refresh(confirmed:Bool)
+        case compatible(MacDeclaredPlaybackPlan)
+        case alternate(MPVExhaustedAudioLaneRecovery.Reservation)
+    }
+    struct Ticket {
+        let id:UUID
+        let plan:MacDeclaredPlaybackPlan
+        let receipt:SharedAudioAttemptReceipt
+        let action:Action
+        let source:String
+        let cdn:SharedDeclaredPlaybackNetworkSelection
+        let videoHost:String?
+    }
+    struct Resolution {
+        let plan:MacDeclaredPlaybackPlan
+        let retainedVideo:SharedAudioRecoveryVideoRetention.Receipt?
+        let action:String
+    }
+    let mediaID:UUID
+    let movie:Movie
+    let cid:Int
+    let catalog:DesktopCatalog
+    private(set) var refreshAttempts=0
+    private(set) var compatibilityHistory=MPVAudioCompatibilityHistory()
+    private(set) var failedURLs=Set<URL>()
+    private(set) var refreshHadGenuineExhaustion=false
+    private var coordinator=VideoDetailPlaybackRecoveryCoordinator()
+    private var outstanding:UUID?
+    private var retired=false
+
+    init(mediaID:UUID,movie:Movie,cid:Int,catalog:DesktopCatalog){
+        self.mediaID=mediaID;self.movie=movie;self.cid=cid;self.catalog=catalog
+    }
+    func retire(){retired=true;outstanding=nil}
+    func isCurrent(plan:MacDeclaredPlaybackPlan,ownerCurrent:Bool)->Bool {
+        !retired && ownerCurrent && !movie.isPGC && plan.manualManifest?.bvid==movie.bvid &&
+            plan.manualManifest?.cid==cid && catalog.isCurrentSelection(plan)
+    }
+    func mayEarlyRecover(plan:MacDeclaredPlaybackPlan,result:MacAudioPrecheckResult,ownerCurrent:Bool,
+                         ordinaryJoinStarted:Bool,deadline:Double)->Bool {
+        guard MacEarlyTerminalAudioFirstPolicy.enabled,isCurrent(plan:plan,ownerCurrent:ownerCurrent),
+              outstanding==nil,refreshAttempts==0,compatibilityHistory.attempts==0,!plan.usesAudioCompatibilityFallback,
+              plan.scope.networkClass=="wifi",plan.networkSelection.isAutomatic,plan.networkSelection.excludeBiliMCDN,
+              !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
+              NetworkPathSnapshot.shared.networkUnavailable != true,
+              plan.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true,
+              result.verifiedPlayableURLs.isEmpty,result.outcome.deferredInitialPrimary==nil,result.outcome.audioFiles.isEmpty,
+              (result.outcome.fallbackAudio ?? []).isEmpty,result.compatiblePrepared==nil,
+              result.consumedCompatibleProof==nil,result.committedCompatiblePlan==nil else{return false}
+        let receipt=SharedReferenceDASHPreparation.audioReceipt(plan,result)
+        let available=MacAudioRefreshRecoveryBudget.allows(attempts:refreshAttempts,isLoading:false,current:true,
+            automatic:plan.networkSelection.permits(.current()),networkUnavailable:false,
+            hasExactRepresentation:MacRenditionKey(plan.variant) != nil)
+        return MacEarlyTerminalAudioFirstPolicy.allows(receipt:receipt,stream:plan.variant.audioStream,
+            runnable:plan.audioCandidates,denied302:result.exactDenied302URLs,
+            allUnavailable:result.outcome.allConfirmedUnavailable,ownerPreparing:true,ordinaryJoinStarted:ordinaryJoinStarted,
+            exactContext:true,refreshBudgetAvailable:available,now:CACurrentMediaTime(),deadline:deadline)
+    }
+
+    /// Reserve synchronously before any await/network operation. A rejected
+    /// callback cannot consume or refund a pending owner's budget.
+    func reserve(plan:MacDeclaredPlaybackPlan,receipt:SharedAudioAttemptReceipt,source:String,
+                 preferredVideoHost:String?,ownerCurrent:Bool,editingSeek:Bool)->Ticket? {
+        guard isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,!editingSeek else{return nil}
+        let hasCurrentReceipt=receipt.isValid && receipt.matchesDeclaredStream(plan.variant.audioStream)
+        let confirmed=hasCurrentReceipt && receipt.authorizesCompatibleAudio(for:plan.variant.audioStream)
+        let secondProbeOnly=hasCurrentReceipt && receipt.authorizesSecondCompatibleAudio(for:plan.variant.audioStream)
+        let currentFailures=hasCurrentReceipt ? receipt.exactFailedURLs:[]
+        failedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(currentFailures,declared:plan.audioCandidates))
+        let cdn=plan.networkSelection
+        let exact=MacRenditionKey(plan.variant)
+        let eligible=MacAudioRefreshRecoveryBudget.allows(attempts:refreshAttempts,isLoading:false,
+            current:catalog.isCurrentSelection(plan),automatic:cdn.permits(.current()),
+            networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable==true,
+            hasExactRepresentation:exact != nil && plan.manualManifest != nil)
+        let decision=MacMPVRecoveryPolicy.recoveryDecision(message:DASHAudioRecovery.exhausted,
+            reason:MacMPVRecoveryPolicy.externalAudioExhaustedReason(),failedVariantID:plan.variant.id,
+            selectedVariantID:plan.variant.id,hasFallbackVariant:false,playURLIsLoading:false,
+            recoveryAttemptCount:refreshAttempts,maxRecoveryReloadAttempts:1,
+            isPlaybackInvalidatedForNavigation:false,hasPendingNavigationInterruption:false,
+            canRequestBoundedPlayURLRefresh:eligible,coordinator:&coordinator)
+        guard decision.shouldHandleFailure else{return nil}
+        let action:Action
+        if decision.action == .exhausted,confirmed,
+           (!plan.usesAudioCompatibilityFallback || plan.audioContinuitySettings != nil || secondProbeOnly),
+           MacAudioCompatibilityRecoveryBudget.allows(freshAttempts:refreshAttempts,
+                compatibilityAttempts:compatibilityHistory.attempts,current:catalog.isCurrentSelection(plan),
+                automatic:cdn.permits(.current()),networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable==true,
+                runnable:plan.audioCandidates,attemptedFailures:failedURLs,knownFailed:plan.knownFailedAudioCandidates,
+                secondProbeOnlyExhaustion:secondProbeOnly),
+           let failed=plan.variant.audioStream,compatibilityHistory.mayConsider(failed:failed,receipt:receipt),
+           let next=catalog.compatibilityAudioRecoveryPlan(movie:movie,cid:cid,original:plan,
+                excludedAudioURLs:failedURLs.union(compatibilityHistory.failedURLs),cdnConfiguration:cdn,
+                excludedSpecs:compatibilityHistory.visitedSpecs,allowSecond:compatibilityHistory.attempts==1,
+                preferredAudioVideoHost:preferredVideoHost),let replacement=next.variant.audioStream,
+           catalog.isCurrentSelection(next),compatibilityHistory.commit(failed:failed,replacement:replacement,receipt:receipt){
+            action = .compatible(next)
+        }else if decision.action == .reloadPlayURL {
+            refreshHadGenuineExhaustion=confirmed
+            if let stream=plan.variant.audioStream,receipt.admittedURLs==Set(plan.audioCandidates){
+                compatibilityHistory.noteInitialRefreshExhaustion(failed:stream,receipt:receipt,
+                    origin:plan.manualManifest?.data.audioRecoveryLaneOrigin)
+            }
+            refreshAttempts+=1
+            action = .refresh(confirmed:confirmed)
+        }else if decision.action == .exhausted,secondProbeOnly,refreshHadGenuineExhaustion,refreshAttempts==1,
+           let failed=plan.variant.audioStream,let manifest=plan.manualManifest,
+           receipt.admittedURLs==Set(plan.audioCandidates),
+           let origin=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,
+                accountMID:plan.accountMID,credentialVersion:plan.credentialVersion,networkGeneration:plan.scope.networkGeneration,
+                configured:plan.streamSource,authenticated:catalog.snapshot().isLoggedIn),
+           let alternate=compatibilityHistory.reserveAlternateLane(failed:failed,receipt:receipt,originScope:origin,
+                freshOrigin:manifest.data.audioRecoveryLaneOrigin,advertised:manifest.data.dash?.audio ?? [],
+                excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN){
+            action = .alternate(alternate)
+        }else{return nil}
+        let token=UUID();outstanding=token
+        return .init(id:token,plan:plan,receipt:receipt,action:action,source:source,cdn:cdn,videoHost:preferredVideoHost)
+    }
+
+    /// A retained listener is only for a compatible same signed video. A fresh
+    /// URL or alternate API lane always starts a new video declaration.
+    func resolve(_ ticket:Ticket,relay:MPVStableVideoRangeRelay?,nativeOwner:SharedAudioRecoveryVideoRetention.Owner?,
+                 currentRound:Int,prefetched:MacEarlyAudioFreshResult?=nil,
+                 ownerCurrent:@escaping @MainActor @Sendable()->Bool) async throws ->Resolution {
+        guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()) else{throw CatalogError.changedScope}
+        defer{if outstanding==ticket.id{outstanding=nil}}
+        let next:MacDeclaredPlaybackPlan
+        let label:String
+        var retention:SharedAudioRecoveryVideoRetention.Receipt?
+        switch ticket.action {
+        case .refresh(let confirmed):
+            label="refreshExactRendition"
+            var refreshed=try await catalog.freshAudioRecoveryPlan(movie:movie,cid:cid,original:ticket.plan,
+                excludedAudioURLs:failedURLs,cdnConfiguration:ticket.cdn,entryIntent:.recovery,
+                audioHasConfirmedExhaustion:confirmed,prefetched:prefetched,preferredAudioVideoHost:ticket.videoHost,
+                ownerIsCurrent:ownerCurrent)
+            try Task.checkCancellation()
+            guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()),
+                  catalog.isCurrentSelection(refreshed) else{throw CatalogError.changedScope}
+            if ticket.source=="earlyConfirmed302",ticket.videoHost==nil,refreshed.redirectTrapContext==nil,
+               let prior=ticket.plan.redirectTrapContext,let data=refreshed.manualManifest?.data {
+                var carried=MacRedirectTrapContext(data:data,codec:prior.codec,isCellularNetwork:prior.isCellularNetwork,probeEvidence:prior.probeEvidence)
+                carried.consumedAlternates=prior.consumedAlternates;refreshed.redirectTrapContext=carried
+            }
+            if refreshed.usesAudioCompatibilityFallback,let old=ticket.plan.variant.audioStream,
+               let new=refreshed.variant.audioStream,!MPVAudioCompatibilityPolicy.sameSpec(old,new) {
+                guard compatibilityHistory.commit(failed:old,replacement:new,receipt:ticket.receipt) else{throw CatalogError.unsupported}
+            }
+            next=refreshed
+        case .compatible(let prepared):
+            label="compatibleAudio"
+            next=prepared
+            if ticket.source=="precheck",let relay,let owner=nativeOwner,
+               let previous=MacPreNativeVideoRetentionPolicy.audioRound(ticket.plan,bvid:movie.bvid,cid:cid),
+               let upcoming=MacPreNativeVideoRetentionPolicy.audioRound(next,bvid:movie.bvid,cid:cid),
+               SharedAudioRecoveryVideoRetention.mayRetain(previous:previous,next:upcoming,exhausted:ticket.receipt,
+                    owner:owner,currentRound:currentRound,ownerCurrent:ownerCurrent()) {
+                retention=SharedAudioRecoveryVideoRetention.issue(previous:previous,next:upcoming,exhausted:ticket.receipt,
+                    owner:owner,currentRound:currentRound,ownerCurrent:ownerCurrent(),
+                    verifiedRelayURL:relay.preNativeRetainedPlaybackURL(networkGeneration:ticket.plan.scope.networkGeneration))
+            }
+        case .alternate(let reservation):
+            label="alternateExhaustedLane"
+            next=try await catalog.alternateExhaustedAudioPlan(movie:movie,cid:cid,original:ticket.plan,
+                reservation:reservation,cdnConfiguration:ticket.cdn,preferredAudioVideoHost:ticket.videoHost,ownerIsCurrent:ownerCurrent)
+        }
+        try Task.checkCancellation()
+        guard outstanding==ticket.id,isCurrent(plan:ticket.plan,ownerCurrent:ownerCurrent()),
+              catalog.isCurrentSelection(next),next.manualManifest?.bvid==movie.bvid,next.manualManifest?.cid==cid,
+              next.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true,
+              MacRenditionKey(next.variant)==MacRenditionKey(ticket.plan.variant),!next.videoCandidates.isEmpty else{throw CatalogError.changedScope}
+        return .init(plan:next,retainedVideo:retention,action:label)
     }
 }
