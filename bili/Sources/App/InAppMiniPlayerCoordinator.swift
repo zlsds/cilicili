@@ -458,8 +458,8 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         else { return nil }
         return claimVerifiedSession(session)
     }
-    func claimExplicitOfflineSession(_ route:ExplicitOfflineRetainedRoute)->SystemMiniPlayerCoordinator.RetainedSession? {
-        guard let session=activeSession,SystemMiniPlayerCoordinator.matchesExplicitOffline(session:session,route:route) else{return nil}
+    func claimExplicitOfflineSession(_ route:ExplicitOfflineRetainedRoute,store:OfflineVideoCacheStore = .shared)->SystemMiniPlayerCoordinator.RetainedSession? {
+        guard let session=activeSession,SystemMiniPlayerCoordinator.matchesExplicitOffline(session:session,route:route,store:store) else{return nil}
         return claimVerifiedSession(session)
     }
     private func claimVerifiedSession(_ session:SystemMiniPlayerCoordinator.RetainedSession)->SystemMiniPlayerCoordinator.RetainedSession? {

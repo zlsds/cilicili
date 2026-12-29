@@ -98,10 +98,10 @@ import UIKit
     func claimSessionIfMatching(for targetVideo: VideoItem,explicitCID:Int?=nil) -> RetainedSession? {
         claimMatchingSession { Self.matches(session: $0, targetVideo: targetVideo,explicitCID:explicitCID) }
     }
-    func claimExplicitOfflineSession(_ route:ExplicitOfflineRetainedRoute)->RetainedSession? {
+    func claimExplicitOfflineSession(_ route:ExplicitOfflineRetainedRoute,store:OfflineVideoCacheStore = .shared)->RetainedSession? {
         // A stale local restoration must not stop an unrelated newer PiP.
-        guard let session=activeSession,Self.matchesExplicitOffline(session:session,route:route) else{return nil}
-        return claimMatchingSession{Self.matchesExplicitOffline(session:$0,route:route)}
+        guard let session=activeSession,Self.matchesExplicitOffline(session:session,route:route,store:store) else{return nil}
+        return claimMatchingSession{Self.matchesExplicitOffline(session:$0,route:route,store:store)}
     }
     private func claimMatchingSession(_ predicate: (RetainedSession) -> Bool) -> RetainedSession? {
         guard let session = activeSession else { return nil }
