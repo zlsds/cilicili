@@ -1659,13 +1659,19 @@ nonisolated struct MacRelatedReturnStack {
                         "tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","reason":terminal.reason,
                         "disposition":rejected?.disposition.rawValue ?? "unknown","approvedCount":scope.approvedURLs.count,
                         "confirmedFailedCount":terminal.confirmedFailures.count,
+                        "confirmedCoverage":terminal.hasCurrentConfirmedCoverage,
                         "cdnMode":plan.networkSelection.mode,"elapsedMs":elapsed]
                     if let code=rejected?.statusCode{fields["httpStatus"]=code}
                     MacPlaybackDiagLogger.write(fields)
                     self.recordTerminalStartupFailure("videoPreflightRejected: \(terminal.reason)")
                     self.pendingNativeURL=nil;self.stopRelay(next:.terminal)
-                    self.relayStage=terminal.hasCurrentTransient ? "节点暂不可用":"确认节点不可用"
-                    self.playbackIssue=terminal.hasCurrentTransient ? "当前线路暂不可用，请重试":"已确认不可播放的线路，未盲目重连。"
+                    if terminal.hasCurrentTransient {
+                        self.relayStage="节点暂不可用";self.playbackIssue="当前线路暂不可用，请重试"
+                    }else if terminal.hasCurrentConfirmedCoverage {
+                        self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
+                    }else{
+                        self.relayStage="线路校验未完成";self.playbackIssue="没有通过当前线路校验的可用地址，请重试。"
+                    }
                     self.ready=false;self.loadingPlayback=false;return
                 }
             }
@@ -1673,10 +1679,23 @@ nonisolated struct MacRelatedReturnStack {
                 beginExperimentalAudioProof(origin:origin,precheck:precheck,relay:relay)
             }
         }catch{
-            // Listener construction failure is not evidence the media route is bad. Match
-            // shared fallback's unknown-primary behavior, not an independent negative vote.
+            // This is a local listener failure, not signed route evidence.
+            // Use the same scoped declaration admission as mobile; never score
+            // the initializer failure or reopen an already excluded candidate.
+            let directAdmission:SharedRelayStartupExecution.VideoRouteAdmission<Void>=SharedRelayStartupExecution.resolveVideo(
+                localURL:nil,pinnedAnchor:nil,approvedURLs:scope.approvedURLs,evidence:[:],
+                excludedURLs:confirmedUnplayableVideoURLs,isAutomaticSelection:scope.isAutomaticSelection,
+                excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+                ownerCurrent:generation==mediaID && nativeGeneration==attempt && nativeSession.ownsPreparation(attempt)
+                    && catalog.isCurrentSelection(plan),cleanAlternate:{nil})
+            guard case .direct(let declared)=directAdmission else{
+                guard generation==mediaID,nativeGeneration==attempt else{return}
+                self.stopRelay(next:.terminal);self.loadingPlayback=false;self.ready=false
+                self.relayStage="线路校验未完成";self.playbackIssue="没有通过当前线路校验的可用地址，请重试。";return
+            }
             beginInitialAudioPrecheck()
-            relayStage="中继不可用 · 直连";launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt)
+            relayStage="中继不可用 · 直连";pendingNativeURL=declared;selectedRoute = .selected(url:declared)
+            launchNative(url:declared,relay:nil,mediaID:mediaID,attempt:attempt)
         }
     }
     /// Only the initial, owned audio probe may move its already-bounded fresh
