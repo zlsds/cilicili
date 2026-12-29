@@ -101,6 +101,10 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         case disabled, notVideo, live, noRepresentation, selectedURLDisallowed, selectedNotAdvertised
     }
 
+    static func declaredRepresentationID(_ stream:DASHStream)->String {
+        "id=\(stream.id.map(String.init) ?? "-");codecs=\(stream.codecs ?? "-");bw=\(stream.bandwidth.map(String.init) ?? "-")"
+    }
+
 #if os(iOS)
     @MainActor
     static func make(
@@ -193,7 +197,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
                 && seen.insert($0).inserted
         }
 
-        let repID = "id=\(stream.id.map(String.init) ?? "-");codecs=\(stream.codecs ?? "-");bw=\(stream.bandwidth.map(String.init) ?? "-")"
+        let repID = declaredRepresentationID(stream)
         return .success(MPVStableVideoRangeRelayScope(
             sessionID: sessionID,
             accountScope: accountScope,

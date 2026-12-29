@@ -1767,7 +1767,11 @@ extension VideoDetailViewModel {
             let replacementHost=replacement.url.host?.lowercased(),!failedHosts.contains(replacementHost)
         else{return false}
         let variant=failedVariant.replacingAudio(stream:replacement.stream,url:replacement.url)
-        guard noDeclaredCandidatesAttemptOwner.commitImmediateRedirectCompatibility(for:key,scope:scope,
+        // Same shared declaration boundary used by Mac's retained-round
+        // owner. This mobile caller has no retained native Relay capability:
+        // it must rebuild the player below, never transfer an old local URL.
+        guard SharedAudioRecoveryVideoRetention.sameVideoRendition(failedVariant,variant),
+              noDeclaredCandidatesAttemptOwner.commitImmediateRedirectCompatibility(for:key,scope:scope,
             previous:failedVariant,replacement:variant,receipt:receipt) else{return false}
         let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
         let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
@@ -1800,7 +1804,11 @@ extension VideoDetailViewModel {
                 })
         else{return false}
         let variant=failedVariant.replacingAudio(stream:replacement.stream,url:replacement.url)
-        guard noDeclaredCandidatesAttemptOwner.consumeAudioCompatibility(for:key,scope:scope,variant:failedVariant,
+        // Same shared declaration boundary used by Mac's retained-round
+        // owner. This mobile caller has no retained native Relay capability:
+        // it must rebuild the player below, never transfer an old local URL.
+        guard SharedAudioRecoveryVideoRetention.sameVideoRendition(failedVariant,variant),
+              noDeclaredCandidatesAttemptOwner.consumeAudioCompatibility(for:key,scope:scope,variant:failedVariant,
             replacement:variant,receipt:receipt) else{return false}
         let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
         let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
