@@ -16,6 +16,7 @@ nonisolated struct VideoDetailPlaybackOptions: Equatable, Sendable {
     /// Only supplied by a typed playback-link route after authoritative part validation.
     var initialSelectedPageCID:Int?=nil
     var foregroundLinkReceipt: SharedForegroundLinkReceipt? = nil
+    var macReferenceReceipt:MobileMacReferencePlaybackReceipt?=nil
     static let performanceTest = VideoDetailPlaybackOptions(
         recordsPlaybackHistory: false, resumesPlaybackHistory: false, usesStartupCaches: false)
 }
@@ -899,6 +900,7 @@ extension UIApplication {
     var pageLoadingToken, detailLoadingToken, commentsLoadingToken, playVariantSwitchToken: UUID?
     var playURLLoadCoordinator = PlayURLLoadCoordinator()
     var startupPlayURLRequest: StartupPlayURLRequest?
+    var activeMacReferencePlan:MacDeclaredPlaybackPlan?
     var startupPlayURLGeneration = 0
     nonisolated struct CloudHistoryResumeFetch: Sendable {
         let id = UUID()
@@ -943,7 +945,10 @@ extension UIApplication {
     var renderStoreSyncGeneration = 0
     let detailStartupDemandFence = RootPlaybackDemandFence()
     var isPlaybackInvalidatedForNavigation = false {
-        didSet { if isPlaybackInvalidatedForNavigation { detailStartupDemandFence.invalidate() } }
+        didSet { if isPlaybackInvalidatedForNavigation {
+            detailStartupDemandFence.invalidate()
+            playbackOptions.macReferenceReceipt?.retire()
+        } }
     }
     var isPlaybackTerminatedForNavigation = false
     var isPlaybackStopPending = false
@@ -1190,6 +1195,10 @@ extension UIApplication {
     }
     func load() async {
         guard !isPlaybackInvalidatedForNavigation else { return }
+        if let reference=playbackOptions.macReferenceReceipt {
+            loadMacReferenceInitial(reference)
+            return
+        }
         prefetchSeedUploaderAvatarIfNeeded()
         if isInitialLoadInFlight { return }
         if playbackOptions.recordsPlaybackHistory { libraryStore.recordSessionWatchedVideo(bvid: detail.bvid) }
@@ -1250,6 +1259,47 @@ extension UIApplication {
         }
         await loadFullDetailAndMetadata(priority: .userInitiated)
     }
+    private func loadMacReferenceInitial(_ reference:MobileMacReferencePlaybackReceipt) {
+        guard !isPlaybackInvalidatedForNavigation else{return}
+        if activeMacReferencePlan != nil {return}
+        guard let cid=selectedCID,let plan=reference.take(bvid:detail.bvid,cid:cid),
+              let manifest=plan.manualManifest,manifest.bvid==detail.bvid,manifest.cid==cid else{
+            state = .failed("Mac 参考后端请求已失效")
+            return
+        }
+        hasStartedInitialLoad=true
+        initialLoadExecutionCount += 1
+        hasResolvedDetailMetadata=true
+        activeMacReferencePlan=plan
+        currentPlayURLData=manifest.data
+        currentPlayURLContextScope=currentPlaybackSourceContextScope()
+        playVariants=[plan.variant]
+        selectedPlayVariant=plan.variant
+        lastPlayURLSource="macReferenceShared"
+        detailLoadElapsedMilliseconds=reference.trace.detailsWorkMs.rounded().isFinite ? Int(reference.trace.detailsWorkMs.rounded()):nil
+        playURLElapsedMilliseconds=reference.trace.playURLWorkMs.rounded().isFinite ? Int(reference.trace.playURLWorkMs.rounded()):nil
+        state = .loaded
+        playURLState = .loaded
+        if let intent=startupTapIntent,StartupTapMeasurementLedger.shared.bind(intent,bvid:detail.bvid,cid:cid) {
+            StartupTapMeasurementLedger.shared.recordAPIReady(intent,bvid:detail.bvid,cid:cid,
+                cacheDisposition:reference.trace.cacheDisposition,playURLSource:"macReferenceShared",at:reference.trace.readyAt)
+            StartupTapMeasurementLedger.shared.evidence(intent,values:[
+                "backend":"macReferenceShared","referenceOwner":reference.id.uuidString,
+                "referenceProducer":String(reference.trace.producerOrder),"referenceOrigin":reference.trace.origin.rawValue,
+                "requestedQuality":String(reference.trace.requestedQuality),"selectedQuality":String(reference.trace.selectedQuality),
+                "networkEpoch":String(reference.trace.networkEpoch),"referenceJoinBudgetNs":String(reference.trace.joinBudgetNanoseconds),
+                "detailWorkMs":String(format:"%.1f",reference.trace.detailsWorkMs),
+                "playURLWorkMs":String(format:"%.1f",reference.trace.playURLWorkMs)
+            ])
+        }
+        PlayerMetricsLog.record(.manifestStage,metricsID:detail.bvid,message:
+            "backend=macReferenceShared phase=planAssigned owner=\(reference.id.uuidString) producer=\(reference.trace.producerOrder) cid=\(cid) q=\(plan.variant.quality) cache=\(reference.trace.cacheDisposition)")
+        reference.commitAssignedPlan()
+        // No old detail/PlayURL/preload/history orchestration. Shared plan
+        // is handed directly to the platform's MPV surface adapter.
+        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:0,shouldResumePlayback:true)
+    }
+
     private func resumeLoadedDetailIfNeeded() async {
         guard !isPlaybackInvalidatedForNavigation else { return }
         beginCloudHistoryResumeFetchIfNeeded()

@@ -35,6 +35,7 @@ nonisolated struct PlaybackLinkVideoPartRoute:Hashable,Sendable {
     let selectedCID:Int
     let commentAnchor:VideoCommentAnchor?
     var foregroundReceipt: SharedForegroundLinkReceipt? = nil
+    var macReferenceReceipt:MobileMacReferencePlaybackReceipt?=nil
 }
 
 nonisolated struct VideoCommentAnchor: Hashable, Sendable {
@@ -94,14 +95,26 @@ nonisolated enum AppLinkRouter {
             }
             switch submission {
             case .pgcEpisode(let id):
+                if MacReferencePlaybackMode.isEnabled {return .playbackUnavailable("参考后端尚未迁移番剧")}
                 return .pgc(PgcSeasonRoute(episodeID:id,seasonID:nil,title:"番剧",cover:nil))
             case .pgcSeason(let id):
+                if MacReferencePlaybackMode.isEnabled {return .playbackUnavailable("参考后端尚未迁移番剧")}
                 return .pgc(PgcSeasonRoute(seasonID:id,title:"番剧",cover:nil))
             case .pgcMedia:
                 return .playbackUnavailable("此链接仅包含番剧媒体编号，请复制该番剧的播放页或具体分集链接。")
             case .invalidPart:
                 return .playbackUnavailable("链接指定的分P或 CID 无效。")
             case .video(let bvid,let aid,let page,let cid):
+                if MacReferencePlaybackMode.isEnabled {
+                    do {
+                        let reference=try await api.macReferenceCoordinator.open(bvid:bvid,aid:aid,page:page,cid:cid,sourceURL:sourceURL)
+                        return await MainActor.run {
+                            .videoPart(.init(video:reference.video,selectedCID:reference.cid,
+                                commentAnchor:sourceURL.flatMap(VideoCommentAnchor.init(url:)),macReferenceReceipt:reference))
+                        }
+                    }catch is CancellationError {return .playbackUnavailable("参考后端请求已取消")}
+                    catch {return .playbackUnavailable("Mac 参考后端仅支持已迁移的从头播放 UGC DASH：\(error.localizedDescription)")}
+                }
                 let resume=sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime
                 let video:VideoItem
                 let explicitCID:Int?

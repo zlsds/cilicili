@@ -399,7 +399,10 @@ extension View {
                         startupRouteMeasurement:admitted.measurement)
                 case .part(let route):
                     VideoDetailView(seedVideo:route.video,
-                        playbackOptions:VideoDetailPlaybackOptions(initialSelectedPageCID:route.selectedCID, foregroundLinkReceipt:route.foregroundReceipt),
+                        playbackOptions:VideoDetailPlaybackOptions(recordsPlaybackHistory:route.macReferenceReceipt==nil,
+                            resumesPlaybackHistory:route.macReferenceReceipt==nil,usesStartupCaches:route.macReferenceReceipt==nil,
+                            initialSelectedPageCID:route.selectedCID, foregroundLinkReceipt:route.foregroundReceipt,
+                            macReferenceReceipt:route.macReferenceReceipt),
                         initialCommentAnchor:route.commentAnchor,startupRouteMeasurement:admitted.measurement)
                 }
             }.id(admitted.measurement.routeID).environment(
@@ -427,7 +430,10 @@ extension View {
             ).navigationHistoryRole(.video)
         }.navigationDestination(for: PlaybackLinkVideoPartRoute.self) { route in
             VideoDetailView(seedVideo:route.video,
-                playbackOptions:VideoDetailPlaybackOptions(initialSelectedPageCID:route.selectedCID, foregroundLinkReceipt:route.foregroundReceipt),
+                playbackOptions:VideoDetailPlaybackOptions(recordsPlaybackHistory:route.macReferenceReceipt==nil,
+                            resumesPlaybackHistory:route.macReferenceReceipt==nil,usesStartupCaches:route.macReferenceReceipt==nil,
+                            initialSelectedPageCID:route.selectedCID, foregroundLinkReceipt:route.foregroundReceipt,
+                            macReferenceReceipt:route.macReferenceReceipt),
                 initialCommentAnchor:route.commentAnchor).id(route).environment(
                     \.videoDetailUsesTransparentNavigationBar,usesTransparentNavigationBar
                 ).navigationHistoryRole(.video)
