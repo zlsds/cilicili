@@ -226,6 +226,52 @@ nonisolated enum BiliPlaybackLinkPartError:LocalizedError{
     case invalid
     var errorDescription:String?{"链接指定的分P或 CID 与视频不符。"}
 }
+/// The user-selected link, before /view has vouched for its identity. Constructing a
+/// plan does not start IO. An explicit part is never inferred from history or page 1.
+nonisolated struct BiliPlaybackLinkAdmission: Sendable {
+    enum Lookup {
+        case deferred(bvid: String)
+        case bvid(String)
+        case aid(Int)
+        case invalid
+    }
+    struct IdentityMismatch: Error {}
+    struct ExactPart: Equatable, Sendable {
+        let bvid: String
+        let cid: Int
+    }
+
+    let bvid: String?
+    let aid: Int?
+    let page: Int?
+    let cid: Int?
+
+    var lookup: Lookup {
+        if let bvid {
+            return aid == nil && page == nil && cid == nil ? .deferred(bvid: bvid) : .bvid(bvid)
+        }
+        if let aid { return .aid(aid) }
+        return .invalid
+    }
+
+    /// Nomination only, never authority for playback. Early network work also requires
+    /// the transport's account/network/policy and cancellation fences.
+    var overlapCandidate: ExactPart? {
+        guard let bvid, !bvid.isEmpty, let cid, cid > 0 else { return nil }
+        return ExactPart(bvid: bvid, cid: cid)
+    }
+
+    /// The only link-part result allowed through navigation. A nil result is intentional:
+    /// the caller still owns its ordinary default/history behavior.
+    func verifiedPart(actualBVID: String, actualAID: Int?, defaultCID: Int?, pages: [VideoPage]?) throws -> ExactPart? {
+        guard bvid == nil || bvid == actualBVID, aid == nil || aid == actualAID else {
+            throw IdentityMismatch()
+        }
+        return try BiliPlaybackLinkPartSelection.selectedCID(page: page, cid: cid, defaultCID: defaultCID, pages: pages)
+            .map { ExactPart(bvid: actualBVID, cid: $0) }
+    }
+}
+
 nonisolated enum BiliPlaybackLinkPartSelection {
     /// Both platforms validate the exact selected part against authoritative detail.
     static func selectedCID(page:Int?,cid:Int?,defaultCID:Int?,pages:[VideoPage]?) throws -> Int? {

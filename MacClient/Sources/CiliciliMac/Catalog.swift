@@ -2870,10 +2870,14 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         expectedAuth auth: BiliAccountCredentialSnapshot) async throws -> (Movie, Int?, ResolvedSearchDetailReceipt?) {
         guard snapshot() == auth else { throw CatalogError.changedScope }
         // Ordinary BV opens already fetch detail through the playback pipeline.
-        if let bvid, aid == nil, page == nil, cid == nil {
-            return (Movie(bvid: bvid, title: bvid, pic: nil, owner: nil), nil, nil)
+        let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:aid,page:page,cid:cid)
+        let query:[String:String]
+        switch admission.lookup {
+        case .deferred(let bvid): return (Movie(bvid:bvid,title:bvid,pic:nil,owner:nil),nil,nil)
+        case .bvid(let value): query=["bvid":value]
+        case .aid(let value): query=["aid":String(value)]
+        case .invalid: throw CatalogError.rejected
         }
-        guard let query = bvid.map({ ["bvid": $0] }) ?? aid.map({ ["aid": String($0)] }) else { throw CatalogError.rejected }
         let scope=currentStartupWarmScope(auth:auth)
         let quality=SharedPlaybackQualityPreference.storedTarget(networkClass:PlaybackEnvironment.current.networkClass)
         // When the search link already carries an explicit (bvid, cid), start the audited
@@ -2882,7 +2886,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         var parallelWBI:PreloadedSearchWBI?
         var adoptedParallelWBI=false
         defer { if !adoptedParallelWBI { parallelWBI?.cancel() } }
-        if let bvid,!bvid.isEmpty,let explicitCID=cid,explicitCID>0,scope.network.isCurrent() {
+        if let candidate=admission.overlapCandidate,scope.network.isCurrent() {
+            let bvid=candidate.bvid, explicitCID=candidate.cid
             let provisionalKey=Self.buildStartupKey(bvid:bvid,auth:auth)
             let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
             if let prepared=buildOffMainStartupWBIRequest(bvid:bvid,cid:explicitCID,queryQuality:initialQueryQuality,auth:auth,key:provisionalKey) {
@@ -2908,8 +2913,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         try Task.checkCancellation()
         guard snapshot() == auth else { throw CatalogError.changedScope }
         let movie = Movie(item)
-        guard Self.watchPage(movie) != nil,bvid==nil || item.bvid==bvid,aid==nil || item.aid==aid else{throw CatalogError.rejected}
-        let selected=try BiliPlaybackLinkPartSelection.selectedCID(page:page,cid:cid,defaultCID:item.cid,pages:item.pages)
+        guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
+        let verifiedPart:BiliPlaybackLinkAdmission.ExactPart?
+        do { verifiedPart=try admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages) }
+        catch is BiliPlaybackLinkAdmission.IdentityMismatch { throw CatalogError.rejected }
+        let selected=verifiedPart?.cid
         let key=startupKey(movie,auth:auth)
         // A changed environment, absent default CID, or PGC route is not
         // eligible for this UGC receipt; preserve the normal fetch path.

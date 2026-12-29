@@ -2,6 +2,12 @@
 
 更新于 2026-12-29（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 1155 隔离实验：共享播放链接入口（未发布）
+
+- `AppLinkRouter.playbackDestination` 与 `DesktopCatalog.resolveSearchVideo` 共用同一份查询/身份/分 P 准入，Mac 通过现有 symlink 编译这份代码。裸 BV 仍交给后续播放器；显式 AV、P 或 CID 必须经权威详情确认；页码与 CID 冲突时拒绝，绝不换集。
+- Mac 对显式 BV+CID 的点击后 WBI 与 /view 并行仍保留原来的账户、网络、非 PGC、签名及取消约束。iOS 此轮没有开启并行：现有链接路由跨页只传视频和 CID，没有携带可取消、限定范围且只能认领一次的请求凭证。不能用预缓存或通用取流请求替代。
+- 新的纯策略决策已在独立 Mac XCTest 运行四组用例，均通过；两端适配器已做 Swift 语法检查。不是完整应用编译或真机实播，无延迟收益结论。未安装、未推送。
+
 ## 2026-12-29 · `2.2.3 (1152)` 三阶段稳定性/流畅度/架构补丁合入与实播验证（`refactor/player-shared-core-1112`）
 
 - **已合入**（`f9a7d186` → `6b4e92a5` → `607fe816` → `602a9e0d` → `5580824c`，已推 `fork`）：

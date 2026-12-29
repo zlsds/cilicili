@@ -104,18 +104,22 @@ nonisolated enum AppLinkRouter {
                 let resume=sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime
                 let video:VideoItem
                 let explicitCID:Int?
-                if let bvid,page==nil,cid==nil {
+                let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:aid,page:page,cid:cid)
+                if case .deferred(let bvid)=admission.lookup {
                     explicitCID=nil
                     video=VideoItem(bvid:bvid,aid:nil,title:"正在加载",pic:nil,desc:nil,duration:nil,pubdate:nil,
                         owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil,historyResumeTime:resume)
                 }else{
                     let item:VideoItem
-                    if let bvid {item=try await api.fetchVideoDetail(bvid:bvid)}
-                    else if let aid {item=try await api.fetchVideoDetail(aid:aid)}
-                    else{return .playbackUnavailable("视频编号无效。")}
+                    switch admission.lookup {
+                    case .bvid(let value): item=try await api.fetchVideoDetail(bvid:value)
+                    case .aid(let value): item=try await api.fetchVideoDetail(aid:value)
+                    case .invalid,.deferred: return .playbackUnavailable("视频编号无效。")
+                    }
                     try Task.checkCancellation()
-                    guard bvid==nil || bvid==item.bvid,aid==nil || aid==item.aid else{return .playbackUnavailable("视频编号与返回内容不符。")}
-                    let selected=try BiliPlaybackLinkPartSelection.selectedCID(page:page,cid:cid,defaultCID:item.cid,pages:item.pages)
+                    let selected:Int?
+                    do { selected=try admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages)?.cid }
+                    catch is BiliPlaybackLinkAdmission.IdentityMismatch { return .playbackUnavailable("视频编号与返回内容不符。") }
                     explicitCID=selected
                     video=VideoItem(bvid:item.bvid,aid:item.aid,title:item.title,pic:item.pic,desc:item.desc,duration:item.duration,
                         pubdate:item.pubdate,owner:item.owner,stat:item.stat,cid:selected ?? item.cid,pages:item.pages,dimension:item.dimension,
