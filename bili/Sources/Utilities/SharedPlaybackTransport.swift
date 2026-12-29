@@ -685,6 +685,90 @@ nonisolated enum SharedBoundedPrefixProbe {
 }
 
 
+/// Fixed passive trace source classification for same-attempt startup PlayURL resolution.
+nonisolated enum StartupPlayURLTraceSource: String, Sendable, Equatable {
+    case cacheReady
+    case pending
+    case foreground
+    case unknown
+}
+
+/// Request-scoped passive monotonic HTTP resume/finish observer for exact-owner
+/// startup PlayURL / webpage requests. Strictly bound via `@TaskLocal` to the
+/// foreground fetch task; never records URLs, tokens, cookies, or account IDs,
+/// and ignores requests whose path/query identity does not match `(bvid, cid)`.
+nonisolated final class BiliPlayURLRequestTraceContext: @unchecked Sendable {
+    @TaskLocal static var current: BiliPlayURLRequestTraceContext?
+
+    struct Snapshot: Equatable, Sendable {
+        let resumeAt: Double?
+        let finishAt: Double?
+        let matchedRequestCount: Int
+    }
+
+    let expectedBVID: String
+    let expectedCID: Int
+    private struct State {
+        var resumeAt: Double?
+        var finishAt: Double?
+        var matchedRequestCount: Int = 0
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(bvid: String, cid: Int) {
+        self.expectedBVID = bvid
+        self.expectedCID = cid
+    }
+
+    static func matchesIdentity(_ request: URLRequest, bvid: String, cid: Int) -> Bool {
+        guard !bvid.isEmpty, cid > 0, let url = request.url else { return false }
+        let path = url.path
+        if path == "/x/player/wbi/playurl"
+            || path == "/x/player/playurl"
+            || path == "/pgc/player/web/playurl"
+            || path == "/pgc/player/web/v2/playurl"
+        {
+            guard let query = url.query, !query.isEmpty else { return false }
+            var foundCID: String?
+            var foundBVID: String?
+            for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
+                guard let eq = pair.firstIndex(of: "=") else { continue }
+                let k = pair[..<eq]
+                let v = pair[pair.index(after: eq)...]
+                if k == "cid" { foundCID = String(v) }
+                else if k == "bvid" { foundBVID = String(v) }
+            }
+            guard foundCID == String(cid) else { return false }
+            if let foundBVID { return foundBVID == bvid }
+            return path.hasPrefix("/pgc/")
+        }
+        if path == "/video/\(bvid)" || path == "/video/\(bvid)/" {
+            return true
+        }
+        return false
+    }
+
+    func recordResume(for request: URLRequest, at: Double = CACurrentMediaTime()) {
+        guard at.isFinite, Self.matchesIdentity(request, bvid: expectedBVID, cid: expectedCID) else { return }
+        state.withLock { s in
+            if s.resumeAt == nil { s.resumeAt = at }
+            s.matchedRequestCount += 1
+        }
+    }
+
+    func recordFinish(for request: URLRequest, at: Double = CACurrentMediaTime()) {
+        guard at.isFinite, Self.matchesIdentity(request, bvid: expectedBVID, cid: expectedCID) else { return }
+        state.withLock { s in
+            guard s.matchedRequestCount > 0 else { return }
+            s.finishAt = at
+        }
+    }
+
+    func snapshot() -> Snapshot {
+        state.withLock { Snapshot(resumeAt: $0.resumeAt, finishAt: $0.finishAt, matchedRequestCount: $0.matchedRequestCount) }
+    }
+}
+
 // Tap-to-presentation v1. Actual Metal presentation with same-generation video
 // progression is a conservative upper bound, never exact PTS/visible pixel proof.
 nonisolated struct StartupTapIntent: Equatable, Sendable {
@@ -1832,6 +1916,36 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         guard active(intent,attempt:id) else{return}
         evidence(intent,values:values)
     }
+    /// Formats a monotonic timestamp relative to `tapAt` when valid and within the
+    /// active 30s measurement window; otherwise returns explicit `"unknown"`.
+    nonisolated static func formatTraceOffset(_ at: Double?, since tapAt: Double) -> String {
+        guard let at, at.isFinite, tapAt.isFinite, at >= tapAt, at - tapAt <= 30 else { return "unknown" }
+        return String(format: "%.1f", (at - tapAt) * 1000)
+    }
+    /// Passive same-attempt PlayURL breakdown trace on the existing `startupTapV1`
+    /// ledger record. Merges strictly fenced bounded fields without triggering extra
+    /// snapshot builds, UI notifications, or separate logging lines.
+    func recordPlayURLTrace(
+        _ intent: StartupTapIntent,
+        bvid: String,
+        cid: Int,
+        values: [String: String],
+        overwriteExisting: Bool = false
+    ) {
+        guard !values.isEmpty, var record = records[intent.id], record.claimed else { return }
+        let now = clock()
+        if isExpired(record, at: now) {
+            if now.isFinite, now - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
+            return
+        }
+        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
+        for (key, value) in values where !value.isEmpty {
+            if overwriteExisting || record.data[key] == nil || record.data[key] == "unknown" {
+                record.data[key] = value
+            }
+        }
+        records[intent.id] = record
+    }
     func stage(_ intent:StartupTapIntent,attempt id:UUID,name:String,at:Double=CACurrentMediaTime()){
         guard active(intent,attempt:id),var record=records[intent.id],at.isFinite,at>=record.intent.at,at-record.intent.at<=30 else{return}
         let ms = (at - record.intent.at) * 1000
@@ -2194,17 +2308,24 @@ private nonisolated final class BiliWebPagePlayInfoStreamingDelegate: NSObject, 
     func fetch(session: URLSession, request: URLRequest, priority: Float) async throws
         -> BiliWebPagePlayInfoStreamResult {
         let taskBox = CancellableSessionTaskBox()
+        let traceContext = BiliPlayURLRequestTraceContext.current
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task=makeSuspendedTask(session:session,request:request,priority:priority,continuation:continuation)
-                taskBox.bind(task);task.resume()
+                let task=makeSuspendedTask(session:session,request:request,priority:priority,
+                    continuation:continuation,onFinish:traceContext.map { ctx in
+                        { @Sendable in ctx.recordFinish(for: request) }
+                    })
+                taskBox.bind(task)
+                traceContext?.recordResume(for: request)
+                task.resume()
             }
         } onCancel: { taskBox.cancel() }
     }
     func makeSuspendedTask(session:URLSession,request:URLRequest,priority:Float,
-        continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>)->URLSessionDataTask{
+        continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,
+        onFinish:(@Sendable ()->Void)?=nil)->URLSessionDataTask{
         let handler=BiliWebPagePlayInfoStreamHandler(continuation:continuation,
-            strictPageResponse:strictPageResponse,maxReceivedBytes:maxReceivedBytes)
+            strictPageResponse:strictPageResponse,maxReceivedBytes:maxReceivedBytes,onFinish:onFinish)
         let task=session.dataTask(with:request);task.priority=priority
         lock.withLock{handlers[task.taskIdentifier]=handler}
         return task
@@ -2242,9 +2363,11 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
     private var response:URLResponse?
     private let strictPageResponse:Bool
     private let maxReceivedBytes:Int?
+    private let onFinish:(@Sendable ()->Void)?
     init(continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,
-        strictPageResponse:Bool,maxReceivedBytes:Int?){
+        strictPageResponse:Bool,maxReceivedBytes:Int?,onFinish:(@Sendable ()->Void)?=nil){
         self.continuation=continuation;self.strictPageResponse=strictPageResponse;self.maxReceivedBytes=maxReceivedBytes
+        self.onFinish=onFinish
     }
     func receive(response:URLResponse)->Bool{
         let resolved:(CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,BiliWebPagePlayInfoStreamResult)?=lock.withLock{
@@ -2255,6 +2378,7 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
             return (continuation,makeResult(json:nil,fullPageData:nil))
         }
         guard let (cont,result)=resolved else{return true}
+        onFinish?()
         cont.resume(returning:result);return false
     }
     func receive(data:Data)->Bool{
@@ -2273,6 +2397,7 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
             return nil
         }
         guard let (cont,result)=resolved else{return false}
+        onFinish?()
         cont.resume(with:result);return true
     }
     func complete(error: Error?) {
@@ -2285,7 +2410,10 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
                 guard response != nil else { return (continuation, .failure(URLError(.badServerResponse))) }
                 return (continuation, .success(makeResult(json: parser.append(Data()), fullPageData: parser.buffer)))
             }
-        outcome?.0.resume(with: outcome!.1)
+        if let outcome {
+            onFinish?()
+            outcome.0.resume(with: outcome.1)
+        }
     }
     private func makeResult(json: String?, fullPageData: Data?) -> BiliWebPagePlayInfoStreamResult {
         let expected = response?.expectedContentLength ?? NSURLSessionTransferSizeUnknown

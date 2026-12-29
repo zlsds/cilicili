@@ -52,6 +52,7 @@ nonisolated struct StartupOwnedPlayURL:Sendable {
     let data:PlayURLData
     let receipt:StartupPlayURLCacheReceipt
     let warmProvenance:StartupTapWarmProvenance?
+    var publishedAt:CFTimeInterval?=nil
 }
 nonisolated struct StartupPlayURLCacheLookup: Sendable {
     let pendingOrCached: PlayURLData?
@@ -62,6 +63,11 @@ nonisolated struct StartupPlayURLCacheLookup: Sendable {
     var pendingReceipt:StartupPlayURLCacheReceipt?=nil
     var playableReceipt:StartupPlayURLCacheReceipt?=nil
     var storedReceipt:StartupPlayURLCacheReceipt?=nil
+    var pendingJoinBeginAt: Double? = nil
+    var pendingJoinEndAt: Double? = nil
+    var pendingPublishedAt: Double? = nil
+    var playablePublishedAt: Double? = nil
+    var storedPublishedAt: Double? = nil
 }
 
 nonisolated enum PlaybackAccountScopeIdentity {
@@ -1038,7 +1044,8 @@ actor VideoPreloadCenter {
             } ?? false
             return StartupOwnedPlayURL(data:entry.value.data,receipt:.init(stamp:entry.receipt(key:key),
                 exactVerifiedFallback:exactVerifiedFallback,
-                entryIdentity:entry.value.identity,lookupIdentity:lookupIdentity),warmProvenance:entry.value.warmProvenance)
+                entryIdentity:entry.value.identity,lookupIdentity:lookupIdentity),
+                warmProvenance:entry.value.warmProvenance,publishedAt:entry.value.publishedAt)
         }
         return nil
     }
@@ -1103,7 +1110,10 @@ actor VideoPreloadCenter {
         var stored = ownedCachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope,playableOnly:false)
         let alreadyReady = stored != nil
         var joinedPending = false
+        var pendingJoinBeginAt: Double?
+        var pendingJoinEndAt: Double?
         if !alreadyReady, let task = matchingPendingPlayURLTask(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality) {
+            pendingJoinBeginAt = CACurrentMediaTime()
             if let maximumPendingWait {
                 if maximumPendingWait > 0, await PendingTaskDeadline.finishes(task, within: maximumPendingWait) {
                     _ = await task.value
@@ -1113,6 +1123,7 @@ actor VideoPreloadCenter {
                 _ = await task.value
                 joinedPending = true
             }
+            pendingJoinEndAt = CACurrentMediaTime()
             guard validatedScope(scope) != nil else { return miss }
             // Reopen once after the suspension, including a possible late-ready
             // stored fallback on timeout. Data and receipt come from the same turn.
@@ -1122,7 +1133,9 @@ actor VideoPreloadCenter {
         let playable=ownedCachedPlayablePlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope)
         return StartupPlayURLCacheLookup(pendingOrCached:pending?.data,playable:playable?.data,stored:stored?.data,
             pendingDisposition:pending==nil ? "miss" : alreadyReady ? "ready" : "joined",
-            warmProvenance:pending?.warmProvenance,pendingReceipt:pending?.receipt,playableReceipt:playable?.receipt,storedReceipt:stored?.receipt)
+            warmProvenance:pending?.warmProvenance,pendingReceipt:pending?.receipt,playableReceipt:playable?.receipt,storedReceipt:stored?.receipt,
+            pendingJoinBeginAt: pendingJoinBeginAt, pendingJoinEndAt: pendingJoinEndAt,
+            pendingPublishedAt: pending?.publishedAt, playablePublishedAt: playable?.publishedAt, storedPublishedAt: stored?.publishedAt)
     }
     /// The UI calls only after committed default-part playback. Reopen the exact
     /// receipt and classify its actual aliases, without extending date or expiry.
@@ -1184,7 +1197,7 @@ actor VideoPreloadCenter {
         guard PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now) else { return }
         guard !Task.isCancelled else { return }
         let entry = StartupBroker.Ready(value: .init(identity:.init(bvid:bvid,cid:cid,page:effectivePage),
-            data: data, warmProvenance: warmProvenance), date: now, expiresAt: expiresAt,retentionClass:retentionClass)
+            data: data, warmProvenance: warmProvenance, publishedAt: CACurrentMediaTime()), date: now, expiresAt: expiresAt,retentionClass:retentionClass)
         let baseKey = requestKey(bvid: bvid, cid: cid, page: effectivePage, scope: scope)
         guard baseKey.isAdmissible else { return }
         startupBroker.store(entry, for: baseKey)
@@ -1968,6 +1981,7 @@ actor VideoPreloadCenter {
         let identity: StartupPlayURLLookupIdentity
         let data: PlayURLData
         let warmProvenance: StartupTapWarmProvenance?
+        let publishedAt: CFTimeInterval
     }
     #if DEBUG
         private struct RelatedRowPlayURLPrefetchAttempt: Sendable {

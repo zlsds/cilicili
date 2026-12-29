@@ -32,12 +32,14 @@ nonisolated struct ScopedPlayURLPayload: Sendable {
     let data: PlayURLData
     let owner: PlayURLLoadOwner
     let scopeToken: VideoPreloadCenter.ScopeToken
+    var httpTrace: BiliPlayURLRequestTraceContext.Snapshot? = nil
 }
 nonisolated struct StartupPlayURLRequest: Sendable {
     let task: Task<PlayURLData, Error>
     let key: String
     let owner: PlayURLLoadOwner
     let lease: StartupPlayURLRequestLease
+    var traceContext: BiliPlayURLRequestTraceContext? = nil
     func cancel() { lease.invalidate(); task.cancel() }
 }
 // A resolution belongs to its initiating load, not whichever same-CID load is live when it returns.
@@ -337,11 +339,15 @@ extension VideoDetailViewModel {
         }
         let preloadScopeToken = await VideoPreloadCenter.shared.foregroundScopeSnapshot(
             accountScope: cacheContext.playbackScope.accountScope, cdnPreference: cdnPreference)
+        let scopeAcquiredAt = CACurrentMediaTime()
         guard ownsPlayURLLoad(rootOwner) else {
             if !(await restartIfPageHydrated(cacheLookupGeneration)) {
                 _ = await discardIfScopeChanged(cacheContext.playbackScope, generation: cacheLookupGeneration)
             }
             return
+        }
+        recordStartupPlayURLTrace(owner: rootOwner, at: scopeAcquiredAt) { tapAt in
+            ["apiScopeAcquiredMs": StartupTapMeasurementLedger.formatTraceOffset(scopeAcquiredAt, since: tapAt)]
         }
         do {
             trackBackgroundTask(
@@ -388,6 +394,7 @@ extension VideoDetailViewModel {
             #endif
             let resolved = try await requestScopedPlayURL(owner: rootOwner, scopeToken: preloadScopeToken,
                 timeout: effectiveStartupPlayURLLoadTimeoutNanoseconds, didAdmit: { requestGeneration = $0 })
+            let rawResultAt = CACurrentMediaTime()
             let networkGeneration = resolved.owner.generation
             let networkOwner = resolved.owner
             guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
@@ -403,8 +410,21 @@ extension VideoDetailViewModel {
             }
             if await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration) { return }
             guard ownsPlayURLLoad(networkOwner) else { return }
+            recordStartupPlayURLTrace(owner: networkOwner, overwriteExisting: true) { tapAt in
+                [
+                    "apiTraceSource": StartupPlayURLTraceSource.foreground.rawValue,
+                    "apiRawResultMs": StartupTapMeasurementLedger.formatTraceOffset(rawResultAt, since: tapAt),
+                    "apiHTTPResumeMs": StartupTapMeasurementLedger.formatTraceOffset(resolved.httpTrace?.resumeAt, since: tapAt),
+                    "apiHTTPFinishMs": StartupTapMeasurementLedger.formatTraceOffset(resolved.httpTrace?.finishAt, since: tapAt),
+                    "apiReadyPublishMs": "unknown",
+                    "apiReadyPublishRelation": "unknown",
+                    "apiVerifiedProofPassMs": "unknown",
+                ]
+            }
             let data = resolved.data
-            guard isPlayablePlayURLData(data) else {
+            // Synchronous same-turn reuse of configured variants (zero awaits between check and resolution log).
+            let configuredNetworkVariants = playVariants(from: data)
+            guard configuredNetworkVariants.contains(where: \.isPlayable) else {
                 if isMPVAutoDeclaredMode, !isCodecFilteredOutInMPVAutoMode(data) {
                     signpostMessage = await handleMPVNoDeclaredCandidatesDuringLoad(
                         cid: cid, page: pageNumber, startupTraceID: startupTraceID,
@@ -416,7 +436,8 @@ extension VideoDetailViewModel {
                 throw BiliAPIError.emptyPlayURL
             }
             let networkResolvedAt = CACurrentMediaTime()
-            recordPlayURLResolution(data, bvid: loadBVID, source: "network")
+            recordPlayURLResolution(data, bvid: loadBVID, source: "network",
+                precomputedConfiguredVariants: configuredNetworkVariants)
             capturePendingStartupAPIReady(
                 bvid: loadBVID,
                 cid: cid,
@@ -580,6 +601,47 @@ extension VideoDetailViewModel {
             data.startupCIDBoundIdentity?.matches(bvid:identity.bvid,cid:identity.cid) != true{return false}
         return true
     }
+    private func recordStartupPlayURLTrace(
+        owner: PlayURLLoadOwner,
+        at _: Double = CACurrentMediaTime(),
+        overwriteExisting: Bool = false,
+        build: (Double) -> [String: String]
+    ) {
+        guard ownsPlayURLLoad(owner),
+              let intent = startupTapIntent,
+              StartupTapMeasurementLedger.shared.matches(intent, bvid: owner.bvid, cid: owner.cid)
+        else { return }
+        let fields = build(intent.at)
+        StartupTapMeasurementLedger.shared.recordPlayURLTrace(
+            intent, bvid: owner.bvid, cid: owner.cid, values: fields, overwriteExisting: overwriteExisting)
+    }
+    private func recordStartupPlayURLTraceForActiveIntent(
+        bvid: String,
+        cid: Int?,
+        overwriteExisting: Bool = false,
+        build: (Double) -> [String: String]
+    ) {
+        guard !isPlaybackInvalidatedForNavigation,
+              let cid, cid > 0,
+              let intent = startupTapIntent,
+              StartupTapMeasurementLedger.shared.matches(intent, bvid: bvid, cid: cid)
+        else { return }
+        let fields = build(intent.at)
+        StartupTapMeasurementLedger.shared.recordPlayURLTrace(
+            intent, bvid: bvid, cid: cid, values: fields, overwriteExisting: overwriteExisting)
+    }
+    private static func readyPublishTraceFields(publishedAt: Double?, tapAt: Double) -> [String: String] {
+        guard let publishedAt, publishedAt.isFinite, tapAt.isFinite else {
+            return ["apiReadyPublishMs": "unknown", "apiReadyPublishRelation": "unknown"]
+        }
+        if publishedAt >= tapAt {
+            return [
+                "apiReadyPublishMs": StartupTapMeasurementLedger.formatTraceOffset(publishedAt, since: tapAt),
+                "apiReadyPublishRelation": "postTap",
+            ]
+        }
+        return ["apiReadyPublishMs": "unknown", "apiReadyPublishRelation": "preTap"]
+    }
     private func resolveCachedPlayURLForStartup(
         cid:Int,page:Int?,scopeToken:VideoPreloadCenter.ScopeToken,cacheContext:VideoDetailCacheApplyContext,
         loadOwner: PlayURLLoadOwner, deferredFallback:inout VideoDetailPlayURLFallback?
@@ -588,18 +650,31 @@ extension VideoDetailViewModel {
               playbackOptions.usesStartupCaches, loadOwner.entryIntent.allowsStartupCache else { return nil }
         let bvid = detail.bvid
         let quality = adaptiveStartupPreferredQuality
+        let cacheLookupEnterAt = CACurrentMediaTime()
         let lookup = await VideoPreloadCenter.shared.startupPlayURLCacheLookup(
             for: bvid, cid: cid, page: page, preferredQuality: quality,
             maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace,
             scopeToken: scopeToken)
+        let cacheLookupExitAt = CACurrentMediaTime()
         guard ownsPlayURLLoad(loadOwner) else{return nil}
+        recordStartupPlayURLTrace(owner: loadOwner) { tapAt in
+            [
+                "apiCacheLookupEnterMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupEnterAt, since: tapAt),
+                "apiCacheLookupExitMs": StartupTapMeasurementLedger.formatTraceOffset(cacheLookupExitAt, since: tapAt),
+                "apiPendingJoinBeginMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinBeginAt, since: tapAt),
+                "apiPendingJoinEndMs": StartupTapMeasurementLedger.formatTraceOffset(lookup.pendingJoinEndAt, since: tapAt),
+            ]
+        }
         startupTapCacheDisposition=lookup.pendingOrCached == nil ? "miss" : (
             startupTapIntent.map { StartupTapWarmProvenance.disposition(lookup.warmProvenance,tapAt:$0.at) } ?? "unknown")
         if let pendingData=lookup.pendingOrCached,let receipt=lookup.pendingReceipt,
             let msg=await resolveStartupCachedPlayURLCandidate(
                 pendingData,owner:.init(receipt:receipt,context:cacheContext),cid:cid,page:page,cacheKind:"PendingCache",
                 fallbackSource: "pendingCacheFallbackAfterNetworkFailure", loadedSource: "pendingCache",
-                loadedSignpost: "bvid=\(bvid) pending cache", loadOwner: loadOwner, deferredFallback: &deferredFallback)
+                loadedSignpost: "bvid=\(bvid) pending cache", loadOwner: loadOwner,
+                traceSource: lookup.pendingDisposition == "joined" ? .pending : .cacheReady,
+                readyPublishedAt: lookup.pendingPublishedAt, rawResultAt: cacheLookupExitAt,
+                deferredFallback: &deferredFallback)
         {
             return msg
         }
@@ -609,7 +684,10 @@ extension VideoDetailViewModel {
             let msg=await resolveStartupCachedPlayURLCandidate(
                 playableData,owner:.init(receipt:receipt,context:cacheContext),cid:cid,page:page,cacheKind:"PlayableCache",
                 fallbackSource: "playableCacheFallbackAfterNetworkFailure", loadedSource: "playableCache",
-                loadedSignpost: "bvid=\(bvid) playable cache", loadOwner: loadOwner, deferredFallback: &deferredFallback)
+                loadedSignpost: "bvid=\(bvid) playable cache", loadOwner: loadOwner,
+                traceSource: .cacheReady,
+                readyPublishedAt: lookup.playablePublishedAt, rawResultAt: cacheLookupExitAt,
+                deferredFallback: &deferredFallback)
         {
             return msg
         }
@@ -619,7 +697,10 @@ extension VideoDetailViewModel {
             let msg=await resolveStartupCachedPlayURLCandidate(
                 storedData,owner:.init(receipt:receipt,context:cacheContext),cid:cid,page:page,cacheKind:"Cache",
                 fallbackSource: "cacheFallbackAfterNetworkFailure", loadedSource: "cache",
-                loadedSignpost: "bvid=\(bvid) cached", loadOwner: loadOwner, deferredFallback: &deferredFallback)
+                loadedSignpost: "bvid=\(bvid) cached", loadOwner: loadOwner,
+                traceSource: .cacheReady,
+                readyPublishedAt: lookup.storedPublishedAt, rawResultAt: cacheLookupExitAt,
+                deferredFallback: &deferredFallback)
         {
             return msg
         }
@@ -630,12 +711,17 @@ extension VideoDetailViewModel {
     private func resolveStartupCachedPlayURLCandidate(
         _ data:PlayURLData,owner:VideoDetailCachePlaybackOwner,cid:Int,page:Int?,cacheKind:String,
         fallbackSource: String, loadedSource: String, loadedSignpost: String,
-        loadOwner: PlayURLLoadOwner, deferredFallback: inout VideoDetailPlayURLFallback?
+        loadOwner: PlayURLLoadOwner,
+        traceSource: StartupPlayURLTraceSource,
+        readyPublishedAt: Double?,
+        rawResultAt: Double,
+        deferredFallback: inout VideoDetailPlayURLFallback?
     ) async -> String? {
         guard !isPlaybackInvalidatedForNavigation else { return "bvid=\(detail.bvid) invalidated" }
         guard ownsPlayURLLoad(loadOwner), owner.context.matches(owner.receipt),currentCacheApplyContext()==owner.context else{return nil}
-        let needsStartupRefetch = shouldRefetchForStartupQuality(data)
+        // Proven-safe synchronous same-turn reuse: identical configured policy & immutable PlayURLData, zero awaits.
         let variants = playVariants(from: data)
+        let needsStartupRefetch = !variants.contains(where: \.isPlayable)
         let exactTarget = hasRequestedPlayableVariant(in: variants)
         let verifiedFallback: Bool = {
             guard !exactTarget, !didSelectPlayVariantManually, !detail.isPGCEpisode,
@@ -654,8 +740,9 @@ extension VideoDetailViewModel {
             else { return false }
             return true
         }()
+        let verifiedProofPassAt: Double? = verifiedFallback ? CACurrentMediaTime() : nil
         if needsStartupRefetch || (!exactTarget && !verifiedFallback) {
-            if loadOwner.entryIntent.allowsNetworkFailureCacheFallback, isPlayablePlayURLData(data),
+            if loadOwner.entryIntent.allowsNetworkFailureCacheFallback, variants.contains(where: \.isPlayable),
                 (deferredFallback?.highestPlayableQuality ?? -1)<data.highestPlayableQuality
             {
                 deferredFallback=(owner,fallbackSource,data.highestPlayableQuality)
@@ -667,6 +754,13 @@ extension VideoDetailViewModel {
             return nil
         }
         guard isCurrentPlaybackContext(bvid:detail.bvid,cid:cid,page:page) else{return "bvid=\(detail.bvid) invalidated"}
+        recordStartupPlayURLTrace(owner: loadOwner, overwriteExisting: true) { tapAt in
+            var fields = Self.readyPublishTraceFields(publishedAt: readyPublishedAt, tapAt: tapAt)
+            fields["apiTraceSource"] = traceSource.rawValue
+            fields["apiRawResultMs"] = StartupTapMeasurementLedger.formatTraceOffset(rawResultAt, since: tapAt)
+            fields["apiVerifiedProofPassMs"] = StartupTapMeasurementLedger.formatTraceOffset(verifiedProofPassAt, since: tapAt)
+            return fields
+        }
         let applyResult = await applyPlayURLDataResult(data, cid: cid, page: page, source: loadedSource,
             cacheOwner: owner, loadOwner: loadOwner)
         if applyResult != .redirected {
@@ -723,9 +817,10 @@ extension VideoDetailViewModel {
         return loadedSignpost
     }
     private func recordPlayURLResolution(_ data: PlayURLData, bvid: String, source: String,
-        note: String? = nil, error: Error? = nil) {
+        note: String? = nil, error: Error? = nil, precomputedConfiguredVariants: [PlayVariant]? = nil) {
         PlayerMetricsLog.record(.playURLLoaded, metricsID: bvid, title: detail.title,
-            message: playURLLoadedMessage(source: source, data: data, note: note, error: error))
+            message: playURLLoadedMessage(source: source, data: data, note: note, error: error,
+                precomputedConfiguredVariants: precomputedConfiguredVariants))
         #if DEBUG
             PlayerMetricsLog.recordStartupTraceEvent(metricsID: bvid, event: "playURLResolved",
                 fields: ["source": source, "variantCount": String(data.playVariants.filter(\.isPlayable).count),
@@ -914,6 +1009,11 @@ extension VideoDetailViewModel {
             selectedVariant=selected
         }
         let afterVariantSelection=CACurrentMediaTime()
+        if stillOwnsLoad() {
+            recordStartupPlayURLTraceForActiveIntent(bvid: bvid, cid: cid) { tapAt in
+                ["apiVariantSelectMs": StartupTapMeasurementLedger.formatTraceOffset(afterVariantSelection, since: tapAt)]
+            }
+        }
         let postStageStart=CACurrentMediaTime()
         let prefersLocalHLSWarmup=currentPrefersLocalHLSWarmup
         if prefersLocalHLSWarmup {
@@ -937,7 +1037,11 @@ extension VideoDetailViewModel {
             pendingStartupAPIReady = nil
         }
         if historyGateElapsedMs>0{Self.recordStartupHistoryGateElapsed(historyGateElapsedMs,for:self)}
+        let adoptAt = CACurrentMediaTime()
         currentPlayURLData=data
+        recordStartupPlayURLTraceForActiveIntent(bvid: bvid, cid: cid) { tapAt in
+            ["apiAdoptMs": StartupTapMeasurementLedger.formatTraceOffset(adoptAt, since: tapAt)]
+        }
         currentPlayURLContextScope=cacheOwner?.context.playbackScope ?? capturedContextScope
         applyVideoListenAudioVariants(from: data)
         lastPlayURLSource = source
@@ -1174,10 +1278,11 @@ extension VideoDetailViewModel {
                     libraryStore: self.libraryStore, owner: self)
             })
     }
-    private func playURLLoadedMessage(source: String, data: PlayURLData, note: String? = nil, error: Error? = nil)
+    private func playURLLoadedMessage(source: String, data: PlayURLData, note: String? = nil, error: Error? = nil,
+        precomputedConfiguredVariants: [PlayVariant]? = nil)
         -> String
     {
-        let playable = playVariants(from: data).filter(\.isPlayable)
+        let playable = (precomputedConfiguredVariants ?? playVariants(from: data)).filter(\.isPlayable)
         var parts = [
             "source=\(diagnosticToken(source))", "variants=\(playable.count)",
             "qualities=\(Self.qualitySummary(playable))",
@@ -1735,22 +1840,25 @@ extension VideoDetailViewModel {
             didAdmit(request.owner.generation)
             let data = try await waitForStartupPlayURLTask(request.task, requestLease: request.lease)
             guard ownsPlayURLLoad(request.owner), request.lease.isActive else { throw CancellationError() }
-            return .init(data: data, owner: request.owner, scopeToken: scopeToken)
+            return .init(data: data, owner: request.owner, scopeToken: scopeToken, httpTrace: request.traceContext?.snapshot())
         }
         startupPlayURLRequest?.cancel()
         let generation = advanceStartupPlayURLGeneration()
         let admittedOwner = owner.replacingGeneration(generation)
         didAdmit(generation)
         let lease = StartupPlayURLRequestLease()
+        let traceContext = BiliPlayURLRequestTraceContext(bvid: admittedOwner.bvid, cid: admittedOwner.cid)
         let task = Task(priority: .userInitiated) { [weak self] in
             guard let self, self.ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
-            let data = try await self.fetchStartupPlayURL(
-                bvid: admittedOwner.bvid, cid: admittedOwner.cid, page: admittedOwner.page, requestLease: lease)
+            let data = try await BiliPlayURLRequestTraceContext.$current.withValue(traceContext) {
+                try await self.fetchStartupPlayURL(
+                    bvid: admittedOwner.bvid, cid: admittedOwner.cid, page: admittedOwner.page, requestLease: lease)
+            }
             try Task.checkCancellation()
             guard self.ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
             return data
         }
-        startupPlayURLRequest = .init(task: task, key: key, owner: admittedOwner, lease: lease)
+        startupPlayURLRequest = .init(task: task, key: key, owner: admittedOwner, lease: lease, traceContext: traceContext)
         var succeeded = false
         defer {
             if !succeeded {
@@ -1762,7 +1870,7 @@ extension VideoDetailViewModel {
         let data = try await waitForStartupPlayURLTask(task, requestLease: lease)
         guard ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
         succeeded = true
-        return .init(data: data, owner: admittedOwner, scopeToken: scopeToken)
+        return .init(data: data, owner: admittedOwner, scopeToken: scopeToken, httpTrace: traceContext.snapshot())
     }
     private func waitForStartupPlayURLTask(_ task: Task<PlayURLData, Error>, requestLease: StartupPlayURLRequestLease?)
         async throws -> PlayURLData

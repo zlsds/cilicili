@@ -150,10 +150,12 @@ nonisolated enum BiliNetworkRetry {
         priorityHandle: BiliNetworkTaskPriorityHandle?,
         beforeStart: (@Sendable () throws -> Void)? = nil) async throws -> (Data, URLResponse) {
         let taskBox = CancellableSessionTaskBox()
+        let traceContext = BiliPlayURLRequestTraceContext.current
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 do { try beforeStart?() } catch { continuation.resume(throwing: error); return }
                 let task = session.dataTask(with: request) { data, response, error in
+                    traceContext?.recordFinish(for: request)
                     priorityHandle?.unbind()
                     if let error {
                         continuation.resume(throwing: error)
@@ -164,6 +166,7 @@ nonisolated enum BiliNetworkRetry {
                 priorityHandle?.bind(task: task, fallbackPriority: priority)
                 if priorityHandle == nil { task.priority = priority }
                 taskBox.bind(task)
+                traceContext?.recordResume(for: request)
                 task.resume()
             }
         } onCancel: { taskBox.cancel() }
