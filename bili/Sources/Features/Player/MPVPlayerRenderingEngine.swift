@@ -4978,7 +4978,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 guard let actualKey=failedVideoChainKey,seed.matchesChain(actualKey) else{return reject("chainMismatch")}
                 guard seed.securityPermits(primaryURL,chain:actualKey) else{return reject("securityDenied")}
                 let measuredTap = source.startupTapIntent.flatMap { tap -> UUID? in
-                    tapAttempt != nil && StartupTapMeasurementLedger.shared.matches(tap,bvid:actualKey.bvid,cid:actualKey.cid) ? tap.id : nil
+                    !tap.measurementOnly && tapAttempt != nil && StartupTapMeasurementLedger.shared.matches(tap,bvid:actualKey.bvid,cid:actualKey.cid) ? tap.id : nil
                 }
                 guard measuredTap != nil || seed.foregroundGrant?.permits(bvid:actualKey.bvid,cid:actualKey.cid)==true
                 else{return reject(seed.foregroundGrant == nil ? "tapMismatch" : "foregroundOwnerMismatch")}
@@ -5678,13 +5678,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             } else { startupTapSignal=nil }
             let directStartupAllowed = admittedVideoSeed?.foregroundGrant?.permits(bvid:source.metricsID,cid:admittedVideoSeed?.cid ?? 0) == true
                 && viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) && !$0.isStandbyPrewarm } == true
-            if (startupTapSignal==nil && !directStartupAllowed) || source.resumeTime > 0.25 || !request.isVideoEnabled ||
+            let authorizedTapSignal = startupTapSignal != nil && source.startupTapIntent?.measurementOnly == false
+            if (!authorizedTapSignal && !directStartupAllowed) || source.resumeTime > 0.25 || !request.isVideoEnabled ||
                 viewModel?.wantsAutoplay != true || viewModel?.isPictureInPictureActive != false ||
                 UIApplication.shared.applicationState != .active {
                 activeForegroundStartupGrant?.retire()
                 startedRelay?.discardVideoStartupHandoff()
             }
-            if startupTapSignal != nil,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
+            if authorizedTapSignal,source.resumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
                UIApplication.shared.applicationState == .active,
                let relay=startedRelay,self.videoRangeRelay===relay,let localURL=URL(string:resolvedPrimaryURLString) {
                 relay.admitNativeBodyHealthSample(sessionID:"\(source.metricsID)-\(generation)",planScope:audioRecoveryScope,

@@ -794,8 +794,8 @@ private struct DynamicWaterfallCard: View, Equatable {
     private func openCardDestination() {
         if let video = display.video ?? display.paidVideo {
             if let openVideoAction {
-                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "dynamicWaterfallCard")
-                openVideoAction(video)
+                let intent=StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "dynamicWaterfallCard")
+                StartupAcceptedActionContext.$intent.withValue(intent){openVideoAction(video)}
             }
             return
         }

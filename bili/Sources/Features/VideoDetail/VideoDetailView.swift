@@ -1463,6 +1463,7 @@ struct VideoDetailView: View {
     private let portraitFeed: PortraitFeedSession?
     private let returnsToPortraitSwipeFeedOnPop: Bool
     private let initialPortraitDetailResumeTime: TimeInterval?
+    private let startupRouteMeasurement:StartupRouteMeasurementReceipt?
     @StateObject private var holder = VideoDetailViewModelHolder()
     @StateObject private var runtimeSettings = VideoDetailRuntimeSettingsStore()
     @StateObject private var historyCaller = NavigationHistoryCallerReference()
@@ -1485,12 +1486,14 @@ struct VideoDetailView: View {
         onRequestClose: (() -> Void)? = nil, onPopOne: (() -> Void)? = nil,
         portraitFeed: PortraitFeedSession? = nil,
         returnsToPortraitSwipeFeedOnPop: Bool = false,
-        initialPortraitDetailResumeTime: TimeInterval? = nil
+        initialPortraitDetailResumeTime: TimeInterval? = nil,
+        startupRouteMeasurement:StartupRouteMeasurementReceipt?=nil
     ) {
         self.seedVideo = seedVideo
         self.portraitFeed = portraitFeed
         self.returnsToPortraitSwipeFeedOnPop = returnsToPortraitSwipeFeedOnPop
         self.initialPortraitDetailResumeTime = initialPortraitDetailResumeTime
+        self.startupRouteMeasurement=startupRouteMeasurement
         _hidesSystemChrome = State(initialValue: portraitFeed != nil)
         _isPortraitFeedTopToolbarActive = State(initialValue: portraitFeed != nil)
         _isPortraitFeedDarkChromeActive = State(initialValue: portraitFeed != nil)
@@ -1675,7 +1678,7 @@ struct VideoDetailView: View {
             sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService,
             playbackOptions: playbackOptions, portraitFeed: portraitFeed,
             returnsToPortraitSwipeFeedOnPop: returnsToPortraitSwipeFeedOnPop,
-            initialPortraitDetailResumeTime: initialPortraitDetailResumeTime)
+            initialPortraitDetailResumeTime: initialPortraitDetailResumeTime,startupRouteMeasurement:startupRouteMeasurement)
         if let viewModel = holder.viewModel {
             let isTwoColumnSplit = Self.isInitialTwoColumnSplit(isPortraitFeed: portraitFeed != nil)
             let isCommentsVisible = presentationState.selectedContentTab == .comments || isTwoColumnSplit

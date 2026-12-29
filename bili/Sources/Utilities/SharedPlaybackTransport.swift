@@ -1043,10 +1043,25 @@ nonisolated struct StartupTapIntent: Equatable, Sendable {
     let cid:Int?
     let at:Double
     let source:String
+    // Measurement-only admissions are never evidence of a physical tap or authorization.
+    var measurementOnly:Bool = false
     func matches(bvid:String,cid:Int?,now:Double) -> Bool {
         self.bvid==bvid && (self.cid==nil || cid==nil || self.cid==cid)
             && now.isFinite && now>=at && now-at<=30
     }
+}
+/// A receipt carries measurement identity only, never permission or playback input.
+nonisolated struct StartupRouteMeasurementReceipt: Hashable, Sendable {
+    let routeID:UUID
+    let ownerID:UUID
+    let measurementID:UUID?
+    let bvid:String
+    let expectedCID:Int?
+}
+/// The actual card callback passes its exact receipt through synchronous route
+/// selection and child Tasks; unrelated direct routes never consume it.
+enum StartupAcceptedActionContext {
+    @TaskLocal static var intent:StartupTapIntent?
 }
 nonisolated struct StartupTapWarmProvenance:Equatable,Sendable {
     let source:String
@@ -1277,6 +1292,17 @@ nonisolated struct StartupLaunchDiagnosticsSnapshot: Equatable, Sendable {
     var lateHistorySeekIssuedMs: Double? = nil
     var resumeFrameSource: StartupResumeFrameSource? = nil
     var resumeFrameMs: Double? = nil
+    /// Resolved video-open admission, distinct from the optional original tap action.
+    var confirmedAdmissionOffsetMs: Double? = nil
+    var confirmedAdmissionMeasurementOnly: Bool = false
+    var admissionToQualifiedDrawableMs: Double? { admissionInterval(to: qualifiedDrawableMs) }
+    var admissionToResumeUnqualifiedFrameMs: Double? { admissionInterval(to: resumeFrameMs) }
+    var admissionToEngineMarkerMs: Double? { admissionInterval(to: engineFirstFrameMarkerMs) }
+    private func admissionInterval(to end: Double?) -> Double? {
+        guard let start=confirmedAdmissionOffsetMs, let end,
+              start.isFinite, end.isFinite, start>=0, end>=start else { return nil }
+        return end-start
+    }
     let isResumeExcluded: Bool
     let failureReason: String?
     let lastAttemptFailureReason: String?
@@ -1429,7 +1455,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     static let retryRecoveryIntervalTitle = "恢复间隔"
     static let retryPlayURLSourceTitle = "当前重试来源"
     static let lastAttemptFailureTitle = "上次尝试失败"
-    static let phaseNote = "同次点击单调时钟 6 段拆分；并行阶段会标注早于前项毫秒数，未观测阶段显示未记录（不以 0 ms 代替）。"
+    static let phaseNote = "同次启动单调时钟 6 段拆分；并行阶段会标注早于前项毫秒数，未观测阶段显示未记录（不以 0 ms 代替）。"
     private static let defaultPlayURLSourceTitles: [String: String] = [
         "playableCache": "可播放缓存",
         "playableCachePreferredMiss": "可播放缓存，画质待刷新",
@@ -1646,6 +1672,22 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
                 value: sourceText),
             StartupDiagnosticsRow(title: "引擎与口径", value: "\(effectiveEngine.displayTitle) · \(totalKind.displayTitle)"),
         ]
+        if let snapshot, let admission = snapshot.confirmedAdmissionOffsetMs {
+            if !snapshot.confirmedAdmissionMeasurementOnly {
+                contextRows.append(.init(title:"入口操作到确认请求",value:formatMilliseconds(admission)))
+            } else {
+                contextRows.append(.init(title:"计时起点",value:"确认请求（无点击测量）"))
+            }
+            if let qualified=snapshot.admissionToQualifiedDrawableMs {
+                contextRows.append(.init(title:"确认请求到合格上屏（跨端统一）",value:formatMilliseconds(qualified)))
+            } else if let resume=snapshot.admissionToResumeUnqualifiedFrameMs {
+                contextRows.append(.init(title:"确认请求到续播观测（未验证落点）",value:formatMilliseconds(resume)))
+            } else if let marker=snapshot.admissionToEngineMarkerMs {
+                contextRows.append(.init(title:"确认请求到引擎标记（非上屏）",value:formatMilliseconds(marker)))
+            } else {
+                contextRows.append(.init(title:"确认请求到合格上屏（跨端统一）",value:unrecordedText))
+            }
+        }
         if let target = snapshot?.initialTargetSeconds, target > 0.25 {
             contextRows.append(.init(title: "首次续播目标", value: String(format: "%.2f s", target)))
         }
@@ -1699,8 +1741,13 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             totalEvidenceKind: totalKind,
             totalMs: totalMs,
             legacyFirstFrameTotalMs: resolvedLegacyTotalMs,
-            stageRows: stageRows,
-            contextRows: contextRows,
+            stageRows: snapshot?.confirmedAdmissionMeasurementOnly == true ? stageRows.map {
+                .init(title:$0.title.replacingOccurrences(of:"点击",with:"确认请求"),
+                      value:$0.value.replacingOccurrences(of:"距点击",with:"距确认请求"),state:$0.state)
+            } : stageRows,
+            contextRows: snapshot?.confirmedAdmissionMeasurementOnly == true ? contextRows.map {
+                .init(title:$0.title,value:$0.value.replacingOccurrences(of:"距点击",with:"距确认请求"))
+            } : contextRows,
             snapshot: snapshot)
     }
 }
@@ -1736,6 +1783,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         var attemptIndex=0
         var data:[String:String]=[:]
         var detailReadyMs: Double?
+        var confirmedAdmissionAt: Double?
         var apiAdmittedMs: Double?
         var apiReadyMs: Double?
         var apiReadyUsesReceiveFallback = false
@@ -1888,15 +1936,16 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     func beginUnresolved(source:String,at:Double,ownerID:UUID)->StartupTapIntent? {
         beginRecord(bvid:"",cid:nil,source:source,at:at,owner:ownerID)
     }
-    private func beginRecord(bvid:String,cid:Int?,source:String,at:Double,owner:UUID)->StartupTapIntent? {
+    private func beginRecord(bvid:String,cid:Int?,source:String,at:Double,owner:UUID,measurementOnly:Bool=false)->StartupTapIntent? {
         guard at.isFinite,at>=0 else{return nil}
         let expired=records.values.filter{at-$0.intent.at>30}
         for record in expired{retire(record,reason:"measurementExpired")}
         if let previous=activeByOwner[owner],let record=records[previous]{retire(record,reason:"superseded")}
-        let intent=StartupTapIntent(id:UUID(),bvid:bvid,cid:cid,at:at,source:source)
-        let record=Record(owner:owner,intent:intent)
+        let intent=StartupTapIntent(id:UUID(),bvid:bvid,cid:cid,at:at,source:source,measurementOnly:measurementOnly)
+        var record=Record(owner:owner,intent:intent)
+        if measurementOnly { record.confirmedAdmissionAt=at }
         records[intent.id]=record;activeByOwner[owner]=intent.id
-        emit(record,phase:"tap")
+        emit(record,phase:measurementOnly ? "admission":"tap")
         storeSnapshot(for:record)
         return intent
     }
@@ -1907,7 +1956,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
               record.intent.bvid.isEmpty || record.intent.bvid==bvid,
               record.intent.cid==nil || record.intent.cid==cid,
               at.isFinite,at>=record.intent.at,at-record.intent.at<=30 else{return nil}
-        record.intent=StartupTapIntent(id:intent.id,bvid:bvid,cid:cid,at:record.intent.at,source:record.intent.source)
+        record.intent=StartupTapIntent(id:intent.id,bvid:bvid,cid:cid,at:record.intent.at,source:record.intent.source,measurementOnly:record.intent.measurementOnly)
         let resolutionMs = (at - record.intent.at) * 1000
         record.data["tapToResolutionReadyMs"]=String(format:"%.1f",resolutionMs)
         if record.detailReadyMs == nil {
@@ -1916,6 +1965,78 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         records[intent.id]=record;emit(record,phase:"resolved")
         storeSnapshot(for:record)
         return record.intent
+    }
+    /// The app accepted this resolved video-open request. Only annotate the
+    /// existing pending measurement; never create a tap, authorize prefetch,
+    /// rebind identity, or move the original monotonic action timestamp.
+    @discardableResult func recordConfirmedAdmission(bvid:String,cid:Int?,at:Double,
+        ownerID:UUID?=nil,expectedTapID:UUID?=nil)->Bool {
+        let owner=ownerID ?? legacyOwner
+        guard let id=activeByOwner[owner], var record=records[id], !record.claimed,
+              record.owner==owner, expectedTapID==nil || expectedTapID==id,
+              record.confirmedAdmissionAt==nil,
+              record.intent.matches(bvid:bvid,cid:cid,now:at),
+              record.intent.cid==nil || cid==record.intent.cid else { return false }
+        record.confirmedAdmissionAt=at
+        records[id]=record
+        storeSnapshot(for:record)
+        return true
+    }
+    /// An already accepted resolved route may lack a physical-tap receipt.
+    /// Do not replace an unclaimed physical receipt merely to obtain a metric.
+    @discardableResult func beginConfirmedAdmissionOnly(bvid:String,cid:Int?,at:Double,ownerID:UUID?=nil)->StartupTapIntent? {
+        let owner=ownerID ?? legacyOwner
+        guard !bvid.isEmpty else{return nil}
+        if let id=activeByOwner[owner],let record=records[id],!record.claimed,
+           at>=record.intent.at,at-record.intent.at<=30 {
+            if !record.intent.measurementOnly { return nil }
+        }
+        return beginRecord(bvid:bvid,cid:cid,source:"confirmedAdmissionOnly",at:at,owner:owner,measurementOnly:true)
+    }
+    /// Root accepted a real destination. Transfer that exact action token
+    /// before async navigation, or create a measurement-only route record.
+    func admitRoute(bvid:String,expectedCID:Int?,initialCID:Int?,at:Double,ownerID:UUID,
+        action:StartupTapIntent?,measure:Bool)->StartupRouteMeasurementReceipt {
+        let routeID=UUID()
+        if let old=activeByOwner[ownerID],let record=records[old]{retire(record,reason:"routeSuperseded")}
+        var id:UUID?
+        if measure {
+            if let action,!action.measurementOnly,
+               let oldID=activeByOwner[legacyOwner],oldID==action.id,
+               var record=records[oldID],!record.claimed,record.intent==action,
+               action.matches(bvid:bvid,cid:initialCID,now:at),
+               action.cid==nil || action.cid==initialCID {
+                activeByOwner[legacyOwner]=nil
+                if latestSnapshotsByOwner[legacyOwner]?.tapID==oldID {
+                    latestSnapshotsByOwner.removeValue(forKey:legacyOwner)
+                    snapshotOwnerOrder.removeAll{$0==legacyOwner}
+                }
+                record.owner=ownerID;record.confirmedAdmissionAt=at
+                records[oldID]=record;activeByOwner[ownerID]=oldID
+                storeSnapshot(for:record);id=oldID
+            } else {
+                // An accepted route without that exact callback must not leave
+                // a same-video global physical receipt for a later destination.
+                if let staleID=activeByOwner[legacyOwner],let stale=records[staleID],
+                   !stale.claimed,stale.intent.bvid==bvid {
+                    retire(stale,reason:"unmatchedRouteAction")
+                }
+                id=beginConfirmedAdmissionOnly(bvid:bvid,cid:expectedCID,at:at,ownerID:ownerID)?.id
+            }
+        } else if let staleID=activeByOwner[legacyOwner],let stale=records[staleID],
+                  !stale.claimed,stale.intent.bvid==bvid {
+            retire(stale,reason:"routeNotMeasured")
+        }
+        return .init(routeID:routeID,ownerID:ownerID,measurementID:id,bvid:bvid,expectedCID:expectedCID)
+    }
+    /// The route wrapper carries the exact admitted identity. A late view
+    /// cannot claim a newer route by BVID, even for another part of that BVID.
+    func claimRoute(_ receipt:StartupRouteMeasurementReceipt,bvid:String,cid:Int?,at:Double=CACurrentMediaTime(),
+        targetOwnerID:UUID)->StartupTapIntent? {
+        guard receipt.bvid==bvid,receipt.expectedCID==nil || receipt.expectedCID==cid,
+              let id=receipt.measurementID,activeByOwner[receipt.ownerID]==id,
+              let record=records[id],record.owner==receipt.ownerID,!record.claimed else{return nil}
+        return claim(bvid:bvid,cid:cid,at:at,ownerID:receipt.ownerID,targetOwnerID:targetOwnerID)
     }
     func claim(bvid:String,cid:Int?,at:Double=CACurrentMediaTime(),ownerID:UUID?=nil,targetOwnerID:UUID?=nil)->StartupTapIntent? {
         let sourceOwner = ownerID ?? legacyOwner
@@ -2268,6 +2389,9 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         let ms = (at - record.intent.at) * 1000
         record.engineFirstFrameMarkerMs = ms
         record.data["engineFirstFrameMarkerMs"] = String(format: "%.1f", ms)
+        if record.confirmedAdmissionAt != nil {
+            emit(record,phase:"engineFirstFrameMarker",extra:["presentationEvidence":"engineOnlyNotDrawable"])
+        }
         storeSnapshot(for: record)
         remove(record)
     }
@@ -2402,7 +2526,7 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         }
         let qualifiedMs = (presentedAt - record.intent.at) * 1000
         record.qualifiedDrawableMs = qualifiedMs
-        qualifiedCacheOutcomes.record(record.data["cache"])
+        if !intent.measurementOnly { qualifiedCacheOutcomes.record(record.data["cache"]) }
         emit(record,phase:"qualifiedDrawable",extra:[
             "qualifiedDrawableMs":String(format:"%.1f",qualifiedMs),
             "presentationEvidence":"postAdvanceMetalDrawableUpperBound","exactVideoPTS":"unknown","visiblePixels":"unknown"])
@@ -2605,6 +2729,10 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         snapshot.lateHistorySeekIssuedMs = record.lateHistorySeekIssuedMs
         snapshot.resumeFrameSource = record.resumeFrameSource
         snapshot.resumeFrameMs = record.resumeFrameMs
+        if let admitted=record.confirmedAdmissionAt {
+            snapshot.confirmedAdmissionOffsetMs=(admitted-record.intent.at)*1000
+            snapshot.confirmedAdmissionMeasurementOnly=record.intent.measurementOnly
+        }
         return snapshot
     }
     private func storeSnapshot(for record: Record) {
@@ -2622,6 +2750,22 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         let intent=record.intent
         var fields=record.data
         fields.merge(extra){_,new in new}
+        if let at=record.confirmedAdmissionAt {
+            let offset=(at-intent.at)*1000
+            fields["confirmedAdmissionBasis"]="resolvedVideoOpenMonotonic"
+            fields["physicalTapAvailable"]=intent.measurementOnly ? "0":"unknown"
+            fields["startupEntryKind"]=intent.measurementOnly ? "admissionOnly":"acceptedTap"
+            fields["startupMeasurementID"]=intent.id.uuidString
+            fields["confirmedAdmissionOffsetMs"]=String(format:"%.1f",offset)
+            if record.claimed { fields["startupOwnerID"]=record.owner.uuidString }
+            for (key,end) in [("admissionToQualifiedDrawableMs",record.qualifiedDrawableMs),
+                              ("admissionToResumeUnqualifiedFrameMs",record.resumeFrameMs),
+                              ("admissionToEngineMarkerMs",record.engineFirstFrameMarkerMs)] {
+                if let end,end.isFinite,end>=offset {
+                    fields[key]=String(format:"%.1f",end-offset)
+                }
+            }
+        }
         fields["event"]="startupTapV1";fields["phase"]=phase;fields["tapID"]=intent.id.uuidString
         fields["bvid"]=intent.bvid.isEmpty ? "-" : intent.bvid
         fields["cid"]=String(record.boundCID ?? intent.cid ?? 0);fields["source"]=intent.source

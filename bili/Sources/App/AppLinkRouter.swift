@@ -404,10 +404,10 @@ struct VideoRouteLink<Label: View>: View {
         if let openVideo {
             Button {
                 guard shouldAllowVideoRouteTap?() ?? true else { return }
-                StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"routeButton")
+                let intent=StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"routeButton")
                 onOpen?()
                 prewarmVideoRoute?(video)
-                openVideo(video)
+                StartupAcceptedActionContext.$intent.withValue(intent){openVideo(video)}
             } label: {
                 label()
             }.buttonStyle(VideoRoutePrewarmButtonStyle(animatesPress: false) { speculateVideoRoute?(video) })
