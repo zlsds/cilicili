@@ -355,6 +355,98 @@ import XCTest
         XCTAssertEqual(stateAfterSelective, .miss)
     }
 
+    #if DEBUG
+    private final class RenditionScopeGate:@unchecked Sendable {
+        private let lock=NSLock()
+        private var opened=false
+        private var waiters:[CheckedContinuation<Void,Never>]=[]
+        func wait() async {
+            await withCheckedContinuation{continuation in
+                let immediate=lock.withLock{
+                    if opened{return true}
+                    waiters.append(continuation);return false
+                }
+                if immediate{continuation.resume()}
+            }
+        }
+        func open(){
+            let pending=lock.withLock{()->[CheckedContinuation<Void,Never>] in
+                opened=true;let values=waiters;waiters=[];return values
+            }
+            pending.forEach{$0.resume()}
+        }
+    }
+    func testScopedRenditionBuildKeepsNativeResultButCannotPopulateGlobalPathCache() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("scoped-rendition-"+UUID().uuidString)
+        let cache=HLSRenditionCache(rootURL:root)
+        let authority=SharedReferenceOwnerAuthority(id:UUID())
+        let oldURL=try XCTUnwrap(URL(string:"https://fixture.invalid/old.mp4"))
+        let freshURL=try XCTUnwrap(URL(string:"https://fixture.invalid/current.mp4"))
+        let scoped=try await ReferenceStandbyNetworkAuthorization.$current.withValue({authority.isLive}){
+            try await cache.cachedOrBuild(for:"canonical-fixture"){
+                Self.makeSampleRendition(sourceURL:oldURL,fallbackURLs:[])
+            }
+        }
+        XCTAssertEqual(scoped.state,.miss);XCTAssertEqual(scoped.rendition.sourceURL,oldURL)
+        await cache.waitForPendingDiskWrites()
+        let indexed=await cache.indexedEntryCount()
+        let files=(try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)) ?? []
+        XCTAssertEqual(indexed,0);XCTAssertTrue(files.isEmpty)
+        authority.retire()
+        let current=try await cache.cachedOrBuild(for:"canonical-fixture"){
+            Self.makeSampleRendition(sourceURL:freshURL,fallbackURLs:[])
+        }
+        XCTAssertEqual(current.state,.miss);XCTAssertEqual(current.rendition.sourceURL,freshURL)
+        let hit=try await cache.cachedOrBuild(for:"canonical-fixture"){
+            XCTFail("Ordinary valid cache must still hit");throw CancellationError()
+        }
+        XCTAssertEqual(hit.state,.hit)
+        do{
+            _ = try await ReferenceStandbyNetworkAuthorization.$current.withValue({authority.isLive}){
+                try await cache.cachedOrBuild(for:"canonical-fixture"){
+                    XCTFail("Retired scoped owner cannot fetch");throw CancellationError()
+                }
+            }
+            XCTFail("Retired scoped owner cannot consume even a valid ordinary cache hit")
+        }catch is CancellationError{}
+        await cache.removeAll()
+    }
+    func testCurrentRenditionWaiterRetriesExactRetiredScopedProducerWithoutStalePublish() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("scoped-rendition-join-"+UUID().uuidString)
+        let cache=HLSRenditionCache(rootURL:root)
+        let authority=SharedReferenceOwnerAuthority(id:UUID())
+        let started=RenditionScopeGate(),release=RenditionScopeGate(),joined=RenditionScopeGate()
+        await cache.debugSetScopedPendingJoin{joined.open()}
+        let oldURL=try XCTUnwrap(URL(string:"https://fixture.invalid/old-init.mp4"))
+        let freshURL=try XCTUnwrap(URL(string:"https://fixture.invalid/current-init.mp4"))
+        let old=Task{
+            try await ReferenceStandbyNetworkAuthorization.$current.withValue({authority.isLive}){
+                try await cache.cachedOrBuild(for:"same-rendition"){
+                    started.open();await release.wait()
+                    return Self.makeSampleRendition(sourceURL:oldURL,fallbackURLs:[])
+                }
+            }
+        }
+        await started.wait()
+        let current=Task{
+            try await cache.cachedOrBuild(for:"same-rendition"){
+                Self.makeSampleRendition(sourceURL:freshURL,fallbackURLs:[])
+            }
+        }
+        await joined.wait();authority.retire();release.open()
+        do{_ = try await old.value;XCTFail("Retired scoped build returned raw init")}catch is CancellationError{}
+        let result=try await current.value
+        XCTAssertEqual(result.state,.miss);XCTAssertEqual(result.rendition.sourceURL,freshURL)
+        await cache.waitForPendingDiskWrites()
+        let disk=HLSRenditionCache(rootURL:root)
+        let restored=try await disk.cachedOrBuild(for:"same-rendition"){
+            XCTFail("Ordinary current retry must persist the actual current result");throw CancellationError()
+        }
+        XCTAssertEqual(restored.state,.disk);XCTAssertEqual(restored.rendition.sourceURL,freshURL)
+        await cache.removeAll()
+    }
+    #endif
+
     // MARK: - Helpers
 
     private nonisolated static func makeLiveCandidate(
