@@ -888,10 +888,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
 
     @ObservationIgnored private var referenceNativeRecoveryTask:Task<Void,Never>?
     @ObservationIgnored private var referenceNativeRecoveryTaskID:UUID?
+    @ObservationIgnored private var referenceReturningCastPermit:ReferenceCastPermit?
+    @ObservationIgnored private var referenceAirPlayReturnPending=false
     @ObservationIgnored private var referenceForwardPiPController:AVPictureInPictureController?
     @ObservationIgnored private var referenceForwardPiPDidStart=false
     private func cancelReferenceNativeRecovery(){
         referenceNativeRecoveryTask?.cancel();referenceNativeRecoveryTask=nil;referenceNativeRecoveryTaskID=nil
+        referenceReturningCastPermit=nil
         if let controller=referenceForwardPiPController {
             referenceForwardPiPController=nil;referenceForwardPiPDidStart=false
             rejectReferenceForwardPiP(controller,reason:"cancelled")
@@ -901,6 +904,21 @@ enum PlayerScrubInteractionSource: String, Sendable {
     /// owner as pre-native preparation. No second mobile URL/quality resolver.
     func recoverReferencePlaybackFailure(reason:HLSBridgeFailureReason?,preservedIntent:Bool)->Bool {
         guard let context=referencePlaybackContext else{return false}
+        if let av=engine as? AVPlayerHLSBridgeEngine,let permit=av.currentReferenceCastPermit {
+            // Cast projection failure is not canonical DASH/audio evidence.
+            if referenceReturningCastPermit===permit {
+                cancelReferenceNativeRecovery()
+                return false
+            }
+            if !av.isExternalPlaybackActive,DLNACastSessionManager.shared.airPlayRouteName==nil {
+                if UIApplication.shared.applicationState == .background || isPictureInPictureActive {
+                    referenceAirPlayReturnPending=true
+                    return false
+                }
+                return returnReferenceAirPlayToLocal(preservedIntent:preservedIntent)
+            }
+            return retryCurrentReferenceAirPlayProjection(av:av,permit:permit,reason:reason,preservedIntent:preservedIntent)
+        }
         if referenceForwardPiPController != nil {
             // A real current native terminal failure wins over a pending
             // screen transition. Do not hide it behind an expired-manifest
@@ -2103,17 +2121,25 @@ enum PlayerScrubInteractionSource: String, Sendable {
     func exitAirPlayExternalPlaybackToLocal() {
         guard !isTerminated else { return }
         suppressesAutomaticAirPlayExternalPlayback = true
+        referenceAirPlaySwitchID=nil
         airPlayDirectSwitchTask?.cancel()
         airPlayDirectSwitchTask = nil
         isSwitchingAirPlayDirectStream = false
         engine.setExternalPlaybackAllowed(false)
         isExternalPlaybackActivePublished = engine.isExternalPlaybackActive
         pause()
+        if referencePlaybackContext != nil,isUsingAirPlayDirectStream {
+            if !returnReferenceAirPlayToLocal(preservedIntent:false) {
+                airPlayDirectStreamErrorMessage="无法恢复原播放线路，请重试播放"
+            }
+        }
     }
     /// Re-enables AirPlay external playback eligibility when user explicitly re-enters the cast page or chooses AirPlay.
     func resumeAirPlayExternalPlaybackEligibility() {
         guard !isTerminated else { return }
         suppressesAutomaticAirPlayExternalPlayback = false
+        referenceAirPlayReturnPending=false
+        if referenceReturningCastPermit != nil {cancelReferenceNativeRecovery()}
         if isUsingAirPlayDirectStream && !usesLocalHLSBridgeForPlayback {
             engine.setExternalPlaybackAllowed(true)
             isExternalPlaybackActivePublished = engine.isExternalPlaybackActive
@@ -2372,6 +2398,98 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         return media
     }
+    /// Reverse an actual cast item to the same canonical local playback
+    /// owner. Only a real expired declaration may spend the common exact
+    /// refresh slot; the old AV object remains until a valid plan is ready.
+    @discardableResult private func returnReferenceAirPlayToLocal(preservedIntent:Bool)->Bool {
+#if canImport(Libmpv)
+        guard !isTerminated,isUsingAirPlayDirectStream,let av=engine as? AVPlayerHLSBridgeEngine,
+              let permit=av.currentReferenceCastPermit,let context=referencePlaybackContext,
+              context.owns(ownerID:referencePlaybackOwnerID),!isUserSeeking else{return false}
+        if referenceReturningCastPermit===permit,referenceNativeRecoveryTask != nil{return true}
+        guard referenceNativeRecoveryTask==nil else{return false}
+        guard UIApplication.shared.applicationState != .background,!isPictureInPictureActive else {
+            referenceAirPlayReturnPending=true
+            return true
+        }
+        referenceAirPlayReturnPending=false
+        guard let fence=referenceOwnerFence(for:av) else{return false}
+        let initialPlan=context.currentPlan,revision=context.planGeneration,recovery=context.recoveryOwner
+        let base=streamSource
+        let current:@MainActor @Sendable ()->Bool={[weak self,weak av,weak context,weak permit] in
+            guard let self,let av,let context,let permit,
+                  self.referencePlaybackContext===context,self.referenceOwnerFenceIsCurrent(fence,for:av),
+                  context.recoveryOwner===recovery,context.planGeneration==revision,av.matchesReferenceCastItem(permit),
+                  self.isUsingAirPlayDirectStream,!self.isUserSeeking,!self.isPictureInPictureActive,
+                  UIApplication.shared.applicationState != .background,
+                  self.suppressesAutomaticAirPlayExternalPlayback || DLNACastSessionManager.shared.airPlayRouteName==nil else{return false}
+            return true
+        }
+        guard current() else{return false}
+        let position=max(av.snapshot(durationHint:durationHint).currentTime ?? currentTime,0)
+        let selectedEngine=context.receipt.enginePreference
+        let localSource:PlayerStreamSource? = selectedEngine == .avPlayer
+            ? context.sourceForAVTransition(base:base,position:position,mode:.video)
+            : context.sourceForPlatformTransition(base:base,position:position,mode:.video)
+        if let source=localSource,selectedEngine != .avPlayer || AVPlayerHLSBridgeEngine.canPrepareStreamSource(source) {
+            finishReferenceAirPlayReturn(av:av,permit:permit,context:context,source:source,preservedIntent:preservedIntent)
+            return true
+        }
+        guard let ticket=recovery.reserveDeclaredRefresh(plan:initialPlan,trigger:.expiredSignedManifest,
+            ownerCurrent:current(),actualNativeTerminal:false) else {
+            airPlayDirectStreamErrorMessage="无法恢复原播放线路，请重试播放"
+            return false
+        }
+        let taskID=UUID();referenceNativeRecoveryTaskID=taskID;referenceReturningCastPermit=permit
+        referenceNativeRecoveryTask=Task{@MainActor [weak self,weak av,weak context,weak permit] in
+            defer{recovery.abandonDeclaredRefresh(ticket)}
+            guard let self,let av,let context,let permit else{return}
+            defer{
+                if self.referenceNativeRecoveryTaskID==taskID{
+                    self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil;self.referenceReturningCastPermit=nil
+                }
+            }
+            do {
+                let resolved=try await recovery.resolveDeclaredRefresh(ticket,ownerCurrent:current)
+                guard current(),!Task.isCancelled else{return}
+                let position=max(av.snapshot(durationHint:self.durationHint).currentTime ?? self.currentTime,0)
+                if selectedEngine == .avPlayer,
+                   !context.canPrepareRecoveredAVTransition(resolved.plan,base:base,position:position){return}
+                var canonical:PlayerStreamSource?
+                guard context.commitRecoveredPlan(resolved.plan,expected:initialPlan,ownerID:self.referencePlaybackOwnerID,
+                    base:base,apply:{replacement in
+                        guard current(),replacement.playbackContentMode == .video,position.isFinite,
+                              self.commitReferenceRecoveredSource(expected:base,replacement:replacement,fence:fence,engine:av) else{return false}
+                        canonical=replacement.withResumeTime(position);return true
+                    },beforePublish:{
+                        guard let canonical else{return}
+                        self.referenceNativeRecoveryTask=nil;self.referenceNativeRecoveryTaskID=nil;self.referenceReturningCastPermit=nil
+                        self.finishReferenceAirPlayReturn(av:av,permit:permit,context:context,source:canonical,preservedIntent:preservedIntent)
+                    }) != nil else{return}
+            }catch{
+                guard current(),!Task.isCancelled else{return}
+                self.airPlayDirectStreamErrorMessage=error.localizedDescription
+            }
+        }
+        return true
+#else
+        return false
+#endif
+    }
+    private func finishReferenceAirPlayReturn(av:AVPlayerHLSBridgeEngine,permit:ReferenceCastPermit,
+        context:ReferencePlaybackContext,source:PlayerStreamSource,preservedIntent:Bool) {
+        guard !isTerminated,engine===av,context.owns(ownerID:referencePlaybackOwnerID),
+              av.matchesReferenceCastItem(permit),UIApplication.shared.applicationState != .background,
+              !isPictureInPictureActive,source.playbackContentMode == .video else{return}
+        referenceAirPlayReturnPending=false
+        airPlayDirectStreamURL=nil;isUsingAirPlayDirectStream=false
+        airPlayDirectStreamErrorMessage=nil;airPlayDirectStreamQuality=nil;airPlayDirectStreamQualityTitle=nil;airPlayAvailableQualities=[]
+        av.setExternalPlaybackAllowed(false)
+        wantsAutoplay=preservedIntent
+        errorMessage=nil;lastFailureReason=nil;failedAttemptFenceActive=false
+        performReturnToMPV(source:source,returnTime:source.resumeTime,shouldResume:preservedIntent,
+            diagnosticPrefix:"referenceAirPlay",enginePreference:context.receipt.enginePreference)
+    }
     private func configureAirPlayRouteObservation() {
         airPlayRouteCancellable = DLNACastSessionManager.shared.$airPlayRouteName
             .removeDuplicates()
@@ -2382,8 +2500,20 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 guard routeName != nil else {
                     // System AirPlay route cleared: lift suppression so future Control Center AirPlay works normally.
                     self.suppressesAutomaticAirPlayExternalPlayback = false
+                    if self.referencePlaybackContext != nil {
+                        self.referenceAirPlaySwitchID=nil
+                        self.airPlayDirectSwitchTask?.cancel();self.airPlayDirectSwitchTask=nil
+                        if self.isUsingAirPlayDirectStream {
+                            self.engine.setExternalPlaybackAllowed(false)
+                            if !self.returnReferenceAirPlayToLocal(preservedIntent:self.wantsAutoplay || self.isPlaying) {
+                                self.airPlayDirectStreamErrorMessage="无法恢复原播放线路，请重试播放"
+                            }
+                        }
+                    }
                     return
                 }
+                self.referenceAirPlayReturnPending=false
+                if self.referenceReturningCastPermit != nil {self.cancelReferenceNativeRecovery()}
                 guard !self.isAudioOnlyPlayback, !self.suppressesAutomaticAirPlayExternalPlayback else { return }
                 guard ActivePlaybackCoordinator.shared.isActive(self) || self.engine.hasMedia || self.wantsAutoplay else {
                     return
@@ -2772,6 +2902,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard !isTerminated else { return }
         setAppInBackgroundForNowPlaying(false)
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
+        if referenceAirPlayReturnPending,returnReferenceAirPlayToLocal(preservedIntent:wantsAutoplay || isPlaying){return}
         let hadPendingStandbyPiPGrace = standbyPiPBackgroundGraceTask != nil
         standbyPiPBackgroundGraceTask?.cancel()
         standbyPiPBackgroundGraceTask = nil
@@ -3059,6 +3190,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     func restoreVideoSurfaceForAppForegroundIfNeeded() {
         guard !isTerminated else { return }
         setAppInBackgroundForNowPlaying(false)
+        if referenceAirPlayReturnPending,returnReferenceAirPlayToLocal(preservedIntent:wantsAutoplay || isPlaying){return}
         let hadPendingStandbyPiPGrace = standbyPiPBackgroundGraceTask != nil
         standbyPiPBackgroundGraceTask?.cancel()
         standbyPiPBackgroundGraceTask = nil
@@ -3893,6 +4025,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: Bool = false,explicitReferenceRetry:Bool=false) {
         guard !isTerminated else{return}
+        if referencePlaybackContext != nil,let av=engine as? AVPlayerHLSBridgeEngine,av.currentReferenceCastPermit != nil {
+            if !av.isExternalPlaybackActive,DLNACastSessionManager.shared.airPlayRouteName==nil {
+                _=returnReferenceAirPlayToLocal(preservedIntent:wantsAutoplay || isPlaying)
+            }
+            return
+        }
         if let context=referencePlaybackContext,!explicitReferenceRetry,engine.needsMediaRecovery {
             // MPV needsMediaRecovery means an actual failed native media owner.
             // AV also reports a dead local HLS listener; that is an OS/bridge
@@ -8157,21 +8295,20 @@ enum PlayerScrubInteractionSource: String, Sendable {
             returnTime = max(engine.snapshot(durationHint: durationHint).currentTime ?? currentTime, 0)
         }
         let shouldResume = wantsAutoplay
-        let targetRate = playbackRate
-        let targetVolume = volume
-        let targetMuted = isMuted
         let source = streamSourceForPreparation()
-
-        PlayerMetricsLog.diagnostic(
-            "mpvStandbyPiP returnBegin id=\(metricsID) resume=\(String(format: "%.2fs", returnTime)) shouldResume=\(shouldResume)"
-        )
-
         isSwappedToAVPlayerForMPVBackgroundPiP = false
         needsRestoreMPVOnForeground = false
         didFailStandbyPiPHandoff = false
         isCustomPictureInPictureStarting = false
         releasePictureInPictureController()
-
+        performReturnToMPV(source:source,returnTime:returnTime,shouldResume:shouldResume,diagnosticPrefix:"mpvStandbyPiP")
+    }
+    /// Native decoder/surface transition shared by PiP and AirPlay local return.
+    /// The caller has already verified the exact common playback plan.
+    private func performReturnToMPV(source:PlayerStreamSource,returnTime:TimeInterval,shouldResume:Bool,
+        diagnosticPrefix:String,enginePreference:PlaybackEnginePreference = .mpv) {
+        let targetRate=playbackRate,targetVolume=volume,targetMuted=isMuted
+        PlayerMetricsLog.diagnostic("\(diagnosticPrefix) returnBegin id=\(metricsID) resume=\(String(format: "%.2fs",returnTime)) shouldResume=\(shouldResume)")
         let oldAVEngine = self.engine
         oldAVEngine.onPlaybackStateChange = nil
         oldAVEngine.onPlaybackIntentChange = nil
@@ -8182,19 +8319,38 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if let frame = oldAVEngine.currentVideoFrameImage() {
             rememberUsablePlaybackSnapshotImage(frame)
         }
+        if let owner=nativePlaybackController {
+            owner.delegate=nil
+            owner.allowsPictureInPicturePlayback=false
+            oldAVEngine.detachNativePlaybackController(owner)
+            nativePlaybackController=nil
+        }
         isCurrentPlaybackSurfaceReadyForDisplay = false
         oldAVEngine.stop()
 
-        #if canImport(Libmpv)
-            let mpvEngine: PlayerRenderingEngine = MPVPlayerRenderingEngine()
-        #else
-            let mpvEngine: PlayerRenderingEngine = AVPlayerHLSBridgeEngine()
-        #endif
+        let mpvEngine:PlayerRenderingEngine
+        if enginePreference == .avPlayer {mpvEngine=AVPlayerHLSBridgeEngine()}
+        else {
+#if canImport(Libmpv)
+            mpvEngine=MPVPlayerRenderingEngine()
+#else
+            mpvEngine=AVPlayerHLSBridgeEngine()
+#endif
+        }
         self.engine = mpvEngine
         bindEngine(mpvEngine, restoreVolumeState: true)
         if let surfaceView {
-            surfaceView.setNativePlaybackControllerEnabled(false)
-            mpvEngine.attachSurface(surfaceView.drawableView)
+            // Use the existing native-controls capability, without scheduling
+            // a second startup from the public surface-attachment entry.
+            let nativeControls=mpvEngine.usesNativePlaybackControls && prefersNativePlaybackControls
+            surfaceView.setNativePlaybackControllerEnabled(nativeControls)
+            if nativeControls {
+                let controller=surfaceView.nativePlayerViewController
+                nativePlaybackController=controller
+                controller.delegate=self
+                mpvEngine.attachNativePlaybackController(controller)
+                applyPictureInPicturePreferenceToNativePlaybackController()
+            }else{mpvEngine.attachSurface(surfaceView.drawableView)}
             mpvEngine.setVideoGravity(currentVideoGravity)
             mpvEngine.refreshSurfaceLayout()
         } else {
@@ -8234,13 +8390,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 self.syncRemotePlaybackControls(forceNowPlayingTimeUpdate: true)
                 self.rescheduleTimeObserverIfNeeded(force: true)
                 PlayerMetricsLog.diagnostic(
-                    "mpvStandbyPiP returnedToMPV id=\(self.metricsID) resume=\(String(format: "%.2fs", returnTime)) shouldResume=\(shouldResume)"
+                    "\(diagnosticPrefix) returnedToMPV id=\(self.metricsID) resume=\(String(format: "%.2fs", returnTime)) shouldResume=\(shouldResume)"
                 )
             } catch {
                 guard !(error is ReferencePlatformPreparationRetired), !Task.isCancelled, !self.isTerminated,
                       self.engine === mpvEngine, self.mediaPreparationGeneration == generation else { return }
                 PlayerMetricsLog.diagnostic(
-                    "mpvStandbyPiP returnToMPVFailed id=\(self.metricsID) err=\(error.localizedDescription)"
+                    "\(diagnosticPrefix) returnToMPVFailed id=\(self.metricsID) err=\(error.localizedDescription)"
                 )
                 self.isPreparing = false
                 self.isBuffering = false
