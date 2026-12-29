@@ -819,10 +819,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
     let referencePlaybackOwnerID=UUID()
     /// Synchronous, side-effect-free preflight of the actual target engine's
     /// declared source while the old presentation still owns its context.
-    func canTransitionReferenceListen(to mode:PlayerPlaybackContentMode,position:TimeInterval)->Bool {
+    func canTransitionReferenceListen(to mode:PlayerPlaybackContentMode,position:TimeInterval,
+                                      candidate:MacDeclaredPlaybackPlan?=nil)->Bool {
         guard !isTerminated,let context=referencePlaybackContext,
               context.owns(ownerID:referencePlaybackOwnerID) else{return false}
         if mode == .audioOnly {
+            if let candidate {
+                guard streamSource.playbackContentMode == .audioOnly else{return false}
+                return context.canPrepareRecoveredAVTransition(candidate,base:streamSource,position:position)
+            }
             return context.sourceForAVTransition(base:streamSource,position:position,mode:mode)
                 .map(AVPlayerHLSBridgeEngine.canPrepareStreamSource)==true
         }

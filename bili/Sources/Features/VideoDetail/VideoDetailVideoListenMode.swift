@@ -389,13 +389,17 @@ extension VideoDetailViewModel {
     var isVideoListenModeEnabled: Bool { playbackContentMode == .audioOnly }
     var canUseVideoListenMode: Bool { resolvedVideoListenAudioVariant != nil }
     var automaticVideoListenAudioVariant: VideoListenAudioVariant? {
-        if isMacReferenceRoute{return currentReferenceListenChoice}
+        if isMacReferenceRoute {
+            return videoListenAudioVariants.first{$0.id==automaticVideoListenAudioVariantID} ?? currentReferenceListenChoice
+        }
         guard let automaticVideoListenAudioVariantID else { return videoListenAudioVariants.first }
         return videoListenAudioVariants.first { $0.id == automaticVideoListenAudioVariantID }
             ?? videoListenAudioVariants.first
     }
     var selectedVideoListenAudioVariant: VideoListenAudioVariant? {
-        if isMacReferenceRoute{return nil}
+        if isMacReferenceRoute {
+            return selectedVideoListenAudioPreferenceKey==currentReferenceListenChoice?.id ? currentReferenceListenChoice:nil
+        }
         return selectedVideoListenAudioPreferenceKey.flatMap { key in
             videoListenAudioVariants.first { $0.preferenceKey == key }
         }
@@ -416,8 +420,14 @@ extension VideoDetailViewModel {
     func synchronizeReferenceListenChoice() {
         guard isMacReferenceRoute else{return}
         let choice=currentReferenceListenChoice
-        videoListenAudioVariants=choice.map{[$0]} ?? []
-        automaticVideoListenAudioVariantID=choice?.id;selectedVideoListenAudioPreferenceKey=nil
+        let plan=activeMacReferencePlan
+        var variants=plan.map(DesktopCatalog.listenAudioOptions) ?? []
+        if let choice,!variants.contains(where:{$0.id==choice.id}){variants.append(choice)}
+        videoListenAudioVariants=variants
+        automaticVideoListenAudioVariantID=plan.flatMap { plan in
+            plan.manualManifest.flatMap { DesktopCatalog.declaredManualListenAudioPlan(original:plan,source:$0,selected:nil) }
+        }.flatMap { ReferencePlaybackContext.exactAVAudioProjection(plan:$0)?.id } ?? choice?.id
+        if selectedVideoListenAudioPreferenceKey != choice?.id {selectedVideoListenAudioPreferenceKey=nil}
         failedVideoListenAudioVariantIDs.removeAll()
     }
     var videoListenAudioAccessoryTitle: String {
@@ -454,9 +464,7 @@ extension VideoDetailViewModel {
     }
     func selectVideoListenAudioVariant(_ variant: VideoListenAudioVariant?) {
         if isMacReferenceRoute {
-            // This version exposes the exact admitted audio, not a second
-            // independent audio rendition selector.
-            synchronizeReferenceListenChoice();return
+            selectReferenceListenAudioVariant(variant);return
         }
         guard playbackContentMode == .audioOnly, !isPlaybackInvalidatedForNavigation, !isSwitchingVideoListenMode else {
             return
@@ -478,6 +486,62 @@ extension VideoDetailViewModel {
             return
         }
         recreatePlayerPreservingPlaybackState(seamlessHandoff: true)
+    }
+    private func selectReferenceListenAudioVariant(_ variant:VideoListenAudioVariant?) {
+        guard playbackContentMode == .audioOnly,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation,
+              !isSwitchingVideoListenMode,!isSwitchingPlayQuality,let previous=stablePlayerViewModel,
+              previous.hasPresentedPlayback,!previous.isUserSeeking,previous.speedBoostModel.phase == .idle,
+              !previous.isPictureInPictureActive,!previous.isExternalPlaybackActive,
+              let context=previous.referencePlaybackContext,context.owns(ownerID:previous.referencePlaybackOwnerID),
+              let original=activeMacReferencePlan,let receipt=macReferenceReceipt,receipt.isCurrentScope(),
+              let catalog=receipt.catalogIfCurrent,context.receipt===receipt,
+              MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,original,compatibility:original.usesAudioCompatibilityFallback),
+              variant.map({wanted in videoListenAudioVariants.contains{$0.id==wanted.id && MPVAudioCompatibilityPolicy.sameSpec($0.stream,wanted.stream)}}) ?? true else{return}
+        let requested=variant?.preferenceKey
+        guard requested != selectedVideoListenAudioPreferenceKey else{return}
+        receipt.historyCoordinator.invalidate();cancelPlayVariantSwitchTask()
+        let token=UUID(),owner=previous.referencePlaybackOwnerID,revision=context.planGeneration
+        playVariantSwitchToken=token;isSwitchingPlayQuality=true
+        let current:@MainActor @Sendable ()->Bool = {[weak self,weak previous] in
+            guard let self,let previous,!Task.isCancelled,!self.isPlaybackInvalidatedForNavigation,
+                  self.playVariantSwitchToken==token,self.stablePlayerViewModel===previous,
+                  self.macReferenceReceipt===receipt,self.playbackContentMode == .audioOnly,
+                  self.detail.bvid==receipt.movie.bvid,self.selectedCID==receipt.cid,
+                  !previous.isUserSeeking,!previous.isPictureInPictureActive,!previous.isExternalPlaybackActive,
+                  context.owns(ownerID:owner),context.planGeneration==revision,receipt.isCurrentScope() else{return false}
+            return true
+        }
+        playVariantSwitchTask=Task(priority:.userInitiated){[weak self,weak previous] in
+            guard let self,let previous else{return}
+            defer{self.clearPlayVariantSwitchIfCurrent(token)}
+            do {
+                let next=try await catalog.exactManualListenAudioPlan(movie:receipt.movie,cid:receipt.cid,
+                    original:original,selected:variant?.stream,ownerIsCurrent:current)
+                try Task.checkCancellation()
+                let position=self.currentPlaybackResumeTime()
+                guard current(),previous.canTransitionReferenceListen(to:.audioOnly,position:position,candidate:next),
+                      let choice=ReferencePlaybackContext.exactAVAudioProjection(plan:next),
+                      requested.map({$0==choice.id}) ?? true else{throw CatalogError.changedScope}
+                if next.variant==original.variant && next.audioCandidates==original.audioCandidates {
+                    self.selectedVideoListenAudioPreferenceKey=requested
+                    self.synchronizeReferenceListenChoice();self.persistVideoListenPlaybackSession();return
+                }
+                let wants=self.currentPlaybackIntent(),rate=previous.playbackRate,controls=PlaybackRecoveryLoad.AudioControls(previous)
+                guard context.adoptManualPlan(next,ownerID:owner) else{throw CatalogError.changedScope}
+                self.activeMacReferencePlan=next;self.selectedPlayVariant=next.variant
+                self.currentPlayURLData=next.manualManifest?.data;self.playVariants=[next.variant]
+                self.selectedVideoListenAudioPreferenceKey=requested;self.synchronizeReferenceListenChoice()
+                self.stablePlayerIdentity=nil;self.isSwitchingVideoListenMode=true;self.playbackFallbackMessage=nil
+                self.updateStablePlayerViewModelIfNeeded(resumeTimeOverride:position,shouldResumePlayback:wants,
+                    playbackRateOverride:rate,preservesPreviousPlayerUntilFirstFrame:true,
+                    usesSeamlessPlaybackHandoff:false,audioControlsOverride:controls)
+                if !wants{self.isSwitchingVideoListenMode=false}
+                self.persistVideoListenPlaybackSession(wantsPlayback:wants)
+            }catch {
+                guard current() else{return}
+                self.transientFeedbackToast=VideoDetailTransientToast(message:error.localizedDescription)
+            }
+        }
     }
     func setVideoListenModeEnabled(_ isEnabled: Bool) {
         if isMacReferenceRoute {setReferenceListenModeEnabled(isEnabled);return}

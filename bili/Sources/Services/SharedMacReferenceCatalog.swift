@@ -1239,6 +1239,61 @@ nonisolated struct SharedReferenceCatalogAuthority:@unchecked Sendable {
         next.redirectTrapContext = nil
         return next.retaining(source)
     }
+    /// Explicit audio rendition selection shares the same exact signed
+    /// manifest and representation planner as the Mac video quality menu.
+    /// No independent listen endpoint, track fallback, or URL rewriting.
+    nonisolated static func declaredManualListenAudioPlan(original:MacDeclaredPlaybackPlan,
+        source:MacRenditionManifest,selected:DASHStream?,probeEvidence:SharedPlaybackCDNLiveProbeOwner.Evidence = .empty)->MacDeclaredPlaybackPlan? {
+        guard let key=MacRenditionKey(original.variant),let oldVideo=original.variant.videoStream,
+              source.bvid==original.manualManifest?.bvid,source.cid==original.manualManifest?.cid,
+              PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) else{return nil}
+        let data:PlayURLData?
+        if let selected {
+            guard selected.isHardwareDecodingCompatibleAudio else{return nil}
+            data=source.exactData(for:key,matchingAudio:selected)
+        }else{data=source.exactData(for:key)}
+        guard let data,var plan=MacDeclaredPlaybackPlan.resolve(data:data,scope:original.scope,
+              credentialVersion:original.credentialVersion,accountMID:original.accountMID,
+              codec:.init(codecOrder:[key.codec]),preferredQuality:key.quality,requiresHardwareDecode:original.requiresHardwareDecode,
+              prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular,exactRendition:key,
+              networkSelection:original.networkSelection,streamSource:original.streamSource,probeEvidence:probeEvidence),
+              MacRenditionKey(plan.variant)==key,let video=plan.variant.videoStream,
+              MacEarlyAudioFreshResult.sameVideoSpec(video,oldVideo),let audio=plan.variant.audioStream,
+              audio.isHardwareDecodingCompatibleAudio,
+              selected.map({MPVAudioCompatibilityPolicy.sameSpec(audio,$0)}) ?? true else{return nil}
+        plan.redirectTrapContext=nil
+        return plan.retaining(source)
+    }
+    nonisolated static func listenAudioOptions(plan:MacDeclaredPlaybackPlan)->[VideoListenAudioVariant] {
+        guard let manifest=plan.manualManifest else{return []}
+        var seen=Set<String>()
+        let result=(manifest.data.dash?.audio ?? []).compactMap { stream -> VideoListenAudioVariant? in
+            guard let selected=declaredManualListenAudioPlan(original:plan,source:manifest,selected:stream),
+                  let audio=selected.variant.audioStream,let url=selected.audioCandidates.first,
+                  let restricted=audio.restrictingDeclaredURLs(to:selected.audioCandidates) else{return nil}
+            let choice=VideoListenAudioVariant(stream:restricted,url:url)
+            return seen.insert(choice.id).inserted ? choice:nil
+        }
+        return result.sorted { a,b in a.kind.sortRank != b.kind.sortRank ? a.kind.sortRank < b.kind.sortRank : (a.stream.bandwidth ?? 0) > (b.stream.bandwidth ?? 0) }
+    }
+    func exactManualListenAudioPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,selected:DASHStream?,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> MacDeclaredPlaybackPlan {
+        try Task.checkCancellation()
+        guard ownerIsCurrent(),isCurrentSelection(original),let manifest=original.manualManifest,
+              manifest.bvid==movie.bvid,manifest.cid==cid,let key=MacRenditionKey(original.variant),
+              selected.map({ wanted in (manifest.data.dash?.audio ?? []).contains{MPVAudioCompatibilityPolicy.sameSpec($0,wanted)} }) ?? true else{throw CatalogError.changedScope}
+        let auth=snapshot(),startup=startupKey(movie,auth:auth)
+        var source=manifest
+        if !PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) {
+            source=try await freshExactDeclaredManifest(movie:movie,cid:cid,auth:auth,key:startup,quality:key.quality,
+                codec:.init(codecOrder:[key.codec]),ownerIsCurrent:{ownerIsCurrent() && self.isCurrentSelection(original)})
+        }
+        try Task.checkCancellation()
+        guard ownerIsCurrent(),isCurrentSelection(original),startupKey(movie,auth:auth)==startup,
+              let next=Self.declaredManualListenAudioPlan(original:original,source:source,selected:selected,
+                probeEvidence:currentLiveProbeEvidence()) else{throw CatalogError.unsupported}
+        return next
+    }
     /// One early, authenticated exact request for the existing recovery budget.
     /// The original MCDN native attempt owns the player until terminal/ready;
     /// successful metadata alone cannot change a representation or audio gate.
