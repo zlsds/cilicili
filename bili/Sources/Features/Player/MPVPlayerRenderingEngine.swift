@@ -4732,9 +4732,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             rawAudioCandidatePlan = .init(runnableURLs:rechecked.runnableURLs.filter{!prior.contains($0)},
                 knownFailedURLs:rechecked.knownFailedURLs+Array(prior))
         }
-        let hasPlannerAudioCandidates = rawAudioCandidatePlan.map {
-            !$0.runnableURLs.isEmpty || !$0.knownFailedURLs.isEmpty
-        } ?? false
+        let hasPlannerAudioCandidates = rawAudioCandidatePlan?.hasDeclaredCandidates ?? false
         let shouldRunAutoAudioPrecheck = preliminaryAutoAudioPrecheck && (audioURLAcceptsDirect || hasPlannerAudioCandidates)
         let audioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = shouldRunAutoAudioPrecheck ? rawAudioCandidatePlan : nil
         let audioProbePrefixBytes = MPVAudioStartupPrecheck.initializationProbeLimit(
@@ -5015,14 +5013,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     message: "relayStart state=\(fallbackMode) reason=\(reason.rawValue) effective=\(source.cdnPreference.rawValue) primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
             }
 
-            if shouldRunAutoAudioPrecheck, let plan = audioCandidatePlan, !plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty {
+            if shouldRunAutoAudioPrecheck, let plan = audioCandidatePlan, plan.hasDeclaredCandidates {
                 let probeHeaders = DASHAudioRecovery.mediaHeaders(source.httpHeaders)
                 let capturedScope = audioRecoveryScope
                 let firstByteEvidence=audioProbePrefixBytes>1 ? MPVAudioStartupPrecheck.FirstByteEvidence():nil
-                let sameTrackBackupURLs: Set<URL> = {
-                    guard audioProbePrefixBytes > 1, let audioStream = source.audioStream else { return [] }
-                    return Set([URL(string: audioStream.baseURL)].compactMap { $0 } + audioStream.backupPlayURLs)
-                }()
+                let sameTrackBackupURLs = MPVAudioStartupPrecheck.sameTrackPrefixCandidates(
+                    selectedStream: source.audioStream, prefixBytes: audioProbePrefixBytes)
                 var openAudioPair: (relay: MPVStableVideoRangeRelay, reservation: MPVStableVideoRangeRelay.OpenAudioReservation)?
                 let audioOpenSeed: MPVMobileVideoStartupAuthorizationSeed? = {
                     if let seed = authorizedVideoSeed { return seed }

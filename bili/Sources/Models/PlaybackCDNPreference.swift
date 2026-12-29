@@ -1440,6 +1440,9 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
             self.compatibilityFallbackStreamIDs = compatibilityFallbackStreamIDs
         }
 
+        // An empty candidate set is absence of evidence, not a confirmed audio failure.
+        // Keep the exact same admission decision in both native MPV adapters.
+        var hasDeclaredCandidates: Bool { !runnableURLs.isEmpty || !knownFailedURLs.isEmpty }
         var allDeclaredAreKnownFailed: Bool { runnableURLs.isEmpty && !knownFailedURLs.isEmpty }
         var sameSpecRunnableURLs: [URL] { Array(runnableURLs.prefix(sameSpecRunnableCount)) }
         var compatibilityFallbackRunnableURLs: [URL] { Array(runnableURLs.dropFirst(sameSpecRunnableCount)) }

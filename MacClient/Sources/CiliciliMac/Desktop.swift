@@ -302,10 +302,8 @@ private enum MacAudioPrecheckAdapter{
                 origin.video==plan.variant.videoStream && origin.audio==plan.variant.audioStream
         }()
         let firstByteEvidence=plan.audioProbePrefixBytes>1 ? MPVAudioStartupPrecheck.FirstByteEvidence(retainsVerifiedPrefix:retainPrefix):nil
-        let sameTrackBackupURLs: Set<URL> = {
-            guard plan.audioProbePrefixBytes > 1, let audioStream = plan.variant.audioStream else { return [] }
-            return Set([URL(string: audioStream.baseURL)].compactMap { $0 } + audioStream.backupPlayURLs)
-        }()
+        let sameTrackBackupURLs = MPVAudioStartupPrecheck.sameTrackPrefixCandidates(
+            selectedStream: plan.variant.audioStream, prefixBytes: plan.audioProbePrefixBytes)
         let hedge:MPVAudioStartupPrecheck.CompatibleHedge? = {
             guard openAudio==nil,MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled,let compatiblePlan,
                   let authorization=compatibleAuthorization,compatiblePlan.audioProbePrefixBytes>1,

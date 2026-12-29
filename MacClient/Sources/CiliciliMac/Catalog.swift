@@ -277,7 +277,7 @@ struct MacDeclaredPlaybackPlan:Sendable {
                 guard let audio=v.audioURL,let audioStream=v.audioStream,networkSelection.permitsDeclaredMediaURL(audio) else{continue}
                 let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:audioStream,selectedURL:audio,advertised:data.dash?.audio ?? [],isAutomaticSelection:networkSelection.isAutomatic,scope:scope,
                     knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)
-                guard !video.isEmpty,!plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty else{continue}
+                guard !video.isEmpty,plan.hasDeclaredCandidates else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
                     redirectTrapContext:exactRendition == nil && networkSelection.isAutomatic ? MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork,probeEvidence:probeEvidence) : nil,audioCompatibilityFallbackStreamIDs:plan.compatibilityFallbackStreamIDs,networkSelection:networkSelection,streamSource:streamSource,targetDASHCandidateCount:targetDASHCount,targetProgressiveCandidateCount:targetProgressiveCount)
@@ -1102,7 +1102,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 compatibility:original.usesAudioCompatibilityFallback,continuity:original.audioContinuitySettings){return exact}
             // Fresh signed exact URLs are all confirmed excluded (or known transport failures);
             // a nil renderer plan alone must never be treated as proof of failed audio.
-            guard !declared.runnableURLs.isEmpty || !declared.knownFailedURLs.isEmpty,
+            guard declared.hasDeclaredCandidates,
                   Set(declared.runnableURLs).isSubset(of:excludedAudioURLs) else{throw CatalogError.unsupported}
             if audioHasConfirmedExhaustion,let compatible=compatibilityAudioPlan(source:source,videoPlan:freshBase,failed:originalAudio,
                 requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration,preferredAudioVideoHost:preferredAudioVideoHost){return compatible}

@@ -101,6 +101,14 @@ nonisolated enum MPVAudioStartupPrecheck {
         }
     }
 
+    /// If probing a complete initializer, only URLs actually declared by the selected
+    /// representation may serve as same-track prefix evidence. The list is not a
+    /// route authorization by itself; runnable/probe/scope gates remain unchanged.
+    static func sameTrackPrefixCandidates(selectedStream: DASHStream?, prefixBytes: Int) -> Set<URL> {
+        guard prefixBytes > 1, let selectedStream else { return [] }
+        return Set([URL(string: selectedStream.baseURL)].compactMap { $0 } + selectedStream.backupPlayURLs)
+    }
+
     /// Stronger *current-URL* evidence before choosing a synchronous audio-files open.
     /// Use one comparable bounded prefix for every candidate in this exact declared
     /// audio group; otherwise keep the legacy one-byte probe for the entire group.
