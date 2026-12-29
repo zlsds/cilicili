@@ -696,7 +696,7 @@ nonisolated struct MacRelatedReturnStack {
                   !PlaybackEnvironment.current.isThermallyConstrained,NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi else{
                 record("foregroundResourceOrMetered");return nil
             }
-            guard MPVStableVideoRangeRelayPolicy.stored(),nativeResumeTime==0,initialCloudResume==nil,lateCloudResume==nil,
+            guard MPVStableVideoRangeRelayPolicy.stored(),nativeResumeTime==0,!referenceHistory.hasInitial,!referenceHistory.hasLate,
                   gesturePreviewSeconds==nil,!ready,!plan.usesAudioCompatibilityFallback else{
                 record("relayOrPlaybackIntent");return nil
             }
@@ -2647,10 +2647,7 @@ nonisolated struct MacRelatedReturnStack {
         view.configureDynamicRange(isHDR: activePlan?.variant.dynamicRange.isHDR == true)
         view.synchronizeSurface()
         let drawableSize = view.window == nil ? nil : view.metalLayer.drawableSize
-        if let receipt=initialCloudResume{
-            if !receipt.lease.isActive || catalog.cloudHistoryReadRequest() != receipt.request {nativeResumeTime=0}
-            initialCloudResume=nil
-        }
+        if !referenceHistory.validateInitialBeforeNativeSubmit(catalog:catalog){nativeResumeTime=0}
         // Snapshot what this load will actually submit after validating the history lease.
         if let tap=startupTapIntent, let measurement=startupTapAttempt, let cid=currentCID {
             StartupTapMeasurementLedger.shared.recordPosition(nativeResumeTime, for:tap, owner:startupMeasurementOwner, cid:cid, attempt:measurement)
@@ -3557,11 +3554,7 @@ nonisolated struct MacRelatedReturnStack {
     private let historyProgressLane = SharedPlaybackHistoryProgressLane()
     private var finalizingHistoryPlaybackID: UUID?
 #if canImport(Libmpv)
-    private var cloudResumeTask:Task<Void,Never>?
-    private var cloudResumeLease:StartupPlayURLRequestLease?
-    private var initialCloudResume:(request:CloudHistoryReadRequest,lease:StartupPlayURLRequestLease)?
-    private var lateCloudResume:(request:CloudHistoryReadRequest,lease:StartupPlayURLRequestLease,
-        mediaID:UUID,cid:Int,time:Double,expiresAt:TimeInterval)?
+    private let referenceHistory = SharedReferenceHistoryCoordinator()
 #endif
     private var accountScopes:[BiliAccountPurpose:BiliAccountCredentialSnapshot]=[:]
     init(){
@@ -4534,18 +4527,7 @@ nonisolated struct MacRelatedReturnStack {
         let historyReadScope=readsHistory ? catalog.snapshot(.historyRead) : nil
         historyWriteOwner=catalog.historyWriteOwner()
 #if canImport(Libmpv)
-        // Only a new ordinary video open is allowed to consult cloud history.
-        // Explicit part/history/evicted navigation retain their existing exact intent.
-        let automaticHistoryRequest = entryIntent == .newOpen && preferredCID==nil && !movie.isPGC
-            ? catalog.cloudHistoryReadRequest() : nil
-        let historyAID = movie.aid.flatMap{$0>0 ? $0:nil} ?? BiliVideoID.bvToAV(movie.bvid)
-        let historyFetchTask:Task<VideoHistoryProgress?,Never>?
-        if let automaticHistoryRequest {
-            cloudResumeLease=StartupPlayURLRequestLease()
-            if let historyAID,historyAID>0 {
-                historyFetchTask=catalog.prefetchCloudHistory(aid:historyAID,request:automaticHistoryRequest)
-            }else{historyFetchTask=nil}
-        }else{historyFetchTask=nil}
+        referenceHistory.begin(movie:movie,entryIntent:entryIntent,selectedCID:preferredCID,catalog:catalog)
 #endif
         let loadOperation:@MainActor @Sendable () async ->Void = { [weak self, catalog] in
             do {
@@ -4621,17 +4603,18 @@ nonisolated struct MacRelatedReturnStack {
                 // the common detail gate still holds unrequested sidecars here.
                 self.ensureDetailContentLoaded()
 #if canImport(Libmpv)
-                if entryIntent == .recovery,let recovered=experimentalRecoveryResume,
-                   recovered.seconds.isFinite,preferredCID==cid{
-                    self.nativeResumeTime=max(0,recovered.seconds)
-                }
-                else if (readsHistory || entryIntent == .evictedReturn),let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = max(0, accountResume) }
-                else if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
-                else if let request=automaticHistoryRequest,let lease=self.cloudResumeLease,
-                    let aid=details.aid.flatMap({$0>0 ? $0:nil}) ?? historyAID {
-                    self.prepareAutomaticCloudResume(movie:movie,cid:cid,details:details,plan:plan,
-                        request:request,aid:aid,lease:lease,mediaID:id,
-                        prefetch:aid==historyAID ? historyFetchTask:nil)
+                if let explicit=SharedReferenceHistoryCoordinator.explicitResumeTime(entryIntent:entryIntent,
+                    readsHistory:readsHistory,preferredCID:preferredCID,actualCID:cid,accountResume:accountResume,
+                    savedCID:saved?.cid,savedElapsed:saved?.elapsed,recoverySeconds:experimentalRecoveryResume?.seconds){
+                    self.nativeResumeTime=explicit
+                }else{
+                    self.referenceHistory.prepare(movie:movie,cid:cid,details:details,plan:plan,catalog:catalog,mediaID:id,
+                        localElapsed:{self.localHistory.entries.first(where:{$0.id==movie.bvid && $0.cid==cid})?.elapsed},
+                        ownerCurrent:{[weak self] in
+                            guard let self,self.generation==id,self.current?.bvid==movie.bvid,self.currentCID==cid else{return false}
+                            return self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent)
+                        },nativeSubmitted:{[weak self] in self?.mpvSubmitClock != nil},
+                        applyInitial:{[weak self] time in self?.nativeResumeTime=time})
                 }
                 self.play(url,generation:id)
 #else
@@ -4705,73 +4688,13 @@ nonisolated struct MacRelatedReturnStack {
     }
 #if canImport(Libmpv)
     private func invalidateCloudResume(){
-        cloudResumeLease?.invalidate();cloudResumeLease=nil
-        cloudResumeTask?.cancel();cloudResumeTask=nil;lateCloudResume=nil
-        if initialCloudResume != nil{nativeResumeTime=0;initialCloudResume=nil}
-    }
-    private func prepareAutomaticCloudResume(movie:Movie,cid:Int,details:DesktopCatalog.Details,
-        plan:MacDeclaredPlaybackPlan,request:CloudHistoryReadRequest,aid:Int,
-        lease:StartupPlayURLRequestLease,mediaID:UUID,prefetch:Task<VideoHistoryProgress?,Never>?){
-        guard catalog.cloudHistoryReadRequest()==request,lease.isActive,aid>0 else{return}
-        let pages=details.pages?.map(\.cid) ?? [cid]
-        let durationHint=details.pages?.first(where:{$0.cid==cid})?.duration.map(Double.init) ?? movie.duration.map(Double.init)
-        let threshold=catalog.historySyncThreshold
-        // Preserve same-scope local progress first. An unrelated part cannot
-        // provide progress for this authoritative CID.
-        if let local=localHistory.entries.first(where:{$0.id==movie.bvid && $0.cid==cid}),
-           let time=SharedCloudHistoryResumePolicy.eligibleTime(local.elapsed,duration:durationHint,
-                minimumProgress:Double(threshold)){
-            nativeResumeTime=time;initialCloudResume=(request,lease);return
-        }
-        if catalog.snapshot(.playback).accountMID==request.identity.accountMID,
-           let raw=plan.manualManifest?.data,
-           SharedCloudHistoryResumePolicy.isExactSamePart(lastPlayCID:raw.lastPlayCID,currentCID:cid,pages:pages),
-           let time=raw.resumeTime(duration:durationHint,minimumProgress:Double(threshold)){
-            nativeResumeTime=time;initialCloudResume=(request,lease);return
-        }
-        if let history=catalog.cachedCloudHistory(aid:aid,request:request){
-            if let time=SharedCloudHistoryResumePolicy.sameCIDResume(history,currentCID:cid,pages:pages,
-                duration:durationHint,threshold:threshold){
-                nativeResumeTime=time;initialCloudResume=(request,lease)
-            }
-            return
-        }
-        // Mac overlaps this GET with the existing detail/PlayURL path. The
-        // shared ready-at-PlayURL strategy adds zero wait on the media path.
-        guard SharedCloudHistoryResumePolicy.grace(PlaybackEnvironment.current.preferredCloudHistoryStartupGrace,
-            scheduling:.readyAtPlayURL)==0 else{return}
-        cloudResumeTask=Task{[weak self,catalog] in
-            let history:VideoHistoryProgress?
-            if let prefetch{history=await prefetch.value}
-            else{history=await catalog.cloudHistoryProgress(aid:aid,request:request)}
-            defer{
-                if self?.cloudResumeLease === lease{self?.cloudResumeTask=nil}
-            }
-            guard let self,let history,!Task.isCancelled,lease.isActive,self.generation==mediaID,
-                  self.current?.bvid==movie.bvid,self.currentCID==cid,catalog.cloudHistoryReadRequest()==request,
-                  let time=SharedCloudHistoryResumePolicy.sameCIDResume(history,currentCID:cid,pages:pages,
-                    duration:durationHint,threshold:catalog.historySyncThreshold) else{return}
-            if self.mpvSubmitClock==nil{
-                self.nativeResumeTime=time;self.initialCloudResume=(request,lease)
-            }else{
-                self.lateCloudResume=(request,lease,mediaID,cid,time,
-                    ProcessInfo.processInfo.systemUptime+2)
-            }
-        }
+        if referenceHistory.invalidate(){nativeResumeTime=0}
     }
     private func applyLateCloudResumeIfNeeded(position:Double,duration:Double,attempt:UUID)->Bool{
-        guard let resume=lateCloudResume else{return false}
-        guard ProcessInfo.processInfo.systemUptime<=resume.expiresAt,resume.lease.isActive,
-              generation==resume.mediaID,currentCID==resume.cid,catalog.cloudHistoryReadRequest()==resume.request
-        else{lateCloudResume=nil;return false}
-        guard ready,!editingSeek,!manualSwitchPending,!playbackPaused,duration>0 else{return false}
-        lateCloudResume=nil
-        guard SharedCloudHistoryResumePolicy.canApplyLate(targetCID:resume.cid,currentCID:currentCID ?? 0,
-            resumeTime:resume.time,currentTime:position,userInteracted:!resume.lease.isActive),
-            let authorization=catalog.cloudHistoryNativeAuthorization(resume.request) else{return false}
-        guard let target=SharedCloudHistoryResumePolicy.eligibleTime(resume.time,duration:duration,
-            minimumProgress:Double(catalog.historySyncThreshold)) else{return false}
-        let receipt=StartupLateHistorySeekReceipt(target:target)
+        guard let resume=referenceHistory.takeLate(catalog:catalog,mediaID:generation,currentCID:currentCID,
+            ready:ready,editingSeek:editingSeek,manualSwitchPending:manualSwitchPending,playbackPaused:playbackPaused,
+            position:position,duration:duration) else{return false}
+        let target=resume.target,receipt=resume.receipt
         let tap=startupTapIntent, measurement=startupTapAttempt
         let diagnosticsTapID=activeDiagnosticsTapID
         let bvid=current?.bvid ?? "-"
@@ -4781,7 +4704,7 @@ nonisolated struct MacRelatedReturnStack {
         }
         let cid=resume.cid
         native.command(["seek",String(target),"absolute+exact"],expected:attempt,
-            authorization:{resume.lease.isActive && authorization()},
+            authorization:resume.authorization,
             onNativeCommandIssued:{ at in
                 receipt.markIssued(at:at)
                 Task { @MainActor in
@@ -4964,10 +4887,10 @@ nonisolated struct MacRelatedReturnStack {
                 if !self.applyLateCloudResumeIfNeeded(position:pos,duration:duration,attempt:observed) {
                     // If the user already watched through the write threshold,
                     // abandon a still-pending resume rather than jump after reporting it.
-                    if self.cloudResumeTask != nil && pos>=Double(self.catalog.historySyncThreshold){
+                    if self.referenceHistory.hasPending && pos>=Double(self.catalog.historySyncThreshold){
                         self.invalidateCloudResume()
                     }
-                    if self.lateCloudResume==nil {
+                    if !self.referenceHistory.hasLate {
                         self.sampleHistoryProgress(position:pos,duration:duration,force:becamePaused)
                     }
                 }
