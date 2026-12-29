@@ -1081,7 +1081,17 @@ extension VideoDetailViewModel {
     ) {
         let playerViewModel = session.playerViewModel
         let retainedContext=session.currentReferenceContext
-        if playerViewModel.referencePlaybackContext != nil || MacReferencePlaybackMode.isEnabled {
+        let offlineRoute=playbackOptions.explicitOfflineRetainedRoute
+        if playerViewModel.explicitOfflineProgressEntryID != nil || offlineRoute != nil {
+            guard let offlineRoute,playbackOptions.explicitOfflineCID==offlineRoute.cid,
+                  SystemMiniPlayerCoordinator.matchesExplicitOffline(session:session,route:offlineRoute) else {
+                playerViewModel.stop(reason:.navigation)
+                state = .failed("本地小窗播放上下文已失效")
+                playURLState = .failed("本地小窗播放上下文已失效")
+                return
+            }
+            lastPlayURLSource="offline"
+        }else if playerViewModel.referencePlaybackContext != nil || MacReferencePlaybackMode.isEnabled {
             guard let retainedContext else {
                 playerViewModel.stop(reason:.navigation)
                 state = .failed("小窗播放上下文已失效")
@@ -1140,8 +1150,10 @@ extension VideoDetailViewModel {
         syncCommentsRenderStore()
         syncPlayerIdentityRenderStore()
         if let variant = selectedPlayVariant { observePlaybackErrors(playerViewModel, variant: variant) }
-        applySponsorBlockSegmentsToPlayer()
-        scheduleSponsorBlockSegmentsAfterFirstFrame()
+        if offlineRoute==nil {
+            applySponsorBlockSegmentsToPlayer()
+            scheduleSponsorBlockSegmentsAfterFirstFrame()
+        }
         if fromInAppMiniPlayer, wasAlreadyStablePlayer, playerViewModel.isCurrentPlaybackSurfaceReadyForDisplay {
             InAppMiniPlayerCoordinator.shared.completeRestoreToDetail(for: playerViewModel)
         }
@@ -1153,7 +1165,7 @@ extension VideoDetailViewModel {
         }
         #if canImport(Libmpv)
             let shouldRestoreMPVAfterMiniPlayer =
-                !fromInAppMiniPlayer
+                !fromInAppMiniPlayer && offlineRoute==nil
                 && libraryStore.playbackEnginePreference == .mpv
                 && playbackContentMode == .video
                 && !DLNACastSessionManager.shared.isAirPlayRouteActive
@@ -1519,6 +1531,7 @@ extension VideoDetailViewModel {
             isDanmakuEnabled: isDanmakuEnabled, hasResolvedDetailMetadata: hasResolvedDetailMetadata,
             stablePlayerIdentity: stablePlayerIdentity, playerViewModel: playerViewModel,
             recordsPlaybackHistory: playbackOptions.recordsPlaybackHistory, api: api, libraryStore: libraryStore)
+        if playbackOptions.explicitOfflineCID != nil,session.currentExplicitOfflineRoute==nil{return false}
         playerViewModel.beginSurfaceMigrationHold()
         guard InAppMiniPlayerCoordinator.shared.begin(with: session) else {
             playerViewModel.endSurfaceMigrationHold()
@@ -1588,6 +1601,16 @@ extension VideoDetailViewModel {
                 resumeTime: resumeTime,
                 forcedEngine: AVPlayerHLSBridgeEngine(),
                 allowsStartupMeasurement: false).playerViewModel
+            if playbackOptions.explicitOfflineCID != nil {
+                guard let cid=selectedCID,let entryID=playerViewModel.explicitOfflineProgressEntryID,
+                      let (entry,verified)=OfflineVideoCacheStore.shared.verifiedExplicitLocalPlayback(bvid:detail.bvid,cid:cid),
+                      entry.id==entryID,playerViewModel.videoStreamURL==verified.videoURL,
+                      playerViewModel.audioStreamURL==verified.audioURL,
+                      avPlayerVM.videoStreamURL==verified.videoURL,avPlayerVM.audioStreamURL==verified.audioURL else {
+                    avPlayerVM.stop(reason:.navigation);return false
+                }
+                avPlayerVM.explicitOfflineProgressEntryID=entryID
+            }
             avPlayerVM.markAsHybridMiniPlayerHandoffTarget()
             avPlayerVM.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
             avPlayerVM.setAutomaticPictureInPictureFromInlineAllowed(libraryStore.pictureInPictureEnabled)
@@ -1619,6 +1642,10 @@ extension VideoDetailViewModel {
             isDanmakuEnabled: isDanmakuEnabled, hasResolvedDetailMetadata: hasResolvedDetailMetadata,
             stablePlayerIdentity: stablePlayerIdentity, playerViewModel: handoffPlayerViewModel,
             recordsPlaybackHistory: playbackOptions.recordsPlaybackHistory, api: api, libraryStore: libraryStore)
+        if playbackOptions.explicitOfflineCID != nil,session.currentExplicitOfflineRoute==nil {
+            if didCreateHybridPlayer{handoffPlayerViewModel.stop(reason:.navigation)}
+            return false
+        }
         if didCreateHybridPlayer {
             playerViewModel.deactivateStandbyPictureInPictureAnchor()
         }

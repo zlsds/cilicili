@@ -21,6 +21,7 @@ nonisolated struct VideoDetailPlaybackOptions: Equatable, Sendable {
     /// Only supplied by the verified completed-download route. Never grants
     /// a network fallback when the exact local media disappears.
     var explicitOfflineCID:Int?=nil
+    var explicitOfflineRetainedRoute:ExplicitOfflineRetainedRoute?=nil
     static let performanceTest = VideoDetailPlaybackOptions(
         recordsPlaybackHistory: false, resumesPlaybackHistory: false, usesStartupCaches: false)
 }
@@ -198,7 +199,7 @@ extension UIApplication {
         }
         // Ordinary retained-player matching tolerates an unknown CID, but an
         // explicit deep link may only adopt a verified same-part session.
-        if let explicitCID=playbackOptions.initialSelectedPageCID {
+        if playbackOptions.explicitOfflineRetainedRoute==nil,let explicitCID=playbackOptions.initialSelectedPageCID {
             if let retained=InAppMiniPlayerCoordinator.shared.activeSession,retained.selectedCID != explicitCID {
                 InAppMiniPlayerCoordinator.shared.close(flushHistory:true)
             }
@@ -208,7 +209,16 @@ extension UIApplication {
         }
         // A pending or newly resolved reference owner is a distinct user
         // action. It may not steal the retained session during VM construction.
-        if playbackOptions.macReferenceReceipt == nil,playbackOptions.macReferencePending == nil,
+        if let offline=playbackOptions.explicitOfflineRetainedRoute {
+            if let retained=InAppMiniPlayerCoordinator.shared.claimExplicitOfflineSession(offline) {
+                vm.adoptRetainedMiniPlayerSession(retained,fromInAppMiniPlayer:true)
+            }else if let retained=SystemMiniPlayerCoordinator.shared.claimExplicitOfflineSession(offline) {
+                vm.adoptRetainedMiniPlayerSession(retained)
+            }else{
+                vm.state = .failed("本地小窗会话已失效，请重新打开下载文件。")
+                vm.playURLState = .failed("本地小窗会话已失效，请重新打开下载文件。")
+            }
+        }else if playbackOptions.macReferenceReceipt == nil,playbackOptions.macReferencePending == nil,
            playbackOptions.explicitOfflineCID == nil {
             if let inAppRetainedSession = InAppMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo,
                 explicitCID:playbackOptions.initialSelectedPageCID) {
@@ -1235,7 +1245,7 @@ extension UIApplication {
     func beginInitialLoadIfNeeded() {
         guard !isPlaybackInvalidatedForNavigation, !hasStartedInitialLoad else { return }
         hasStartedInitialLoad = true
-        prefetchSeedUploaderAvatarIfNeeded()
+        if playbackOptions.explicitOfflineRetainedRoute==nil {prefetchSeedUploaderAvatarIfNeeded()}
         if #available(iOS 26.0, *) {
             _ = Task.immediate(priority: .userInitiated) { @MainActor [weak self] in
                 await self?.load()
@@ -1251,6 +1261,13 @@ extension UIApplication {
         if let offlineCID=playbackOptions.explicitOfflineCID {
             guard !isPlaybackTerminatedForNavigation else{return}
             if state == .loaded, stablePlayerViewModel != nil,selectedPlayVariant?.videoURL?.isFileURL==true {return}
+            // A missing retained owner is not an instruction to create a new
+            // player. The explicit Retry/Download action may reopen local files.
+            if playbackOptions.explicitOfflineRetainedRoute != nil {
+                state = .failed("本地小窗会话已失效，请重新打开下载文件。")
+                playURLState = .failed("本地小窗会话已失效，请重新打开下载文件。")
+                return
+            }
             if !hasStartedInitialLoad {hasStartedInitialLoad=true;initialLoadExecutionCount += 1}
             loadExplicitOfflinePlayback(cid:selectedCID ?? offlineCID)
             return

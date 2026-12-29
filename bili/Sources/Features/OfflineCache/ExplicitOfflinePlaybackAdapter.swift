@@ -5,6 +5,16 @@ extension EnvironmentValues {
     @Entry var openOfflineVideoRouteAction:((VideoItem,Int)->Void)?=nil
 }
 
+/// A retained local presentation is not the ordinary offline download route.
+/// It names one exact native player and verified completed entry, never a
+/// network fallback or a request to create another local player implicitly.
+nonisolated struct ExplicitOfflineRetainedRoute:Hashable,Sendable {
+    let video:VideoItem
+    let cid:Int
+    let entryID:String
+    let playerOwnerID:UUID
+}
+
 @MainActor extension OfflineVideoCacheStore {
     /// Exact completed declaration and physical file proof. A missing DASH
     /// audio file is not treated as a healthy local video-only substitute.

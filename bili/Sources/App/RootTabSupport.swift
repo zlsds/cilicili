@@ -439,6 +439,13 @@ extension View {
             }.id(admitted.measurement.routeID).environment(
                 \.videoDetailUsesTransparentNavigationBar,usesTransparentNavigationBar
             ).navigationHistoryRole(.video)
+        }.navigationDestination(for:ExplicitOfflineRetainedRoute.self) { route in
+            VideoDetailView(seedVideo:route.video,
+                playbackOptions:VideoDetailPlaybackOptions(recordsPlaybackHistory:false,resumesPlaybackHistory:false,
+                    usesStartupCaches:false,initialSelectedPageCID:route.cid,explicitOfflineCID:route.cid,
+                    explicitOfflineRetainedRoute:route)).id(route).environment(
+                        \.videoDetailUsesTransparentNavigationBar,usesTransparentNavigationBar
+                    ).navigationHistoryRole(.video)
         }.navigationDestination(for: VideoItem.self) { video in
             VideoDetailView(seedVideo: video).id(video.id).environment(
                 \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar
