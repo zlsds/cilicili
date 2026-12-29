@@ -17,6 +17,21 @@ extension MacDeclaredPlaybackPlan {
             audioContinuitySettings:audioContinuitySettings,networkSelection:networkSelection,streamSource:streamSource)
     }
 
+    func replacingRecoveryVideoRoute(_ replacement:PlayVariant)->Self? {
+        guard let url=replacement.videoURL,let stream=variant.videoStream,
+              replacement.videoStream==stream,MacRenditionKey(replacement)==MacRenditionKey(variant),
+              replacement.audioStream==variant.audioStream,replacement.audioURL==variant.audioURL,
+              SameRepresentationRouteCandidateSelector.declaresExactVideoURL(url,stream:stream),
+              networkSelection.permitsDeclaredMediaURL(url) else{return nil}
+        let routes=([url]+videoCandidates).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) &&
+            networkSelection.permitsDeclaredMediaURL($0)}
+        return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(routes.prefix(3)),
+            audioCandidates:audioCandidates,knownFailedAudioCandidates:knownFailedAudioCandidates,audioProbePrefixBytes:audioProbePrefixBytes,
+            requiresHardwareDecode:requiresHardwareDecode,variant:replacement,redirectTrapContext:redirectTrapContext,
+            manualManifest:manualManifest,audioCompatibilityFallbackStreamIDs:audioCompatibilityFallbackStreamIDs,
+            audioContinuitySettings:audioContinuitySettings,networkSelection:networkSelection,streamSource:streamSource,
+            targetDASHCandidateCount:targetDASHCandidateCount,targetProgressiveCandidateCount:targetProgressiveCandidateCount)
+    }
     var usesAudioCompatibilityFallback: Bool { !audioCompatibilityFallbackStreamIDs.isEmpty }
 
     /// The candidate is always one actual server-declared audio spec. The exact
@@ -105,6 +120,18 @@ nonisolated enum MacRetainedAudioCompatibilityPolicy {
         guard let old,let new,let oldURL,let newURL,let expiration,
               PlayURLMediaExpiration.isReusable(expirationDate:expiration,now:now) else{return false}
         return old==new && oldURL==newURL && oldCandidates==newCandidates
+    }
+    static func mayKeepNativeVideo(old:MacDeclaredPlaybackPlan,next:MacDeclaredPlaybackPlan,
+                                   currentDeclaredURL:URL?,tokenPresent:Bool,ownerCurrent:Bool)->Bool {
+        tokenPresent && ownerCurrent && MacRenditionKey(old.variant) != nil &&
+            MacRenditionKey(old.variant)==MacRenditionKey(next.variant) &&
+            matchesSignedVideo(old:old.variant.videoStream,new:next.variant.videoStream,
+                oldURL:old.variant.videoURL,newURL:next.variant.videoURL,oldCandidates:old.videoCandidates,
+                newCandidates:next.videoCandidates,expiration:old.manualManifest?.expiresAt) &&
+            currentDeclaredURL.map(old.videoCandidates.contains)==true &&
+            old.scope==next.scope && old.credentialVersion==next.credentialVersion && old.accountMID==next.accountMID &&
+            old.networkSelection==next.networkSelection && old.streamSource==next.streamSource &&
+            old.requiresHardwareDecode==next.requiresHardwareDecode
     }
     static func allows(ownerAllows:Bool,hardDeadline:Bool,fileLoaded:Bool,restarted:Bool,advanced:Bool,
         pathMatches:Bool,healthyVideo:Bool,pendingCommand:Bool,receiptExhausted:Bool)->Bool {
@@ -403,6 +430,9 @@ nonisolated enum MacMPVRecoveryPolicy {
     private(set) var failedURLs=Set<URL>()
     private(set) var refreshHadGenuineExhaustion=false
     private var coordinator=VideoDetailPlaybackRecoveryCoordinator()
+    private var videoRetryBudget=SameRepresentationRouteRetryBudget()
+    private var failedVideoMemory=MPVChainFailedVideoURLMemory()
+    private(set) var videoRecoveryAttempts=0
     private var outstanding:UUID?
     private var retired=false
 
@@ -411,12 +441,12 @@ nonisolated enum MacMPVRecoveryPolicy {
     }
     func retire(){retired=true;outstanding=nil}
     func isCurrent(plan:MacDeclaredPlaybackPlan,ownerCurrent:Bool)->Bool {
-        !retired && ownerCurrent && !movie.isPGC && plan.manualManifest?.bvid==movie.bvid &&
+        !retired && ownerCurrent && plan.manualManifest?.bvid==movie.bvid &&
             plan.manualManifest?.cid==cid && catalog.isCurrentSelection(plan)
     }
     func mayEarlyRecover(plan:MacDeclaredPlaybackPlan,result:MacAudioPrecheckResult,ownerCurrent:Bool,
                          ordinaryJoinStarted:Bool,deadline:Double)->Bool {
-        guard MacEarlyTerminalAudioFirstPolicy.enabled,isCurrent(plan:plan,ownerCurrent:ownerCurrent),
+        guard MacEarlyTerminalAudioFirstPolicy.enabled,!movie.isPGC,isCurrent(plan:plan,ownerCurrent:ownerCurrent),
               outstanding==nil,refreshAttempts==0,compatibilityHistory.attempts==0,!plan.usesAudioCompatibilityFallback,
               plan.scope.networkClass=="wifi",plan.networkSelection.isAutomatic,plan.networkSelection.excludeBiliMCDN,
               !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
@@ -438,7 +468,7 @@ nonisolated enum MacMPVRecoveryPolicy {
     /// Reserve synchronously before any await/network operation. A rejected
     /// callback cannot consume or refund a pending owner's budget.
     func reserve(plan:MacDeclaredPlaybackPlan,receipt:SharedAudioAttemptReceipt,source:String,
-                 preferredVideoHost:String?,ownerCurrent:Bool,editingSeek:Bool)->Ticket? {
+                 preferredVideoHost:String?,ownerCurrent:Bool,editingSeek:Bool,allowFresh:Bool=true)->Ticket? {
         guard isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,!editingSeek else{return nil}
         let hasCurrentReceipt=receipt.isValid && receipt.matchesDeclaredStream(plan.variant.audioStream)
         let confirmed=hasCurrentReceipt && receipt.authorizesCompatibleAudio(for:plan.variant.audioStream)
@@ -447,7 +477,7 @@ nonisolated enum MacMPVRecoveryPolicy {
         failedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(currentFailures,declared:plan.audioCandidates))
         let cdn=plan.networkSelection
         let exact=MacRenditionKey(plan.variant)
-        let eligible=MacAudioRefreshRecoveryBudget.allows(attempts:refreshAttempts,isLoading:false,
+        let eligible=allowFresh && MacAudioRefreshRecoveryBudget.allows(attempts:refreshAttempts,isLoading:false,
             current:catalog.isCurrentSelection(plan),automatic:cdn.permits(.current()),
             networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable==true,
             hasExactRepresentation:exact != nil && plan.manualManifest != nil)
@@ -481,7 +511,7 @@ nonisolated enum MacMPVRecoveryPolicy {
             }
             refreshAttempts+=1
             action = .refresh(confirmed:confirmed)
-        }else if decision.action == .exhausted,secondProbeOnly,refreshHadGenuineExhaustion,refreshAttempts==1,
+        }else if decision.action == .exhausted,secondProbeOnly,refreshHadGenuineExhaustion,refreshAttempts==1,!movie.isPGC,
            let failed=plan.variant.audioStream,let manifest=plan.manualManifest,
            receipt.admittedURLs==Set(plan.audioCandidates),
            let origin=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,
@@ -494,6 +524,52 @@ nonisolated enum MacMPVRecoveryPolicy {
         }else{return nil}
         let token=UUID();outstanding=token
         return .init(id:token,plan:plan,receipt:receipt,action:action,source:source,cdn:cdn,videoHost:preferredVideoHost)
+    }
+
+    struct VideoRetry {
+        let plan:MacDeclaredPlaybackPlan
+        let action:String
+        let attemptedURL:URL
+    }
+    func reserveVideoRetry(plan:MacDeclaredPlaybackPlan,reason:HLSBridgeFailureReason,
+        currentAttempt:MPVDirectVideoOpenReceipt.Attempt?,actualDeclaredURL:URL?,actualDirect:Bool,
+        existingExcluded:Set<URL>,hasPresented:Bool,ownerCurrent:Bool)->VideoRetry? {
+        guard isCurrent(plan:plan,ownerCurrent:ownerCurrent),outstanding==nil,videoRecoveryAttempts<1 else{return nil}
+        let decision=MacMPVRecoveryPolicy.recoveryDecision(message:reason.playbackMessage,reason:reason,
+            failedVariantID:plan.variant.id,selectedVariantID:plan.variant.id,hasFallbackVariant:false,playURLIsLoading:false,
+            recoveryAttemptCount:videoRecoveryAttempts,maxRecoveryReloadAttempts:1,isPlaybackInvalidatedForNavigation:false,
+            hasPendingNavigationInterruption:false,canRequestBoundedPlayURLRefresh:false,coordinator:&coordinator)
+        let provenDirect=reason.directVideoOpenReceipt.flatMap { receipt->URL? in
+            guard actualDirect,receipt.attempt==currentAttempt,receipt.exactURL==actualDeclaredURL else{return nil}
+            return receipt.exactURL
+        }
+        guard decision.shouldMarkFailedVariant,let failed=provenDirect ?? actualDeclaredURL ?? plan.variant.videoURL,
+              plan.videoCandidates.contains(failed) else{return nil}
+        let account=(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
+        let key=SameRepresentationRouteRetryBudget.Key(videoID:movie.bvid,cid:cid,accountScope:account,networkGeneration:plan.scope.networkGeneration)
+        guard VideoDetailPlaybackRecoveryCoordinator.allowsSameRepresentationRouteRetry(reason:reason,
+            hasAttemptedBefore:videoRetryBudget.hasSpent(for:key),usesAutomaticCDNSelection:plan.networkSelection.isAutomatic,
+            isVideoMode:true,isOffline:false,isLiveStream:false,isMPVEngine:true,hasPresentedPlayback:hasPresented) else{return nil}
+        let memoryKey=MPVChainFailedVideoURLMemory.Key.make(bvid:movie.bvid,cid:cid,videoStream:plan.variant.videoStream,
+            accountScope:account,networkGeneration:plan.scope.networkGeneration)
+        failedVideoMemory.validate(against:memoryKey)
+        failedVideoMemory.record([failed],for:memoryKey)
+        let excluded=existingExcluded.union(failedVideoMemory.urls(for:memoryKey))
+        if let alternate=MacMPVRecoveryPolicy.selectSameRepresentationAlternate(for:plan.variant,
+            confirmedFailedDirectURL:provenDirect,usesAutomaticCDNSelection:plan.networkSelection.isAutomatic,
+            excludedURLs:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+            healthSummary:{host in PlaybackCDNRouteHealthStore.shared.summary(host:host,scope:plan.scope)}),
+            let next=plan.replacingRecoveryVideoRoute(alternate) {
+            videoRetryBudget.markSpent(for:key);videoRecoveryAttempts+=1
+            return .init(plan:next,action:"sameRepRouteRetry",attemptedURL:failed)
+        }
+        if !hasPresented,plan.networkSelection.isAutomatic,
+           let next=plan.sameQualityCleanRedirectAlternative(excludingFailedURLs:excluded.union([failed])),
+           catalog.isCurrentSelection(next),let url=next.videoCandidates.first,BiliDeclaredMediaPolicy.acceptsRelay(url) {
+            videoRecoveryAttempts+=1
+            return .init(plan:next,action:"sameQualityCodecFallback",attemptedURL:failed)
+        }
+        return nil
     }
 
     /// A retained listener is only for a compatible same signed video. A fresh
