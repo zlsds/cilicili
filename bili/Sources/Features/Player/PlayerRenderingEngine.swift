@@ -70,6 +70,100 @@ struct PlayerStreamSource: Equatable, Sendable {
     }
 }
 
+/// OS presentation/decoder adapter for an actual shared Mac-reference
+/// media owner. PiP, lock-screen/background and AV engine transitions consume
+/// this exact current signed plan, not a separately selected URL.
+@MainActor final class ReferencePlaybackContext {
+    let receipt:MobileMacReferencePlaybackReceipt
+    private(set) var recoveryOwner:SharedReferenceDASHRecoveryOwner
+    let securityOwner:@Sendable ()->Bool
+    private(set) var currentPlan:MacDeclaredPlaybackPlan
+    private(set) var planGeneration:UInt64=0
+    private var presentationOwner:UUID?
+    var onPlanCommitted:((MacDeclaredPlaybackPlan)->Void)?
+    private var retired=false
+
+    init?(receipt:MobileMacReferencePlaybackReceipt,plan:MacDeclaredPlaybackPlan,securityOwner:@escaping @Sendable ()->Bool){
+        guard receipt.isCurrentScope(),receipt.canAdoptRecoveredPlan(plan),let catalog=receipt.catalogIfCurrent else{return nil}
+        self.receipt=receipt;self.currentPlan=plan;self.securityOwner=securityOwner
+        self.recoveryOwner=SharedReferenceDASHRecoveryOwner(mediaID:receipt.id,movie:receipt.movie,cid:receipt.cid,catalog:catalog)
+    }
+    func bind(ownerID:UUID)->Bool {
+        guard !retired,isCurrentScope(),presentationOwner==nil || presentationOwner==ownerID else{return false}
+        presentationOwner=ownerID;return true
+    }
+    func owns(ownerID:UUID)->Bool {!retired && presentationOwner==ownerID && isCurrentScope()}
+    func transfer(from old:UUID,to new:UUID)->Bool {
+        guard old != new,owns(ownerID:old) else{return false}
+        presentationOwner=new;return true
+    }
+    func retire(ownerID:UUID) {
+        guard presentationOwner==ownerID,!retired else{return}
+        retired=true;presentationOwner=nil;recoveryOwner.retire();receipt.retire()
+    }
+    func isCurrentScope()->Bool {!retired && receipt.isCurrentScope() && securityOwner()}
+    func canAdoptRecoveredPlan(_ candidate:MacDeclaredPlaybackPlan)->Bool {
+        isCurrentScope() && receipt.canAdoptRecoveredPlan(candidate)
+    }
+    /// Explicit quality/representation action already resolved by the same
+    /// Catalog owner. This is a different requested declaration, not an
+    /// automatic retry or another refresh budget for the failed one.
+    func adoptManualPlan(_ candidate:MacDeclaredPlaybackPlan,ownerID:UUID)->Bool {
+        guard owns(ownerID:ownerID),canAdoptRecoveredPlan(candidate),let catalog=receipt.catalogIfCurrent else{return false}
+        recoveryOwner.retire()
+        recoveryOwner=SharedReferenceDASHRecoveryOwner(mediaID:receipt.id,movie:receipt.movie,cid:receipt.cid,catalog:catalog)
+        currentPlan=candidate;planGeneration &+= 1
+        return true
+    }
+    func commitRecoveredPlan(_ candidate:MacDeclaredPlaybackPlan,expected:MacDeclaredPlaybackPlan,ownerID:UUID,
+                             base:PlayerStreamSource,apply:(PlayerStreamSource)->Bool)->PlayerStreamSource? {
+        guard owns(ownerID:ownerID),MacEarlyAudioRefreshOwnership.matchesPlanIdentity(currentPlan,expected,
+                compatibility:expected.usesAudioCompatibilityFallback),
+              canAdoptRecoveredPlan(candidate),
+              let source=Self.source(plan:candidate,base:base,position:base.resumeTime,mode:base.playbackContentMode,forAV:false),
+              apply(source) else{return nil}
+        currentPlan=candidate;planGeneration &+= 1
+        onPlanCommitted?(candidate)
+        return source
+    }
+    func sourceForPlatformTransition(base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode)->PlayerStreamSource? {
+        guard isCurrentScope(),receipt.canAdoptRecoveredPlan(currentPlan) else{return nil}
+        return Self.source(plan:currentPlan,base:base,position:position,mode:mode,forAV:false)
+    }
+    func sourceForAVTransition(base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode)->PlayerStreamSource? {
+        guard isCurrentScope(),receipt.canAdoptRecoveredPlan(currentPlan) else{return nil}
+        return Self.source(plan:currentPlan,base:base,position:position,mode:mode,forAV:true)
+    }
+    private static func source(plan:MacDeclaredPlaybackPlan,base:PlayerStreamSource,position:TimeInterval,mode:PlayerPlaybackContentMode,forAV:Bool)->PlayerStreamSource? {
+        guard let video=plan.variant.videoStream,let audio=plan.variant.audioStream,
+              let selectedVideo=plan.variant.videoURL,let selectedAudio=plan.variant.audioURL,position.isFinite,position>=0 else{return nil}
+        let videoStream:DASHStream,audioStream:DASHStream
+        let videoURL:URL,audioURL:URL
+        if forAV {
+            // The AV adapter receives only exact signed declared candidates.
+            // No alternate quality/audio-track strategy can run independently.
+            let videoCandidates=plan.videoCandidates
+            let audioCandidates=plan.audioCandidates.filter{([audio.baseURL]+(audio.backupURL ?? [])).contains($0.absoluteString)}
+            guard let videoSubset=video.restrictingDeclaredURLs(to:videoCandidates),
+                  let audioSubset=audio.restrictingDeclaredURLs(to:audioCandidates),
+                  let v=videoCandidates.first,let a=audioCandidates.first else{return nil}
+            videoStream=videoSubset;audioStream=audioSubset;videoURL=v;audioURL=a
+        }else{videoStream=video;audioStream=audio;videoURL=selectedVideo;audioURL=selectedAudio}
+        return PlayerStreamSource(metricsID:base.metricsID,videoURL:mode == .audioOnly ? nil:videoURL,audioURL:audioURL,
+            videoStream:mode == .audioOnly ? nil:videoStream,audioStream:audioStream,alternateVideoRenditions:[],
+            referer:"https://www.bilibili.com/",httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),
+            title:base.title,durationHint:base.durationHint,isLiveStream:false,isLiveHLS:false,liveHLSFormat:nil,resumeTime:position,
+            dynamicRange:mode == .audioOnly ? .sdr:plan.variant.dynamicRange,cdnPreference:plan.networkSelection.preference,
+            requestedCDNPreference:plan.networkSelection.preference,playbackContentMode:mode,
+            advertisedAudio:forAV ? [audioStream]:(plan.manualManifest?.data.dash?.audio ?? [audioStream]),
+            startupTapIntent:position<=0.25 ? base.startupTapIntent:nil,
+            resumeMeasurement:base.resumeMeasurement?.target==position ? base.resumeMeasurement:nil,prefersBackupAudioURL:plan.manualManifest?.backup ?? base.prefersBackupAudioURL)
+    }
+    func configureReferenceMPV(_ engine:MPVPlayerRenderingEngine,ownerCurrent:@escaping @MainActor ()->Bool) {
+        engine.configureReferencePlaybackContext(self,ownerCurrent:ownerCurrent)
+    }
+}
+
 struct PlayerBufferedRange: Equatable, Sendable {
     let start, end: TimeInterval
     var duration: TimeInterval { max(end - start, 0) }
