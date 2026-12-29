@@ -1610,3 +1610,53 @@ extension Build1155iOSAPITraceTests {
         XCTAssertTrue(paths.withLock{$0.allSatisfy{$0==BiliContentEndpoint.detailPath}})
     }
 }
+
+extension Build1155iOSAPITraceTests {
+    @MainActor func testConfirmedRouteExitAfterRetryClearsStablePlayerRetiresExactResumeReceipt() throws {
+        let session = makeMockSession()
+        let bvid = "BVResumeRouteExit",cid = 99881207
+        let (vm,_,namespace) = try Self.makeIsolatedVideoDetailVM(session:session,bvid:bvid,pages:[(cid:cid,page:1)])
+        defer {
+            vm.stopAndClearStablePlayer()
+            vm.clearStartupDiagnosticsLaunchBinding(clearLedgerSnapshot:true)
+            session.invalidateAndCancel()
+            UserDefaults(suiteName:namespace)?.removePersistentDomain(forName:namespace)
+        }
+        let ledger = StartupTapMeasurementLedger.shared
+        let owner = vm.startupDiagnosticsOwnerID
+        let tap = try XCTUnwrap(ledger.begin(bvid:bvid,cid:cid,source:"routeExitFixture",ownerID:owner))
+        let claimed = try XCTUnwrap(ledger.claim(bvid:bvid,cid:cid,ownerID:owner))
+        XCTAssertTrue(ledger.bind(claimed,bvid:bvid,cid:cid))
+        vm.startupTapIntent = claimed
+        vm.activeDiagnosticsTapID = claimed.id
+        let old = try XCTUnwrap(ledger.beginResumeMeasurement(claimed,owner:owner,cid:cid,target:28))
+        XCTAssertTrue(ledger.claimResumePreparation(old))
+        vm.stablePlayerViewModel = PlayerStateViewModel(videoURL:URL(string:"https://example.com/route-exit.m4s"),
+            audioURL:nil,title:"resume route fixture",referer:"https://www.bilibili.com",
+            resumeTime:28,metricsID:bvid,engine:PlayerLifecycleEngineSpy(isPlaying:false),resumeMeasurement:old)
+        ledger.recordAttemptFailure(claimed,bvid:bvid,cid:cid,attempt:old.attempt,reason:"watchdog:stallTimeout")
+        // Real internal retry cleanup must NOT retire the logical open.
+        vm.stopAndClearStablePlayer()
+        XCTAssertNil(vm.stablePlayerViewModel)
+        XCTAssertTrue(ledger.matches(claimed,bvid:bvid,cid:cid))
+
+        // Another same-BVID/CID route's independent receipt must be protected.
+        let foreignOwner = UUID()
+        let foreignTap = try XCTUnwrap(ledger.begin(bvid:bvid,cid:cid,source:"differentRoute",ownerID:foreignOwner))
+        let foreign = try XCTUnwrap(ledger.claim(bvid:bvid,cid:cid,ownerID:foreignOwner))
+        defer { ledger.invalidate(foreign,reason:"fixtureCleanup") }
+        XCTAssertTrue(ledger.bind(foreign,bvid:bvid,cid:cid))
+        let foreignResume = try XCTUnwrap(ledger.beginResumeMeasurement(foreign,owner:foreignOwner,cid:cid,target:28))
+
+        vm.isExitingVideoDetailRoute = true
+        vm.stopPlaybackForNavigation()
+        XCTAssertTrue(vm.isPlaybackInvalidatedForNavigation)
+        XCTAssertFalse(ledger.matches(claimed,bvid:bvid,cid:cid))
+        XCTAssertNil(ledger.beginResumeMeasurement(claimed,owner:owner,cid:cid,target:28))
+        let ended = try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:tap.id,bvid:bvid,cid:cid))
+        XCTAssertEqual(ended.invalidationReason,"navigation")
+        XCTAssertTrue(ledger.active(foreign,attempt:foreignResume.attempt))
+        XCTAssertEqual(foreign.id,foreignTap.id)
+        vm.finishPlaybackStopAfterNavigationTransition()
+    }
+}

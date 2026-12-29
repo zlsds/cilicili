@@ -2343,6 +2343,96 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         try await Task.sleep(nanoseconds: 140_000_000)
         XCTAssertEqual(engine.liveScrubPreviewProgresses, [0.25])
     }
+    @MainActor func testResumeWatchdogEndsAttemptWithoutRetiringLogicalOpenAndExplicitPauseStillWins() async throws {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+        let ledger = StartupTapMeasurementLedger.shared
+        for (index, arm) in ["retry","pause","background","pip"].enumerated() {
+            let owner = UUID(), bvid = "BVResumeWatchdog"+arm
+            let cid = 99881201 + index
+            let tap = try XCTUnwrap(ledger.begin(bvid:bvid,cid:cid,source:"resumeWatchdogFixture",ownerID:owner))
+            let claimed = try XCTUnwrap(ledger.claim(bvid:bvid,cid:cid,ownerID:owner))
+            defer { ledger.invalidate(claimed,reason:"fixtureCleanup") }
+            XCTAssertTrue(ledger.bind(claimed,bvid:bvid,cid:cid))
+            let first = try XCTUnwrap(ledger.beginResumeMeasurement(claimed,owner:owner,cid:cid,target:28))
+            XCTAssertTrue(ledger.claimResumePreparation(first))
+            ledger.stage(claimed,attempt:first.attempt,name:"nativeLoadfileCallMs")
+            let engine = PlayerLifecycleEngineSpy(isPlaying:false)
+            engine.snapshotTime = 0
+            engine.isCurrentVideoSurfaceHealthyForDisplay = false
+            let player = PlayerStateViewModel(videoURL:URL(string:"https://example.com/resume-watchdog.m4s"),
+                audioURL:nil,title:"actual VM watchdog fixture",referer:"https://www.bilibili.com",
+                durationHint:60,resumeTime:28,metricsID:bvid,engine:engine,resumeMeasurement:first)
+            defer { player.stop() }
+            player.debugPlaybackRecoveryWatchdogDelayOverride = 50_000_000
+            let surface = VideoSurfaceContainerView()
+            player.attachSurface(surface,prefersNativePlaybackControls:false)
+            coordinator.activate(player)
+            player.setPlaybackIntent(true)
+            let reported = expectation(description:"real watchdog terminal failure "+bvid)
+            reported.assertForOverFulfill = false
+            player.onPlaybackFailureWithReason = { _,_ in reported.fulfill() }
+            let priorPauseCount = engine.pauseCallCount
+            player.isBuffering = true
+            engine.onPlaybackStateChange?(.buffering)
+            await fulfillment(of:[reported],timeout:3)
+            XCTAssertGreaterThan(engine.pauseCallCount,priorPauseCount,"The ordinary engine pause still executes.")
+            XCTAssertFalse(player.wantsAutoplay)
+            XCTAssertNotNil(player.errorMessage)
+            XCTAssertFalse(ledger.active(claimed,attempt:first.attempt))
+            XCTAssertTrue(ledger.matches(claimed,bvid:bvid,cid:cid),"An internal failure must retain the logical resume owner.")
+            let failed = try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:tap.id,bvid:bvid,cid:cid))
+            XCTAssertTrue(failed.lastAttemptFailureReason?.hasPrefix("watchdog:") == true)
+            XCTAssertNil(failed.qualifiedDrawableMs)
+            XCTAssertNil(failed.totalMs)
+            if arm == "retry" {
+                // Simulate the upper-level same-CID recovery constructing the
+                // next actual receipt, not a synthetic physical presentation.
+                let second = try XCTUnwrap(ledger.beginResumeMeasurement(claimed,owner:owner,cid:cid,target:28))
+                XCTAssertNotEqual(first.attempt,second.attempt)
+                XCTAssertTrue(ledger.claimResumePreparation(second))
+                ledger.recordResumeFrame(first,source:.mpvEngine)
+                XCTAssertTrue(ledger.active(claimed,attempt:second.attempt),"Late raw callback from the old attempt is fenced.")
+                player.pause()
+                XCTAssertTrue(ledger.active(claimed,attempt:second.attempt),"Old player's explicit pause must not retire successor receipt.")
+                ledger.recordResumeFrame(second,source:.mpvEngine)
+                let recovered = try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:tap.id,bvid:bvid,cid:cid))
+                XCTAssertEqual(recovered.attemptIndex,2)
+                XCTAssertEqual(recovered.totalEvidenceKind,.resumeUnqualifiedFrame)
+                XCTAssertNil(recovered.qualifiedDrawableMs)
+                XCTAssertNotNil(recovered.totalMs)
+            } else if arm == "background" {
+                // Actual watchdog left no active media; standard background
+                // handling returns without another engine pause. Still retire
+                // the failed logical receipt at the real lifecycle boundary.
+                engine.hasMedia = false
+                player.setBackgroundPlaybackEnabled(false)
+                player.debugApplicationStateOverride = .background
+                let afterWatchdogPauses = engine.pauseCallCount
+                XCTAssertFalse(player.pauseForAppBackground())
+                XCTAssertEqual(engine.pauseCallCount,afterWatchdogPauses)
+                XCTAssertFalse(ledger.matches(claimed,bvid:bvid,cid:cid))
+                let paused = try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:tap.id,bvid:bvid,cid:cid))
+                XCTAssertEqual(paused.invalidationReason,"background")
+                XCTAssertNil(ledger.beginResumeMeasurement(claimed,owner:owner,cid:cid,target:28))
+            } else {
+                if arm == "pip" {
+                    engine.isPictureInPictureActive = true
+                    player.debugApplicationStateOverride = .background
+                    XCTAssertFalse(player.pauseForAppBackground())
+                    XCTAssertTrue(ledger.matches(claimed,bvid:bvid,cid:cid),
+                        "The existing active PiP background route must not be retired by the failed-gap observer.")
+                    engine.isPictureInPictureActive = false
+                }
+                player.pause()
+                XCTAssertFalse(ledger.matches(claimed,bvid:bvid,cid:cid),"A real user pause during the failed-attempt gap ends this open.")
+                XCTAssertNil(ledger.beginResumeMeasurement(claimed,owner:owner,cid:cid,target:28))
+            }
+            player.stop()
+            coordinator.stopActivePlayback()
+        }
+    }
     @MainActor func testStallWatchdogDoesNotFalseTriggerInBackgroundWhenAudioAdvancesWithSuspendedVideoSurface()
         async throws
     {
