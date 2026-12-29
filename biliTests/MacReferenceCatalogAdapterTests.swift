@@ -362,6 +362,10 @@ import XCTest
         // it before VM consumption cannot publish or consume the ready cache.
         let oldPending=try coordinator.beginCard(video:seed)
         XCTAssertFalse(try XCTUnwrap(result.authority).isLive)
+        // Task.immediate can finish the stale route's actual READY lookup
+        // synchronously before its pending receipt is consumed. Already
+        // committed immutable package must still remain reusable.
+        XCTAssertTrue(catalog.visibleStartupCoverage().ready.contains(Self.bvid))
         let currentPending=try coordinator.beginCard(video:seed)
         XCTAssertNotEqual(oldPending.id,currentPending.id)
         do{

@@ -46,6 +46,38 @@ final class SharedStartupCacheTransactionTests: XCTestCase {
         XCTAssertEqual(reopened.retentionClass, .openedStartup)
     }
 
+    func testSupersededPreAssignmentBorrowDoesNotRemoveCommittedOpenedReady() throws {
+        var broker=Broker()
+        let owner=UUID(),expiry=t.addingTimeInterval(600),order=SharedStartupCacheWriteOrder.next()
+        let original=Broker.Ready(ownerID:owner,value:80,date:t,expiresAt:expiry,
+            retentionClass:.openedStartup,openedAt:t,admissionOrder:order)
+        XCTAssertTrue(broker.commitOpened(original,for:["default"],now:t))
+        let speculativeOwner=UUID()
+        broker.start(key:"default",owner:speculativeOwner,task:Task{64},demand:false,beganAt:t)
+        // Old pending route receives this actual immutable package, then is
+        // superseded without UI assignment/commit. No pending owner remains;
+        // the already committed response stays unchanged for the next demand.
+        guard case .ready(let old)=broker.claim("default",now:t.addingTimeInterval(1))
+        else{return XCTFail("opened ready should be admitted")}
+        XCTAssertNil(broker.pending(for:"default"))
+        XCTAssertFalse(broker.owns("default",owner:speculativeOwner))
+        guard case .ready(let next)=broker.claimMatchingReadyPart("default",now:t.addingTimeInterval(2),matches:{$0==80})
+        else{return XCTFail("next owner must borrow the same ready package")}
+        XCTAssertEqual(next.ownerID,old.ownerID)
+        XCTAssertEqual(next.admissionOrder,order)
+        XCTAssertEqual(next.date,t);XCTAssertEqual(next.expiresAt,expiry);XCTAssertEqual(next.openedAt,t)
+        guard case .miss=broker.claimMatchingReadyPart("default",now:t.addingTimeInterval(2),matches:{$0==112})
+        else{return XCTFail("wrong part must not borrow")}
+        XCTAssertEqual(broker.ready(for:"default")?.ownerID,owner)
+        XCTAssertTrue(broker.commitOpened(next,for:["default"],now:t.addingTimeInterval(3)))
+        XCTAssertEqual(broker.ready(for:"default")?.date,t)
+        XCTAssertEqual(broker.ready(for:"default")?.expiresAt,expiry)
+        XCTAssertEqual(broker.ready(for:"default")?.openedAt,t.addingTimeInterval(3))
+        guard case .miss=broker.claim("default",now:expiry)
+        else{return XCTFail("borrow cannot extend original signed expiry")}
+        XCTAssertNil(broker.ready(for:"default"))
+    }
+
     private actor CompletionGate {
         private var result: Int?
         private var waiter: CheckedContinuation<Int, Never>?
