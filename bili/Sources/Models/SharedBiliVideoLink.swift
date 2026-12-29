@@ -305,6 +305,40 @@ nonisolated struct BiliPlaybackLinkAdmission: Sendable {
     }
 }
 
+/// Common one-shot authority for an explicit, /view-verified part and the
+/// exact transport scope retained by each adapter. It owns no HTTP, URL,
+/// credential or player; a provisional operation is never authority here.
+nonisolated final class SharedVerifiedLinkPartClaim<Scope: Equatable & Sendable>: @unchecked Sendable {
+    let part: BiliPlaybackLinkAdmission.ExactPart
+    let scope: Scope
+    let verifiedAt: UInt64
+    private let lock = NSLock()
+    private var spent = false
+    private init(part: BiliPlaybackLinkAdmission.ExactPart, scope: Scope, verifiedAt: UInt64) {
+        self.part = part; self.scope = scope; self.verifiedAt = verifiedAt
+    }
+    static func verified(admission:BiliPlaybackLinkAdmission,authoritativeBVID:String,authoritativeAID:Int?,
+        defaultCID:Int?,pages:[VideoPage]?,capturedScope:Scope?,currentScope:Scope?,
+        now:UInt64 = DispatchTime.now().uptimeNanoseconds) -> SharedVerifiedLinkPartClaim? {
+        guard !Task.isCancelled,let capturedScope,currentScope==capturedScope,
+              now<=UInt64.max-20_000_000_000,
+              let part=try? admission.verifiedPart(actualBVID:authoritativeBVID,actualAID:authoritativeAID,
+                defaultCID:defaultCID,pages:pages),
+              part.bvid==authoritativeBVID,part.cid>0 else{return nil}
+        return .init(part:part,scope:capturedScope,verifiedAt:now)
+    }
+    /// A claim is irrevocably spent even on a stale/mismatched attempt.
+    /// The adapter still validates real request ownership and policy.
+    func take(bvid:String,cid:Int,currentScope:Scope?,now:UInt64 = DispatchTime.now().uptimeNanoseconds)->Bool {
+        lock.withLock {
+            guard !spent else{return false}
+            spent=true
+            return !Task.isCancelled && part.bvid==bvid && part.cid==cid && currentScope==scope
+                && now>=verifiedAt && now-verifiedAt<=20_000_000_000
+        }
+    }
+}
+
 nonisolated enum BiliPlaybackLinkPartSelection {
     /// Both platforms validate the exact selected part against authoritative detail.
     static func selectedCID(page:Int?,cid:Int?,defaultCID:Int?,pages:[VideoPage]?) throws -> Int? {

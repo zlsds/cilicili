@@ -502,13 +502,15 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         private let expiresAt:Date
         private var details:Details?
         private var preloadedWBI:PreloadedSearchWBI?
+        private var preflightClaim:SharedVerifiedLinkPartClaim<StartupWarmKey>?
         private var viewNetworkWindow:(start:Double,end:Double)?
         init(details:Details,key:StartupWarmKey,account:BiliAccountCredentialSnapshot,
              requestedCID:Int?,expiresAt:Date,preloadedWBI:PreloadedSearchWBI?=nil,
+             preflightClaim:SharedVerifiedLinkPartClaim<StartupWarmKey>?=nil,
              viewNetworkWindow:(start:Double,end:Double)?=nil) {
             self.details=details;self.key=key;self.account=account
             self.requestedCID=requestedCID;self.expiresAt=expiresAt
-            self.preloadedWBI=preloadedWBI;self.viewNetworkWindow=viewNetworkWindow
+            self.preloadedWBI=preloadedWBI;self.preflightClaim=preflightClaim;self.viewNetworkWindow=viewNetworkWindow
         }
         deinit { preloadedWBI?.cancel() }
         func take(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?,
@@ -521,8 +523,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                   selectedCID:Int?,now:Date=Date())->(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)? {
             // Invalid consumers cannot retain or replay this receipt.
             let pendingWBI=preloadedWBI
+            let verifiedClaim=preflightClaim
             let recordedViewWindow=viewNetworkWindow
-            preloadedWBI=nil
+            preloadedWBI=nil;preflightClaim=nil
             defer{details=nil;viewNetworkWindow=nil}
             guard key==expectedKey,self.account==account,requestedCID==selectedCID,
                   now<expiresAt,let value=details,value.bvid==key.bvid,
@@ -531,7 +534,19 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 pendingWBI?.cancel()
                 return nil
             }
-            return (value,pendingWBI,recordedViewWindow)
+            // Both adapters use the same exact part/scope/time one-shot
+            // claim. The detail receipt remains usable without preflight.
+            let adoptedWBI:PreloadedSearchWBI?
+            if let pendingWBI,let selectedCID,pendingWBI.cid==selectedCID,pendingWBI.key==expectedKey,
+               pendingWBI.queryQuality==SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(
+                requestedQuality:expectedKey.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred),
+               verifiedClaim?.take(bvid:value.bvid,cid:selectedCID,currentScope:expectedKey)==true {
+                adoptedWBI=pendingWBI
+            }else{
+                pendingWBI?.cancel()
+                adoptedWBI=nil
+            }
+            return (value,adoptedWBI,recordedViewWindow)
         }
     }
     private struct StartupRouteOwner:Sendable{
@@ -2936,15 +2951,21 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let details=Details(cid:defaultCID,desc:item.desc,pages:item.pages,dimension:item.dimension,aid:item.aid,
             ugcSeason:item.ugcSeason,title:item.title,owner:item.owner,stat:item.stat,bvid:item.bvid)
         let verifiedParallelWBI:PreloadedSearchWBI?
-        if let parallelWBI, let selected, parallelWBI.cid==selected, parallelWBI.key==key {
+        let preflightClaim:SharedVerifiedLinkPartClaim<StartupWarmKey>?
+        if let parallelWBI,let selected,parallelWBI.cid==selected,
+           let claim=SharedVerifiedLinkPartClaim.verified(admission:admission,authoritativeBVID:item.bvid,
+               authoritativeAID:item.aid,defaultCID:item.cid,pages:item.pages,
+               capturedScope:parallelWBI.key,currentScope:key) {
             adoptedParallelWBI=true
             verifiedParallelWBI=parallelWBI
-        } else {
+            preflightClaim=claim
+        }else{
             verifiedParallelWBI=nil
+            preflightClaim=nil
         }
         return (movie,selected,ResolvedSearchDetailReceipt(details:details,key:key,account:auth,
             requestedCID:selected,expiresAt:Date().addingTimeInterval(20),preloadedWBI:verifiedParallelWBI,
-            viewNetworkWindow:viewNetworkWindowBox.withLock{$0}))
+            preflightClaim:preflightClaim,viewNetworkWindow:viewNetworkWindowBox.withLock{$0}))
     }
     func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil,
         resolvedSearchReceipt:ResolvedSearchDetailReceipt?=nil,
