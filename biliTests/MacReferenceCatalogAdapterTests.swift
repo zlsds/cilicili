@@ -28,14 +28,14 @@ import os
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private enum AdvertisedAVFixture:Equatable {case autoCodec,forcedHEVC,progressive}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false,verifyNativeProgressive:Bool=false) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false,verifyNativeProgressive:Bool=false,verifyHistoryMini:Bool=false,historySystemMini:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
         // These transport fixtures are cold-from-start, with history
         // deliberately disabled in their isolated suite. Actual history
         // coordination and late native seek have their own shared fixtures.
-        defaults.set(true,forKey:CiliPrivacyStorage.incognito)
+        defaults.set(!verifyHistoryMini,forKey:CiliPrivacyStorage.incognito)
         defaults.set(80,forKey:SharedPlaybackQualityPreference.preferredKey)
         defaults.set(80,forKey:SharedPlaybackQualityPreference.cellularKey)
         let fixtureCodec:VideoCodecPreference = if let advertisedAVFixture {
@@ -292,6 +292,78 @@ import os
                 XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"MPV must not adopt speculative AV item")
             }
             let foregroundProgressiveSecurity=receipt.makeNativeSecurityOwner(api:api)
+            #if DEBUG
+            if verifyHistoryMini {
+                // Real consumed shared READY owner, exact authenticated history
+                // source, neither a stale route nor a synthetic native grant.
+                receipt.commitAssignedPlan()
+                let inApp=InAppMiniPlayerCoordinator.shared,system=SystemMiniPlayerCoordinator.shared
+                inApp.resetForTesting();system.resetForTesting()
+                defer{inApp.resetForTesting();system.resetForTesting()}
+                let engine=PlayerLifecycleEngineSpy(isPlaying:true)
+                engine.supportsPictureInPicture=true
+                let player=PlayerStateViewModel(videoURL:plan.variant.videoURL,audioURL:plan.variant.audioURL,
+                    videoStream:plan.variant.videoStream,audioStream:plan.variant.audioStream,
+                    title:"history old",referer:"https://www.bilibili.com/",metricsID:Self.bvid,engine:engine)
+                let context=try XCTUnwrap(ReferencePlaybackContext(receipt:receipt,plan:plan,securityOwner:foregroundProgressiveSecurity))
+                XCTAssertTrue(context.bind(ownerID:player.referencePlaybackOwnerID));player.referencePlaybackContext=context
+                let retained=SystemMiniPlayerCoordinator.RetainedSession(video:seed,selectedCID:Self.cid,
+                    playVariants:[plan.variant],selectedPlayVariant:plan.variant,currentPlayURLData:plan.manualManifest?.data,
+                    isDanmakuEnabled:true,hasResolvedDetailMetadata:true,stablePlayerIdentity:Self.bvid,
+                    playerViewModel:player,recordsPlaybackHistory:true,api:api,libraryStore:library)
+                let sourceRequest=try XCTUnwrap(api.cloudHistoryReadRequest())
+                let stale=CloudHistoryReadRequest(identity:sourceRequest.identity,cookieHeader:"fixture-stale")
+                var lateOldFailure:(@MainActor()->Void)?
+                if historySystemMini {
+                    system.supportsPictureInPicture={true}
+                    system.onAttachStagingSurface={_,_,_,_ in}
+                    system.onDetachStagingSurface={_,_ in}
+                    system.onStartPictureInPicture={_,failure in lateOldFailure=failure}
+                    player.markAsHybridMiniPlayerHandoffTarget()
+                    ActivePlaybackCoordinator.shared.activate(player);player.play()
+                    XCTAssertTrue(system.beginMiniPlayer(with:retained))
+                }else{XCTAssertTrue(inApp.begin(with:retained))}
+                XCTAssertNotNil(retained.currentReferenceContext)
+                XCTAssertThrowsError(try SystemMiniPlayerCoordinator.beginReferenceHistorySuccessor(coordinator:coordinator,
+                    video:seed,cid:Self.cid,target:37,sourceRequest:stale))
+                XCTAssertTrue(context.owns(ownerID:player.referencePlaybackOwnerID))
+                XCTAssertFalse(player.isTerminated)
+                XCTAssertTrue((historySystemMini ? system.activeSession:inApp.activeSession)?.playerViewModel===player)
+                let next=try SystemMiniPlayerCoordinator.beginReferenceHistorySuccessor(coordinator:coordinator,
+                    video:seed,cid:Self.cid,target:37,sourceRequest:sourceRequest)
+                XCTAssertNil(inApp.activeSession);XCTAssertNil(system.activeSession)
+                XCTAssertTrue(player.isTerminated);XCTAssertEqual(engine.stopCallCount,1)
+                XCTAssertFalse(context.owns(ownerID:player.referencePlaybackOwnerID))
+                XCTAssertFalse(receipt.referenceOwnerAuthority.isLive)
+                let successor=try await next.resolve()
+                XCTAssertEqual(successor.cid,Self.cid);XCTAssertEqual(successor.entryIntent,.historyContinuation)
+                XCTAssertEqual(successor.initialResumeTarget,37)
+                XCTAssertNotNil(successor.take(bvid:Self.bvid,cid:Self.cid))
+                XCTAssertEqual(successor.commitInitialResumeTarget(),37)
+                XCTAssertTrue(successor.referenceOwnerAuthority.isLive)
+                // Late old PiP failure callback must not stop a newer
+                // actual system-retained presentation.
+                if historySystemMini {
+                    let replacementEngine=PlayerLifecycleEngineSpy(isPlaying:true)
+                    replacementEngine.supportsPictureInPicture=true
+                    let replacement=PlayerStateViewModel(videoURL:plan.variant.videoURL,audioURL:plan.variant.audioURL,
+                        title:"history replacement",referer:"https://www.bilibili.com/",metricsID:Self.bvid,engine:replacementEngine)
+                    replacement.markAsHybridMiniPlayerHandoffTarget()
+                    ActivePlaybackCoordinator.shared.activate(replacement);replacement.play()
+                    let newRetained=SystemMiniPlayerCoordinator.RetainedSession(video:seed,selectedCID:Self.cid,
+                        playVariants:[],selectedPlayVariant:nil,currentPlayURLData:nil,isDanmakuEnabled:true,hasResolvedDetailMetadata:true,
+                        stablePlayerIdentity:Self.bvid,playerViewModel:replacement,recordsPlaybackHistory:false,api:api,libraryStore:library)
+                    let oldFailure=lateOldFailure
+                    XCTAssertTrue(system.beginMiniPlayer(with:newRetained))
+                    oldFailure?()
+                    XCTAssertTrue(system.activeSession?.playerViewModel===replacement)
+                    XCTAssertFalse(replacement.isTerminated)
+                }
+                XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0,"Retired reference history cannot fall through legacy writer")
+                successor.retire()
+                return
+            }
+            #endif
             // This is a genuine confirmed owner. A delayed old related row
             // presenting an obsolete media identity must not inherit its
             // focused-preload permission, even with the same account/scope.
@@ -1236,6 +1308,14 @@ import os
         await writer.finishWriting()
         guard writer.status == .completed else{throw writer.error ?? URLError(.cannotDecodeContentData)}
         return try Data(contentsOf:url)
+    }
+    #endif
+    #if DEBUG && os(iOS)
+    func testVerifiedInAppMiniHistorySuccessorValidatesBeforeRetirementAndKeepsExactResume() async throws {
+        try await run(knownCID:false,ordinaryMode:.paused,verifySpeculativeAdapter:true,verifyHistoryMini:true)
+    }
+    func testVerifiedSystemMiniHistorySuccessorIgnoresLateOldFailure() async throws {
+        try await run(knownCID:false,ordinaryMode:.paused,verifySpeculativeAdapter:true,verifyHistoryMini:true,historySystemMini:true)
     }
     #endif
     func testRetiredActualExplicitViewOwnerCannotPublishOrOpenWBI() async throws {
