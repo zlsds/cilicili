@@ -20,10 +20,14 @@ import XCTest
     }
 
     private enum PendingCase {case dropUnclaimed,supersedeHeld}
-    private func run(knownCID:Bool,pendingCase:PendingCase?=nil) async throws {
+    private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
+        // These transport fixtures are cold-from-start, with history
+        // deliberately disabled in their isolated suite. Actual history
+        // coordination and late native seek have their own shared fixtures.
+        defaults.set(true,forKey:CiliPrivacyStorage.incognito)
         defaults.set(80,forKey:SharedPlaybackQualityPreference.preferredKey)
         defaults.set(80,forKey:SharedPlaybackQualityPreference.cellularKey)
         defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
@@ -36,7 +40,7 @@ import XCTest
         let authority=SharedReferenceCatalogAuthority(defaults:defaults,accountPolicy:{
             .init(multiAccountEnabled:true,guestModeEnabled:false,privacyGeneration:0)
         })
-        let catalog=DesktopCatalog(account:account,configuration:configuration,referenceAuthority:authority)
+        let catalog=DesktopCatalog(account:account,configuration:configuration,historyDefaults:defaults,referenceAuthority:authority)
         #else
         let library=LibraryStore(userDefaults:defaults)
         library.setVideoCodecPreference(.forceH264)
@@ -235,6 +239,77 @@ import XCTest
         XCTAssertEqual(retained.trace.producerOrder,result.trace.producerOrder)
         XCTAssertEqual(retained.plan.variant.quality,result.plan.variant.quality)
         XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"ready claim must issue no new HTTP")
+        if additionalRoutes {
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+            #if os(macOS)
+            let seed=Movie(bvid:Self.bvid,title:"fixture",pic:nil,owner:nil,aid:170001,startupCID:Self.cid)
+            let (partPlan,partDetails,partCID,_)=try await catalog.stream(seed,selectedCID:222,entryIntent:.manualPage,expectedAuth:auth)
+            XCTAssertEqual(partCID,222)
+            XCTAssertEqual(partPlan.manualManifest?.cid,222)
+            XCTAssertTrue(partDetails.pages?.contains(where:{$0.cid==222})==true)
+            #else
+            let partSeed=try JSONDecoder.bili.decode(VideoItem.self,from:Data(#"{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":120},{"cid":222,"page":2,"part":"P2","duration":120}]}"#.utf8))
+            let partPending=try coordinator.beginPart(video:partSeed,cid:222)
+            let part=try await partPending.resolve()
+            XCTAssertEqual(part.cid,222)
+            XCTAssertEqual(part.entryIntent,.manualPage)
+            XCTAssertNotNil(part.take(bvid:Self.bvid,cid:222))
+            XCTAssertFalse(part.referenceColdStartupAuthorized)
+            #endif
+            let partEvents=MacReferenceHTTPFixture.events()
+            XCTAssertEqual(partEvents.filter{$0=="viewStart"}.count,1)
+            XCTAssertEqual(partEvents.filter{$0=="wbiStart"}.count,1)
+
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:true)
+            #if os(macOS)
+            let (movie,selected,receipt)=try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:nil,cid:222,expectedAuth:auth)
+            let (resumePlan,_,resumeCID,_)=try await catalog.stream(movie,selectedCID:selected,entryIntent:.historyContinuation,
+                expectedAuth:auth,resolvedSearchReceipt:receipt)
+            XCTAssertEqual(resumeCID,222)
+            XCTAssertEqual(resumePlan.manualManifest?.cid,222)
+            XCTAssertEqual(SharedReferenceHistoryCoordinator.explicitResumeTime(entryIntent:.historyContinuation,
+                readsHistory:true,preferredCID:selected,actualCID:resumeCID,accountResume:28,savedCID:nil,savedElapsed:nil,recoverySeconds:nil),28)
+            #else
+            let url=try XCTUnwrap(URL(string:"https://www.bilibili.com/video/\(Self.bvid)?cid=222&t=28"))
+            let resumed=await AppLinkRouter.playbackDestination(for:.video(bvid:Self.bvid,aid:nil,page:nil,cid:222),sourceURL:url,api:api)
+            guard case .videoPart(let resumedRoute)=resumed else{throw CatalogError.rejected}
+            let resumedReceipt=try XCTUnwrap(resumedRoute.macReferenceReceipt)
+            XCTAssertEqual(resumedReceipt.cid,222)
+            XCTAssertEqual(resumedReceipt.entryIntent,.historyContinuation)
+            XCTAssertEqual(resumedReceipt.initialResumeTarget,28)
+            XCTAssertNotNil(resumedReceipt.take(bvid:Self.bvid,cid:222))
+            XCTAssertFalse(resumedReceipt.referenceColdStartupAuthorized)
+            #endif
+            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,1)
+
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+            #if os(macOS)
+            let (pgcMovie,pgcCID)=try await catalog.resolveSearchPGC(route:.init(episodeID:901,seasonID:nil,title:"fixture",cover:nil),expectedAuth:auth)
+            let (pgcPlan,pgcDetails,actualPGCCID,_)=try await catalog.stream(pgcMovie,selectedCID:pgcCID,entryIntent:.manualPage,expectedAuth:auth)
+            XCTAssertEqual(pgcMovie.pgcEpisodeID,901)
+            XCTAssertEqual(actualPGCCID,333)
+            XCTAssertEqual(pgcPlan.manualManifest?.cid,333)
+            XCTAssertEqual(pgcDetails.pgcEpisodes.first?.pgcEpisodeID,901)
+            #else
+            let pgc=await AppLinkRouter.playbackDestination(for:.pgcEpisode(901),sourceURL:nil,api:api)
+            guard case .videoPart(let pgcRoute)=pgc else{throw CatalogError.rejected}
+            let pgcReceipt=try XCTUnwrap(pgcRoute.macReferenceReceipt)
+            XCTAssertEqual(pgcReceipt.movie.pgcEpisodeID,901)
+            XCTAssertEqual(pgcReceipt.video.pgcEpisodeID,901)
+            XCTAssertEqual(pgcReceipt.cid,333)
+            XCTAssertEqual(pgcReceipt.trace.origin,.pgc)
+            XCTAssertNotNil(pgcReceipt.take(bvid:pgcReceipt.video.bvid,cid:333))
+            XCTAssertFalse(pgcReceipt.referenceColdStartupAuthorized)
+            #endif
+            let pgcEvents=MacReferenceHTTPFixture.events()
+            XCTAssertEqual(pgcEvents.filter{$0=="pgcSeasonStart"}.count,1)
+            XCTAssertEqual(pgcEvents.filter{$0=="pgcPlayStart"}.count,1)
+            XCTAssertEqual(pgcEvents.filter{$0=="wbiStart"}.count,0)
+            #if os(iOS)
+            XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+            #endif
+            return
+        }
         #if os(iOS)
         // Real VM actions must reject not-yet-migrated manual pathways
         // before altering the selected representation/part or issuing old HTTP.
@@ -245,30 +320,33 @@ import XCTest
         vm.selectPlayVariant(retained.plan.variant)
         XCTAssertNil(vm.selectedPlayVariant)
         XCTAssertNotNil(vm.transientFeedbackToast)
-        vm.selectPage(VideoPage(cid:222,page:2,part:"P2",duration:10,dimension:nil))
+        vm.selectPage(VideoPage(cid:999,page:9,part:"invalid",duration:10,dimension:nil))
         XCTAssertEqual(vm.selectedCID,Self.cid)
         vm.setVideoListenModeEnabled(true)
         XCTAssertEqual(vm.playbackContentMode,.video)
         let next=VideoItem(bvid:"BV1Q541167Qg",aid:nil,title:"other",pic:nil,desc:nil,duration:nil,pubdate:nil,
-            owner:nil,stat:nil,cid:222,pages:nil,dimension:nil)
-        let visited=vm.autoPlayRelatedVisitedKeys
-        let pendingIntent=vm.pendingAutomaticPlaybackIntent
+            owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil)
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
         vm.selectRelatedVideoInPlace(next)
+        // Same target from ended overlay must not create another owner.
         vm.performEndedOverlayCandidate(PlayerEndedOverlayCandidate(id:"other",title:"other",target:.relatedVideo(next)))
-        XCTAssertEqual(vm.detail.bvid,Self.bvid)
-        XCTAssertEqual(vm.selectedCID,Self.cid)
-        XCTAssertEqual(vm.autoPlayRelatedVisitedKeys,visited)
-        XCTAssertEqual(vm.pendingAutomaticPlaybackIntent,pendingIntent)
-        XCTAssertNil(vm.playbackCompletionTask)
+        XCTAssertEqual(vm.detail.bvid,next.bvid)
+        try await waitForFixtureEvent("viewStart")
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         vm.isPlaybackInvalidatedForNavigation=true
-        // Boundary VM above retired its own receipt. Acquire a distinct real ready
-        // owner for the platform adapter arm; never revive a retired authority.
+        try await waitForFixtureEvent("viewStopped")
+        XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="viewStart"}.count,1)
+        XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0)
+        XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+        // Actual related VM above retired its own receipt. Acquire a distinct
+        // real ready owner; never revive a retired authority. No new HTTP
+        // relative to the immediately preceding held-view cancellation.
+        let platformEvents=MacReferenceHTTPFixture.events()
         let platformPending = try coordinator.beginCard(video: seed)
         let platformReceived = try await platformPending.resolve()
         let plan = try XCTUnwrap(platformReceived.take(bvid: Self.bvid, cid: Self.cid))
         XCTAssertEqual(platformReceived.trace.cacheDisposition, "ready")
-        XCTAssertEqual(MacReferenceHTTPFixture.events(), events)
+        XCTAssertEqual(MacReferenceHTTPFixture.events(), platformEvents)
         let authority = platformReceived.referenceOwnerAuthority
         let settings = library.threadSafeRequestSettings()
         let securityOwner: @Sendable () -> Bool = {
@@ -371,6 +449,9 @@ import XCTest
     func testUnknownPartUsesAuthoritativeViewBeforeActualWBIThenReadyClaim() async throws {
         try await run(knownCID:false)
     }
+    func testSharedActualPartExplicitResumeAndPGCProviders() async throws {
+        try await run(knownCID:true,additionalRoutes:true)
+    }
     #if os(iOS)
     func testDropUnclaimedPendingCancelsActualHeldViewWithoutWBI() async throws {
         try await run(knownCID:false,pendingCase:.dropUnclaimed)
@@ -441,16 +522,23 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
                 if let wait{_ = wait.gate.wait(timeout:.now()+3)}
                 guard !isStopped else{return}
                 Self.record("viewBody")
-                respond(#"{"code":0,"data":{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":10}]}}"#)
+                respond(#"{"code":0,"data":{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":120},{"cid":222,"page":2,"part":"P2","duration":120}]}}"#)
             }
         }else if path.contains("/wbi/playurl") {
             Self.record("wbiStart");Self.signalWBI()
-            respond(#"{"code":0,"data":{"quality":80,"accept_quality":[80,64],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"},{"id":64,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v64.m4s?deadline=1999999999","bandwidth":1100000,"codecs":"avc1.640028","codecid":7,"width":1280,"height":720,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}}"#)
+            respond("{\"code\":0,\"data\":"+Self.playData+"}")
+        }else if path=="/pgc/view/web/season" {
+            Self.record("pgcSeasonStart")
+            respond(#"{"code":0,"result":{"season_id":900,"title":"fixture","episodes":[{"id":901,"ep_id":901,"aid":170002,"bvid":"BV1Q541167Qg","cid":333,"title":"P1","duration":120000}]}}"#)
+        }else if path=="/pgc/player/web/v2/playurl" {
+            Self.record("pgcPlayStart")
+            respond("{\"code\":0,\"result\":{\"video_info\":"+Self.playData+"}}")
         }else{
             Self.record("unexpected:"+path)
             respond(#"{"code":-404,"message":"unexpected fixture request"}"#)
         }
     }
+    private static let playData = #"{"quality":80,"accept_quality":[80,64],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"},{"id":64,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v64.m4s?deadline=1999999999","bandwidth":1100000,"codecs":"avc1.640028","codecid":7,"width":1280,"height":720,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}"#
     private func respond(_ body:String){
         guard let url=request.url,let response=HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",
             headerFields:["Content-Type":"application/json"]) else{return}
