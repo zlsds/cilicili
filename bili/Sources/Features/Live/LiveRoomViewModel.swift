@@ -846,7 +846,8 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
             isLiveHLS: candidate.isLikelyHLS, liveHLSFormat: candidate.formatName, metricsID: "live-\(roomID)",
             httpHeaders: streamHTTPHeaders.isEmpty ? nil : streamHTTPHeaders, artworkURL: displayCoverImageURL,
             playbackContentMode: playbackContentMode, liveFallbackURLs: siblingLiveHLSFallbackURLs,
-            liveWarmStartup: resolvedWarmStartup, engine: DefaultPlayerRenderingEngine.make(isLiveStream: true))
+            liveWarmStartup: resolvedWarmStartup, engine: DefaultPlayerRenderingEngine.make(isLiveStream: true),
+            liveDiagnosticProtocol: candidate.protocolName, liveDiagnosticQuality: candidate.currentQN)
         viewModel.onPlaybackFailure = { [weak self] message in
             self?.handlePlaybackFailure(message: message, generation: generation)
         }
