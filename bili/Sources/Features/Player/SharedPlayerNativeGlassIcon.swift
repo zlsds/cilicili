@@ -52,13 +52,14 @@ struct PlayerNativeControlMetrics: Equatable {
         return !containerWidth.isFinite || containerWidth <= 0 || containerWidth >= 560
     }
     /// A missing/zero canvas measurement must not fall back to a centered row.
-    /// Compact phone fullscreen, portrait feed, listen mode and live retain
+    /// Compact phone fullscreen, portrait feed, listen mode and live (unless explicitly opted in) retain
     /// their existing chrome; wide regular landscape restores the 1087 design.
     nonisolated mutating func configureEmbeddedTransport(containerWidth: CGFloat, leadingPad: CGFloat,
         trailingPad: CGFloat, isPresentedFullscreen: Bool, isAudioOnly: Bool = false,
-        isPortraitFeed: Bool = false, isLive: Bool = false, alignsWideLandscapeFullscreen: Bool = false) {
+        isPortraitFeed: Bool = false, isLive: Bool = false, alignsWideLandscapeFullscreen: Bool = false,
+        alignsEmbeddedLiveTransport: Bool = false) {
         alignsEmbeddedTransportToContainer = (!isPresentedFullscreen || alignsWideLandscapeFullscreen)
-            && !isAudioOnly && !isPortraitFeed && !isLive
+            && !isAudioOnly && !isPortraitFeed && (!isLive || (alignsEmbeddedLiveTransport && !isPresentedFullscreen))
         embeddedTransportContentWidth = nil
         guard alignsEmbeddedTransportToContainer, containerWidth.isFinite,
             leadingPad.isFinite, trailingPad.isFinite, leadingPad >= 0, trailingPad >= 0,

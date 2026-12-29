@@ -301,10 +301,20 @@ private struct LiveRoomSurfaceOnlyOverlay: View {
             resetPreparedScrubProgress: { lastPreparedScrubProgress = -1 }).actions
         let chromeState = surfaceChromeState(context: renderContext, renderState: renderState)
         GeometryReader { proxy in
-            let dynamicMetrics = PlayerNativeControlMetrics.adaptive(
-                for: proxy.size, horizontalSizeClass: horizontalSizeClass, verticalSizeClass: verticalSizeClass,
-                isFullscreen: fullscreenMode != nil, isLandscapeFullscreen: fullscreenMode?.isLandscape == true,
-                isLive: true)
+            let dynamicMetrics: PlayerNativeControlMetrics = {
+                var metrics=PlayerNativeControlMetrics.adaptive(
+                    for:proxy.size,horizontalSizeClass:horizontalSizeClass,verticalSizeClass:verticalSizeClass,
+                    isFullscreen:fullscreenMode != nil,isLandscapeFullscreen:fullscreenMode?.isLandscape == true,isLive:true)
+                // Match the actual outer padding used by BiliPlayerControlsOverlayLayer.
+                // Embedded chrome has no fullscreen window-safe-area addition.
+                let horizontalPad=metrics.horizontalEdgeInset+chromeState.controlsHorizontalInset
+                metrics.configureEmbeddedTransport(containerWidth:proxy.size.width,
+                    leadingPad:horizontalPad+max(0,chromeState.contentInsets.leading),
+                    trailingPad:horizontalPad+max(0,chromeState.contentInsets.trailing),
+                    isPresentedFullscreen:fullscreenMode != nil,isAudioOnly:viewModel.isLiveListenModeEnabled,
+                    isLive:true,alignsEmbeddedLiveTransport:true)
+                return metrics
+            }()
             ZStack {
                 if viewModel.isLiveListenModeEnabled {
                     LiveListenArtworkLayer(viewModel: viewModel).allowsHitTesting(false).zIndex(0.5)
