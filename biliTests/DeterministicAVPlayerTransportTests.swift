@@ -67,7 +67,15 @@ final class DeterministicAVPlayerTransportTests: XCTestCase {
         defer{engine.stop();host.close()}
         engine.attachSurface(host.surface)
         var firstFrameAt:Double?
-        engine.onFirstFrame={_ in if firstFrameAt==nil{firstFrameAt=CACurrentMediaTime()}}
+        var firstCallbackState: [String: Any]?
+        engine.onFirstFrame = { [weak engine] _ in
+            guard firstFrameAt == nil else { return }
+            firstFrameAt = CACurrentMediaTime()
+            if override == nil, let engine, let item = engine.debugCurrentPlayerItem {
+                firstCallbackState = Self.liveSteadyTrace(engine: engine, item: item,
+                    phase: "firstFrameCallbackBeforeRestore", time: 0)
+            }
+        }
         let started=CACurrentMediaTime()
         try await engine.prepare(source:source)
         let item=try XCTUnwrap(engine.debugCurrentPlayerItem)
@@ -87,9 +95,21 @@ final class DeterministicAVPlayerTransportTests: XCTestCase {
         let observationStart=CACurrentMediaTime(),end=observationStart+seconds
         var frames:[(wall:Double,pts:Double)]=[],ahead:[Double]=[],lag:[Double]=[]
         var waitingSamples=0,totalSamples=0,overrideMismatches=0
+        var policyTrace: [[String: Any]] = firstCallbackState.map { [$0] } ?? []
+        let traceEnabled = override == nil && ProcessInfo.processInfo.environment["CILI_LIVE_LAB_EXPECT_WIFI_STEADY_3"] == "1"
+        if traceEnabled {
+            policyTrace.append(Self.liveSteadyTrace(engine: engine, item: item,
+                phase: "afterRestore", time: 0))
+        }
+        var pendingTraceOffsets: [Double] = traceEnabled ? [1, 5, 10] : []
         while CACurrentMediaTime()<end {
             guard engine.debugCurrentPlayerItem===item else{throw PlaybackFixtureError.timedOut("item replaced during live "+name)}
             let now=CACurrentMediaTime(),time=output.itemTime(forHostTime:now)
+            if let offset = pendingTraceOffsets.first, now-observationStart >= offset {
+                pendingTraceOffsets.removeFirst()
+                policyTrace.append(Self.liveSteadyTrace(engine: engine, item: item,
+                    phase: "steady", time: now-observationStart))
+            }
             if time.isValid,output.hasNewPixelBuffer(forItemTime:time) {
                 var shown=CMTime.invalid
                 if output.copyPixelBuffer(forItemTime:time,itemTimeForDisplay:&shown) != nil,
@@ -127,6 +147,11 @@ final class DeterministicAVPlayerTransportTests: XCTestCase {
             "frameClock":"actual decoded sample only; not physical display","lagClock":"seekable edge-current item time",
             "audio":"synthetic silence; audible output not tested","networkClass":PlaybackEnvironment.current.networkClass.rawValue
         ]
+        if traceEnabled {
+            policyTrace.append(Self.liveSteadyTrace(engine: engine, item: item,
+                phase: "final", time: CACurrentMediaTime()-observationStart))
+            row["steadyPolicyTrace"] = policyTrace
+        }
         if let first=frames.first {row["firstIndependentFrameS"]=first.wall}
         if let a=median(ahead){row["medianBufferAheadS"]=a}
         if let l=median(lag){row["medianLiveEdgeLagS"]=l}
@@ -138,6 +163,75 @@ final class DeterministicAVPlayerTransportTests: XCTestCase {
         return row
     }
 
+
+    // Test-only reflection: no mutation, no production API, no private URLs,
+    // no object addresses. If layout changes a field is explicitly unknown.
+    @MainActor private static func liveSteadyTrace(engine: AVPlayerHLSBridgeEngine, item: AVPlayerItem,
+                                                   phase: String, time: Double) -> [String: Any] {
+        let fields = Mirror(reflecting: engine)
+        func unpack(_ value: Any?) -> Any? {
+            guard let value else { return nil }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .optional { return unpack(mirror.children.first?.value) }
+            return value
+        }
+        func field(_ name: String) -> Any? { unpack(fields.descendant(name)) }
+        func identity(_ name: String) -> String {
+            guard let raw = fields.descendant(name) else { return "unobserved" }
+            guard let value = unpack(raw) else { return "nil" }
+            guard let observed = value as? AVPlayerItem else { return "unobserved" }
+            return observed === item ? "sameItem" : "otherItem"
+        }
+        func wireNumber(_ value: Double?) -> Any {
+            guard let value, value.isFinite else { return NSNull() }
+            return value
+        }
+        let environment = PlaybackEnvironment.current
+        let ranges = item.seekableTimeRanges.map(\.timeRangeValue)
+        let current = item.currentTime().seconds
+        let span = ranges.count == 1 ? ranges.first.flatMap {
+            LiveHLSSteadyBufferPolicy.trustworthyWindowSpan(start: $0.start.seconds,
+                end: $0.end.seconds, current: current)
+        } : nil
+        let live = (field("source") as? PlayerStreamSource)?.isLiveStream
+        let direct = field("isDirectLiveHLS") as? Bool
+        let didFrame = field("didReportFirstFrame") as? Bool
+        let startup = field("isStartupFastStartActive") as? Bool
+        let standby = field("isStandbyPrewarmMode") as? Bool
+        let stopped = field("isStopped") as? Bool
+        let marker = identity("liveSteadyFrameItem"), managed = identity("playerItem")
+        let currentItem = engine.debugCurrentPlayerItem === item
+        let currentReady = currentItem && managed == "sameItem" && stopped == false && item.status == .readyToPlay
+        var canUpdate: Bool?
+        var predicted: Double?
+        if let live, let direct, let didFrame, let startup, let standby, let stopped,
+            marker != "unobserved", managed != "unobserved" {
+            let ready = currentReady && !stopped
+            let frame = didFrame && marker == "sameItem"
+            canUpdate = LiveHLSSteadyBufferPolicy.canUpdate(isLiveHLS: direct && live,
+                hasPresentedFirstFrame: frame, isCurrentItemReady: ready,
+                isStartupFastStartActive: startup, isStandbyPrewarm: standby)
+            // The fixture is known muxed live HLS (audioURL nil).
+            let base = environment.preferredForwardBufferDuration
+            predicted = startup ? environment.startupForwardBufferDuration :
+                LiveHLSSteadyBufferPolicy.target(base: base, isLiveHLS: direct && live,
+                    hasPresentedFirstFrame: frame, isCurrentItemReady: ready,
+                    isStartupFastStartActive: startup, isStandbyPrewarm: standby,
+                    environment: environment, seekableWindowSpan: span)
+        }
+        return [
+            "phase": phase, "wallSinceObservationS": time, "actualPreferenceS": item.preferredForwardBufferDuration,
+            "network": environment.networkClass.rawValue, "conservative": environment.shouldPreferConservativePlayback,
+            "itemStatus": item.status.rawValue, "currentAVItem": currentItem, "managedItem": managed,
+            "firstFrameMarker": marker, "didReportFirstFrame": didFrame.map { $0 as Any } ?? NSNull(),
+            "startupFast": startup.map { $0 as Any } ?? NSNull(), "standby": standby.map { $0 as Any } ?? NSNull(),
+            "stopped": stopped.map { $0 as Any } ?? NSNull(), "directHLS": direct.map { $0 as Any } ?? NSNull(),
+            "sourceLive": live.map { $0 as Any } ?? NSNull(), "canUpdate": canUpdate.map { $0 as Any } ?? NSNull(),
+            "predictedPreferenceS": wireNumber(predicted), "currentTimeS": wireNumber(current),
+            "rangeCount": ranges.count, "trustedSpanS": wireNumber(span),
+            "ranges": ranges.map { ["startS": wireNumber($0.start.seconds), "endS": wireNumber($0.end.seconds)] }
+        ]
+    }
 
     @MainActor func testDirectLiveHLSKeepsAutomaticStallWaitingAfterFirstFrame() async throws {
         let (server, source) = try await DeterministicDASHPlaybackFixture.makeDirectHLS()
