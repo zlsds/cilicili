@@ -446,7 +446,7 @@ struct PlayerPlaybackProgressContext {
         let cid = context.historyCID ?? historyVideo.cid
         let referenceHandled = context.referencePlayer?.saveReferenceHistoryProgress(time, duration: duration,
             bvid: bvid, cid: cid) == true
-        if referenceHandled, context.referencePlayer?.referenceHistoryAncillaryProgressAllowed != true {
+        if referenceHandled, context.referencePlayer?.referenceHistoryAncillaryProgressAllowed(bvid: bvid, cid: cid) != true {
             historyProgressLane.cancel()
             return
         }

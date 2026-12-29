@@ -771,6 +771,19 @@ extension VideoDetailViewModel {
                     previousReferencePlayer.map{context.transfer(from:$0.referencePlaybackOwnerID,to:playerViewModel.referencePlaybackOwnerID)}==true)
                     || context.bind(ownerID:playerViewModel.referencePlaybackOwnerID)) {
                 playerViewModel.referencePlaybackContext=context
+                let receipt=context.receipt
+                if let catalog=receipt.catalogIfCurrent {
+                    let currentHistoryOwner:@MainActor ()->Bool = {[weak receipt] in receipt?.isCurrentScope()==true}
+                    if previousReferencePlayer.map({playerViewModel.takeReferenceHistoryBinding(from:$0,
+                        coordinator:receipt.historyCoordinator,ownerCurrent:currentHistoryOwner)}) != true {
+                        playerViewModel.configureReferenceHistory(receipt.historyCoordinator,catalog:catalog,
+                            movie:receipt.movie,cid:receipt.cid,mediaID:receipt.id,
+                            diagnosticsOwnerID:startupDiagnosticsOwnerID,
+                            explicitResumeAuthorization:receipt.explicitResumeAuthorization(),
+                            defaults:libraryStore.sharedMacReferenceCatalogAuthority().defaults,
+                            ownerCurrent:currentHistoryOwner)
+                    }
+                }
                 context.configureReferenceMPV(engine,ownerCurrent:{[weak playerViewModel,weak context] in
                     guard let playerViewModel,let context else{return false}
                     return !playerViewModel.isTerminated && context.owns(ownerID:playerViewModel.referencePlaybackOwnerID)

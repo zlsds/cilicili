@@ -855,17 +855,35 @@ enum PlayerScrubInteractionSource: String, Sendable {
     var hasReferenceHistoryBinding: Bool { referenceHistoryBinding != nil }
     func configureReferenceHistory(_ coordinator: SharedReferenceHistoryCoordinator,
         catalog: DesktopCatalog, movie: Movie, cid: Int, mediaID: UUID, diagnosticsOwnerID: UUID? = nil,
-        explicitResumeAuthorization: (@Sendable () -> Bool)? = nil,
+        explicitResumeAuthorization: (@Sendable () -> Bool)? = nil, defaults: UserDefaults = .standard,
         ownerCurrent: @escaping @MainActor () -> Bool) {
         if let existing = referenceHistoryBinding, existing.coordinator === coordinator { return }
         _ = referenceHistoryBinding?.retirePendingResume()
         referenceHistoryBinding = .init(coordinator: coordinator, catalog: catalog, movie: movie, cid: cid,
             mediaID: mediaID, diagnosticsOwnerID: diagnosticsOwnerID,
-            explicitResumeAuthorization: explicitResumeAuthorization, ownerCurrent: { [weak self] in
-                guard let self, !self.isTerminated,
-                      self.referencePlaybackContext?.owns(ownerID: self.referencePlaybackOwnerID) == true else { return false }
-                return ownerCurrent()
-            })
+            explicitResumeAuthorization: explicitResumeAuthorization, defaults: defaults,
+            ownerCurrent: referenceHistoryOwnerWitness(ownerCurrent))
+    }
+    private func referenceHistoryOwnerWitness(_ current: @escaping @MainActor () -> Bool) -> @MainActor () -> Bool {
+        { [weak self] in
+            guard let self, !self.isTerminated,
+                  self.referencePlaybackContext?.owns(ownerID: self.referencePlaybackOwnerID) == true else { return false }
+            return current()
+        }
+    }
+    /// The context was already transferred by the shared native owner. Move
+    /// this single adjunct with it; do not mint a second history lease/writer.
+    func takeReferenceHistoryBinding(from previous: PlayerStateViewModel,
+                                     coordinator: SharedReferenceHistoryCoordinator,
+                                     ownerCurrent: @escaping @MainActor () -> Bool) -> Bool {
+        guard previous !== self, let context = referencePlaybackContext,
+              previous.referencePlaybackContext === context, context.owns(ownerID: referencePlaybackOwnerID),
+              let binding = previous.referenceHistoryBinding, binding.coordinator === coordinator,
+              referenceHistoryBinding == nil else { return false }
+        previous.referenceHistoryBinding = nil
+        binding.rebindOwner(referenceHistoryOwnerWitness(ownerCurrent))
+        referenceHistoryBinding = binding
+        return true
     }
     /// The actual engine submission boundary, never an earlier UI claim.
     func validatedReferenceHistoryResumeTime(_ proposed: Double) -> Double {
@@ -887,8 +905,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if pendingStartupResume?.time == proposed { pendingStartupResume = nil }
         if validated <= 0.25 { didApplyResumeTime = true }
     }
-    var referenceHistoryAncillaryProgressAllowed: Bool {
-        referenceHistoryBinding?.isCurrent ?? (referencePlaybackContext == nil)
+    func referenceHistoryAncillaryProgressAllowed(bvid: String, cid: Int?) -> Bool {
+        guard let binding = referenceHistoryBinding else { return referencePlaybackContext == nil }
+        return binding.isCurrent && bvid == binding.movie.bvid && (cid == nil || cid == binding.cid)
     }
     @discardableResult func saveReferenceHistoryProgress(_ time: Double, duration: Double?,
                                                          bvid: String? = nil, cid: Int? = nil) -> Bool {

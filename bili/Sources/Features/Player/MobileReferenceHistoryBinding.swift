@@ -10,7 +10,7 @@ import Foundation
     let cid: Int
     let mediaID: UUID
     let diagnosticsOwnerID: UUID?
-    private let ownerCurrent: @MainActor () -> Bool
+    private var ownerCurrent: @MainActor () -> Bool
     private let writeOwner: SharedPlaybackHistoryWriteOwner?
     private let local: MacLocalHistory
     private let lane = SharedPlaybackHistoryProgressLane()
@@ -21,7 +21,7 @@ import Foundation
 
     init(coordinator: SharedReferenceHistoryCoordinator, catalog: DesktopCatalog,
          movie: Movie, cid: Int, mediaID: UUID, diagnosticsOwnerID: UUID?,
-         explicitResumeAuthorization: (@Sendable () -> Bool)? = nil,
+         explicitResumeAuthorization: (@Sendable () -> Bool)? = nil, defaults: UserDefaults = .standard,
          ownerCurrent: @escaping @MainActor () -> Bool) {
         self.coordinator = coordinator
         self.catalog = catalog
@@ -32,17 +32,19 @@ import Foundation
         self.ownerCurrent = ownerCurrent
         self.explicitResumeAuthorization = explicitResumeAuthorization
         writeOwner = catalog.historyWriteOwner()
-        local = MacLocalHistory(catalog: catalog)
+        local = MacLocalHistory(catalog: catalog, defaults: defaults)
     }
 
     var isCurrent: Bool { ownerCurrent() }
+    func rebindOwner(_ current: @escaping @MainActor () -> Bool) { ownerCurrent = current }
 
     func validateInitial(_ proposed: Double) -> Double {
         guard !submittedInitial else { return proposed }
         submittedInitial = true
         guard isCurrent else {
-            if coordinator.invalidate() { return 0 }
-            return proposed
+            coordinator.invalidate()
+            nativeInitialAuthorization = { false }
+            return 0
         }
         switch coordinator.takeInitialAdmission(catalog: catalog) {
         case .denied: return 0
