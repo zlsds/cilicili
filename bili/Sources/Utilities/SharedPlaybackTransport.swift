@@ -3156,7 +3156,7 @@ nonisolated enum ReferenceStandbyNetworkAuthorization {
     }
     static func detached<T:Sendable>(priority:TaskPriority,
         operation:@escaping @Sendable () async throws ->T)->Task<T,Error> {
-        guard let authorization=current else{return Task.detached(priority:priority,operation:operation)}
+        guard let authorization=current else{return Task.detached(priority:priority){try await operation()}}
         return Task.detached(priority:priority){
             try await $current.withValue(authorization){
                 try check();let result=try await operation();try check();return result
