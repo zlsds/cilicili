@@ -42,6 +42,8 @@ nonisolated enum PortraitFeedAutoAdvancePolicy {
     let playVariants: [PlayVariant]
     let selectedVariant: PlayVariant
     let playerViewModel: PlayerStateViewModel
+    // Nil when the standby cannot enter the automatic DASH audio planner.
+    var backupAudioPreferenceSnapshot: Bool? = nil
 }
 
 /// Portrait player behavior of the detail view model (Issue #78). Swiping reuses the in-place content switch
@@ -79,10 +81,17 @@ extension VideoDetailViewModel {
             settingsPreference: PlayerSettings.shared.playbackEnginePreference,
             isAirPlayRouteActive: isAirPlayRouteActive)
     }
+    private func portraitStandbyBackupAudioPreference(for variant: PlayVariant) -> Bool? {
+        guard libraryStore.effectivePlaybackCDNPreference == .automatic, variant.audioStream != nil else {
+            return nil
+        }
+        return libraryStore.prefersBackupAudioURL
+    }
     private func isPortraitFeedStandbyEntryUsable(_ entry: PortraitFeedStandbyEntry, bvid: String, cid: Int) -> Bool {
         isPortraitFeedStandbyEngineEligible
             && entry.bvid == bvid
             && entry.cid == cid
+            && entry.backupAudioPreferenceSnapshot == portraitStandbyBackupAudioPreference(for: entry.selectedVariant)
             && !entry.playerViewModel.isTerminated
             && !entry.playerViewModel.isStandbyPrewarmFailed
     }
@@ -129,6 +138,7 @@ extension VideoDetailViewModel {
         } else {
             if let entry = portraitFeedStandbyEntry,
                 !isPortraitFeedStandbyEngineEligible
+                    || entry.backupAudioPreferenceSnapshot != portraitStandbyBackupAudioPreference(for: entry.selectedVariant)
                     || entry.playerViewModel.isTerminated
                     || entry.playerViewModel.isStandbyPrewarmFailed
             {
@@ -180,6 +190,7 @@ extension VideoDetailViewModel {
             else { return }
             guard !Task.isCancelled, self.allowsPortraitFeedPaging,
                 self.isPortraitFeedStandbyEngineEligible,
+                self.libraryStore.effectivePlaybackCDNPreference == cdnPreference,
                 let currentNext = self.portraitFeed?.neighbor(.next),
                 currentNext.bvid == targetBVID,
                 Self.portraitPlaybackCID(for: currentNext) == nextCID,
@@ -198,6 +209,7 @@ extension VideoDetailViewModel {
             #else
                 let fixtureEngine: PlayerRenderingEngine? = nil
             #endif
+            let backupAudioPreference = self.portraitStandbyBackupAudioPreference(for: variant)
             let standbyPlayer = PlayerStateViewModel(
                 videoURL: variant.videoURL, audioURL: variant.audioURL,
                 videoStream: variant.videoStream, audioStream: variant.audioStream, advertisedAudio: data.dash?.audio ?? [],
@@ -209,8 +221,7 @@ extension VideoDetailViewModel {
                 httpHeaders: BiliHLSManifestBuilder.httpHeaders(
                     referer: "https://www.bilibili.com/video/\(targetBVID)", cookieHeader: nil),
                 artworkURL: nextVideo.portraitFeedCoverURL, playbackContentMode: .video, engine: fixtureEngine,
-                prefersBackupAudioURL: cdnPreference == .automatic && variant.audioStream != nil
-                    ? self.libraryStore.prefersBackupAudioURL : PlaybackAudioURLPolicy.defaultValue)
+                prefersBackupAudioURL: backupAudioPreference ?? PlaybackAudioURLPolicy.defaultValue)
             standbyPlayer.prepareForStandbyPrewarm()
             guard !standbyPlayer.isStandbyPrewarmFailed, !standbyPlayer.isTerminated else {
                 standbyPlayer.stop(reason: .replacedByAnotherPlayer)
@@ -219,7 +230,8 @@ extension VideoDetailViewModel {
             }
             self.portraitFeedStandbyEntry = PortraitFeedStandbyEntry(
                 bvid: targetBVID, cid: nextCID, playURLData: data, playVariants: variants,
-                selectedVariant: variant, playerViewModel: standbyPlayer)
+                selectedVariant: variant, playerViewModel: standbyPlayer,
+                backupAudioPreferenceSnapshot: backupAudioPreference)
             self.portraitFeed?.pagingPresenter?.portraitFeedUpdateStandbyPreview(
                 for: nextVideo, player: standbyPlayer.standbyPreviewAVPlayer)
         }
