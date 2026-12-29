@@ -4709,7 +4709,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         // Keep the old native queue ordering when region is disabled, rather
         // than making an unrelated change to the existing backup path.
         let audioRegionalPreference:PlaybackCDNRegionalPreference =
-            PlaybackAudioURLPolicy.stored() ? .automatic : (declaredAutoVideoPlan?.regionalPreference ?? .current())
+            source.prefersBackupAudioURL ? .automatic : (declaredAutoVideoPlan?.regionalPreference ?? .current())
         var rawAudioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = preliminaryAutoAudioPrecheck
             ? MPVDeclaredAudioCandidatePlanner.plan(
                 selectedStream: source.audioStream,
@@ -4720,6 +4720,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 knownFailedHosts: confirmedFailedAudioHosts,
                 softDemotedHosts: softDemotedAudioHosts,
                 preferredHealthyVideoHost: primaryURL.host,
+                prefersBackupAudioURL: source.prefersBackupAudioURL,
                 regionalPreference: audioRegionalPreference)
             : nil
         var previousExactAudioFailures=Set<URL>()

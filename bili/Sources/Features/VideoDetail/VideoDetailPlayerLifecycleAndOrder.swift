@@ -523,6 +523,12 @@ extension VideoDetailViewModel {
             && libraryStore.playbackCDNPreference == .automatic
             && (resolvedEngine is MPVPlayerRenderingEngine
                 || (resolvedEngine == nil && libraryStore.playbackEnginePreference == .mpv))
+        // This method is synchronous on the admitting MainActor owner, after
+        // the caller's load/context checks. Capture once before the native
+        // asynchronous prepare, including AV playback that may later return to MPV.
+        let capturedBackupAudioPreference = !isOffline && !isAudioOnly
+            && libraryStore.playbackCDNPreference == .automatic && variant.audioStream != nil
+            ? libraryStore.prefersBackupAudioURL : PlaybackAudioURLPolicy.defaultValue
         var resolvedVideoURL: URL? = isAudioOnly ? nil : variant.videoURL
         var resolvedAudioURL: URL? = listenAudioVariant?.url ?? variant.audioURL
         let resolvedCDNPreference: PlaybackCDNPreference
@@ -684,7 +690,8 @@ extension VideoDetailViewModel {
                 httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                     referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
                 artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
-                playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
+                playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap,
+                prefersBackupAudioURL: capturedBackupAudioPreference)
             let provenance: StartupPlayerLaunchProvenance? = {
                 guard let measuredTap, let cid = selectedCID, cid > 0 else { return nil }
                 let engineMarker = resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine)
@@ -726,7 +733,8 @@ extension VideoDetailViewModel {
             httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: nil),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
-            playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
+            playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap,
+            prefersBackupAudioURL: capturedBackupAudioPreference)
         let provenance: StartupPlayerLaunchProvenance? = {
             guard let measuredTap, let cid = selectedCID, cid > 0 else { return nil }
             let engineMarker = resolvedStartupEngineMarker(for: playerViewModel, resolvedEngine: resolvedEngine)

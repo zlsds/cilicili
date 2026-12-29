@@ -208,7 +208,9 @@ extension VideoDetailViewModel {
                 cdnPreference: cdnPreference, metricsID: targetBVID,
                 httpHeaders: BiliHLSManifestBuilder.httpHeaders(
                     referer: "https://www.bilibili.com/video/\(targetBVID)", cookieHeader: nil),
-                artworkURL: nextVideo.portraitFeedCoverURL, playbackContentMode: .video, engine: fixtureEngine)
+                artworkURL: nextVideo.portraitFeedCoverURL, playbackContentMode: .video, engine: fixtureEngine,
+                prefersBackupAudioURL: cdnPreference == .automatic && variant.audioStream != nil
+                    ? self.libraryStore.prefersBackupAudioURL : PlaybackAudioURLPolicy.defaultValue)
             standbyPlayer.prepareForStandbyPrewarm()
             guard !standbyPlayer.isStandbyPrewarmFailed, !standbyPlayer.isTerminated else {
                 standbyPlayer.stop(reason: .replacedByAnotherPlayer)
