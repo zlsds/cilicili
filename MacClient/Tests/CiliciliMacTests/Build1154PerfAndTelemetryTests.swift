@@ -1292,6 +1292,56 @@ final class Build1154PerfAndTelemetryTests: XCTestCase {
     }
 
     @MainActor
+    func testResolvedSearchReceiptUsesSharedOneShotExactPartClaimBeforeAdoptingRawFlight() throws {
+        let bvid="BV1xx411c7mD",cid=342
+        let auth=BiliAccountCredentialSnapshot(accountMID:17,cookieHeader:"SESSDATA=test",anonymousCookieHeader:"",
+            accessKey:nil,credentialKind:.web,isLoggedIn:true,csrfToken:"csrf",version:9,isPurposeEnabled:true)
+        let scope=DesktopCatalog.StartupWarmScope(accountVersion:9,accountMID:17,loggedIn:true,purposeEnabled:true,
+            network:.init(networkClass:"wifi",protocolFamily:"automatic",networkGeneration:5),codec:.preferHEVC,
+            backupAudio:false,requiresHardwareDecode:true,isCellularNetwork:false,networkSelection:.automatic,
+            streamSource:.defaultValue,fallbackDeadlineEnabled:false)
+        let key=DesktopCatalog.StartupWarmKey(bvid:bvid,cid:nil,page:nil,preferredQuality:112,
+            codecPolicy:scope.codec.rawValue,scope:scope)
+        let otherQuality=DesktopCatalog.StartupWarmKey(bvid:bvid,cid:nil,page:nil,preferredQuality:80,
+            codecPolicy:scope.codec.rawValue,scope:scope)
+        let pages=[VideoPage(cid:341,page:1,part:nil,duration:nil,dimension:nil),
+            VideoPage(cid:cid,page:2,part:nil,duration:nil,dimension:nil)]
+        let details=DesktopCatalog.Details(cid:341,desc:nil,pages:pages,dimension:nil,aid:123,bvid:bvid)
+        let exact=BiliPlaybackLinkAdmission(bvid:bvid,aid:123,page:2,cid:cid)
+        let keys=WBIKeys(imgKey:String(repeating:"a",count:32),subKey:String(repeating:"b",count:32))
+        func claim(_ captured:DesktopCatalog.StartupWarmKey)->SharedVerifiedLinkPartClaim<DesktopCatalog.StartupWarmKey>? {
+            .verified(admission:exact,authoritativeBVID:bvid,authoritativeAID:123,defaultCID:341,
+                pages:pages,capturedScope:captured,currentScope:captured)
+        }
+        let queryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:112)
+        let handle=DesktopCatalog.PreloadedSearchWBI(cid:cid,queryQuality:queryQuality,keys:keys,key:key)
+        defer{handle.cancel()}
+        let receipt=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,requestedCID:cid,
+            expiresAt:Date().addingTimeInterval(20),preloadedWBI:handle,preflightClaim:try XCTUnwrap(claim(key)))
+        let adopted=try XCTUnwrap(receipt.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
+        XCTAssertTrue(adopted.preloadedWBI === handle)
+        XCTAssertNil(receipt.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
+
+        // A foreign or missing common proof may not expose even a live raw
+        // handle, and must cancel it exactly; verified /view remains usable.
+        for proof in [claim(otherQuality),nil] {
+            let foreign=DesktopCatalog.PreloadedSearchWBI(cid:cid,queryQuality:queryQuality,keys:keys,key:key)
+            let mockTask=Task<(result:Result<PlayURLData,Error>,requestStartedAt:UInt64),Never> {
+                try? await Task.sleep(for:.seconds(5))
+                return (.failure(CancellationError()),0)
+            }
+            defer { mockTask.cancel() }
+            foreign.attachHTTP(mockTask)
+            let rejected=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,requestedCID:cid,
+                expiresAt:Date().addingTimeInterval(20),preloadedWBI:foreign,preflightClaim:proof)
+            let result=try XCTUnwrap(rejected.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:cid))
+            XCTAssertNil(result.preloadedWBI)
+            XCTAssertEqual(result.details.bvid,bvid)
+            XCTAssertTrue(mockTask.isCancelled)
+        }
+    }
+
+    @MainActor
     func testResolvedSearchDetailReceiptCarriesViewNetworkWindowAndPreTapReportsUnknown() throws {
         let auth = BiliAccountCredentialSnapshot(
             accountMID: 42, cookieHeader: "SESSDATA=test", anonymousCookieHeader: "",

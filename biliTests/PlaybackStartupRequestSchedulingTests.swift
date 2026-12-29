@@ -4,10 +4,35 @@ import XCTest
 @testable import bili
 
 final class PlaybackStartupRequestSchedulingTests: XCTestCase {
+    func testSharedVerifiedExplicitPartClaimRejectsWrongQualityExpiryAndReplay() throws {
+        let bvid="BV1xx411c7mD",cid=342
+        let pages=[VideoPage(cid:341,page:1,part:nil,duration:nil,dimension:nil),
+            VideoPage(cid:cid,page:2,part:nil,duration:nil,dimension:nil)]
+        let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:123,page:2,cid:cid)
+        let scope=SharedForegroundLinkScope(accountMID:17,credentialVersion:9,networkGeneration:5,configured:.app,requestedQuality:112)
+        let otherQuality=SharedForegroundLinkScope(accountMID:17,credentialVersion:9,networkGeneration:5,configured:.app,requestedQuality:80)
+        func claim(_ part:BiliPlaybackLinkAdmission,
+            _ captured:SharedForegroundLinkScope,_ current:SharedForegroundLinkScope)
+            -> SharedVerifiedLinkPartClaim<SharedForegroundLinkScope>? {
+            .verified(admission:part,authoritativeBVID:bvid,authoritativeAID:123,defaultCID:341,pages:pages,
+                capturedScope:captured,currentScope:current,now:100)
+        }
+        XCTAssertNil(claim(admission,scope,otherQuality))
+        XCTAssertNil(claim(.init(bvid:bvid,aid:123,page:1,cid:cid),scope,scope))
+        let accepted=try XCTUnwrap(claim(admission,scope,scope))
+        XCTAssertTrue(accepted.take(bvid:bvid,cid:cid,currentScope:scope,now:120))
+        XCTAssertFalse(accepted.take(bvid:bvid,cid:cid,currentScope:scope,now:120))
+        for (part,current,time) in [(341,scope,UInt64(120)),(cid,otherQuality,120),(cid,scope,20_000_000_101)] {
+            let rejected=try XCTUnwrap(claim(admission,scope,scope))
+            XCTAssertFalse(rejected.take(bvid:bvid,cid:part,currentScope:current,now:time))
+            XCTAssertFalse(rejected.take(bvid:bvid,cid:cid,currentScope:scope,now:120))
+        }
+    }
+
     func testValidatedForegroundLinkOneShotColdReadyPendingAndSuperseded() throws {
         let bvid = "BV1xx411c7mD", cid = 342
         let scope = SharedForegroundLinkScope(accountMID: 17, credentialVersion: 9,
-            networkGeneration: 5, configured: .app)
+            networkGeneration: 5, configured: .app, requestedQuality:112)
         let admission = BiliPlaybackLinkAdmission(bvid:bvid,aid:nil,page:2,cid:cid)
         let pages = [VideoPage(cid:341,page:1,part:nil,duration:nil,dimension:nil),
                      VideoPage(cid:cid,page:2,part:nil,duration:nil,dimension:nil)]
@@ -21,14 +46,22 @@ final class PlaybackStartupRequestSchedulingTests: XCTestCase {
             try XCTUnwrap(.verified(admission:admission,authoritativeBVID:bvid,authoritativeAID:nil,
                 defaultCID:341,pages:pages,capturedScope:scope,currentScope:scope,now:100))
         }
+        let qualityChange = try receipt()
+        qualityChange.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
+        XCTAssertNil(qualityChange.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:80,
+            transportOwnerID:transportOwnerID,response:response,now:120))
+        XCTAssertNil(qualityChange.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,
+            transportOwnerID:transportOwnerID,response:response,now:120))
         let cold = try receipt()
         cold.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
         let grant = try XCTUnwrap(cold.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:response,now:120))
         XCTAssertTrue(grant.permits(bvid:bvid,cid:cid,now:121))
         XCTAssertFalse(grant.permits(bvid:bvid,cid:341,now:121))
         XCTAssertNil(cold.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:response,now:120))
         let auth = SharedForegroundAudioAuthorization(securityOwner:{ true },
             startupAdmission:{ grant.permits(bvid:bvid,cid:cid,now:121) })
         XCTAssertTrue(auth.permitsRawFallback())
@@ -44,23 +77,23 @@ final class PlaybackStartupRequestSchedulingTests: XCTestCase {
             let cached = try receipt()
             cached.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
             XCTAssertNil(cached.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-                cacheMiss:false,foreground:foreground,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+                cacheMiss:false,foreground:foreground,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:response,now:120))
             XCTAssertNil(cached.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-                cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+                cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:response,now:120))
         }
         let superseded = try receipt()
         superseded.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
         superseded.bind(owner:replacement,loadID:2,bvid:bvid,cid:cid,entry:.manualPage)
         XCTAssertNil(superseded.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:response,now:120))
         XCTAssertNil(superseded.take(owner:replacement,loadID:2,bvid:bvid,cid:cid,entry:.manualPage,
-            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:120))
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:response,now:120))
         let duplicate = [pages[0], pages[1], pages[1]]
         XCTAssertNil(SharedForegroundLinkReceipt.verified(admission:admission,authoritativeBVID:bvid,authoritativeAID:nil,
             defaultCID:341,pages:duplicate,capturedScope:scope,currentScope:scope,now:100))
         XCTAssertNil(SharedForegroundLinkReceipt.verified(admission:admission,authoritativeBVID:"BV1HkUUzUEdf",authoritativeAID:nil,
             defaultCID:341,pages:pages,capturedScope:scope,currentScope:scope,now:100))
-        let wrongScope = SharedForegroundLinkScope(accountMID:17,credentialVersion:9,networkGeneration:6,configured:.app)
+        let wrongScope = SharedForegroundLinkScope(accountMID:17,credentialVersion:9,networkGeneration:6,configured:.app,requestedQuality:112)
         XCTAssertNil(SharedForegroundLinkReceipt.verified(admission:admission,authoritativeBVID:bvid,authoritativeAID:nil,
             defaultCID:341,pages:pages,capturedScope:scope,currentScope:wrongScope,now:100))
         for rejected in [
@@ -77,16 +110,16 @@ final class PlaybackStartupRequestSchedulingTests: XCTestCase {
             let fresh = try receipt()
             fresh.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
             XCTAssertNil(fresh.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-                cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:rejected,now:120))
+                cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:rejected,now:120))
         }
         let absent = try receipt()
         absent.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
         XCTAssertNil(absent.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:nil,response:response,now:120))
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:nil,response:response,now:120))
         let expired = try receipt()
         expired.bind(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage)
         XCTAssertNil(expired.take(owner:owner,loadID:1,bvid:bvid,cid:cid,entry:.manualPage,
-            cacheMiss:true,foreground:true,currentScope:scope,transportOwnerID:transportOwnerID,response:response,now:20_000_000_101))
+            cacheMiss:true,foreground:true,currentScope:scope,requestedQuality:112,transportOwnerID:transportOwnerID,response:response,now:20_000_000_101))
     }
 
     @MainActor func testExpectedPlayURLCancellationDoesNotBecomeAPlaybackFailure() {
