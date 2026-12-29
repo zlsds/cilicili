@@ -232,7 +232,17 @@ import XCTest
         XCTAssertEqual(vm.selectedCID,Self.cid)
         vm.setVideoListenModeEnabled(true)
         XCTAssertEqual(vm.playbackContentMode,.video)
+        let next=VideoItem(bvid:"BV1Q541167Qg",aid:nil,title:"other",pic:nil,desc:nil,duration:nil,pubdate:nil,
+            owner:nil,stat:nil,cid:222,pages:nil,dimension:nil)
+        let visited=vm.autoPlayRelatedVisitedKeys
+        let pendingIntent=vm.pendingAutomaticPlaybackIntent
+        vm.selectRelatedVideoInPlace(next)
+        vm.performEndedOverlayCandidate(PlayerEndedOverlayCandidate(id:"other",title:"other",target:.relatedVideo(next)))
         XCTAssertEqual(vm.detail.bvid,Self.bvid)
+        XCTAssertEqual(vm.selectedCID,Self.cid)
+        XCTAssertEqual(vm.autoPlayRelatedVisitedKeys,visited)
+        XCTAssertEqual(vm.pendingAutomaticPlaybackIntent,pendingIntent)
+        XCTAssertNil(vm.playbackCompletionTask)
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         vm.isPlaybackInvalidatedForNavigation=true
         #endif
