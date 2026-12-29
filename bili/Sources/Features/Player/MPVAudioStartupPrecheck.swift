@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 
 /// Single bounded parallel first-link precheck for external DASH audio candidates in automatic mode.
 /// Uses unstructured child tasks owned by `BackupProbeLease` so a strict primary winner returns in
@@ -7,6 +8,23 @@ import Foundation
 nonisolated enum MPVAudioStartupPrecheck {
     static let budgetSeconds: TimeInterval = 0.42
     static let singleOpenRound1BudgetSeconds: TimeInterval = 0.25
+    /// One first-round owner deadline, used both by the parked producer and
+    /// the precheck scheduler. Platform adapters supply only the existing
+    /// aggressiveness parameter, not different scheduling rules.
+    struct InitialRoundBudget: Sendable {
+        let seconds: TimeInterval
+        let deadlineAt: CFTimeInterval
+        let deadline: ContinuousClock.Instant
+
+        init(hasOpenReservation: Bool, isInitialRound: Bool, allowsAggressiveBudget: Bool,
+             mediaNow: CFTimeInterval = CACurrentMediaTime(), clockNow: ContinuousClock.Instant = .now) {
+            seconds = hasOpenReservation && isInitialRound && allowsAggressiveBudget
+                ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds : MPVAudioStartupPrecheck.budgetSeconds
+            deadlineAt = mediaNow + seconds
+            deadline = clockNow.advanced(by: .milliseconds(Int((seconds * 1000).rounded())))
+        }
+    }
+
     static let maxConcurrency = 3
     static let maxInitializationProbeBytes = 4 * 1024
 
@@ -393,8 +411,17 @@ nonisolated enum MPVAudioStartupPrecheck {
 
         func finish(_ url: URL, disposition: ProbeDisposition,
                     response: HTTPURLResponse? = nil, bytes: Int? = nil,
-                    prefix: Int, error: Error? = nil) {
+                    prefix: Int, error: Error? = nil,
+                    openInitialization: MPVVideoOpenRangeHandoff.OpenAudioCandidateObservation? = nil) {
             var fields = [Self.kind(disposition)]
+            if let openInitialization {
+                fields.append("openPhase=\(openInitialization.phase)")
+                fields.append("openMs=\(Int(openInitialization.elapsedMs.rounded()))")
+                if let status=openInitialization.status { fields.append("openHTTP=\(status)") }
+                if let bytes=openInitialization.bytes { fields.append("openBytes=\(bytes)") }
+                if let headerMs=openInitialization.headerValidatedMs { fields.append("openHeaderMs=\(headerMs)") }
+                if let bodyMs=openInitialization.initializerVerifiedMs { fields.append("openInitializerMs=\(bodyMs)") }
+            }
             if let response {
                 fields.append("http=\(response.statusCode)")
                 fields.append("bytes=\(bytes ?? 0)")
@@ -701,6 +728,10 @@ nonisolated enum MPVAudioStartupPrecheck {
         }
 
         func launchNext() {
+            if ContinuousClock.now >= deadline {
+                handleDeadlineExpired()
+                return
+            }
             lock.withLock {
                 guard !winnerFrozen, !probesCompleted, !deadlineExpired, !lease.isActiveDisposed() else { return }
                 var toLaunch: [(index: Int, url: URL)] = []
@@ -731,6 +762,10 @@ nonisolated enum MPVAudioStartupPrecheck {
                 }
                 for item in toLaunch {
                     let task = Task.detached(priority: .userInitiated) {
+                        guard !Task.isCancelled, ContinuousClock.now < self.deadline else {
+                            self.handleProbeCompletion(index:item.index,url:item.url,disposition:.unconfirmed,completedAt:ContinuousClock.now)
+                            return
+                        }
                         let disposition = await self.probe(item.url)
                         let completedAt = ContinuousClock.now
                         self.handleProbeCompletion(index: item.index, url: item.url, disposition: disposition, completedAt: completedAt)
@@ -1093,6 +1128,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         runnableURLs: [URL],
         knownFailedURLs: [URL],
         budgetSeconds: TimeInterval = budgetSeconds,
+        initialRoundBudget: InitialRoundBudget? = nil,
         firstByteEvidence: FirstByteEvidence? = nil,
         sameTrackBackupURLs: Set<URL> = [],
         ownedSession: URLSession? = nil,
@@ -1117,7 +1153,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         }
         let start = ContinuousClock.now
         let budgetDuration = Duration.milliseconds(max(50, Int((budgetSeconds * 1_000).rounded())))
-        let deadline = start.advanced(by: budgetDuration)
+        let deadline = initialRoundBudget?.deadline ?? start.advanced(by: budgetDuration)
         let lease = BackupProbeLease(
             ownedSession: ownedSession,
             scopeValidator: scopeValidator,
@@ -1138,7 +1174,7 @@ nonisolated enum MPVAudioStartupPrecheck {
                 skippedDeadCount: knownFailedURLs.count,
                 probedCount: 0)
         }
-        if Task.isCancelled {
+        if Task.isCancelled || deadline <= start {
             lease.dispose()
             let d = ContinuousClock.now - start
             let ms = Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15

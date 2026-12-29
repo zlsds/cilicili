@@ -59,10 +59,13 @@ nonisolated enum MacAudioCandidateDiagnostics {
         var proofStrongETag:Bool?=nil
         var proofExactResponder:Bool?=nil
         var openInitializationPhase:String?=nil
-        static func openInitialization(elapsedMs:Double,status:Int?,bytes:Int?,phase:String)->Self {
+        var openHeaderMs:Int?=nil
+        var openInitializerMs:Int?=nil
+        static func openInitialization(elapsedMs:Double,status:Int?,bytes:Int?,phase:String,
+                                       headerMs:Int?=nil,initializerMs:Int?=nil)->Self {
             .init(elapsedMs:elapsedMs,status:status,bytes:bytes,urlErrorCode:nil,urlErrorMatchesRequest:nil,
                 rangeHeaderPresent:nil,validPrefixHeaders:nil,encoding:nil,redirectResult:nil,targetHost:nil,
-                targetScheme:nil,responseHost:nil,openInitializationPhase:phase)
+                targetScheme:nil,responseHost:nil,openInitializationPhase:phase,openHeaderMs:headerMs,openInitializerMs:initializerMs)
         }
 
         static func response(_ response: HTTPURLResponse, requestedURL: URL, bytes: Int,
@@ -99,6 +102,8 @@ nonisolated enum MacAudioCandidateDiagnostics {
         var payload:[String:Any]{
             var values:[String:Any]=["probeMs":elapsedMs]
             if let openInitializationPhase{values["openInitializationPhase"]=openInitializationPhase}
+            if let openHeaderMs{values["openHeaderMs"]=openHeaderMs}
+            if let openInitializerMs{values["openInitializerMs"]=openInitializerMs}
             if let status{values["httpStatus"]=status};if let bytes{values["readBytes"]=bytes}
             if let urlErrorCode{values["urlErrorCode"]=urlErrorCode}
             if let urlErrorMatchesRequest{values["urlErrorMatchesRequest"]=urlErrorMatchesRequest}
