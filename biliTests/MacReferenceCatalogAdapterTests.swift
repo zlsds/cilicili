@@ -23,7 +23,7 @@ import XCTest
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private enum AdvertisedAVFixture:Equatable {case autoCodec,forcedHEVC,progressive}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -483,6 +483,108 @@ import XCTest
         }
         #endif
 
+        if deferredReconnectFixture {
+            let recoveryMovie=Movie(bvid:Self.bvid,title:"fixture",pic:nil,owner:nil,startupCID:Self.cid)
+            let manifest=try XCTUnwrap(result.plan.manualManifest)
+            let oldScope=PlaybackCDNRouteHealthScope(networkClass:result.plan.scope.networkClass,
+                protocolFamily:result.plan.scope.protocolFamily,networkGeneration:result.plan.scope.networkGeneration &+ 1)
+            let oldEpoch=try XCTUnwrap(MacDeclaredPlaybackPlan.resolve(data:manifest.data,scope:oldScope,
+                credentialVersion:result.plan.credentialVersion,accountMID:result.plan.accountMID,codec:.forceH264,
+                preferredQuality:80,requiresHardwareDecode:result.plan.requiresHardwareDecode,prefersBackupAudioURL:manifest.backup,
+                isCellularNetwork:manifest.cellular,exactRendition:MacRenditionKey(result.plan.variant),
+                networkSelection:result.plan.networkSelection,streamSource:result.plan.streamSource))
+                .retaining(.init(bvid:manifest.bvid,cid:manifest.cid,data:manifest.data,expiresAt:.distantPast,
+                    backup:manifest.backup,cellular:manifest.cellular))
+            XCTAssertFalse(catalog.isCurrentSelection(oldEpoch),"Old network epoch cannot authorize ordinary native submission")
+            XCTAssertTrue(catalog.permitsReconnect(oldEpoch,identity:catalog.referenceReconnectIdentity()),"Same account & policy, only old path and expired declaration")
+            let network=ReferenceReconnectNetworkFixture(true)
+            let owner=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog,
+                reconnectNetworkUnavailable:{network.value})
+            func reason(_ category:HLSBridgeRemoteFailureCategory,status:Int?=nil)->HLSBridgeFailureReason {
+                .init(layer:.avPlayerItem,category:category,statusCode:status,urlHost:nil,rangeDescription:nil,underlyingDescription:"fixture actual terminal")
+            }
+            func reserve(_ owner:SharedReferenceDASHRecoveryOwner,_ reason:HLSBridgeFailureReason,actual:Bool=true,current:Bool=true)
+                ->SharedReferenceDASHRecoveryOwner.DeferredReconnect? {
+                owner.deferTerminalReconnect(plan:oldEpoch,reason:reason,position:17.25,wantsPlayback:true,
+                    ownerCurrent:current,actualNativeTerminal:actual)
+            }
+            for rejected in [HLSBridgeRemoteFailureCategory.authDenied,.rateLimited,.urlExpired,.cancelled,.codecUnsupported,
+                             .hardwareDecodeRejected,.decoderFailed,.unknown,.externalAudioExhausted] {
+                XCTAssertNil(reserve(owner,reason(rejected)))
+            }
+            XCTAssertNil(reserve(owner,reason(.network,status:403)))
+            XCTAssertNil(reserve(owner,reason(.network),actual:false))
+            XCTAssertNil(reserve(owner,reason(.timeout),current:false))
+            network.set(false);XCTAssertNil(reserve(owner,reason(.network)))
+            network.set(nil);XCTAssertNil(reserve(owner,reason(.network)))
+            network.set(true)
+            let ticket=try XCTUnwrap(reserve(owner,reason(.network)))
+            XCTAssertEqual(reserve(owner,reason(.timeout))?.id,ticket.id)
+            XCTAssertFalse(owner.declaredRefreshUsed);XCTAssertEqual(owner.refreshAttempts,0)
+            // Simulated arbitrarily late connectivity checks, with the old
+            // manifest already expired. No timer, URL reuse or HTTP work.
+            for _ in 0..<20{XCTAssertFalse(owner.takeDeferredReconnect(ticket,ownerCurrent:true))}
+            network.set(nil);XCTAssertFalse(owner.takeDeferredReconnect(ticket,ownerCurrent:true))
+            XCTAssertEqual(MacReferenceHTTPFixture.events(),events)
+            let updated=try XCTUnwrap(owner.retargetDeferredReconnect(ticket,position:42.25,wantsPlayback:false,ownerCurrent:true))
+            XCTAssertEqual(updated.id,ticket.id);XCTAssertEqual(updated.position,42.25);XCTAssertFalse(updated.wantsPlayback)
+            network.set(false);XCTAssertFalse(owner.takeDeferredReconnect(updated,ownerCurrent:false))
+            XCTAssertTrue(owner.takeDeferredReconnect(updated,ownerCurrent:true));XCTAssertFalse(owner.takeDeferredReconnect(updated,ownerCurrent:true))
+            XCTAssertTrue(owner.declaredRefreshUsed);XCTAssertEqual(owner.refreshAttempts,0)
+            let refreshed=try await owner.resolveDeferredReconnect(updated,ownerCurrent:{true})
+            XCTAssertEqual(refreshed.action,"deferredTerminalReconnect")
+            XCTAssertTrue(catalog.isCurrentSelection(refreshed.plan));XCTAssertNotEqual(refreshed.plan.scope,oldScope)
+            XCTAssertEqual(MacRenditionKey(refreshed.plan.variant),MacRenditionKey(oldEpoch.variant))
+            XCTAssertTrue(MPVAudioCompatibilityPolicy.sameSpec(try XCTUnwrap(refreshed.plan.variant.audioStream),try XCTUnwrap(oldEpoch.variant.audioStream)))
+            XCTAssertTrue(refreshed.plan.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true)
+            XCTAssertFalse(owner.consumeReconnectResult(updated,plan:refreshed.plan,ownerCurrent:false))
+            network.set(true);XCTAssertFalse(owner.consumeReconnectResult(updated,plan:refreshed.plan,ownerCurrent:true))
+            network.set(false)
+            XCTAssertTrue(owner.consumeReconnectResult(updated,plan:refreshed.plan,ownerCurrent:true))
+            XCTAssertFalse(owner.consumeReconnectResult(updated,plan:refreshed.plan,ownerCurrent:true))
+            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,events.filter{$0=="wbiStart"}.count+1)
+            // Cancel exactly the common ticket while real WBI HTTP is held.
+            // The external owner remains true, to prove the common predicate
+            // blocks any fallback/retry independent of caller cancellation.
+            network.set(true)
+            let held=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog,
+                reconnectNetworkUnavailable:{network.value})
+            let h=try XCTUnwrap(reserve(held,reason(.network)))
+            network.set(false);XCTAssertTrue(held.takeDeferredReconnect(h,ownerCurrent:true))
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstWBIManually:true)
+            let request=Task{@MainActor in try await held.resolveDeferredReconnect(h,ownerCurrent:{true})}
+            do{try await waitForFixtureEvent("wbiHeld")}catch{MacReferenceHTTPFixture.releaseHeldView();request.cancel();throw error}
+            held.cancelDeferredReconnect(h.id);MacReferenceHTTPFixture.releaseHeldView()
+            do{_=try await request.value;XCTFail("Cancelled common ticket cannot deliver a declaration")}catch{}
+            XCTAssertTrue(held.declaredRefreshUsed,"A consumed cancelled slot is never refunded")
+            XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,1)
+            XCTAssertFalse(MacReferenceHTTPFixture.events().contains(where:{$0.hasPrefix("unexpected:")}),"No next provider after exact ticket cancellation")
+            let before=MacReferenceHTTPFixture.events()
+            // Canceled (navigation/explicit action) and changed account leases
+            // cannot acquire a fresh URL or inherit the old owner's budget.
+            network.set(true)
+            let cancelled=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog,
+                reconnectNetworkUnavailable:{network.value})
+            let c=try XCTUnwrap(reserve(cancelled,reason(.timeout)))
+            cancelled.cancelDeferredReconnect(c.id);network.set(false)
+            XCTAssertFalse(cancelled.takeDeferredReconnect(c,ownerCurrent:true));XCTAssertFalse(cancelled.declaredRefreshUsed)
+            network.set(true)
+            let changed=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog,
+                reconnectNetworkUnavailable:{network.value})
+            let a=try XCTUnwrap(reserve(changed,reason(.terminalStall)))
+            #if os(macOS)
+            try account.saveLoginCookies(["DedeUserID":"310012","SESSDATA":"fixture2","bili_jct":"fixture-csrf2"],credentialKind:.web)
+            #else
+            try account.saveLoginCookies(["DedeUserID":"310012","SESSDATA":"fixture2","bili_jct":"fixture-csrf2"])
+            #endif
+            network.set(false)
+            XCTAssertFalse(changed.takeDeferredReconnect(a,ownerCurrent:true));XCTAssertFalse(changed.declaredRefreshUsed)
+            XCTAssertEqual(MacReferenceHTTPFixture.events(),before)
+            #if os(iOS)
+            XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+            #endif
+            return
+        }
         if declaredRefreshFixture {
             let recoveryMovie=Movie(bvid:Self.bvid,title:"fixture",pic:nil,owner:nil,startupCID:Self.cid)
             let owner=SharedReferenceDASHRecoveryOwner(mediaID:UUID(),movie:recoveryMovie,cid:Self.cid,catalog:catalog)
@@ -892,6 +994,9 @@ import XCTest
     func testActualDeclaredTerminalAndExpiredManifestRefreshSharesOneExactRequestWithoutAudioDowngrade() async throws {
         try await run(knownCID:false,declaredRefreshFixture:true)
     }
+    func testSharedDeferredTerminalReconnectRefreshesExactScopeOnlyAfterKnownOnline() async throws {
+        try await run(knownCID:false,deferredReconnectFixture:true)
+    }
     func testActualSharedSpeculationProducerServesConfirmedWithoutSecondHTTP() async throws {
         try await run(knownCID:false,verifySpeculativeAdapter:true)
     }
@@ -954,6 +1059,13 @@ import XCTest
         throw URLError(.timedOut)
     }
     private final class TraceBox {var trace:DesktopCatalog.ReferenceTrace?}
+    nonisolated private final class ReferenceReconnectNetworkFixture:@unchecked Sendable {
+        private let lock=NSLock()
+        private var stored:Bool?
+        init(_ value:Bool?){stored=value}
+        var value:Bool?{lock.withLock{stored}}
+        func set(_ value:Bool?){lock.withLock{stored=value}}
+    }
     #if os(iOS) && DEBUG
     @MainActor private final class ReferencePlatformFailureGate {
         private(set) var entered = false
@@ -977,6 +1089,7 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     nonisolated(unsafe) private static var eventLog:[String]=[]
     nonisolated(unsafe) private static var hold=false
     nonisolated(unsafe) private static var holdFirstManually=false
+    nonisolated(unsafe) private static var holdFirstWBIManually=false
     nonisolated(unsafe) private static var failFirstView=false
     nonisolated(unsafe) private static var omitAudio=false
     nonisolated(unsafe) private static var advertisedAVFixture=false
@@ -985,9 +1098,10 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     private let cancellationLock=NSLock()
     private var stopped=false
     private var manualHeldView=false
-    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false,advertisedAVFixture:Bool=false,includesProgressive:Bool=false) {
+    private var manualHeldWBI=false
+    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false,advertisedAVFixture:Bool=false,includesProgressive:Bool=false,holdsFirstWBIManually:Bool=false) {
         lock.lock();defer{lock.unlock()}
-        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;omitAudio=omitSelectedAudio
+        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;holdFirstWBIManually=holdsFirstWBIManually;omitAudio=omitSelectedAudio
         failFirstView=failsFirstView;self.advertisedAVFixture=advertisedAVFixture;fixtureProgressive=includesProgressive;fence=DispatchSemaphore(value:0)
     }
     private static func currentPlayData()->String {
@@ -1032,7 +1146,21 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
                 Self.record("wbiFixtureAuthenticated")
             }
             Self.signalWBI()
-            respond("{\"code\":0,\"data\":"+Self.currentPlayData()+"}")
+            let held=Self.lock.withLock{() -> DispatchSemaphore? in
+                guard Self.holdFirstWBIManually else{return nil}
+                Self.holdFirstWBIManually=false;return Self.fence
+            }
+            if let held {
+                cancellationLock.withLock{manualHeldWBI=true}
+                Self.record("wbiHeld")
+                DispatchQueue.global().async{[self] in
+                    _=held.wait(timeout:.now()+3)
+                    guard !isStopped else{return}
+                    // Unusable successful response would ordinarily enter
+                    // another provider; exact cancelled ticket must fence it.
+                    respond(#"{"code":0,"data":{"quality":80}}"#)
+                }
+            }else{respond("{\"code\":0,\"data\":"+Self.currentPlayData()+"}")}
         }else if path=="/pgc/view/web/season" {
             Self.record("pgcSeasonStart")
             respond(#"{"code":0,"result":{"season_id":900,"title":"fixture","episodes":[{"id":901,"ep_id":901,"aid":170002,"bvid":"BV1Q541167Qg","cid":333,"title":"P1","duration":120000}]}}"#)
@@ -1054,13 +1182,13 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading(){
-        let wasManual=cancellationLock.withLock {
-            let manual=manualHeldView && !stopped
+        let wasManual=cancellationLock.withLock {() -> String? in
+            let manual = !stopped ? (manualHeldView ? "viewStopped" : (manualHeldWBI ? "wbiStopped":nil)):nil
             stopped=true
             return manual
         }
-        if wasManual {
-            Self.record("viewStopped")
+        if let wasManual {
+            Self.record(wasManual)
             Self.releaseCanceledView()
         }
     }
