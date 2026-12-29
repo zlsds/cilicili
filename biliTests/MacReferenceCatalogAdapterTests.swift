@@ -527,7 +527,7 @@ import XCTest
             metricsID: Self.bvid, engine: avEngine)
         let newPlayer = PlayerStateViewModel(videoURL: variant.videoURL, audioURL: variant.audioURL,
             videoStream: variant.videoStream, audioStream: variant.audioStream, title: "fixture", referer: base.referer,
-            metricsID: Self.bvid, engine: PlayerLifecycleEngineSpy())
+            metricsID: Self.bvid, engine: PlayerLifecycleEngineSpy(isPlaying: false))
         defer { oldPlayer.stop(reason: .navigation); newPlayer.stop(reason: .navigation) }
         let oldID = oldPlayer.referencePlaybackOwnerID, newID = newPlayer.referencePlaybackOwnerID
         XCTAssertTrue(context.bind(ownerID: oldID))
