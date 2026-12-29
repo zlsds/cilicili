@@ -2016,7 +2016,7 @@ nonisolated struct MacRelatedReturnStack {
         }else{
             let preparation=SharedRelayStartupExecution.admitPreparation(video:url,
                 ownerCurrent:generation==mediaID && nativeGeneration==attempt,
-                audio:.direct(files:[],fallback:nil))
+                audio:.direct(files:[],fallback:nil,expectsExternalAudio:activePlan?.expectsExternalAudio==true))
             guard case .submit(let selected)=preparation else{return}
             stagePreparedNative(url:selected.video,relay:relay,mediaID:mediaID,attempt:attempt,
                 audio:selected.audioFiles.first,fallback:selected.fallbackAudio,deferredInitialPrimary:selected.deferredInitialPrimary,backupProbeLease:nil)

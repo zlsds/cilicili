@@ -5443,6 +5443,48 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             var deferredInitialPrimary: String?
             var audioAttemptReceipt:SharedAudioAttemptReceipt?
             var mobileLocalAudio: MobileExperimentalAudioAttachment?
+            func failAudioPreparation(_ recoveryReason:SharedRelayStartupExecution.AudioRecoveryReason,
+                outcome:MPVAudioStartupPrecheck.Outcome?,receipt:SharedAudioAttemptReceipt?) throws -> Never {
+                isWaitingForExternalAudio = false
+                isWaitingForInitialExternalAudioOpen = false
+                externalAudioWaitDeadline = nil
+                hasFailedCurrentMedia = true
+                isMPVPaused = true
+                wantsPlayback = false
+                if NetworkPathSnapshot.shared.networkUnavailable == true {
+                    // Never fall through silently with empty audio while offline;
+                    // throw a typed offline failure so handlePlaybackError freezes & auto-reconnects.
+                    let offlineMessage = "当前网络不可用，请检查网络后重试"
+                    lastErrorMessage = offlineMessage
+                    lastPlaybackFailureReason = HLSBridgeFailureReason(
+                        layer: .local,
+                        category: .network,
+                        statusCode: nil,
+                        urlHost: outcome?.lastFailedAudioHost,
+                        rangeDescription: nil,
+                        underlyingDescription: "offlineAudioUnavailable")
+                    publishPlaybackState(.failed(offlineMessage))
+                    throw NSError(
+                        domain: "cc.bili.mpv.audio",
+                        code: NSURLErrorNotConnectedToInternet,
+                        userInfo: [NSLocalizedDescriptionKey: offlineMessage])
+                }
+                lastErrorMessage = DASHAudioRecovery.exhausted
+                lastPlaybackFailureReason = HLSBridgeFailureReason(
+                    layer: .local,
+                    category: .externalAudioExhausted,
+                    statusCode: outcome?.lastFailedStatusCode,
+                    urlHost: outcome?.lastFailedAudioHost,
+                    rangeDescription: nil,
+                    underlyingDescription: recoveryReason == .transientUnavailable ? "externalAudioPrecheckTransientUnavailable" :
+                        (recoveryReason == .confirmedExhausted ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioPrecheckNoAdmissibleCandidate"),
+                    audioAttemptReceipt:receipt)
+                publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
+                throw NSError(
+                    domain: "cc.bili.mpv.audio",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: DASHAudioRecovery.exhausted])
+            }
             if let audioPrecheckTask {
                 let outcome: MPVAudioStartupPrecheck.Outcome
                 if let preloadedAudioOutcome {
@@ -5512,45 +5554,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
                             message:"audioPrecheckExhausted gen=\(generation) transientCount=\(outcome.transientUnavailableURLs.count) audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1) routes=\(audioRouteAudit.snapshot(runnable:plan.runnableURLs,knownFailed:plan.knownFailedURLs))")
                     }
-                    isWaitingForExternalAudio = false
-                    isWaitingForInitialExternalAudioOpen = false
-                    externalAudioWaitDeadline = nil
-                    hasFailedCurrentMedia = true
-                    isMPVPaused = true
-                    wantsPlayback = false
-                    if NetworkPathSnapshot.shared.networkUnavailable == true {
-                        // Never fall through silently with empty audio while offline;
-                        // throw a typed offline failure so handlePlaybackError freezes & auto-reconnects.
-                        let offlineMessage = "当前网络不可用，请检查网络后重试"
-                        lastErrorMessage = offlineMessage
-                        lastPlaybackFailureReason = HLSBridgeFailureReason(
-                            layer: .local,
-                            category: .network,
-                            statusCode: nil,
-                            urlHost: outcome.lastFailedAudioHost,
-                            rangeDescription: nil,
-                            underlyingDescription: "offlineAudioUnavailable")
-                        publishPlaybackState(.failed(offlineMessage))
-                        throw NSError(
-                            domain: "cc.bili.mpv.audio",
-                            code: NSURLErrorNotConnectedToInternet,
-                            userInfo: [NSLocalizedDescriptionKey: offlineMessage])
-                    }
-                    lastErrorMessage = DASHAudioRecovery.exhausted
-                    lastPlaybackFailureReason = HLSBridgeFailureReason(
-                        layer: .local,
-                        category: .externalAudioExhausted,
-                        statusCode: outcome.lastFailedStatusCode,
-                        urlHost: outcome.lastFailedAudioHost,
-                        rangeDescription: nil,
-                        underlyingDescription: recoveryReason == .transientUnavailable ? "externalAudioPrecheckTransientUnavailable" :
-                            (recoveryReason == .confirmedExhausted ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioPrecheckNoAdmissibleCandidate"),
-                        audioAttemptReceipt:audioAttemptReceipt)
-                    publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
-                    throw NSError(
-                        domain: "cc.bili.mpv.audio",
-                        code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: DASHAudioRecovery.exhausted])
+                    try failAudioPreparation(recoveryReason,outcome:outcome,receipt:audioAttemptReceipt)
                 }
                 guard case .submit(let selected)=preparation else{return}
                 resolvedPrimaryURLString=selected.video.absoluteString
@@ -5596,7 +5600,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 guard let selectedVideo=URL(string:resolvedPrimaryURLString) else{throw PlayerEngineError.unsupportedMedia}
                 let preparation=SharedRelayStartupExecution.admitPreparation(video:selectedVideo,
                     ownerCurrent:!Task.isCancelled && isCurrentGeneration(generation),
-                    audio:.direct(files:isAudioOnly ? [] : source.audioURL.map{[$0]} ?? [],fallback:fallback))
+                    audio:.direct(files:isAudioOnly ? [] : source.audioURL.map{[$0]} ?? [],fallback:fallback,
+                        expectsExternalAudio:source.audioStream != nil && !isAudioOnly && !source.isLiveStream && !primaryURL.isFileURL))
+                if case .recoverAudio(let recoveryReason)=preparation {
+                    PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
+                        message:"preparationAdmission=\(preparation.diagnosticLabel) gen=\(generation)")
+                    try failAudioPreparation(recoveryReason,outcome:nil,receipt:nil)
+                }
                 guard case .submit(let selected)=preparation else{return}
                 resolvedPrimaryURLString=selected.video.absoluteString
                 resolvedAudioFiles=selected.audioFiles.map(\.absoluteString)

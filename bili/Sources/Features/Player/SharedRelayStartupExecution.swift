@@ -31,7 +31,7 @@ nonisolated enum SharedRelayStartupExecution {
     enum AudioPreparationInput: Sendable {
         /// Explicit no external track, local/progressive or manual/direct
         /// media. Nil fallback is preserved (no synthetic requirement).
-        case direct(files:[URL],fallback:[URL]?)
+        case direct(files:[URL],fallback:[URL]?,expectsExternalAudio:Bool)
         /// Only the actual owned automatic external-audio precheck result.
         case prechecked(MPVAudioStartupPrecheck.Outcome,receipt:SharedAudioAttemptReceipt?)
     }
@@ -71,19 +71,31 @@ nonisolated enum SharedRelayStartupExecution {
     static func admitPreparation(video:URL,ownerCurrent:Bool,audio:AudioPreparationInput) -> PreparationAdmission {
         guard ownerCurrent else{return .stale}
         switch audio {
-        case .direct(let files,let fallback):
+        case .direct(let files,let fallback,let expectsExternalAudio):
+            guard !expectsExternalAudio || !files.isEmpty || !(fallback?.isEmpty ?? true) else {
+                return .recoverAudio(.noAdmissibleCandidate)
+            }
             return .submit(.init(video:video,audioFiles:files,fallbackAudio:fallback,deferredInitialPrimary:nil))
         case .prechecked(let outcome,let receipt):
             guard let receipt else{return .recoverAudio(.noAdmissibleCandidate)}
             guard receipt.isValid,receipt.decodedURL==nil,receipt.nativeSubmittedURLs.isEmpty else{return .stale}
-            if outcome.noUsableAudioThisAttempt {
-                return .recoverAudio(!outcome.transientUnavailableURLs.isEmpty
-                    ? .transientUnavailable : .confirmedExhausted)
+            if outcome.noUsableAudioThisAttempt,!outcome.transientUnavailableURLs.isEmpty {
+                return .recoverAudio(.transientUnavailable)
+            }
+            // The old allConfirmedUnavailable sentinel can also mean only
+            // scoped host exclusions with zero actual probes. Do not claim
+            // current exact HTTP/transport exhaustion without coverage from
+            // the actual precheck AND its exact receipt.
+            let admitted=Set(receipt.admittedURLs.map(\.absoluteString))
+            let observedFailures=Set(outcome.confirmedFailedURLs.map(\.absoluteString))
+            let receiptFailures=Set(receipt.confirmedProbeFailures.map(\.absoluteString))
+            if outcome.allConfirmedUnavailable,outcome.probedCount>0,!admitted.isEmpty,
+               admitted.isSubset(of:observedFailures),admitted.isSubset(of:receiptFailures) {
+                return .recoverAudio(.confirmedExhausted)
             }
             // Every candidate originates in the actual precheck. No repaired
             // or normalized signed URL, failed candidate, or foreign route
             // is inserted. Retain other still-valid candidates if one is bad.
-            let admitted=Set(receipt.admittedURLs.map(\.absoluteString))
             let failed=Set(receipt.exactFailedURLs.map(\.absoluteString))
             func exact(_ raw:String) -> URL? {
                 guard let url=URL(string:raw),url.absoluteString==raw,url.scheme != nil,
