@@ -408,6 +408,10 @@ import XCTest
         XCTAssertTrue(context.bind(ownerID: oldID))
         oldPlayer.referencePlaybackContext = context
         XCTAssertFalse(context.bind(ownerID: newID))
+        let queued=try XCTUnwrap(context.issueNativeQueuePermit(ownerID:oldID,generation:41,plan:plan,validate:securityOwner))
+        XCTAssertTrue(queued.permitsPending(generation:41))
+        XCTAssertFalse(queued.claim(generation:42))
+        XCTAssertFalse(context.ownsNativeSubmission(ownerID:oldID,attempt:.mobile(41)),"enqueue is not an actual native submission")
         let resumed = try XCTUnwrap(context.sourceForPlatformTransition(base: base, position: 17.5, mode: .video))
         XCTAssertEqual(resumed.resumeTime, 17.5)
         XCTAssertEqual(resumed.videoURL, variant.videoURL)
@@ -446,7 +450,18 @@ import XCTest
             }
         #endif
         XCTAssertTrue(context.transfer(from: oldID, to: newID))
+        XCTAssertFalse(queued.claim(generation:41),"held native dispatch cannot open after owner transfer")
+        XCTAssertFalse(context.ownsNativeSubmission(ownerID:oldID,attempt:.mobile(41)))
         newPlayer.referencePlaybackContext = context
+        let currentQueue=try XCTUnwrap(context.issueNativeQueuePermit(ownerID:newID,generation:42,plan:plan,validate:securityOwner))
+        XCTAssertTrue(currentQueue.claim(generation:42))
+        context.markNativeQueueIssued(currentQueue)
+        XCTAssertTrue(context.ownsNativeSubmission(ownerID:newID,attempt:.mobile(42)))
+        XCTAssertFalse(currentQueue.claim(generation:42),"same native grant cannot be submitted twice")
+        context.beginNativePreparation(ownerID:newID)
+        XCTAssertFalse(currentQueue.wasIssued)
+        XCTAssertFalse(context.ownsNativeSubmission(ownerID:newID,attempt:.mobile(42)))
+        let privacyQueued=try XCTUnwrap(context.issueNativeQueuePermit(ownerID:newID,generation:43,plan:plan,validate:securityOwner))
         #if DEBUG
             gate.release()
             do { try await pending.value; XCTFail("retired AV prepare returned success") }
@@ -461,6 +476,7 @@ import XCTest
         // A real privacy/account scope change invalidates the exact signed plan,
         // including already transferred presentation capability.
         library.setGuestModeEnabled(true)
+        XCTAssertFalse(privacyQueued.claim(generation:43),"real account setting change before actual command retires security")
         XCTAssertFalse(securityOwner())
         XCTAssertFalse(context.owns(ownerID: newID))
         XCTAssertNil(context.sourceForAVTransition(base: base, position: 17.5, mode: .video))
