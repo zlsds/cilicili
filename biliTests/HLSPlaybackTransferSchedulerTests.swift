@@ -265,6 +265,119 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             selectedAudio:audio,reusableUntil:expiry),videoScope)
     }
 
+    func testSharedPreparationAdmissionNoAudioDirectAndManualFallbackArePreserved() throws {
+        let video=URL(string:"file:///tmp/fixture-progressive.mp4")!
+        let audio=URL(string:"file:///tmp/fixture-audio.m4a")!
+        let progressive=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.direct(files:[],fallback:nil))
+        guard case .submit(let direct)=progressive else{return XCTFail("progressive/no external track must stay playable")}
+        XCTAssertEqual(direct.video,video)
+        XCTAssertTrue(direct.audioFiles.isEmpty)
+        XCTAssertNil(direct.fallbackAudio)
+        XCTAssertNil(direct.deferredInitialPrimary)
+        let manual=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.direct(files:[audio],fallback:[]))
+        guard case .submit(let selected)=manual else{return XCTFail("manual exact track must remain")}
+        XCTAssertEqual(selected.audioFiles,[audio])
+        XCTAssertEqual(selected.fallbackAudio,[])
+        XCTAssertEqual(manual.diagnosticLabel,"submit")
+    }
+
+    func testSharedPreparationAdmissionValidDeferredRawAndFallbackWithoutForeignOrFailedRoute() throws {
+        let video=URL(string:"https://fixture.bilivideo.com/video.m4s?deadline=4100000000")!
+        let primary=URL(string:"https://fixture.bilivideo.com/audio.m4s?token=exact%2Fvalue")!
+        let backup=URL(string:"https://backup-fixture.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let foreign=URL(string:"https://foreign.invalid/audio.m4s")!
+        let receipt=SharedAudioAttemptReceipt(admitted:[primary,backup],confirmed:[backup])
+        func outcome(files:[String]=[],fallback:[String]?=nil,deferred:String?=nil)->MPVAudioStartupPrecheck.Outcome {
+            .init(audioFiles:files,fallbackAudio:fallback,allConfirmedUnavailable:false,lastFailedAudioHost:nil,lastFailedStatusCode:nil,
+                lastFailureReason:nil,elapsedMs:1,skippedDeadCount:0,probedCount:1,deferredInitialPrimary:deferred)
+        }
+        let deferred=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(outcome(fallback:[backup.absoluteString,foreign.absoluteString],deferred:primary.absoluteString),receipt:receipt))
+        guard case .submit(let ready)=deferred else{return XCTFail("exact local/deferred winner should remain playable")}
+        XCTAssertEqual(ready.video,video)
+        XCTAssertEqual(ready.deferredInitialPrimary,primary)
+        XCTAssertEqual(ready.fallbackAudio,[])
+        XCTAssertTrue(ready.audioFiles.isEmpty)
+        let raw=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(outcome(files:[primary.absoluteString]),receipt:receipt))
+        guard case .submit(let synchronous)=raw else{return XCTFail("verified raw track must remain usable")}
+        XCTAssertEqual(synchronous.audioFiles,[primary])
+        XCTAssertEqual(synchronous.fallbackAudio,[]) // external verification sentinel
+        let fallbackOnly=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(outcome(fallback:[foreign.absoluteString,primary.absoluteString],deferred:backup.absoluteString),receipt:receipt))
+        guard case .submit(let fallback)=fallbackOnly else{return XCTFail("do not discard a still-admitted fallback")}
+        XCTAssertNil(fallback.deferredInitialPrimary)
+        XCTAssertEqual(fallback.fallbackAudio,[primary])
+        XCTAssertTrue(fallback.audioFiles.isEmpty)
+    }
+
+    func testSharedPreparationAdmissionDistinctRecoveryAndStaleOwner() {
+        let video=URL(string:"https://fixture.bilivideo.com/video.m4s")!
+        let audio=URL(string:"https://fixture.bilivideo.com/audio.m4s")!
+        func result(confirmed:Bool)->MPVAudioStartupPrecheck.Outcome {
+            .init(audioFiles:[],fallbackAudio:nil,allConfirmedUnavailable:confirmed,lastFailedAudioHost:nil,lastFailedStatusCode:nil,
+                lastFailureReason:nil,elapsedMs:1,skippedDeadCount:0,probedCount:0)
+        }
+        let receipt=SharedAudioAttemptReceipt(admitted:[audio])
+        let unknown=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(result(confirmed:false),receipt:receipt))
+        XCTAssertEqual(unknown.diagnosticLabel,"noAdmissibleCandidate")
+        XCTAssertNil(unknown.selection)
+        XCTAssertFalse(receipt.hasExhaustedEligible)
+        let confirmed=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(result(confirmed:true),receipt:.init(admitted:[audio],confirmed:[audio])))
+        XCTAssertEqual(confirmed.diagnosticLabel,"confirmedExhausted")
+        var transient=result(confirmed:false)
+        transient.transientUnavailableURLs=[audio]
+        let temporary=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(transient,receipt:receipt))
+        XCTAssertEqual(temporary.diagnosticLabel,"transientUnavailable")
+        XCTAssertFalse(receipt.hasExhaustedEligible)
+        var staleReceipt=receipt;staleReceipt.invalidate()
+        let stale=SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:true,
+            audio:.prechecked(result(confirmed:false),receipt:staleReceipt))
+        XCTAssertEqual(stale.diagnosticLabel,"stale")
+        XCTAssertEqual(SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:false,
+            audio:.direct(files:[],fallback:nil)).diagnosticLabel,"stale")
+        XCTAssertEqual(SharedRelayStartupExecution.admitPreparation(video:video,ownerCurrent:false,
+            audio:.prechecked(result(confirmed:true),receipt:receipt)).diagnosticLabel,"stale")
+    }
+
+    func testSharedEarlyArbitrationEvidenceCannotRetireAfterVideoJoinOrWithoutProof() {
+        XCTAssertFalse(SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:false,evidence:.notTerminal))
+        XCTAssertTrue(SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:false,evidence:.currentAttemptTerminal))
+        XCTAssertTrue(SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:false,evidence:.exactRedirectRecoveryAuthorized))
+        XCTAssertFalse(SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:true,evidence:.currentAttemptTerminal))
+        XCTAssertFalse(SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:true,evidence:.exactRedirectRecoveryAuthorized))
+    }
+
+    func testSharedOrdinaryProbeAdmissionRecheckedAfterNoProducerAtAbsoluteDeadline() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192))
+        let budget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:true,isInitialRound:true,
+            allowsAggressiveBudget:false)
+        // Ineligible initializer has no actual parked producer. Ordinary
+        // admission would be allowed until the same absolute owner deadline.
+        let observation=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),
+            videoScope:videoScope,requiredBytes:1,headers:[:],base:fixture,authorization:auth,deadlineAt:budget.deadlineAt)
+        XCTAssertNil(observation)
+        XCTAssertTrue(budget.permitsOrdinaryProbe(now:budget.deadline.advanced(by:.milliseconds(-1)),cancelled:false))
+        XCTAssertFalse(budget.permitsOrdinaryProbe(now:budget.deadline,cancelled:false))
+        XCTAssertFalse(budget.permitsOrdinaryProbe(now:budget.deadline.advanced(by:.milliseconds(-1)),cancelled:true))
+        // Exactly the shared guard that is applied before the real ordinary
+        // request in both adapters. No raw probe when expiry won the race.
+        if budget.permitsOrdinaryProbe(now:budget.deadline,cancelled:false) {
+            _=fixture.startParked(request:URLRequest(url:url),maximumBytes:1024)
+        }
+        XCTAssertTrue(fixture.ranges.isEmpty)
+    }
+
     func testSharedInitialRoundBudgetUsesOneDeadlineAndRetainsConservativeLateProofWindow() {
         let start=ContinuousClock.now
         let mobile=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:true,isInitialRound:true,
