@@ -2838,6 +2838,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let receiptIsCurrent=positionCacheLock.withLock { state in
                 receiptFence?.matches(generation:state.generation,seekEpoch:state.seekGeneration)==true
             }
+            if status == .exhausted,let seekEpoch=receiptFence?.seekEpoch {
+                let scope=audioRecoveryScope
+                let receipt=audioStartup.attemptReceipt
+                let fields=SharedAudioTerminalEvidence.nativeFields(raw:targetURL,admitted:receipt?.admittedURLs ?? [],
+                    receiptCurrent:receiptIsCurrent && scope?.isCurrent()==true && receipt?.isValid==true,
+                    pendingCommand:audioStartup.pendingCommand != nil,
+                    abortRequested:audioStartup.pendingCommand.flatMap{audioStartup.abortWasRequested(for:$0)} ?? false,
+                    reason:reason ?? "timeout",selected:nil,observedMatches:nil,sampleRateValid:nil,
+                    seekEpoch:seekEpoch,networkEpoch:scope?.networkGeneration,
+                    probePlan:receipt?.diagnosticProbePlan,owner:.mobile(currentGeneration))
+                // Native transport remains explicitly unobserved; prefix 206 proves only the earlier request.
+                let message=fields.sorted(by:{$0.key<$1.key}).map{"\($0.key)=\($0.value)"}.joined(separator:" ")
+                batch.append(.audioStartupDiagnostic("phase=audioTerminalEvidenceV1 gen=\(currentGeneration) \(message)",seekEpoch))
+            }
             let report=MPVAudioRecoveryReport(status,url:targetURL,reason:reason,
                 nativeLoadToReadyMs:isReady ? trace.map{MPVAudioStartupTrace.milliseconds(from:$0.loadAt,to:now)}:nil,
                 nativeFileToReadyMs:isReady ? trace.map{MPVAudioStartupTrace.milliseconds(from:$0.fileLoadedAt,to:now)}:nil,
@@ -5081,8 +5095,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     }
                 }
                 let openDeadline = CACurrentMediaTime() + MPVAudioStartupPrecheck.budgetSeconds
+                let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:.mobile(generation),
+                    admitted:Set(plan.runnableURLs),networkEpoch:capturedScope.networkGeneration)
                 audioPrecheckTask = Task.detached(priority: .userInitiated) {
-                    await MPVAudioStartupPrecheck.run(
+                    var outcome=await MPVAudioStartupPrecheck.run(
                         runnableURLs: plan.runnableURLs,
                         knownFailedURLs: plan.knownFailedURLs,
                         firstByteEvidence: firstByteEvidence,
@@ -5121,6 +5137,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 }
                             }
                             let trace=SharedAudioProbeTransportTrace(requested:candidateURL,rawDeclared:rawDeclared){[traceMetricsID=source.metricsID] fields in
+                                var fields=fields
+                                fields.merge(diagnosticProbePlan.fields(for:candidateURL)){_,new in new}
                                 let message=fields.sorted(by:{$0.key<$1.key}).map{"\($0.key)=\($0.value)"}.joined(separator:" ")
                                 Task(priority:.utility){@MainActor in
                                     SharedRelayMetrics.record(.manifestStage,metricsID:traceMetricsID,
@@ -5137,7 +5155,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 let denied=delegate.rejectedRedirectStatus(for:candidateURL)
                                 trace.result(status:sample.response.statusCode,bytes:sample.count,error:nil,
                                     strictExactPrefixComplete:denied==nil && audioProbePrefixBytes>1 &&
-                                        sample.count==audioProbePrefixBytes && sample.response.url?.absoluteString==candidateURL.absoluteString)
+                                        sample.count==audioProbePrefixBytes && sample.response.url?.absoluteString==candidateURL.absoluteString,
+                                    confirmedRedirectDenied:denied != nil)
                                 let disposition=denied.map{
                                     MPVAudioStartupPrecheck.ProbeDisposition.httpFailure(host:candidateURL.host?.lowercased() ?? "unknown",statusCode:$0)
                                 } ?? MPVAudioStartupPrecheck.classify(
@@ -5149,8 +5168,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                     response:sample.response,bytes:sample.count,prefix:audioProbePrefixBytes)
                                 return disposition
                             } catch {
-                                trace.result(status:nil,bytes:nil,error:error)
-                                let disposition=MPVAudioStartupPrecheck.classify(error:error,host:candidateURL.host,confirmedRedirectStatus:delegate.rejectedRedirectStatus(for:candidateURL))
+                                let denied=delegate.rejectedRedirectStatus(for:candidateURL)
+                                trace.result(status:nil,bytes:nil,error:error,confirmedRedirectDenied:denied != nil)
+                                let disposition=MPVAudioStartupPrecheck.classify(error:error,host:candidateURL.host,confirmedRedirectStatus:denied)
                                 audioRouteAudit.finish(candidateURL,disposition:disposition,
                                     prefix:audioProbePrefixBytes,error:error)
                                 return disposition
@@ -5168,6 +5188,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 reason: reason,
                                 isConfirmedTransportFailure: true)
                         })
+                    if !Task.isCancelled,capturedScope.isCurrent(),diagnosticProbePlan.admitted.count==plan.runnableURLs.count{outcome.diagnosticProbePlan=diagnosticProbePlan}
+                    return outcome
                 }
             }
 
@@ -5461,7 +5483,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     let prior=previousExactAudioFailures.intersection(plan.knownFailedURLs)
                     audioAttemptReceipt = .init(admitted:plan.runnableURLs,scopedExcluded:plan.knownFailedURLs,
                         confirmed:outcome.confirmedFailedURLs.union(prior),redirects:outcome.confirmedRedirectFailures,
-                        unconfirmed:outcome.unconfirmedProbeURLs)
+                        unconfirmed:outcome.unconfirmedProbeURLs,diagnosticProbePlan:outcome.diagnosticProbePlan)
                     if !audioRecoveryScope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true {
                         for redirected in outcome.confirmedRedirectFailures {
                             MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:audioRecoveryScope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
@@ -6273,8 +6295,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             case let .audioRecovery(report):
                 if let source {
                     let reasonField = report.reason.map { " reason=\($0)" } ?? ""
+                    // No receipt epoch means the native terminal cannot be joined to an earlier probe.
+                    let terminalUnavailable = report.event == .exhausted && report.nativeSeekEpoch == nil
+                        ? " audioTerminalCorrelation=unavailable nativeTransportEvidence=unobserved" : ""
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
-                        message: "mpvAudioRecovery=\(report.event.rawValue) host=\(report.host)\(reasonField) generation=\(generation)")
+                        message: "mpvAudioRecovery=\(report.event.rawValue) host=\(report.host)\(reasonField) generation=\(generation)\(terminalUnavailable)")
                 }
                 switch report.event {
                 case .trying: observedAudioURLHost = nil

@@ -223,7 +223,7 @@ nonisolated enum MacMPVRecoveryPolicy {
 /// Queue-bound, privacy-safe native evidence. Candidate addresses are only used
 /// for an exact in-memory index and never appear in the serialized event.
 nonisolated struct MacNativeAudioEvidence: Sendable {
-    enum Phase:String,Sendable {case syncLoadSubmitted,loadfileSubmitted,fileLoaded,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted,experimentalLocalSubmitted,experimentalLocalReply,experimentalLocalRetirement,experimentalLocalVerified,experimentalLateTake}
+    enum Phase:String,Sendable {case syncLoadSubmitted,loadfileSubmitted,fileLoaded,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted,experimentalLocalSubmitted,experimentalLocalReply,experimentalLocalRetirement,experimentalLocalVerified,experimentalLateTake,audioTerminalEvidenceV1}
     let phase:Phase
     let audioRound:Int
     let candidateIndex:Int?
@@ -237,6 +237,7 @@ nonisolated struct MacNativeAudioEvidence: Sendable {
     let selectedReceiptCandidateIndex:Int?
     let sampleRate:Double?
     var pendingObservations:[String:Double] = [:]
+    var terminalEvidence:[String:String]?=nil
     var lateProofDisposition:String?=nil
     var lateProofTokenTransferred:Bool?=nil
     var abortReason:String?=nil
@@ -1302,6 +1303,19 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
         if retainedAudioToken != nil {destroy();return}
         var receipt=audioStartup.attemptReceipt ?? SharedAudioAttemptReceipt(admitted:[])
+        if let observer=audioEvidenceObserver,let generation,
+           var evidence=audioEvidence(.audioTerminalEvidenceV1,raw:audioStartup.expectedURL,id:audioStartup.pendingCommand) {
+            // Captured queue owner/seek only; desktop observer supplies the exact plan's
+            // network epoch and drops correlation when that scope no longer matches.
+            let terminal=SharedAudioTerminalEvidence.nativeFields(raw:audioStartup.expectedURL,admitted:receipt.admittedURLs,
+                receiptCurrent:receipt.isValid,pendingCommand:audioStartup.pendingCommand != nil,
+                abortRequested:audioStartup.pendingCommand.flatMap{audioStartup.abortWasRequested(for:$0)} ?? false,
+                reason:reason,selected:nil,observedMatches:nil,sampleRateValid:nil,
+                seekEpoch:audioEvidenceSeekEpoch,networkEpoch:receipt.diagnosticProbePlan?.networkEpoch,
+                probePlan:receipt.diagnosticProbePlan,owner:.desktop(generation))
+            evidence.terminalEvidence=terminal
+            observer(generation,evidence)
+        }
         if let h=handle,reason != "endBeforeAudioReady",hasNoSelectedDecodedAudio(h),
             MacRetainedAudioCompatibilityPolicy.allows(ownerAllows:allowsRetainedCompatibility,hardDeadline:hardDeadline,
                 fileLoaded:startupFileLoaded,restarted:sawRestart,advanced:reportedAdvancing,
