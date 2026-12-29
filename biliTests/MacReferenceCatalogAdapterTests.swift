@@ -22,7 +22,7 @@ import XCTest
     private enum PendingCase:Equatable {case dropUnclaimed,supersedeHeld,retryFailure}
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -82,6 +82,54 @@ import XCTest
             subKey:"abcdef0123456789abcdef0123456789"),storedAt:Date(),
             accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
             userDefaults:defaults)
+
+        if verifySpeculativeAdapter {
+            guard catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:false,isFocusedOtherPlayback:false)
+            else{throw XCTSkip("Actual fixture host environment blocks ordinary speculative metadata admission")}
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+            let seed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:nil,
+                pubdate:nil,owner:nil,stat:nil,cid:Self.cid,pages:nil,dimension:nil)
+            let movie=Movie(seed),key=catalog.startupSpeculationIdentity(movie)
+            let viewportOwner=UUID()
+            #if os(iOS)
+            let accountScope=PlaybackAccountScopeIdentity.make(libraryStore:library,sessionStore:account)
+            let outcome=coordinator.preloadSpeculative(seed,preferredQuality:library.effectivePreferredVideoQuality,
+                cdnPreference:library.effectivePlaybackCDNPreference,expectedAccountScope:accountScope,
+                intent:.visibleCandidate,source:"homeFixture",owner:viewportOwner,sequential:true)
+            #else
+            let outcome=catalog.prewarmStartup(movie,intent:.visibleCandidate,source:"homeFixture",sequential:true)
+            #endif
+            XCTAssertEqual(outcome,.admitted)
+            let producer=try XCTUnwrap(catalog.startupSpeculationProducerID(for:key))
+            catalog.cancelExactStartupSpeculation(key:key,ownerID:UUID())
+            XCTAssertEqual(catalog.startupSpeculationProducerID(for:key),producer)
+            #if os(iOS)
+            coordinator.cancelSpeculative(ownedBy:UUID())
+            let ready=await coordinator.awaitSpeculativeReady(seed,owner:viewportOwner,expectedAccountScope:accountScope,
+                preferredQuality:library.effectivePreferredVideoQuality,cdnPreference:library.effectivePlaybackCDNPreference)
+            #else
+            let ready=await catalog.awaitVisibleStartupReady(movie,identity:key)
+            #endif
+            XCTAssertTrue(ready)
+            XCTAssertTrue(catalog.visibleStartupCoverage().ready.contains(Self.bvid))
+            let events=MacReferenceHTTPFixture.events()
+            XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
+            XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
+            #if os(iOS)
+            let confirmed=try coordinator.beginCard(video:seed)
+            let receipt=try await confirmed.resolve()
+            XCTAssertEqual(receipt.trace.cacheDisposition,"ready")
+            XCTAssertNil(receipt.trace.coldStartupProof)
+            XCTAssertNotNil(receipt.take(bvid:Self.bvid,cid:Self.cid))
+            XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+            #else
+            let box=TraceBox()
+            let (_,_,cid,_)=try await catalog.stream(movie,expectedAuth:auth,onReferenceReady:{box.trace=$0})
+            XCTAssertEqual(cid,Self.cid);XCTAssertEqual(box.trace?.cacheDisposition,"ready")
+            #endif
+            XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"Actual shared speculation is the only HTTP producer")
+            return
+        }
 
         if retireExplicitView {
             // Actual /view transport (no explicit CID = no provisional WBI).
@@ -402,6 +450,22 @@ import XCTest
             XCTFail("retired owner obtained a manual plan")
         }catch CatalogError.changedScope{}
         result.commit()
+        if verifyExplicitReady {
+            let baseline=MacReferenceHTTPFixture.events()
+            let (movie,selected,receipt)=try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:nil,
+                cid:Self.cid,expectedAuth:auth)
+            XCTAssertEqual(selected,Self.cid)
+            let box=TraceBox()
+            let (plan,_,actualCID,_)=try await catalog.stream(movie,selectedCID:selected,entryIntent:.manualPage,
+                expectedAuth:auth,resolvedSearchReceipt:try XCTUnwrap(receipt),onReferenceReady:{box.trace=$0})
+            XCTAssertEqual(actualCID,Self.cid);XCTAssertEqual(plan.variant.quality,80)
+            XCTAssertEqual(box.trace?.cacheDisposition,"ready")
+            XCTAssertEqual(box.trace?.producerOrder,result.trace.producerOrder)
+            XCTAssertNil(box.trace?.coldStartupProof)
+            let after=Array(MacReferenceHTTPFixture.events().dropFirst(baseline.count))
+            XCTAssertEqual(after,["viewStart","viewBody"],"Exact READY link revalidates metadata but must never fetch redundant WBI")
+            return
+        }
         // A normal card on iOS uses the same Mac default-entry cache claim,
         // not an old mobile foreground owner; its warm evidence is identical.
         #if os(macOS)
@@ -719,11 +783,17 @@ import XCTest
     func testActualDeclaredTerminalAndExpiredManifestRefreshSharesOneExactRequestWithoutAudioDowngrade() async throws {
         try await run(knownCID:false,declaredRefreshFixture:true)
     }
+    func testActualSharedSpeculationProducerServesConfirmedWithoutSecondHTTP() async throws {
+        try await run(knownCID:false,verifySpeculativeAdapter:true)
+    }
     func testRetiredActualExplicitViewOwnerCannotPublishOrOpenWBI() async throws {
         try await run(knownCID:false,retireExplicitView:true)
     }
     func testKnownExplicitPartStartsActualWBIWhileAuthoritativeViewHeldThenReadyClaim() async throws {
         try await run(knownCID:true)
+    }
+    func testExactCommittedReadyExplicitLinkDoesNotStartRedundantWBI() async throws {
+        try await run(knownCID:false,verifyExplicitReady:true)
     }
     func testUnknownPartUsesAuthoritativeViewBeforeActualWBIThenReadyClaim() async throws {
         try await run(knownCID:false)
