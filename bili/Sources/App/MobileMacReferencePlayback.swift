@@ -222,6 +222,12 @@ nonisolated enum MacReferencePlaybackMode {
     private var activeHistory:SharedReferenceHistoryCoordinator?
     private var activeEarlyDASHReservation:SharedReferenceEarlyDASHReservation?
     private let allowsEarlyDASHReservation:Bool
+    private struct Speculation:Equatable {
+        let owner:UUID?
+        let key:DesktopCatalog.StartupWarmKey
+        let producerID:UUID?
+    }
+    private var speculativeOwner:Speculation?
     private var activeTask:Task<MobileMacReferencePlaybackReceipt,Error>?
     init(api:BiliAPIClient,transportConfiguration:URLSessionConfiguration?=nil) {
         self.api=api
@@ -243,6 +249,64 @@ nonisolated enum MacReferencePlaybackMode {
     }
     func matchesColdScope(_ scope:SharedForegroundLinkScope)->Bool {
         api.foregroundLinkScope()==scope
+    }
+    /// Actual platform signal adapter: same physical Mac Catalog broker,
+    /// scope, request owner, budget and signed result. Never call the old
+    /// mobile API/preload planner or start a second media producer here.
+    @discardableResult func preloadSpeculative(_ video:VideoItem,preferredQuality:Int?,cdnPreference:PlaybackCDNPreference,
+        expectedAccountScope:String?,intent:PlaybackEntryIntent,source:String,owner:UUID?=nil,sequential:Bool=false)->StartupSpeculativeAdmission {
+        guard MacReferencePlaybackMode.isEnabled,intent.isSpeculative,!Task.isCancelled,
+              UIApplication.shared.applicationState == .active,!video.isPGCEpisode,
+              PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)==expectedAccountScope,
+              api.libraryStore.effectivePreferredVideoQuality==preferredQuality,
+              api.libraryStore.effectivePlaybackCDNPreference.cacheKey==cdnPreference.cacheKey else{return .declined}
+        let player=ActivePlaybackCoordinator.shared.currentActivePlayer()
+        // Never compete with confirmed API/native first frame. A detail
+        // neighbor is a real after-first-frame UI signal, not an alternate
+        // foreground owner; normal Catalog environment/pressure gate remains.
+        let neighborSignal=source.hasPrefix("related") || source.hasPrefix("portrait") || source.hasPrefix("listen")
+        var afterFirstFrameNeighbor=false
+        if let activeOwner {
+            guard let player,let context=player.referencePlaybackContext,context.receipt.id==activeOwner,
+                  context.receipt.isCurrentScope(),player.hasPresentedPlayback,!player.isPreparing,!player.isBuffering
+            else{return .declined}
+            guard context.receipt.movie.bvid != video.bvid else{return .declined}
+            afterFirstFrameNeighbor=neighborSignal
+        }
+        let movie=Movie(video),key=catalog.startupSpeculationIdentity(movie)
+        let coverage=catalog.visibleStartupCoverage()
+        if sequential,!coverage.ready.contains(video.bvid),coverage.predictions.count>=StartupReadyRetentionClass.predictionCapacity {
+            return .declined
+        }
+        let result=catalog.prewarmStartup(movie,intent:intent,
+            activePlaybackBandwidthConstrained:player?.isPreparing==true || player?.isBuffering==true,
+            isFocusedOtherPlayback:player?.isPlaying==true && !afterFirstFrameNeighbor,
+            source:source,sequential:sequential || intent == .visibleCandidate)
+        if result != .declined {
+            speculativeOwner = .init(owner:owner,key:key,producerID:catalog.startupSpeculationProducerID(for:key))
+        }
+        return result
+    }
+    func awaitSpeculativeReady(_ video:VideoItem,owner:UUID,expectedAccountScope:String,
+        preferredQuality:Int?,cdnPreference:PlaybackCDNPreference) async->Bool {
+        let movie=Movie(video)
+        guard let ticket=speculativeOwner,ticket.owner==owner,ticket.key==catalog.startupSpeculationIdentity(movie),
+              PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)==expectedAccountScope,
+              api.libraryStore.effectivePreferredVideoQuality==preferredQuality,
+              api.libraryStore.effectivePlaybackCDNPreference.cacheKey==cdnPreference.cacheKey else{return false}
+        let completed=await catalog.awaitVisibleStartupReady(movie,identity:ticket.key)
+        return completed && !Task.isCancelled && speculativeOwner==ticket &&
+            catalog.startupSpeculationIdentity(movie)==ticket.key &&
+            PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore)==expectedAccountScope
+    }
+    func cancelSpeculative(ownedBy owner:UUID,preserving bvid:String?=nil) {
+        guard let ticket=speculativeOwner,ticket.owner==owner,ticket.key.bvid != bvid else{return}
+        cancelSpeculative(for:ticket.key.bvid,owner:owner)
+    }
+    func cancelSpeculative(for bvid:String,owner:UUID?=nil) {
+        guard let ticket=speculativeOwner,ticket.key.bvid==bvid,owner==nil || ticket.owner==owner else{return}
+        speculativeOwner=nil
+        if let producer=ticket.producerID{catalog.cancelExactStartupSpeculation(key:ticket.key,ownerID:producer)}
     }
     func retire(_ owner:UUID) {
         guard activeOwner==owner,activeAuthority?.id==owner else{return}
@@ -349,6 +413,11 @@ nonisolated enum MacReferencePlaybackMode {
         // Exactly as Mac successor playback: revoke the prior closing POST
         // lease only after a new confirmed owner can actually be minted.
         catalog.referenceHistoryFinalization.retire()
+        // Same Mac foreground demand fence: transfer the actual candidate
+        // package for this video; other speculative owners stop immediately.
+        // Old viewport cancellation can no longer touch this foreground.
+        speculativeOwner=nil
+        catalog.cancelPendingStartupWarmup(preserving:bvid)
         activeAuthority?.retire();activeHistory?.invalidate();activeTask?.cancel()
         activeEarlyDASHReservation?.retire();activeEarlyDASHReservation=nil
         let owner=UUID(),confirmedAt=CACurrentMediaTime(),issuedAt=DispatchTime.now().uptimeNanoseconds

@@ -455,11 +455,18 @@ private struct VideoDetailRelatedRow: View, Equatable {
         #else
             let relatedPrefetchID: String? = nil
         #endif
-        await VideoPreloadCenter.shared.preloadSpeculativeStartup(
-            video, api: api, preferredQuality: preferredQuality,
-            cdnPreference: runtimeSettings.effectivePlaybackCDNPreference, intent: .visibleCandidate,
-            expectedAccountScope: PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
-            source: "relatedRow", relatedPrefetchID: relatedPrefetchID)
+        if MacReferencePlaybackMode.isEnabled {
+            api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:preferredQuality,
+                cdnPreference:runtimeSettings.effectivePlaybackCDNPreference,
+                expectedAccountScope:PlaybackAccountScopeIdentity.make(libraryStore:api.libraryStore,sessionStore:api.sessionStore),
+                intent:.visibleCandidate,source:"relatedRow",sequential:true)
+        }else{
+            await VideoPreloadCenter.shared.preloadSpeculativeStartup(
+                video, api: api, preferredQuality: preferredQuality,
+                cdnPreference: runtimeSettings.effectivePlaybackCDNPreference, intent: .visibleCandidate,
+                expectedAccountScope: PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
+                source: "relatedRow", relatedPrefetchID: relatedPrefetchID)
+        }
     }
 }
 
