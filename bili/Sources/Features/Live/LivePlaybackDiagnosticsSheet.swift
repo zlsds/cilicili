@@ -1562,26 +1562,84 @@ struct PreloadedLiveStreamResult {
 
 @MainActor final class LiveRoomPreloadCenter {
     static let shared = LiveRoomPreloadCenter()
-    private struct Key: Hashable {
+    private struct Key: Hashable, Sendable {
         let roomID: Int
         let quality: Int?
+        let apiID: ObjectIdentifier
+        let scope: AccountScope
+    }
+    private struct AccountScope: Hashable, Sendable {
+        let guestModeEnabled:Bool
+        let currentUserMID:Int?
+        let isLoggedIn:Bool
+        let credentialVersion:Int
+        let accountConfigurationVersion:Int
+        // Changes on every guest (and incognito) toggle; protects ABA when the
+        // final Boolean returns to its original value between async captures.
+        let privacyGeneration:Int
+        let isPurposeEnabled:Bool
+    }
+    private func key(roomID:Int,quality:Int?,api:BiliAPIClient)->Key {
+        let snapshot=api.requestSnapshot()
+        return Key(roomID:roomID,quality:quality,apiID:ObjectIdentifier(api),scope:.init(
+            guestModeEnabled:snapshot.guestModeEnabled,currentUserMID:snapshot.currentUserMID,
+            isLoggedIn:snapshot.isLoggedIn,credentialVersion:snapshot.playbackCredentialVersion,
+            accountConfigurationVersion:api.sessionStore.accountConfigurationVersion,
+            privacyGeneration:api.libraryStore.threadSafeRequestSettings().cloudHistoryPrivacyGeneration,
+            isPurposeEnabled:snapshot.isAccountPurposeEnabled))
+    }
+    private func retireChangedAccountScope(_ key:Key) {
+        for stale in entries.keys.filter({$0.apiID==key.apiID && $0.scope != key.scope}) {
+            if let entry=entries.removeValue(forKey:stale) { discardEntry(entry) }
+        }
+        for stale in demands.keys.filter({$0.apiID==key.apiID && $0.scope != key.scope}) {
+            if let flight=demands.removeValue(forKey:stale),!flight.hasDeliveredResult { discardEntry(flight.entry) }
+        }
     }
     private struct Entry {
         let startedAt: Date
         let task: Task<PreloadedLiveStreamResult, Error>
     }
+    @MainActor private final class DemandFlight {
+        let entry: Entry
+        var waiters=Set<UUID>()
+        // The warm startup store is consumable; only one owner receives it.
+        var hasDeliveredWarmStartup=false
+        var hasDeliveredResult=false
+        init(_ entry:Entry) { self.entry=entry }
+    }
     private var entries: [Key: Entry] = [:]
+    private var demands: [Key: DemandFlight] = [:]
     private let maxEntries = 6
-
+    // A stale live card may survive the end of a broadcast. Reopening it must
+    // not launch prefetch again before a new authoritative status check.
+    private var recentlyOffline: [Int:Date] = [:]
+    func remembersOffline(roomID: Int, now: Date = Date()) -> Bool {
+        recentlyOffline[roomID].map { now.timeIntervalSince($0) < 30 } ?? false
+    }
+    func observeAvailability(_ availability: LiveRoomStartupAvailability, roomID: Int, now: Date = Date()) {
+        guard roomID > 0, availability != .unknown else { return }
+        if availability == .offline {
+            recentlyOffline=recentlyOffline.filter { now.timeIntervalSince($0.value)<30 }
+            recentlyOffline[roomID]=now
+            while recentlyOffline.count>16 {
+                guard let oldest=recentlyOffline.min(by:{$0.value<$1.value})?.key else { break }
+                recentlyOffline[oldest]=nil
+            }
+            invalidate(roomID:roomID,includesActiveDemand:true)
+        } else { recentlyOffline[roomID]=nil }
+    }
     func beginPreload(roomID: Int, quality: Int?, api: BiliAPIClient) {
-        guard roomID > 0 else { return }
+        guard roomID > 0,!remembersOffline(roomID:roomID) else { return }
         let now = Date()
         purgeExpired(now: now)
-        let key = Key(roomID: roomID, quality: quality)
+        let key = self.key(roomID:roomID,quality:quality,api:api)
+        retireChangedAccountScope(key)
+        guard demands[key]==nil else { return }
         if let existing = entries[key], now.timeIntervalSince(existing.startedAt) < LivePlaybackPolicy.preloadCacheLifetimeSeconds {
             return
         }
-        let task = makeFetchAndProbeTask(roomID: roomID, quality: quality, api: api)
+        let task = makeFetchAndProbeTask(roomID:roomID,quality:quality,api:api,expected:key)
         entries[key] = Entry(startedAt: now, task: task)
         trimOverflow()
     }
@@ -1589,39 +1647,90 @@ struct PreloadedLiveStreamResult {
     func claimOrFetch(
         roomID: Int, quality: Int?, api: BiliAPIClient, ignoreCache: Bool = false
     ) async throws -> PreloadedLiveStreamResult {
-        let now = Date()
-        purgeExpired(now: now)
-        let key = Key(roomID: roomID, quality: quality)
-        if ignoreCache {
-            if let removed = entries.removeValue(forKey: key) {
-                discardEntry(removed)
-            }
-        } else if let entry = entries.removeValue(forKey: key),
-                  now.timeIntervalSince(entry.startedAt) < LivePlaybackPolicy.preloadCacheLifetimeSeconds
-        {
-            do {
-                let value = try await entry.task.value
-                if !value.candidates.isEmpty { return value }
-            } catch {
-                // Fall through to a fresh fetch if the preloaded task was cancelled or stale.
-                if !Task.isCancelled, !(error is CancellationError), now.timeIntervalSince(entry.startedAt) < 2.5 {
-                    throw error
+        try Task.checkCancellation()
+        guard !remembersOffline(roomID:roomID) else { throw BiliAPIError.emptyPlayURL }
+        let now=Date()
+        purgeExpired(now:now)
+        let key=self.key(roomID:roomID,quality:quality,api:api)
+        retireChangedAccountScope(key)
+        let flight:DemandFlight
+        if let existing=demands[key] { flight=existing }
+        else {
+            let pending=entries.removeValue(forKey:key)
+            let task:Task<PreloadedLiveStreamResult,Error>
+            if ignoreCache {
+                if let pending { discardEntry(pending) }
+                task=makeFetchAndProbeTask(roomID:roomID,quality:quality,api:api,expected:key)
+            } else if let pending, now.timeIntervalSince(pending.startedAt)<LivePlaybackPolicy.preloadCacheLifetimeSeconds {
+                // Preserve existing stale speculative-result fallback, but make it
+                // one shared flight rather than restarting for every consumer.
+                task=Task { @MainActor [self] in
+                    do {
+                        let result=try await withTaskCancellationHandler {
+                            try await pending.task.value
+                        } onCancel:{ pending.task.cancel() }
+                        try Task.checkCancellation()
+                        if !result.candidates.isEmpty { return result }
+                    } catch {
+                        if Task.isCancelled {
+                            discardEntry(pending)
+                            throw CancellationError()
+                        }
+                        if !(error is CancellationError), now.timeIntervalSince(pending.startedAt)<2.5 { throw error }
+                    }
+                    try Task.checkCancellation()
+                    let fresh=makeFetchAndProbeTask(roomID:roomID,quality:quality,api:api,expected:key)
+                    return try await withTaskCancellationHandler {
+                        try await fresh.value
+                    } onCancel:{ fresh.cancel() }
                 }
+            } else {
+                if let pending { discardEntry(pending) }
+                task=makeFetchAndProbeTask(roomID:roomID,quality:quality,api:api,expected:key)
+            }
+            flight=DemandFlight(Entry(startedAt:now,task:task))
+            demands[key]=flight
+        }
+        let waiter=UUID()
+        flight.waiters.insert(waiter)
+        defer { releaseDemand(key:key,flight:flight,waiter:waiter) }
+        let task=flight.entry.task
+        var result=try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel:{
+            Task { @MainActor [weak self] in
+                guard let self,let active=self.demands[key],active === flight else { return }
+                self.releaseDemand(key:key,flight:active,waiter:waiter)
             }
         }
-        let task = makeFetchAndProbeTask(roomID: roomID, quality: quality, api: api)
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
+        try Task.checkCancellation()
+        guard demands[key] === flight,flight.waiters.contains(waiter),
+            !remembersOffline(roomID:roomID),
+            key==self.key(roomID:roomID,quality:quality,api:api) else {
+            throw CancellationError()
         }
+        flight.hasDeliveredResult=true
+        if flight.hasDeliveredWarmStartup { result.warmStartup=nil }
+        else if result.warmStartup != nil { flight.hasDeliveredWarmStartup=true }
+        return result
+    }
+    private func releaseDemand(key:Key,flight:DemandFlight,waiter:UUID) {
+        guard demands[key] === flight,flight.waiters.remove(waiter) != nil,flight.waiters.isEmpty else { return }
+        demands[key]=nil
+        if !flight.hasDeliveredResult { discardEntry(flight.entry) }
     }
 
-    func invalidate(roomID: Int) {
+    // Manual restart discards speculative cache, not another same-scope live
+    // demand. Authoritative offline status cancels both prefetch and all
+    // in-flight demand owners and fences late results.
+    func invalidate(roomID: Int, includesActiveDemand:Bool = false) {
         let matchingKeys = entries.keys.filter { $0.roomID == roomID }
         for key in matchingKeys {
-            if let removed = entries.removeValue(forKey: key) {
-                discardEntry(removed)
+            if let removed = entries.removeValue(forKey: key) { discardEntry(removed) }
+        }
+        if includesActiveDemand {
+            for key in demands.keys.filter({$0.roomID==roomID}) {
+                if let removed=demands.removeValue(forKey:key),!removed.hasDeliveredResult { discardEntry(removed.entry) }
             }
         }
     }
@@ -1629,6 +1738,8 @@ struct PreloadedLiveStreamResult {
     func reset() {
         for entry in entries.values { discardEntry(entry) }
         entries.removeAll()
+        for flight in demands.values where !flight.hasDeliveredResult { discardEntry(flight.entry) }
+        demands.removeAll()
     }
 
     nonisolated static func canBypassBlockingProbe(
@@ -1661,14 +1772,17 @@ struct PreloadedLiveStreamResult {
     }
 
     private func makeFetchAndProbeTask(
-        roomID: Int, quality: Int?, api: BiliAPIClient
+        roomID: Int, quality: Int?, api: BiliAPIClient, expected:Key
     ) -> Task<PreloadedLiveStreamResult, Error> {
         let streamingSession = Self.resolveStreamingSession(for: api)
-        return Task(priority: .userInitiated) { [api, streamingSession] in
+        return Task(priority: .userInitiated) { [self,api,streamingSession] in
+            try Task.checkCancellation()
+            guard expected==self.key(roomID:roomID,quality:quality,api:api) else { throw CancellationError() }
             async let streamResultTask = api.fetchLiveStreamInfo(roomID: roomID, quality: quality)
             async let streamHTTPHeadersTask = api.livePlaybackHTTPHeaders(roomID: roomID)
             let (streamResult, headers) = try await (streamResultTask, streamHTTPHeadersTask)
             try Task.checkCancellation()
+            guard expected==self.key(roomID:roomID,quality:quality,api:api) else { throw CancellationError() }
             let healthOrdered = LiveStreamStartupHealthMemory.shared.orderedStartupCandidates(streamResult.candidates)
             guard !healthOrdered.isEmpty else {
                 return PreloadedLiveStreamResult(
@@ -1679,6 +1793,7 @@ struct PreloadedLiveStreamResult {
                 healthOrdered, headers: headers, session: streamingSession, healthMemory: .shared)
             try Task.checkCancellation()
             let probeOutcome = resolution.probeOutcome
+            guard expected==self.key(roomID:roomID,quality:quality,api:api) else { throw CancellationError() }
 
             var warmStartup: LiveHLSWarmStartupPayload?
             if let winnerPlaylist = probeOutcome.winnerPlaylist,
@@ -1714,6 +1829,10 @@ struct PreloadedLiveStreamResult {
                     }
                 }
                 warmStartup = LiveHLSWarmStartupPayload(playlist: winnerPlaylist, prefetchStore: prefetchStore)
+            }
+            guard !Task.isCancelled,expected==self.key(roomID:roomID,quality:quality,api:api) else {
+                await warmStartup?.prefetchStore.invalidateAll()
+                throw CancellationError()
             }
             return PreloadedLiveStreamResult(
                 candidates: probeOutcome.candidates,

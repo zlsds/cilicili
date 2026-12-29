@@ -212,7 +212,9 @@ struct LiveRoomDetailView: View {
             onScenePhaseChanged: { phase in
                 guard let viewModel = holder.viewModel else { return }
                 switch phase {
-                case .active: viewModel.resumeLiveDanmakuIfNeeded()
+                case .active:
+                    if viewModel.isConfirmedOffline { viewModel.startLoading() }
+                    else { viewModel.resumeLiveDanmakuIfNeeded() }
                 case .background: viewModel.suspendLiveDanmaku()
                 default: break
                 }

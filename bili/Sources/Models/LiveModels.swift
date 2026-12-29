@@ -35,6 +35,30 @@ nonisolated struct LiveArea: Identifiable, Decodable, Hashable {
 
 
 
+nonisolated enum LiveRoomStartupAvailability: Equatable, Sendable {
+    case live, offline, unknown
+    static func from(_ status: Int?) -> Self {
+        switch status {
+        case 1: return .live
+        case 0, 2: return .offline
+        default: return .unknown
+        }
+    }
+    static func resolve(_ statuses: Int?...) -> Self {
+        statuses.map(from).first(where: { $0 != .unknown }) ?? .unknown
+    }
+    var allowsSpeculativeStreamRequest: Bool { self == .live }
+    var allowsDemandStreamRequest: Bool { self != .offline }
+    // Explicit user refresh always verifies room status, never requests a
+    // stream from a room already confirmed offline.
+    func allowsAutomaticStart(terminalFailure: Bool, lastStatusCheck: Date?, now: Date) -> Bool {
+        if self == .offline {
+            return lastStatusCheck.map { now.timeIntervalSince($0) >= 30 } ?? true
+        }
+        return !terminalFailure
+    }
+}
+
 nonisolated struct LiveRoomInfo: Decodable, Hashable {
     let roomID: Int
     let uid: Int?

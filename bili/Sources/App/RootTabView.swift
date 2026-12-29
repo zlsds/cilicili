@@ -1025,7 +1025,8 @@ struct RootTabView: View {
         AppOrientationLock.restorePortrait()
         InAppMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
         SystemMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
-        if room.roomID > 0, !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
+        if room.roomID > 0, LiveRoomStartupAvailability.from(room.liveStatus).allowsSpeculativeStreamRequest,
+            !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
             LiveRoomPreloadCenter.shared.beginPreload(
                 roomID: room.roomID,
                 quality: dependencies.libraryStore.effectivePreferredLiveQuality,
@@ -1043,7 +1044,8 @@ struct RootTabView: View {
         AppOrientationLock.restorePortrait()
         InAppMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
         SystemMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
-        if room.roomID > 0, !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
+        if room.roomID > 0, LiveRoomStartupAvailability.from(room.liveStatus).allowsSpeculativeStreamRequest,
+            !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
             LiveRoomPreloadCenter.shared.beginPreload(
                 roomID: room.roomID,
                 quality: dependencies.libraryStore.effectivePreferredLiveQuality,

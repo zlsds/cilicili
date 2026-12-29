@@ -142,6 +142,9 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
     static let liveDanmakuSendCooldownSeconds: TimeInterval = 2
     private var cancellables = Set<AnyCancellable>()
     private var loadGeneration = 0
+    private var lastStartupStatusCheck: Date?
+    private var freshRoomStatus: (generation:Int,at:Date)?
+    private var awaitingRetainedRoomAuthority=false
     var onRequestInAppMiniPlayer: (() -> Void)?
     var onRequestExitFullscreenForListenMode: (() -> Void)?
     var surfaceWindowPlacementProvider: (() -> (frameInWindow: CGRect?, window: UIWindow?))?
@@ -217,17 +220,29 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         return (uid ?? 0) > 0 ? uid : nil
     }
     var anchorOwner: VideoOwner { VideoOwner(mid: anchorUIDForFollow ?? 0, name: anchorName, face: anchorFace) }
-    var isLive: Bool {
-        if let roomInfo { return roomInfo.isLive }
-        if let liveStatus = roomSummary?.liveStatus { return liveStatus == 1 }
-        return seedRoom.isLive
+    private var remembersStartupOffline = false
+    private var startupAvailability: LiveRoomStartupAvailability {
+        if awaitingRetainedRoomAuthority { return .unknown }
+        // A fresh offline observation from another owner must also fence a
+        // just-returned demand result before its awaiting view model installs.
+        if LiveRoomPreloadCenter.shared.remembersOffline(roomID:roomID) { return .offline }
+        let freshStatus=LiveRoomStartupAvailability.resolve(roomInfo?.liveStatus, roomSummary?.liveStatus)
+        if freshStatus != .unknown { return freshStatus }
+        if remembersStartupOffline { return .offline }
+        return LiveRoomStartupAvailability.from(seedRoom.liveStatus)
     }
-    var isConfirmedOffline: Bool {
-        guard !isLive else { return false }
-        if roomInfo != nil || roomSummary?.liveStatus != nil { return true }
-        if case .failed = state { return true }
-        return false
+    private func observeRoomStatus(_ info: LiveRoomInfo, resolvedRoomID:Int) {
+        let availability=LiveRoomStartupAvailability.from(info.liveStatus)
+        if availability != .unknown {
+            awaitingRetainedRoomAuthority=false
+            remembersStartupOffline=availability == .offline
+            freshRoomStatus=(currentLoadGeneration,Date())
+            LiveRoomPreloadCenter.shared.observeAvailability(availability,roomID:resolvedRoomID)
+            roomInfo=info
+        } else if roomInfo == nil { roomInfo=info }
     }
+    var isLive: Bool { startupAvailability != .offline }
+    var isConfirmedOffline: Bool { startupAvailability == .offline }
     func publishFeedbackNotice(_ message: String, systemImage: String = "info.circle") {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -310,7 +325,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
     /// Lightweight cast-only quality fetch: updates candidates & quality metadata WITHOUT calling
     /// `installPlayer` or `playerViewModel?.play()`, preventing local wake during DLNA and AVPlayer teardown during AirPlay.
     func fetchCastLiveStream(quality qn: Int) async throws -> BiliAPIClient.CastResolvedMedia {
-        guard roomID > 0, qn > 0 else { throw BiliAPIError.emptyPlayURL }
+        guard !isConfirmedOffline, roomID > 0, qn > 0 else { throw BiliAPIError.emptyPlayURL }
         let previousCandidate = streamCandidates.indices.contains(currentCandidateIndex)
             ? streamCandidates[currentCandidateIndex]
             : nil
@@ -348,6 +363,9 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
     }
     func startLoading() {
         guard playerViewModel == nil, loadingTask == nil else { return }
+        let terminalFailure: Bool = { if case .failed = state { return true }; return false }()
+        guard ignoresPreloadCacheOnNextLoad || startupAvailability.allowsAutomaticStart(
+            terminalFailure:terminalFailure,lastStatusCheck:lastStartupStatusCheck,now:Date()) else { return }
         slowStartupRouteSwitchStatus = "加载中"
         let generation = nextLoadGeneration()
         loadingTask = Task { [weak self] in await self?.loadFromNetwork(generation: generation) }
@@ -390,6 +408,8 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
     }
     func adoptRetainedPlayerViewModel(_ player: PlayerStateViewModel, isRestoringUserInterface: Bool = false) {
         let adoptionGeneration = loadGeneration
+        awaitingRetainedRoomAuthority=true
+        freshRoomStatus=nil
         didTransferToSystemMiniPlayer = false
         player.onPlaybackFailure = { [weak self] message in
             self?.handlePlaybackFailure(message: message, generation: adoptionGeneration)
@@ -439,13 +459,6 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         playerViewModel = nil
     }
     func advanceLoadGenerationForListenMode() -> Int { nextLoadGeneration() }
-    func startAdoptedSessionMetadataRefresh(roomID: Int, generation: Int) {
-        metadataTask?.cancel()
-        metadataFallbackTask?.cancel()
-        metadataTask = Task { @MainActor [weak self] in
-            await self?.loadRoomMetadata(roomID: roomID, generation: generation)
-        }
-    }
     private func cancelStreamAndMetadataTasks() {
         loadingTask?.cancel()
         loadingTask = nil
@@ -482,6 +495,8 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         playerViewModel?.onPlaybackFailure = nil
         playerViewModel?.stop()
         playerViewModel = nil
+        awaitingRetainedRoomAuthority=false
+        freshRoomStatus=nil
         stopLiveDanmaku(clearItems: true)
     }
     private func nextLoadGeneration() -> Int {
@@ -497,8 +512,8 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         defer { if isCurrentLoad(generation) { loadingTask = nil } }
         let api = self.api
         let resolvedRoomID: Int
-        if seedRoom.roomID > 0 {
-            resolvedRoomID = seedRoom.roomID
+        if roomID > 0 {
+            resolvedRoomID = roomID
         } else if let uid = seedRoom.uid, uid > 0 {
             do {
                 let summary = try await api.fetchLiveRoomSummary(uid: uid)
@@ -512,15 +527,34 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         } else {
             state = .failed("这条直播动态缺少直播间信息")
             return }
+        let ignorePreloadCache = ignoresPreloadCacheOnNextLoad
+        ignoresPreloadCacheOnNextLoad = false
+        // Unknown rooms resolve authority once; explicit live list rows retain
+        // their existing fast path. A failed/nil status lookup must not invent
+        // an offline state or erase the last confirmed offline status.
+        if ignorePreloadCache || startupAvailability != .live {
+            if startupAvailability == .offline { remembersStartupOffline=true }
+            lastStartupStatusCheck = Date()
+            if let info = try? await api.fetchLiveRoomInfo(roomID:resolvedRoomID,freshStatus:true) {
+                guard !Task.isCancelled,isCurrentLoad(generation) else { return }
+                observeRoomStatus(info,resolvedRoomID:resolvedRoomID)
+            }
+            guard !Task.isCancelled,isCurrentLoad(generation) else { return }
+        }
+        guard startupAvailability.allowsDemandStreamRequest else {
+            LiveRoomPreloadCenter.shared.invalidate(roomID:resolvedRoomID,includesActiveDemand:true)
+            state = .loaded
+            slowStartupRouteSwitchStatus = "未开播"
+            return
+        }
         let metricsID = "live-\(resolvedRoomID)"
         PlayerMetricsLog.record(.routeOpen, metricsID: metricsID, title: title, message: "source=live")
         PlayerMetricsLog.record(.playURLStart, metricsID: metricsID, title: title, message: "source=liveV2")
-        let ignorePreloadCache = ignoresPreloadCacheOnNextLoad
-        ignoresPreloadCacheOnNextLoad = false
         do {
             let preloaded = try await LiveRoomPreloadCenter.shared.claimOrFetch(
                 roomID: resolvedRoomID, quality: selectedQualityQN, api: api, ignoreCache: ignorePreloadCache)
-            guard !Task.isCancelled, isCurrentLoad(generation) else { return }
+            guard !Task.isCancelled,isCurrentLoad(generation) else { return }
+            guard !isConfirmedOffline else { state = .loaded; return }
             let candidates = preloaded.candidates
             guard let firstCandidate = candidates.first else {
                 startRoomMetadataLoad(roomID: resolvedRoomID, generation: generation)
@@ -555,9 +589,8 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         } catch {
             guard !Task.isCancelled, isCurrentLoad(generation) else { return }
             startRoomMetadataLoad(roomID: resolvedRoomID, generation: generation)
-            if roomInfo?.isLive == false || seedRoom.isLive == false {
-                state = .failed("这个直播间当前未开播")
-            } else { state = .failed("没有获取到可播放的直播流：\(error.localizedDescription)") }
+            if isConfirmedOffline { state = .loaded }
+            else { state = .failed("没有获取到可播放的直播流：\(error.localizedDescription)") }
         }
     }
     private func scheduleRoomMetadataLoad(
@@ -689,19 +722,40 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
     }
     private func loadRoomMetadata(roomID: Int, generation: Int) async {
         let api = self.api
-        async let roomInfoTask: LiveRoomInfo? = try? await api.fetchLiveRoomInfo(roomID: roomID)
-        async let anchorInfoTask: LiveAnchorInfoData? = try? await api.fetchLiveAnchorInfo(roomID: roomID)
-        let (loadedRoomInfo, loadedAnchorInfo) = await (roomInfoTask, anchorInfoTask)
-        guard !Task.isCancelled, isCurrentLoad(generation) else { return }
-        roomInfo = loadedRoomInfo
-        anchorInfo = loadedAnchorInfo
-        if let uid = anchorUIDForFollow {
-            await loadAnchorFollowStatus(
-                uid: uid, generation: generation, force: anchorFollowLoadedUID != uid || needsAdoptedSessionRefresh)
+        // Reuse only authority already checked for this generation. A
+        // cached offline status cannot stop a recently confirmed live session.
+        let hasFreshStatus=freshRoomStatus.map {
+            $0.generation==generation && Date().timeIntervalSince($0.at)<30
+        } ?? false
+        async let anchorInfoTask: LiveAnchorInfoData? = try? await api.fetchLiveAnchorInfo(roomID:roomID)
+        if !hasFreshStatus {
+            let loadedRoomInfo=try? await api.fetchLiveRoomInfo(roomID:roomID,freshStatus:true)
+            guard !Task.isCancelled,isCurrentLoad(generation) else { return }
+            lastStartupStatusCheck=Date()
+            if let loadedRoomInfo {
+                observeRoomStatus(loadedRoomInfo,resolvedRoomID:roomID)
+                if LiveRoomStartupAvailability.from(loadedRoomInfo.liveStatus) == .offline {
+                    if playerViewModel != nil || loadingTask != nil {
+                        stopCurrentLoadAndPlayback()
+                        resetStreamSelectionState()
+                        state = .loaded
+                        slowStartupRouteSwitchStatus = "未开播"
+                        return
+                    }
+                }
+            }
+        }
+        let loadedAnchorInfo=await anchorInfoTask
+        guard !Task.isCancelled,isCurrentLoad(generation) else { return }
+        if let loadedAnchorInfo { anchorInfo=loadedAnchorInfo }
+        if let uid=anchorUIDForFollow {
+            await loadAnchorFollowStatus(uid:uid,generation:generation,
+                force:anchorFollowLoadedUID != uid || needsAdoptedSessionRefresh)
         }
     }
     func showLivePlaybackDiagnostics() { isShowingLivePlaybackDiagnostics = true }
     func refreshLiveToLatest() {
+        guard !isConfirmedOffline else { startLoading(); return }
         guard !isRefreshingLiveEdge else { return }
         isRefreshingLiveEdge = true
         if playerViewModel?.jumpToLiveEdge() == true {
@@ -728,6 +782,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
                 liveEdgeRefreshTask = nil
             }
         }
+        guard isCurrentLoad(generation), !isConfirmedOffline else { return }
         let previousCandidate =
             streamCandidates.indices.contains(currentCandidateIndex) ? streamCandidates[currentCandidateIndex] : nil
         do {
@@ -760,7 +815,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
     }
     func installPlayer(for candidate: LiveStreamURLCandidate, generation: Int, allowSlowStartupRouteSwitch: Bool =
         true, warmStartup: LiveHLSWarmStartupPayload? = nil) {
-        guard isCurrentLoad(generation) else { return }
+        guard isCurrentLoad(generation), !isConfirmedOffline else { return }
         startupWatchdogTask?.cancel()
         slowStartupRouteSwitchTask?.cancel()
         playbackStallWatchdogTask?.cancel()
@@ -834,7 +889,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         schedulePlaybackStallWatchdog(for: viewModel, generation: generation)
     }
     func handlePlaybackFailure(message: String?, generation: Int) {
-        guard isCurrentLoad(generation) else { return }
+        guard isCurrentLoad(generation), !isConfirmedOffline else { return }
         startupWatchdogTask?.cancel()
         slowStartupRouteSwitchTask?.cancel()
         if streamCandidates.indices.contains(currentCandidateIndex) {
@@ -855,7 +910,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         playerViewModel?.play()
     }
     func selectStreamCandidate(id: Int) {
-        guard streamCandidates.indices.contains(id), id != currentCandidateIndex else { return }
+        guard !isConfirmedOffline, streamCandidates.indices.contains(id), id != currentCandidateIndex else { return }
         let generation = currentLoadGeneration
         currentCandidateIndex = id
         updateStreamMenuItems()
@@ -866,13 +921,13 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         playerViewModel?.play()
     }
     func selectQuality(qn: Int) {
-        guard qn > 0, qn != selectedQualityQN || currentQualityTitle == nil else { return }
+        guard !isConfirmedOffline, qn > 0, qn != selectedQualityQN || currentQualityTitle == nil else { return }
         let generation = currentLoadGeneration
         qualitySwitchTask?.cancel()
         qualitySwitchTask = Task { [weak self] in await self?.switchQuality(to: qn, generation: generation) }
     }
     func switchQuality(to qn: Int, generation: Int) async {
-        guard isCurrentLoad(generation), roomID > 0 else { return }
+        guard !isConfirmedOffline, isCurrentLoad(generation), roomID > 0 else { return }
         let previousCandidate =
             streamCandidates.indices.contains(currentCandidateIndex) ? streamCandidates[currentCandidateIndex] : nil
         streamFallbackMessage = "正在切换到 \(LiveStreamQuality.defaultTitle(for: qn))"
@@ -1324,18 +1379,23 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         }
     }
     func refreshMetadataAndStreamsForAdoptedSession() {
-        let roomID = roomID
-        guard roomID > 0 else { return }
-        let generation = currentLoadGeneration
-        startAdoptedSessionMetadataRefresh(roomID: roomID, generation: generation)
-        resumeLiveDanmakuIfNeeded()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        let roomID=roomID
+        guard roomID>0 else { return }
+        let generation=currentLoadGeneration
+        metadataTask?.cancel()
+        metadataFallbackTask?.cancel()
+        metadataTask=Task { @MainActor [weak self,weak player=playerViewModel] in
+            guard let self,let player else { return }
+            defer { if self.isCurrentLoad(generation),self.playerViewModel === player { self.metadataTask=nil } }
+            await self.loadRoomMetadata(roomID:roomID,generation:generation)
+            guard !Task.isCancelled,self.isCurrentLoad(generation),self.playerViewModel === player,
+                !self.isConfirmedOffline,!LiveRoomPreloadCenter.shared.remembersOffline(roomID:roomID) else { return }
+            self.resumeLiveDanmakuIfNeeded()
             let qualityRequest = selectedQualityQN
             guard let fetched = try? await api.fetchLiveStreamInfo(roomID: roomID, quality: qualityRequest),
                 !Task.isCancelled, isCurrentLoad(generation) else { return }
             let headers = await api.livePlaybackHTTPHeaders(roomID: roomID)
-            guard !Task.isCancelled, isCurrentLoad(generation) else { return }
+            guard !Task.isCancelled,isCurrentLoad(generation),playerViewModel === player,!isConfirmedOffline else { return }
             streamHTTPHeaders = headers
             streamCandidates = fetched.candidates
             availableQualities = fetched.playableQualities
@@ -1349,6 +1409,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         }
     }
     private func switchToLiveListenAudioStream(generation: Int) async {
+        guard !isConfirmedOffline,isCurrentLoad(generation) else { return }
         let roomID = roomID
         let wantsAudioPlayback = playerViewModel?.wantsAutoplay != false
         if cachedVideoStreamCandidates.isEmpty, streamCandidates.contains(where: { !$0.source.contains("only_audio") }) {
@@ -1379,6 +1440,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
             forcesBackgroundPlayback: true)
     }
     private func switchToLiveVideoStream(generation: Int) async {
+        guard !isConfirmedOffline,isCurrentLoad(generation) else { return }
         let roomID = roomID
         let wantsVideoPlayback = playerViewModel?.wantsAutoplay != false
         let qualityRequest = selectedQualityQN
