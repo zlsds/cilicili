@@ -492,7 +492,7 @@ enum AlternateAudioLaneRecoveryExecutor {
         applyFailure: (_ message: String, _ reason: String) -> Void,
         defaultFailureMessage: String
     ) async -> Outcome {
-        let verifyOwnership: () throws -> Void = {
+        func verifyOwnership() throws {
             if isTaskCancelled() || !ownsMedia() {
                 throw AlternateAudioLaneAbort.superseded
             }
