@@ -137,6 +137,10 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
     }
     private var liveWindowObservation: LiveWindowObservation?
     private var lastPlaybackFailureReason: HLSBridgeFailureReason?
+    #if DEBUG
+        // Tests hold the actual prepare await immediately before item construction.
+        var debugReferencePrepareBarrier: (@MainActor () async throws -> Void)?
+    #endif
     private var playbackGeneration = 0
     private var prepareRequestGeneration = 0
     private var resumeFrameObservation: (generation:Int, item:ObjectIdentifier, token:StartupResumeMeasurement)?
@@ -693,6 +697,18 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             preservesCurrentItemUntilReplacement: shouldPreserveCurrentItemForActiveSessionRecovery)
     }
     private func prepare(source: PlayerStreamSource, preservesCurrentItemUntilReplacement: Bool) async throws {
+        let referenceContext = viewModel?.referencePlaybackContext
+        let referenceOwner = viewModel?.referencePlaybackOwnerID
+        let referencePlanGeneration = referenceContext?.planGeneration
+        let referenceIsCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let referenceContext else { return true }
+            guard let self, let referenceOwner else { return false }
+            return self.viewModel?.referencePlaybackContext === referenceContext
+                && self.viewModel?.referencePlaybackOwnerID == referenceOwner
+                && referenceContext.owns(ownerID: referenceOwner)
+                && referenceContext.planGeneration == referencePlanGeneration
+        }
+        guard referenceIsCurrent() else { throw CancellationError() }
         guard [source.videoURL,source.audioURL].compactMap({$0}).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
             lastPlaybackFailureReason=nil
             throw PlayerEngineError.unsupportedMedia
@@ -735,7 +751,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
                     && self.playbackGeneration == baselinePlaybackGeneration)
                 : (self.isCurrentPlaybackGeneration(targetGeneration)
                     && self.prepareRequestGeneration == requestGeneration)
-            return isCurrentPrepare && self.canPrewarmAudioSession
+            return isCurrentPrepare && referenceIsCurrent() && self.canPrewarmAudioSession
         }
         PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
             message: "streamInfo" + " video=\(source.videoStream?.codecs ?? "-")"
@@ -747,11 +763,18 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         if !preservesCurrentItemUntilReplacement { publishPlaybackState(.preparing) }
         let prepared: PreparedPlayerItem
         do {
+            #if DEBUG
+                if referenceContext != nil, let debugReferencePrepareBarrier {
+                    try await debugReferencePrepareBarrier()
+                }
+            #endif
             prepared = try await Self.makePlayerItem(source: source,
                 onRemoteFailure: { [weak self] reason in
+                    guard referenceIsCurrent() else { return }
                     self?.handleHLSRemoteFailure(reason, generation: targetGeneration)
                 })
         } catch {
+            guard referenceIsCurrent() else { throw CancellationError() }
             if !preservesCurrentItemUntilReplacement {
                 if isCurrentPlaybackGeneration(targetGeneration) {
                     lastPlaybackFailureReason = prepareFailureReason(for: error, source: source)
@@ -775,6 +798,11 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
                 !Task.isCancelled
                 && isCurrentPlaybackGeneration(targetGeneration)
                 && prepareRequestGeneration == requestGeneration
+        }
+        guard referenceIsCurrent() else {
+            discardPreparedPlayerItem(prepared)
+            signpostMessage = "id=\(source.metricsID) cancelled"
+            throw CancellationError()
         }
         guard isStillCurrentPrepare else {
             discardPreparedPlayerItem(prepared)
@@ -1941,6 +1969,10 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
         let coordinatorActive = viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) } ?? true
         let viewModelStandby = viewModel?.isStandbyPrewarm ?? false
         let viewModelTerminated = viewModel?.isTerminated ?? false
+        let hasCurrentReferenceOwner: Bool = {
+            guard let viewModel, let context = viewModel.referencePlaybackContext else { return true }
+            return context.owns(ownerID: viewModel.referencePlaybackOwnerID)
+        }()
         let effectiveAudioSuppressed = isTemporaryAudioSuppressed
             && !(allowsStartupFirstFrameSuppression && viewModel?.isSuppressingAudioForStartupFirstFrame == true)
         return PlaybackAudioSessionEligibility(
@@ -1949,7 +1981,7 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             isTemporaryAudioSuppressed: effectiveAudioSuppressed,
             isViewModelTerminated: viewModelTerminated,
             isCoordinatorActive: coordinatorActive,
-            hasPlaybackContext: true,
+            hasPlaybackContext: hasCurrentReferenceOwner,
             wantsPlayback: wantsPlayback)
     }
     #if DEBUG
@@ -2493,6 +2525,9 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             return true
         }
         guard isCurrentPlayerItem(item), let source else { return false }
+        // In reference mode the shared recovery owner decides any fresh
+        // media/retry; native AV failure is delivered to the current player.
+        guard viewModel?.referencePlaybackContext == nil else { return false }
         let recoveryGeneration = playbackGeneration
         guard source.audioURL != nil || hlsBridge != nil else { return false }
         guard shouldAttemptSameSourceRecovery(item: item, errorMessage: errorMessage) else {
