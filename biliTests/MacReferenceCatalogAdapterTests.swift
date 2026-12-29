@@ -20,7 +20,7 @@ import XCTest
     }
 
     private enum PendingCase:Equatable {case dropUnclaimed,supersedeHeld,retryFailure}
-    private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase}
+    private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
         ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
@@ -47,8 +47,8 @@ import XCTest
         let library=LibraryStore(userDefaults:defaults)
         library.setVideoCodecPreference(.forceH264)
         library.setPreferredVideoQuality(80)
-        library.setPlaybackEnginePreference(.mpv)
-        library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused && ordinaryMode != .manualBase)
+        library.setPlaybackEnginePreference(ordinaryMode == .avPlayerPaused ? .avPlayer:.mpv)
+        library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused && ordinaryMode != .manualBase && ordinaryMode != .avPlayerPaused)
         if ordinaryMode == .manualBase{library.setPlaybackCDNPreference(.baseURL)}
         if ordinaryMode == .guestRecommendation{library.setGuestModeEnabled(true)}
         let account=SessionStore(keychain:.inMemory(service:namespace))
@@ -110,6 +110,53 @@ import XCTest
         }
 
         #if os(iOS)
+        if ordinaryMode == .avPlayerPaused {
+            // This is the actual shared Catalog + actual initial VideoDetail
+            // player adapter, not an injected engine or a pure selector. Keep
+            // autoplay off so no test media requests escape URLProtocol.
+            let pending=try coordinator.beginCard(video:oldSeed)
+            let receipt=try await pending.resolve()
+            XCTAssertEqual(receipt.enginePreference,.avPlayer)
+            XCTAssertTrue(receipt.isCurrent())
+            XCTAssertFalse(receipt.referenceColdPrepareAuthorized)
+            XCTAssertNil(receipt.earlyDASHReservation)
+            let vm=VideoDetailViewModel(seedVideo:receipt.video,api:api,libraryStore:library,sessionStore:account,
+                sponsorBlockService:.shared,playbackOptions:.init(recordsPlaybackHistory:false,resumesPlaybackHistory:false,
+                    usesStartupCaches:false,initialSelectedPageCID:receipt.cid,macReferenceReceipt:receipt))
+            await vm.load()
+            vm.cancelBackgroundTasks()
+            let player=try XCTUnwrap(vm.stablePlayerViewModel)
+            defer {player.stop(reason:.navigation)}
+            XCTAssertFalse(player.isUsingMPVEngine)
+            XCTAssertNotNil(player.danmakuSyncPlayer,"Actual system AV engine, not an MPV adapter or injected spy")
+            XCTAssertFalse(player.wantsAutoplay)
+            let context=try XCTUnwrap(player.referencePlaybackContext)
+            XCTAssertTrue(context.receipt===receipt)
+            XCTAssertTrue(context.owns(ownerID:player.referencePlaybackOwnerID))
+            XCTAssertEqual(context.currentPlan.variant,receipt.plan.variant)
+            let v=context.currentPlan.variant
+            let base=PlayerStreamSource(metricsID:Self.bvid,videoURL:v.videoURL,audioURL:v.audioURL,
+                videoStream:v.videoStream,audioStream:v.audioStream,alternateVideoRenditions:[],
+                referer:"https://www.bilibili.com/",httpHeaders:[:],title:"fixture",durationHint:120,
+                isLiveStream:false,isLiveHLS:false,liveHLSFormat:nil,resumeTime:0,dynamicRange:v.dynamicRange,
+                cdnPreference:context.currentPlan.networkSelection.preference)
+            let exactAV=try XCTUnwrap(context.sourceForAVTransition(base:base,position:0,mode:.video))
+            XCTAssertTrue(context.currentPlan.videoCandidates.contains(try XCTUnwrap(exactAV.videoURL)))
+            XCTAssertTrue(context.currentPlan.audioCandidates.contains(try XCTUnwrap(exactAV.audioURL)))
+            XCTAssertTrue(exactAV.alternateVideoRenditions.isEmpty)
+            XCTAssertEqual(exactAV.advertisedAudio.count,1)
+            let events=MacReferenceHTTPFixture.events()
+            XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
+            XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
+            XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
+            let nativeSecurity=receipt.makeNativeSecurityOwner(api:api)
+            XCTAssertTrue(nativeSecurity())
+            library.setPlaybackEnginePreference(.mpv)
+            XCTAssertFalse(nativeSecurity(),"Changing selected decoder before a queued native request must retire its captured scope")
+            XCTAssertFalse(context.owns(ownerID:player.referencePlaybackOwnerID))
+            XCTAssertEqual(MacReferenceHTTPFixture.events(),events)
+            return
+        }
         if let pendingCase {
             // Unknown seed CID guarantees /view authority must arrive before
             // WBI. Hold actual URLProtocol /view, not a synthetic Task timer.
@@ -681,6 +728,9 @@ import XCTest
         try await run(knownCID:true,additionalRoutes:true)
     }
     #if os(iOS)
+    func testActualInitialAVPlayerPreferenceUsesSameSharedCatalogAndPresentationOwner() async throws {
+        try await run(knownCID:false,ordinaryMode:.avPlayerPaused)
+    }
     func testManualBaseURLUsesActualSharedCatalogWithoutAutomaticGrant() async throws {
         try await run(knownCID:false,ordinaryMode:.manualBase)
     }
