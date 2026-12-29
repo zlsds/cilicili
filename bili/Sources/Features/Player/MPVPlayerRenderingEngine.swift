@@ -22,47 +22,6 @@ nonisolated struct MPVVideoAspectConfiguration: Equatable, Sendable {
 
 // MPVSpeedGenerationState and MPVFrameDropPolicy moved to the shared MPVSharedCommands.swift.
 
-nonisolated struct MPVDemuxerBufferConfiguration: Equatable, Sendable {
-    let maxBytes: Int
-    let maxBackBytes: Int
-    let cacheSecs: Int
-    let hysteresisSecs: Int
-
-    init(maxBytes: Int, maxBackBytes: Int, cacheSecs: Int, hysteresisSecs: Int? = nil) {
-        self.maxBytes = maxBytes
-        self.maxBackBytes = maxBackBytes
-        self.cacheSecs = cacheSecs
-        self.hysteresisSecs = hysteresisSecs ?? MPVDemuxerBufferPolicy.hysteresisSecs(cacheSecs: cacheSecs)
-    }
-}
-
-nonisolated enum MPVDemuxerBufferPolicy {
-    static func cacheSecs(baseSecs: Int, playbackRate: Double, prefersConservativePlayback: Bool) -> Int {
-        let clampedBase = max(1, baseSecs)
-        let effectiveRate = playbackRate.isFinite ? max(1.0, playbackRate) : 1.0
-        let scaled = Int((Double(clampedBase) * effectiveRate).rounded())
-        let cap = prefersConservativePlayback ? 30 : 60
-        return min(cap, max(clampedBase, scaled))
-    }
-
-    static func hysteresisSecs(cacheSecs: Int) -> Int {
-        max(4, Int((Double(cacheSecs) / 1.5).rounded()))
-    }
-
-    static func configuration(prefersConservativePlayback: Bool) -> MPVDemuxerBufferConfiguration {
-        if prefersConservativePlayback {
-            return MPVDemuxerBufferConfiguration(
-                maxBytes: 29_360_128,
-                maxBackBytes: 8_388_608,
-                cacheSecs: 12)
-        }
-        return MPVDemuxerBufferConfiguration(
-            maxBytes: 67_108_864,
-            maxBackBytes: 16_777_216,
-            cacheSecs: 20)
-    }
-}
-
 nonisolated enum MPVGPUNextEfficiencyPolicy {
     /// Lightweight `vo=gpu-next` scaling/post-processing options to cut GPU/thermal load
     /// during 4K-to-phone downscaling at 90-120 fps while keeping native MoltenVK HDR/EDR intact.
@@ -1782,11 +1741,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             // Buffering & responsive high-resolution seeking
             let demuxerBuffer = MPVDemuxerBufferPolicy.configuration(
                 prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
-            Self.setOptionString(handle, "cache", "yes")
-            Self.setOptionString(handle, "demuxer-max-bytes", String(demuxerBuffer.maxBytes))
-            Self.setOptionString(handle, "demuxer-max-back-bytes", String(demuxerBuffer.maxBackBytes))
-            Self.setOptionString(handle, "cache-secs", String(demuxerBuffer.cacheSecs))
-            Self.setOptionString(handle, "demuxer-hysteresis-secs", String(demuxerBuffer.hysteresisSecs))
+            for (key,value) in MPVDemuxerBufferPolicy.startupOptions(configuration:demuxerBuffer) {
+                Self.setOptionString(handle,key,value)
+            }
             Self.setOptionString(handle, "network-timeout", MPVPlayerRenderingEngine.networkTimeoutOption)
             Self.setStringMap(
                 handle,
@@ -2291,12 +2248,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             if status >= 0 {
                 let prefersConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
-                let baseConfig = MPVDemuxerBufferPolicy.configuration(prefersConservativePlayback: prefersConservative)
-                let scaledCacheSecs = MPVDemuxerBufferPolicy.cacheSecs(
-                    baseSecs: baseConfig.cacheSecs,
-                    playbackRate: rate,
-                    prefersConservativePlayback: prefersConservative)
-                let scaledHysteresisSecs = MPVDemuxerBufferPolicy.hysteresisSecs(cacheSecs: scaledCacheSecs)
+                let target=MPVDemuxerBufferPolicy.rateTarget(profile:.mobile,playbackRate:rate,
+                    prefersConservativePlayback:prefersConservative)
+                let scaledCacheSecs=target?.cacheSecs ?? self.lastAppliedCacheSecs
+                let scaledHysteresisSecs=target?.hysteresisSecs ?? self.lastAppliedHysteresisSecs
                 if scaledCacheSecs != self.lastAppliedCacheSecs {
                     Self.setDoubleProperty(handle, "cache-secs", Double(scaledCacheSecs))
                     self.lastAppliedCacheSecs = scaledCacheSecs

@@ -92,7 +92,8 @@ nonisolated enum MacMPVStartupOptions {
 
     static func requiredOptions(
         forceHardwareDecode: Bool,
-        initiallyPaused: Bool
+        initiallyPaused: Bool,
+        demuxerBuffer:MPVDemuxerBufferConfiguration?=nil
     ) -> [(String, String)] {
         [
             ("config", "no"),
@@ -112,7 +113,7 @@ nonisolated enum MacMPVStartupOptions {
             ("keep-open", "yes"),
             ("tls-verify", "yes"),
             ("pause", initiallyPaused ? "yes" : "no"),
-        ]
+        ] + MPVDemuxerBufferPolicy.startupOptions(configuration:demuxerBuffer)
     }
 
     static func shaderCacheOptions(directory: URL? = Self.shaderCacheDirectory()) -> [(String, String)] {
@@ -502,6 +503,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var resizeCrop: ResizeCrop?
     /// Owned by `queue`; never reset, so it stays strictly above every per-handle C generation.
     private var speedGeneration = MPVSpeedGenerationState()
+    private var activeDemuxerBufferProfile=MPVDemuxerBufferPolicy.ResourceProfile.nativeDefaults
+    private var lastAppliedDemuxerCacheSecs:Int?
+    private var lastAppliedDemuxerHysteresisSecs:Int?
 
     private struct ResizeCrop {
         let size: CGSize
@@ -516,6 +520,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         var generation: UUID
         let forceHardwareDecode: Bool
         let isLocal: Bool
+        let bufferProfile:MPVDemuxerBufferPolicy.ResourceProfile
+        let bufferConfiguration:MPVDemuxerBufferConfiguration?
     }
     private var prewarmedHandle: PrewarmedHandle?
 
@@ -573,10 +579,14 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let box = SurfaceBox(layer)
         queue.async { [self, box] in
             guard self.retainedAudioToken == nil else { return }
+            let bufferProfile=MPVDemuxerBufferPolicy.macResourceProfile(isLocal:isLocal)
+            let bufferConfiguration=bufferProfile == .nativeDefaults ? nil:MPVDemuxerBufferPolicy.configuration(profile:bufferProfile,
+                prefersConservativePlayback:PlaybackEnvironment.current.shouldPreferConservativePlayback)
             if self.handle == nil, var existing = self.prewarmedHandle,
                existing.surface.layer === box.layer,
                existing.forceHardwareDecode == forceHardwareDecode,
-               existing.isLocal == isLocal
+               existing.isLocal == isLocal,existing.bufferProfile==bufferProfile,
+               existing.bufferConfiguration==bufferConfiguration
             {
                 existing.generation = generation
                 self.prewarmedHandle = existing
@@ -589,7 +599,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             guard mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid) >= 0 else { mpv_terminate_destroy(mpv); return }
             let required = MacMPVStartupOptions.requiredOptions(
                 forceHardwareDecode: forceHardwareDecode,
-                initiallyPaused: true)
+                initiallyPaused: true,demuxerBuffer:bufferConfiguration)
             for (k, v) in required {
                 guard mpv_set_option_string(mpv, k, v) >= 0 else { mpv_terminate_destroy(mpv); return }
             }
@@ -606,7 +616,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             guard mpv_initialize(mpv) >= 0 else { mpv_terminate_destroy(mpv); return }
             self.prewarmedHandle = PrewarmedHandle(
                 handle: mpv, surface: box, generation: generation,
-                forceHardwareDecode: forceHardwareDecode, isLocal: isLocal)
+                forceHardwareDecode: forceHardwareDecode, isLocal: isLocal,bufferProfile:bufferProfile,
+                bufferConfiguration:bufferConfiguration)
         }
     }
     func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil,onRawDrawable:(@Sendable(MacRawDrawableObservation.Sample)->Void)?=nil,onQualifiedDrawable:(@Sendable(UUID,Double,Double,Double)->Void)?=nil,experimentalAudio:ExperimentalAudioAttachment?=nil,
@@ -628,10 +639,14 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             var timing=onStartupTiming.map{_ in StartupTiming(queueEnteredAt:CACurrentMediaTime())}
             defer {if let timing{onStartupTiming?(generation,timing)}}
+            let bufferProfile=MPVDemuxerBufferPolicy.macResourceProfile(isLocal:url.isFileURL)
+            let bufferConfiguration=bufferProfile == .nativeDefaults ? nil:MPVDemuxerBufferPolicy.configuration(profile:bufferProfile,
+                prefersConservativePlayback:PlaybackEnvironment.current.shouldPreferConservativePlayback)
             var adoptedPrewarm: PrewarmedHandle?
             if absoluteAudioDeadline == nil, handle == nil, let prewarmed = self.prewarmedHandle,
                prewarmed.generation == generation, prewarmed.surface.layer === box.layer,
-               prewarmed.forceHardwareDecode == forceHardwareDecode, prewarmed.isLocal == url.isFileURL
+               prewarmed.forceHardwareDecode == forceHardwareDecode, prewarmed.isLocal == url.isFileURL,
+               prewarmed.bufferProfile==bufferProfile,prewarmed.bufferConfiguration==bufferConfiguration
             {
                 adoptedPrewarm = prewarmed
                 self.prewarmedHandle = nil
@@ -644,6 +659,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 }
             }
             destroy()
+            activeDemuxerBufferProfile=bufferProfile
+            lastAppliedDemuxerCacheSecs=bufferConfiguration?.cacheSecs
+            lastAppliedDemuxerHysteresisSecs=bufferConfiguration?.hysteresisSecs
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
             self.qualifiedDrawableObserver=onQualifiedDrawable
@@ -753,7 +771,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 guard w>=0 else {fail(w);return}
                 let required = MacMPVStartupOptions.requiredOptions(
                     forceHardwareDecode: forceHardwareDecode,
-                    initiallyPaused: paused || audioStartup.active)
+                    initiallyPaused: paused || audioStartup.active,demuxerBuffer:bufferConfiguration)
                 for (k,v) in required {
                     let status=mpv_set_option_string(mpv,k,v)
                     guard status >= 0 else {fail(status);return}
@@ -1055,6 +1073,18 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         if result.capability == .patchedNonrefEquivV2,
            let mode=MPVFrameDropPolicy.mode(for:rate,speedStatus:result.status){
             _ = mpv_set_property_string(handle,"framedrop",mode)
+        }
+        if result.status>=0,activeDemuxerBufferProfile != .nativeDefaults,
+           let target=MPVDemuxerBufferPolicy.rateTarget(profile:activeDemuxerBufferProfile,
+            playbackRate:rate,prefersConservativePlayback:PlaybackEnvironment.current.shouldPreferConservativePlayback) {
+            if lastAppliedDemuxerCacheSecs != target.cacheSecs,
+               mpv_set_property_string(handle,"cache-secs",String(target.cacheSecs))>=0 {
+                lastAppliedDemuxerCacheSecs=target.cacheSecs
+            }
+            if lastAppliedDemuxerHysteresisSecs != target.hysteresisSecs,
+               mpv_set_property_string(handle,"demuxer-hysteresis-secs",String(target.hysteresisSecs))>=0 {
+                lastAppliedDemuxerHysteresisSecs=target.hysteresisSecs
+            }
         }
         return result.status
     }
@@ -1856,6 +1886,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         cropRestoreWork?.cancel()
         cropRestoreWork = nil
         resizeCrop = nil
+        activeDemuxerBufferProfile = .nativeDefaults
+        lastAppliedDemuxerCacheSecs=nil;lastAppliedDemuxerHysteresisSecs=nil
         drawableSize = nil
         lastResizeSize = .zero
         nativeStartupMilestones=nil;didReadStartupMediaSnapshot=false
