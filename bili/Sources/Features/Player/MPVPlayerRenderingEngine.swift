@@ -5759,13 +5759,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     private func audioSessionEligibility(
         allowsStartupFirstFrameSuppression: Bool,
+        allowsCommittedSeekRevealSuppression: Bool = false,
         hasPlaybackContext: Bool
     ) -> PlaybackAudioSessionEligibility {
         let coordinatorActive = viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) } ?? false
         let viewModelStandby = viewModel?.isStandbyPrewarm ?? false
         let viewModelTerminated = viewModel?.isTerminated ?? false
+        // A committed seek may restart transport while the held-frame UI keeps its
+        // separate audio mute. This is not permission to bypass ownership or prewarm gates.
+        let seekRevealPermitted = allowsCommittedSeekRevealSuppression
+            && viewModel?.allowsCommittedSeekRevealAudioActivation(for: self) == true
         let effectiveAudioSuppressed = isTemporaryAudioSuppressed
             && !(allowsStartupFirstFrameSuppression && viewModel?.isSuppressingAudioForStartupFirstFrame == true)
+            && !seekRevealPermitted
         return PlaybackAudioSessionEligibility(
             isStopped: isStopped,
             isStandbyPrewarm: isStandbyPrewarmMode || viewModelStandby,
@@ -5776,12 +5782,16 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             wantsPlayback: wantsPlayback)
     }
 
+    /// Changes only for a real external invalidation, not an owned grace deactivation.
+    var committedSeekExternalAudioEpoch: UInt64 { audioSession.externalInvalidationEpoch }
+
     var canActivatePlaybackAudio: Bool {
         let hasPlaybackContext = surfaceView != nil
             || source?.playbackContentMode == .audioOnly
             || (isVideoSurfaceSuspendedForBackgroundPlayback && didReportFirstFrame)
         return audioSessionEligibility(
             allowsStartupFirstFrameSuppression: true,
+            allowsCommittedSeekRevealSuppression: true,
             hasPlaybackContext: hasPlaybackContext
         ).canPrewarm
     }
