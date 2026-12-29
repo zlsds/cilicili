@@ -187,6 +187,10 @@ import XCTest
             }
             let receipt=try await pending.resolve()
             XCTAssertEqual(receipt.id,pending.id)
+            if #available(iOS 26.0,*) {XCTAssertLessThanOrEqual(receipt.driverEnteredAt,pending.returnedAt)}
+            XCTAssertGreaterThanOrEqual(receipt.searchReturnedAt,receipt.driverEnteredAt)
+            XCTAssertGreaterThanOrEqual(receipt.streamRequestedAt,receipt.searchReturnedAt)
+            XCTAssertNil(receipt.earlyDASHReservation,"Catalog HTTP fixtures do not own real signed media transport")
             XCTAssertEqual(receipt.cid,Self.cid)
             let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
             XCTAssertNil(receipt.take(bvid:Self.bvid,cid:Self.cid),"receipt must be one-shot")
