@@ -1317,15 +1317,18 @@ struct RootTabView: View {
         let confirmedAdmissionAt = confirmedAdmissionOverride ?? CACurrentMediaTime()
         homePortraitFeedOpenGate.cancel()
         AppOrientationLock.restorePortrait()
-        InAppMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
-        SystemMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
+        let exactRetainedReference=SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:video,explicitCID:route.explicitCID)
+        if !exactRetainedReference {
+            InAppMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
+            SystemMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
+        }
         PlayerMetricsLog.record(.routeOpen, metricsID: video.bvid, title: video.title)
         if dependencies.libraryStore.videoDetailNavigationLatencyDiagnosticsEnabled {
             PlaybackDetailPerformanceMonitor.shared.beginNavigation(
                 to: .video(video),
                 detail: "source=\(traceSource) \(VideoDetailFormalPerformancePolicy.navigationTraceDetail)")
         }
-        let hasRetainedMiniPlayer =
+        let hasRetainedMiniPlayer = exactRetainedReference ||
             InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
             || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
         let explicitCID=route.explicitCID
@@ -1387,12 +1390,15 @@ struct RootTabView: View {
     }
     func restoreFromInAppMiniPlayer(_ video: VideoItem) {
         let coordinator = InAppMiniPlayerCoordinator.shared
-        guard coordinator.hasRetainedSession(for: video),
+        let retained=coordinator.activeSession
+        let exactReferenceCID=retained.flatMap{$0.video.bvid==video.bvid && $0.currentReferenceContext != nil ? $0.selectedCID:nil}
+        guard exactReferenceCID != nil || coordinator.hasRetainedSession(for: video),
             let restoreToken = coordinator.beginRestoreToDetail()
         else { return }
         AppOrientationLock.restorePortrait()
         let currentVM = VideoDetailPlaybackLocator.currentViewModel
-        let matchesCurrentCID = (video.cid ?? 0) <= 0 || currentVM?.selectedCID == video.cid
+        let requestedCID=exactReferenceCID ?? video.cid
+        let matchesCurrentCID = (requestedCID ?? 0) <= 0 || currentVM?.selectedCID == requestedCID
         let alreadyShowingSameVideo =
             !activeRootNavigationPathIsEmpty
             && currentVM?.detail.bvid == video.bvid
@@ -1400,7 +1406,7 @@ struct RootTabView: View {
             && currentVM?.didTransferToSystemMiniPlayer == false
             && currentVM?.isPlaybackInvalidatedForNavigation == false
         if alreadyShowingSameVideo {
-            if let currentVM, let claimed = coordinator.claimSessionIfMatching(for: video) {
+            if let currentVM, let claimed = coordinator.claimSessionIfMatching(for: video,explicitCID:exactReferenceCID) {
                 currentVM.adoptRetainedMiniPlayerSession(claimed, fromInAppMiniPlayer: true)
             } else {
                 coordinator.close(flushHistory: true)
@@ -1415,7 +1421,9 @@ struct RootTabView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             if !didConsumeStartupVideo { didConsumeStartupVideo = true }
-            appendActiveRootRoute(video)
+            if let exactReferenceCID {
+                appendActiveRootRoute(PlaybackLinkVideoPartRoute(video:video,selectedCID:exactReferenceCID,commentAnchor:nil))
+            }else{appendActiveRootRoute(video)}
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1433,6 +1441,16 @@ struct RootTabView: View {
         return released && !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID)
     }
     func restoreVideoPlaybackUIForPictureInPicture(_ video: VideoItem) async -> Bool {
+        if let session=SystemMiniPlayerCoordinator.shared.activeSession,session.video.bvid==video.bvid,
+           session.currentReferenceContext != nil,let cid=session.selectedCID {
+            let route=PlaybackLinkVideoPartRoute(video:video,selectedCID:cid,commentAnchor:nil)
+            let player=session.playerViewModel
+            let restored=await restorePictureInPictureRoute(route,
+                beforeAppend:{if !didConsumeStartupVideo{didConsumeStartupVideo=true}},maxAttempts:25){
+                    SystemMiniPlayerCoordinator.shared.activeSession?.playerViewModel !== player
+                }
+            return restored && SystemMiniPlayerCoordinator.shared.activeSession?.playerViewModel !== player
+        }
         if !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video) { beginPlaybackPreload(for: video) }
         return await restorePictureInPictureRoute(
             video,

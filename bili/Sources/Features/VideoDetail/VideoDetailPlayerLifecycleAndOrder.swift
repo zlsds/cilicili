@@ -1520,6 +1520,7 @@ extension VideoDetailViewModel {
             SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
         }
 
+        relinquishReferenceToRetainedPlayer(playerViewModel)
         didTransferToSystemMiniPlayer = true
         isPlaybackInvalidatedForNavigation = true
         isPlaybackTerminatedForNavigation = true
@@ -1622,6 +1623,7 @@ extension VideoDetailViewModel {
         if didCreateHybridPlayer {
             playerViewModel.stop(reason: .replacedByAnotherPlayer)
         }
+        relinquishReferenceToRetainedPlayer(handoffPlayerViewModel)
         didTransferToSystemMiniPlayer = true
         isPlaybackInvalidatedForNavigation = true
         isPlaybackTerminatedForNavigation = true
