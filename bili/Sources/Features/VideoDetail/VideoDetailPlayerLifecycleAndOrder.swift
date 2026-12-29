@@ -520,6 +520,29 @@ extension VideoDetailViewModel {
                 }
             }
         #endif
+        let referencePlan:MacDeclaredPlaybackPlan? = {
+            guard resolvedEngine == nil,let plan=activeMacReferencePlan,
+                  resumeTime<=0.25,!isAudioOnly,!isOffline,
+                  plan.variant==variant,plan.manualManifest?.bvid==detail.bvid,
+                  plan.manualManifest?.cid==selectedCID,plan.scope.isCurrent() else{return nil}
+            return plan
+        }()
+        func configureReferenceOwner(_ engine:MPVPlayerRenderingEngine) {
+            guard let plan=referencePlan,let scope=currentPlayURLContextScope else{return}
+            engine.configureReferenceDASHPlan(plan,isCurrent:{[weak self] in
+                guard let self,let current=self.activeMacReferencePlan,
+                      self.currentPlayURLContextScope==scope,self.currentPlaybackSourceContextScope()==scope,
+                      self.selectedCID==plan.manualManifest?.cid,self.detail.bvid==plan.manualManifest?.bvid,
+                      self.selectedPlayVariant==plan.variant,
+                      MacEarlyAudioRefreshOwnership.matchesPreparedPlan(current,plan,compatibility:plan.usesAudioCompatibilityFallback),
+                      !self.isPlaybackInvalidatedForNavigation,!self.hasPendingNavigationInterruption else{return false}
+                let settings=self.libraryStore.threadSafeRequestSettings()
+                let credential=self.sessionStore.requestAccountScope(for:.playback,multiAccountEnabled:settings.multiAccountEnabled,
+                    guestModeEnabled:settings.guestModeEnabled).credential
+                return credential.isLoggedIn && credential.isPurposeEnabled && credential.accountMID==plan.accountMID &&
+                    credential.version==plan.credentialVersion && plan.scope.isCurrent() && plan.networkSelection == .current()
+            })
+        }
         let usesMPVAutoDeclared = !isOffline
             && libraryStore.playbackCDNPreference == .automatic
             && (resolvedEngine is MPVPlayerRenderingEngine
@@ -575,7 +598,17 @@ extension VideoDetailViewModel {
                 seededFailedVideoURLs = []
             }
             var approvedVideoPlan: MPVDeclaredAutoRoutePlan?
-            if !isAudioOnly, let videoStream = variant.videoStream {
+            if let plan=referencePlan {
+                // Map the already-selected Mac plan into the native renderer
+                // view of declared routes. No mobile route planner or reselection.
+                let urls=plan.videoCandidates
+                approvedVideoPlan=MPVDeclaredAutoRoutePlan(orderedURLs:urls,relayEligibleURLs:urls,
+                    preferredHostMissing:false,declaredCount:urls.count,eligibleCount:urls.count,
+                    mode:urls.count>1 ? .relayMulti:.relaySingleNoBackup,hintHost:nil,hintAgeSeconds:nil,
+                    scopeSummary:MPVDeclaredAutoRoutePlan.scopeSummary(for:plan.scope))
+                resolvedVideoURL=plan.variant.videoURL
+                resolvedAudioURL=plan.variant.audioURL
+            }else if !isAudioOnly, let videoStream = variant.videoStream {
                 let rawBasePlan = MPVDeclaredAutoRoutePlan.resolve(
                     primary: URL(string: videoStream.baseURL),
                     backups: videoStream.backupPlayURLs,
@@ -652,6 +685,7 @@ extension VideoDetailViewModel {
                 }
             } else if resolvedEngine == nil {
                 let engine = MPVPlayerRenderingEngine(declaredAutoVideoPlan: approvedVideoPlan)
+                configureReferenceOwner(engine)
                 engine.configureLiveAudioProbeScope(
                     failedHostsProvider: { [weak libraryStore] in
                         libraryStore?.liveFailedRealProbeHosts() ?? []
