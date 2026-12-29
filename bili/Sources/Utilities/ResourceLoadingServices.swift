@@ -246,11 +246,13 @@ nonisolated enum BiliURLSessionFactory {
     }
     private final class PlaybackMediaRedirectFenceDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         static let shared = PlaybackMediaRedirectFenceDelegate()
+        private let authorization:(@Sendable()->Bool)?
+        init(authorization:(@Sendable()->Bool)?=nil){self.authorization=authorization;super.init()}
         func urlSession(
             _: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
-            guard let target = request.url,
+            guard authorization?() != false,let target = request.url,
                   let origin = task.originalRequest?.url ?? response.url,
                   SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target),
                   SharedMediaProbeRedirectFence.permitsRedirect(original: origin, target: target)
@@ -273,6 +275,9 @@ nonisolated enum BiliURLSessionFactory {
                 maxConnections: 8, waits: true, serviceType: .video, requestTimeout: 12, resourceTimeout: 60,
                 headers: playbackHeaders(referer: "https://www.bilibili.com/", cookieHeader: nil)),
             delegate: PlaybackMediaRedirectFenceDelegate.shared, delegateQueue: delegateQueue)
+    }
+    static func makePlaybackTaskRedirectDelegate(authorization:@escaping @Sendable()->Bool)->any URLSessionTaskDelegate {
+        PlaybackMediaRedirectFenceDelegate(authorization:authorization)
     }
     static func makePlaybackDataSession() -> URLSession {
         URLSession(

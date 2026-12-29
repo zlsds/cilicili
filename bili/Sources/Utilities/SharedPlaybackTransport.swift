@@ -3093,3 +3093,74 @@ private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sen
             elapsedMilliseconds: max(0,Int((Date().timeIntervalSince(startedAt)*1_000).rounded())),response:response as? HTTPURLResponse)
     }
 }
+
+/// Shared speculative native range ownership. Hold/drain and actual
+/// per-admission nonisolated scope validation use one linearizable gate.
+nonisolated final class ReferenceStandbyRangeAdmissionGate: @unchecked Sendable {
+    enum Admission:Equatable,Sendable {case ordinary,tracked,wait,retired}
+    private struct State {
+        var enabled=false;var everEnabled=false;var holding=false;var retired=false;var active=0
+        var speculativeAuthorization:(@Sendable()->Bool)?
+        var foregroundAuthorization:(@Sendable()->Bool)?
+    }
+    private let lock=OSAllocatedUnfairLock(initialState:State())
+    func enable(authorization:@escaping @Sendable()->Bool={true})->Bool {lock.withLockUnchecked{state in
+        guard !state.everEnabled,!state.enabled,!state.holding,!state.retired,authorization() else{return false}
+        state.enabled=true;state.everEnabled=true;state.speculativeAuthorization=authorization;return true
+    }}
+    var requiresSpeculativeOwnerCheck:Bool {lock.withLockUnchecked{$0.enabled && !$0.holding && !$0.retired}}
+    func admit()->Admission {lock.withLockUnchecked{state in
+        if state.retired{return .retired}
+        if state.holding{return .wait}
+        if !state.enabled {
+            if state.foregroundAuthorization?()==false{state.retired=true;return .retired}
+            return .ordinary
+        }
+        guard state.speculativeAuthorization?()==true else{state.retired=true;return .retired}
+        state.active += 1;return .tracked
+    }}
+    func finish(_ admission:Admission) {
+        guard admission == .tracked else{return}
+        lock.withLockUnchecked{$0.active=max(0,$0.active-1)}
+    }
+    func reserve()->Bool {lock.withLockUnchecked{state in
+        guard state.enabled,!state.holding,!state.retired,state.active==0,state.speculativeAuthorization?()==true else{return false}
+        state.holding=true;return true
+    }}
+    @discardableResult func release(authorization:@escaping @Sendable()->Bool={true})->Bool {lock.withLockUnchecked{state in
+        guard state.holding,!state.retired,authorization() else{return false}
+        state.holding=false;state.enabled=false;state.speculativeAuthorization=nil;state.foregroundAuthorization=authorization
+        return true
+    }}
+    func allowsFailurePublication(_ admission:Admission)->Bool {lock.withLockUnchecked{state in
+        guard !state.retired else{return false}
+        switch admission {
+        case .ordinary:return !state.everEnabled || (!state.enabled && !state.holding && state.foregroundAuthorization?()==true)
+        case .tracked:return state.enabled && !state.holding && state.speculativeAuthorization?()==true
+        case .wait,.retired:return false
+        }
+    }}
+    func authorizationForAdmission(_ admission:Admission)->(@Sendable()->Bool)? {
+        guard lock.withLockUnchecked({state in admission == .tracked || state.everEnabled}) else{return nil}
+        return {[weak self] in self?.allowsFailurePublication(admission)==true}
+    }
+    func retire(){lock.withLockUnchecked{$0.retired=true;$0.holding=false;$0.speculativeAuthorization=nil;$0.foregroundAuthorization=nil}}
+}
+
+/// Only explicitly admitted speculative/promoted-native ranges install this
+/// authorization. Default ordinary requests do not acquire any extra grant.
+nonisolated enum ReferenceStandbyNetworkAuthorization {
+    @TaskLocal static var current:(@Sendable()->Bool)? = nil
+    static func check() throws {
+        if current?()==false {throw CancellationError()}
+    }
+    static func detached<T:Sendable>(priority:TaskPriority,
+        operation:@escaping @Sendable () async throws ->T)->Task<T,Error> {
+        guard let authorization=current else{return Task.detached(priority:priority,operation:operation)}
+        return Task.detached(priority:priority){
+            try await $current.withValue(authorization){
+                try check();let result=try await operation();try check();return result
+            }
+        }
+    }
+}

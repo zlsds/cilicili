@@ -25,6 +25,8 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     private typealias Completion = @Sendable (Result<Data, Error>) async -> Void
     private let lock = NSLock()
     private let hasExternalOwner: Bool
+    private let networkAuthorization=ReferenceStandbyNetworkAuthorization.current
+    var hasRevokedScopedProducer:Bool {networkAuthorization?()==false}
     private var registeredLeases = Set<UUID>()
     private var waiters: [UUID: VideoRangeFetchWaiter] = [:]
     private var publishedResult: Result<Data, Error>?
@@ -95,10 +97,20 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             return
         case .runLoader: break
         }
+        let authorization=networkAuthorization
         let task = Task.detached(priority: .userInitiated) { [weak self, loader] in
             guard let self, self.shouldRunProducer() else { return }
             let result: Result<Data, Error>
-            do { result = .success(try await loader()) } catch { result = .failure(error) }
+            do {
+                if let authorization {
+                    result = .success(try await ReferenceStandbyNetworkAuthorization.$current.withValue(authorization){
+                        try ReferenceStandbyNetworkAuthorization.check()
+                        let data=try await loader()
+                        try ReferenceStandbyNetworkAuthorization.check()
+                        return data
+                    })
+                }else{result = .success(try await loader())}
+            }catch{result = .failure(error)}
             self.beginCompletion(result)
         }
         let attached = lock.withLock { () -> Bool in
@@ -154,7 +166,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
     private func beginCompletion(_ proposedResult: Result<Data, Error>) {
         let outcome: (Bool, Result<Data, Error>, Completion?, UInt64) = lock.withLock {
             guard publishedResult == nil, !isFinishing else { return (false, proposedResult, nil, 0) }
-            let finalResult = (cancellationRequested || isInvalidated) ? .failure(CancellationError()) : proposedResult
+            let finalResult = (cancellationRequested || isInvalidated || hasRevokedScopedProducer) ? .failure(CancellationError()) : proposedResult
             let capturedEpoch = publicationEpoch
             isFinishing = true
             activeFinishingEpoch = capturedEpoch
@@ -173,7 +185,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
         expectedEpoch: UInt64
     ) -> Result<Data, Error> {
         lock.withLock {
-            if isInvalidated || cancellationRequested || publicationEpoch != expectedEpoch {
+            if isInvalidated || cancellationRequested || hasRevokedScopedProducer || publicationEpoch != expectedEpoch {
                 return .failure(CancellationError())
             }
             return proposed
@@ -223,7 +235,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             activeFinishingEpoch = nil
             if let existing = publishedResult { return (existing, []) }
             let resolved: Result<Data, Error>
-            if isInvalidated || cancellationRequested
+            if isInvalidated || cancellationRequested || hasRevokedScopedProducer
                 || (expectedEpoch != nil && publicationEpoch != expectedEpoch)
             {
                 resolved = .failure(CancellationError())
@@ -245,7 +257,7 @@ nonisolated final class VideoRangeSharedFetch: @unchecked Sendable {
             activeFinishingEpoch = nil
             guard publishedResult == nil else { return [] }
             let finalResult: Result<Data, Error>
-            if isInvalidated || cancellationRequested || publicationEpoch != expectedEpoch {
+            if isInvalidated || cancellationRequested || hasRevokedScopedProducer || publicationEpoch != expectedEpoch {
                 finalResult = .failure(CancellationError())
             } else {
                 finalResult = result
@@ -356,6 +368,7 @@ nonisolated final class VideoRangeFetchLease: @unchecked Sendable {
         self.length = length
     }
     deinit { fetch.releaseLease(leaseID) }
+    var hasRevokedScopedProducer:Bool {fetch.hasRevokedScopedProducer}
     var value: Data {
         get async throws {
             let waiter = VideoRangeFetchWaiter(leaseID: leaseID, offset: offset, length: length)
@@ -578,6 +591,8 @@ actor VideoRangeCache {
     private var trimTask: Task<Void, Never>?
     #if DEBUG
         private var beforeFinishBufferedFetchHook: (@Sendable () async -> Void)?
+        private var scopedPendingJoinHook:(@Sendable()->Void)?
+        func debugSetScopedPendingJoin(_ hook:@escaping @Sendable()->Void){scopedPendingJoinHook=hook}
         private var afterEnterFinishBufferedFetchHook: (@Sendable () async -> Void)?
         private var afterAwaitBufferedLeaseHook: (@Sendable () async -> Void)?
     #endif
@@ -664,6 +679,7 @@ actor VideoRangeCache {
         url: URL,
         range: HTTPByteRange,
         admission: VideoRangeCacheAdmissionReceipt? = nil,
+        allowRevokedScopedRetry:Bool=true,
         loader: @escaping @Sendable () async throws -> Data
     ) async throws -> (data: Data, source: VideoRangeCacheFetchSource) {
         if let admission, !isAdmissionCurrent(admission, for: url) {
@@ -683,22 +699,47 @@ actor VideoRangeCache {
         let capturedMediaGeneration = currentInvalidationGeneration(for: url)
         let key = pendingKey(url: url, range: range)
         if let pendingFetch = pendingFetches[key], let lease = pendingFetch.joinLease() {
+            #if DEBUG
+            scopedPendingJoinHook?()
+            #endif
             #if DEBUG && os(iOS)
                 recoveryContext?.record("rangeTaskJoined", owner: recoveryTaskOwners[key], url: url, range: range,
                     fields: ["joinKind": "exact"])
             #endif
-            let data = try await lease.value
-            try await validatePostAwaitBufferedLease(
-                globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
-                url: url, admission: admission)
-            return (data, .pending)
+            do {
+                let data=try await lease.value
+                try await validatePostAwaitBufferedLease(globalEpoch:capturedGlobalEpoch,mediaGeneration:capturedMediaGeneration,
+                    url:url,admission:admission)
+                return (data,.pending)
+            }catch{
+                // A now-retired scoped producer must not make a current
+                // confirmed consumer fail. Only retry once after that exact
+                // shared lease resolves; existing valid producers still join.
+                guard allowRevokedScopedRetry,lease.hasRevokedScopedProducer else{throw error}
+                try Task.checkCancellation();try ReferenceStandbyNetworkAuthorization.check()
+                try await validatePostAwaitBufferedLease(globalEpoch:capturedGlobalEpoch,mediaGeneration:capturedMediaGeneration,
+                    url:url,admission:admission)
+                return try await cachedOrFetchWithSource(url:url,range:range,admission:admission,
+                    allowRevokedScopedRetry:false,loader:loader)
+            }
         }
         if let pendingLease = containingPendingFetch(url: url, range: range) {
-            let data = try await pendingLease.value
-            try await validatePostAwaitBufferedLease(
-                globalEpoch: capturedGlobalEpoch, mediaGeneration: capturedMediaGeneration,
-                url: url, admission: admission)
-            return (data, .pending)
+            do {
+                let data=try await pendingLease.value
+                try await validatePostAwaitBufferedLease(globalEpoch:capturedGlobalEpoch,mediaGeneration:capturedMediaGeneration,
+                    url:url,admission:admission)
+                return (data,.pending)
+            }catch{
+                // A now-retired scoped producer must not make a current
+                // confirmed consumer fail. Only retry once after that exact
+                // shared lease resolves; existing valid producers still join.
+                guard allowRevokedScopedRetry,pendingLease.hasRevokedScopedProducer else{throw error}
+                try Task.checkCancellation();try ReferenceStandbyNetworkAuthorization.check()
+                try await validatePostAwaitBufferedLease(globalEpoch:capturedGlobalEpoch,mediaGeneration:capturedMediaGeneration,
+                    url:url,admission:admission)
+                return try await cachedOrFetchWithSource(url:url,range:range,admission:admission,
+                    allowRevokedScopedRetry:false,loader:loader)
+            }
         }
         let pendingFetch = VideoRangeSharedFetch()
         let lease = pendingFetch.makeLease()
@@ -778,13 +819,13 @@ actor VideoRangeCache {
             }
         #endif
         let admissionCurrent = admission.map { isAdmissionCurrent($0, for: url) } ?? true
-        let canPublish = !fetch.isInvalidatedState
+        let canPublish = !fetch.isInvalidatedState && !fetch.hasRevokedScopedProducer
             && isEpochCurrent(globalEpoch: globalEpoch, mediaGeneration: mediaGeneration, url: url)
             && admissionCurrent
         let finalResult: Result<Data, Error>
         if canPublish {
             finalResult = fetch.publishCompletionResult(result)
-            if case .success(let data) = finalResult {
+            if case .success(let data) = finalResult,!fetch.hasRevokedScopedProducer {
                 store(
                     data, url: url, range: range,
                     expectedGlobalEpoch: globalEpoch, expectedMediaGeneration: mediaGeneration)
