@@ -5272,7 +5272,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             if let relay = startedRelay, let relayTask = relayStartTask {
                 let relayOutcome: (url: URL?, elapsedMs: Double)?
                 let joined=await SharedRelayStartupExecution.collect(video:relayTask,audio:audioPrecheckTask,
-                    boundary:.bothBeforeAdmission,stopOwnedVideo:{relay.stop()},onEarlyAudio:{outcome in
+                    boundary:.videoAdmissionFirst,stopOwnedVideo:{relay.stop()},onEarlyAudio:{outcome in
                         SharedRelayStartupExecution.shouldResolveEarlyAudio(videoJoinStarted:false,
                             evidence:outcome.noUsableAudioThisAttempt ? .currentAttemptTerminal:.notTerminal)
                             ? .retireOwnedVideo : .wait
@@ -5281,6 +5281,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 case .video(let result,let audio):
                     relayOutcome=(result.url,result.elapsedMs)
                     preloadedAudioOutcome=audio
+                    // If the video decision retires this attempt before the
+                    // later audio join, dispose any already returned lease.
+                    precheckLease=audio?.backupProbeLease
                 case .earlyAudio(let audio):
                     relayOutcome=nil
                     preloadedAudioOutcome=audio
@@ -5327,11 +5330,37 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             guard let variant=redirectTrapCleanAlternativeProvider?(),let candidate=variant.videoURL else{return nil}
                             return .init(payload:variant,url:candidate)
                         })
+                    // A video-terminal/alternate result may arrive before
+                    // audio. Retire only the owned current audio round before
+                    // publishing the failure (which may start a replacement
+                    // owner synchronously). The later defer is idempotent.
+                    func retireUnsubmittedAudioPreparation(){
+                        audioPrecheckTask?.cancel()
+                        precheckLease?.dispose();precheckLease=nil
+                        _=openAudioReservation?.freeze(deferredWinner:nil)
+                    }
                     switch admission {
                     case .ready(let local):
                         resolvedPrimaryURLString=local.absoluteString
                         attemptedDirectVideoURL=nil
                     case .direct(let candidate):
+                        // The raw direct route does not own the failed listener,
+                        // but an existing audio initialization reservation may
+                        // still use its bounded producer. Preserve the prior
+                        // valid pair-wait ONLY for that exact bound audio.
+                        if openAudioReservation != nil,preloadedAudioOutcome==nil,let ownedAudio=audioPrecheckTask {
+                            let outcome=await withTaskCancellationHandler{await ownedAudio.value}onCancel:{ownedAudio.cancel()}
+                            preloadedAudioOutcome=outcome;precheckLease=outcome.backupProbeLease
+                            guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
+                            guard audioRecoveryScope.isCurrent(),
+                                  (liveAudioProbeContextTokenProvider?() ?? "")==capturedAudioProbeContextToken else{
+                                retireUnsubmittedAudioPreparation()
+                                let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
+                                    rangeDescription:nil,underlyingDescription:"startupSignedOwnerRetired")
+                                lastPlaybackFailureReason=reason;hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
+                                throw CancellationError()
+                            }
+                        }
                         relay.stop()
                         if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
                         try validateAdmittedVideoSource(candidate)
@@ -5341,6 +5370,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             relayDirectSkipLabel="\(MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host))->\(MPVDeclaredAutoRoutePlan.hostOnlyLabel(candidate.host))"
                         }
                     case .sameQualityAlternate(_,let proof,let skippedDirect):
+                        retireUnsubmittedAudioPreparation()
                         relay.stop()
                         if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
                         let message=proof == .redirectTrap ? "当前首选线路重定向不符合播放策略，尝试同清晰度其他编码" :
@@ -5353,6 +5383,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             message:"relayDirectSkipTrap reason=\(proof.rawValue) mcdn=\(skippedDirect == nil ? "none" : "unverified") decision=sameQualityCleanAlternate failedCount=\(failedURLs.count)")
                         publishPlaybackState(.failed(message));throw PlayerEngineError.unsupportedMedia
                     case .terminal(let terminal):
+                        retireUnsubmittedAudioPreparation()
                         relay.stop()
                         if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
                         let rejectedPrimary=terminal.primary ?? primaryURL
@@ -5372,6 +5403,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                                 + (failureInfo?.statusCode.map{" status=\($0)"} ?? ""))
                         publishPlaybackState(.failed(message));throw PlayerEngineError.unsupportedMedia
                     case .stale:
+                        retireUnsubmittedAudioPreparation()
                         relay.stop()
                         if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
                         guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
