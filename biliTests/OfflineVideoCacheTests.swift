@@ -257,6 +257,35 @@ final class OfflineVideoCacheTests: XCTestCase {
         XCTAssertEqual(variant?.badge, "离线")
     }
 
+    @MainActor
+    func testExplicitLocalPlaybackRequiresBothFilesAndExactProgressOwner() throws {
+        let store=OfflineVideoCacheStore(rootDirectory:tempRoot)
+        let entry=makeSampleEntry(bvid:"BV1offline001",cid:4123)
+        let second=makeSampleEntry(bvid:entry.bvid,cid:4124)
+        let dir=store.ensureEntryDirectory(for:entry)
+        let videoURL=dir.appendingPathComponent(try XCTUnwrap(entry.videoTrack?.relativeFileName))
+        try makeMP4Bytes(totalLength:256).write(to:videoURL)
+        store.upsertEntry(entry,persist:false)
+        XCTAssertNil(store.verifiedExplicitLocalPlayback(bvid:entry.bvid,cid:entry.cid),
+                     "a completed DASH manifest without its audio file cannot enter local playback")
+        let audioURL=dir.appendingPathComponent(try XCTUnwrap(entry.audioTrack?.relativeFileName))
+        try makeMP4Bytes(totalLength:128).write(to:audioURL)
+        try writeMediaFiles(for:second,in:store)
+        store.upsertEntry(second,persist:false)
+        let (_,variant)=try XCTUnwrap(store.verifiedExplicitLocalPlayback(bvid:entry.bvid,cid:entry.cid))
+        let (_,secondVariant)=try XCTUnwrap(store.verifiedExplicitLocalPlayback(bvid:second.bvid,cid:second.cid))
+        XCTAssertEqual(variant.videoURL,videoURL)
+        XCTAssertEqual(variant.audioURL,audioURL)
+        XCTAssertNil(store.verifiedExplicitLocalPlayback(bvid:"other",cid:entry.cid))
+        XCTAssertFalse(store.saveExplicitLocalProgress(entryID:entry.id,bvid:"other",videoURL:videoURL,audioURL:audioURL,time:90))
+        XCTAssertFalse(store.saveExplicitLocalProgress(entryID:entry.id,bvid:entry.bvid,videoURL:secondVariant.videoURL,audioURL:secondVariant.audioURL,time:90))
+        XCTAssertFalse(store.saveExplicitLocalProgress(entryID:entry.id,bvid:entry.bvid,videoURL:videoURL,audioURL:nil,time:90))
+        XCTAssertEqual(store.entry(id:entry.id)?.lastPlaybackPosition,42.5)
+        XCTAssertTrue(store.saveExplicitLocalProgress(entryID:entry.id,bvid:entry.bvid,videoURL:videoURL,audioURL:audioURL,time:90))
+        XCTAssertEqual(store.entry(id:entry.id)?.lastPlaybackPosition,90)
+        XCTAssertEqual(store.entry(id:second.id)?.lastPlaybackPosition,42.5)
+    }
+
     // MARK: - 8. Concurrency queue cap (maxConcurrentDownloads = 2)
 
     @MainActor
