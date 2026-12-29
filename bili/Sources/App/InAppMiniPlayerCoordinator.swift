@@ -438,15 +438,7 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         #endif
 
         if let existing = activeSession, existing.playerViewModel !== player {
-            if existing.recordsPlaybackHistory {
-                VideoDetailViewModel.flushPlaybackHistoryProgress(
-                    video: existing.video,
-                    cid: existing.selectedCID ?? existing.video.cid,
-                    resumeTime: existing.playerViewModel.currentTime,
-                    libraryStore: existing.libraryStore,
-                    api: existing.api
-                )
-            }
+            existing.flushOwnedHistory()
             existing.playerViewModel.stop(reason: .replacedByAnotherPlayer)
             ActivePlaybackCoordinator.shared.deactivate(existing.playerViewModel)
         }
@@ -520,15 +512,7 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         restoringToken = nil
 
         let player = session.playerViewModel
-        if flushHistory && session.recordsPlaybackHistory {
-            VideoDetailViewModel.flushPlaybackHistoryProgress(
-                video: session.video,
-                cid: session.selectedCID ?? session.video.cid,
-                resumeTime: player.currentTime,
-                libraryStore: session.libraryStore,
-                api: session.api
-            )
-        }
+        if flushHistory { session.flushOwnedHistory() }
         player.stop(reason: .navigation)
         ActivePlaybackCoordinator.shared.deactivate(player)
     }

@@ -41,6 +41,24 @@ import UIKit
         var liveRoom: LiveRoom? = nil
         var isRestoringUserInterface = false
         var hasPictureInPictureStarted = false
+        /// The retained player is itself the presentation owner. No new Catalog
+        /// receipt or native attempt is minted just because the detail is rebuilt.
+        var currentReferenceContext: ReferencePlaybackContext? {
+            guard liveRoom == nil, !playerViewModel.isTerminated,
+                  let context=playerViewModel.referencePlaybackContext,
+                  context.owns(ownerID:playerViewModel.referencePlaybackOwnerID),
+                  let manifest=context.currentPlan.manualManifest,
+                  manifest.bvid==video.bvid, manifest.cid==selectedCID
+            else{return nil}
+            return context
+        }
+        func flushOwnedHistory() {
+            guard recordsPlaybackHistory else{return}
+            if playerViewModel.saveReferenceHistoryProgress(playerViewModel.currentTime,
+                duration:playerViewModel.duration,bvid:video.bvid,cid:selectedCID) {return}
+            VideoDetailViewModel.flushPlaybackHistoryProgress(video:video,cid:selectedCID ?? video.cid,
+                resumeTime:playerViewModel.currentTime,libraryStore:libraryStore,api:api)
+        }
     }
     private let stagingHostView = SystemMiniPlayerStagingView()
     private(set) var activeSession: RetainedSession?
@@ -129,11 +147,7 @@ import UIKit
         player.onPictureInPictureDidStop = nil
         player.onPictureInPictureFailedToStart = nil
         player.restoreUserInterfaceForPictureInPictureStop = nil
-        if session.recordsPlaybackHistory {
-            VideoDetailViewModel.flushPlaybackHistoryProgress(
-                video: session.video, cid: session.selectedCID ?? session.video.cid, resumeTime: player.currentTime,
-                libraryStore: session.libraryStore, api: session.api)
-        }
+        session.flushOwnedHistory()
         player.stopPictureInPictureIfNeeded()
         if player.isPictureInPictureActive {
             player.pauseForNavigation()
@@ -307,7 +321,24 @@ import UIKit
         return scenes.filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
             .flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.flatMap(\.windows).first
     }
+    static func currentReferenceSession(bvid:String?,aid:Int?,explicitCID:Int?) -> RetainedSession? {
+        [InAppMiniPlayerCoordinator.shared.activeSession, Self.shared.activeSession].compactMap{$0}.first { session in
+            guard session.currentReferenceContext != nil,
+                  bvid != nil || aid != nil,
+                  bvid.map({$0==session.video.bvid}) ?? true,
+                  aid.map({$0==session.video.aid}) ?? true,
+                  explicitCID.map({$0==session.selectedCID}) ?? true else{return false}
+            return true
+        }
+    }
+    static func hasCurrentReferenceSession(for targetVideo:VideoItem,explicitCID:Int?=nil)->Bool {
+        currentReferenceSession(bvid:targetVideo.bvid.isEmpty ? nil:targetVideo.bvid,
+            aid:targetVideo.aid,explicitCID:explicitCID ?? targetVideo.cid) != nil
+    }
     static func matches(session: RetainedSession, targetVideo: VideoItem) -> Bool {
+        if session.playerViewModel.referencePlaybackContext != nil || MacReferencePlaybackMode.isEnabled {
+            guard session.currentReferenceContext != nil else{return false}
+        }
         if !targetVideo.bvid.isEmpty || !session.video.bvid.isEmpty {
             guard targetVideo.bvid == session.video.bvid else { return false }
         } else if let targetAID = targetVideo.aid, let sessionAID = session.video.aid {

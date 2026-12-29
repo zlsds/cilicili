@@ -914,6 +914,12 @@ extension UIApplication {
         didEnterMacReferenceRoute || activeMacReferenceReceipt != nil || activeMacReferencePending != nil ||
             playbackOptions.macReferenceReceipt != nil || playbackOptions.macReferencePending != nil
     }
+    func adoptCurrentReferenceRetainedContext(_ context: ReferencePlaybackContext) {
+        didEnterMacReferenceRoute=true
+        activeMacReferenceReceipt=context.receipt
+        activeMacReferencePlan=context.currentPlan
+        activeMacReferencePending=nil
+    }
     var startupPlayURLGeneration = 0
     nonisolated struct CloudHistoryResumeFetch: Sendable {
         let id = UUID()
@@ -960,9 +966,15 @@ extension UIApplication {
     var isPlaybackInvalidatedForNavigation = false {
         didSet { if isPlaybackInvalidatedForNavigation {
             detailStartupDemandFence.invalidate()
-            macReferenceReceipt?.retire()
-            activeMacReferencePending?.retire()
-            playbackOptions.macReferencePending?.retire()
+            let retainedReference=didTransferToSystemMiniPlayer && stablePlayerViewModel.map { player in
+                [InAppMiniPlayerCoordinator.shared.activeSession,SystemMiniPlayerCoordinator.shared.activeSession]
+                    .compactMap{$0}.contains{$0.playerViewModel===player && $0.currentReferenceContext?.receipt.id==macReferenceReceipt?.id}
+            }==true
+            if !retainedReference {
+                macReferenceReceipt?.retire()
+                activeMacReferencePending?.retire()
+                playbackOptions.macReferencePending?.retire()
+            }
             referenceContentSwitchTask?.cancel()
         } }
     }
