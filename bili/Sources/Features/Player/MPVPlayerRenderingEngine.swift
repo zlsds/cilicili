@@ -2911,6 +2911,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             _ handle: OpaquePointer,
             status: MPVAudioRecoveryEvent,
             audioURL: String?,
+            expectedTrackURL: String? = nil,
             reason: String? = nil,
             into batch: inout [MPVRuntimeEvent]
         ) {
@@ -2945,7 +2946,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
             }
             if trace != nil {
-                logAudioStartup(status.rawValue,fields:Self.audioStartupReadinessFields(handle,expected:targetURL),into:&batch)
+                let readinessFields = Self.audioStartupReadinessFields(handle, expected: expectedTrackURL ?? targetURL)
+                    + (expectedTrackURL != nil ? " logicalHost=\(Self.diagnosticAudioHost(targetURL))" : "")
+                logAudioStartup(status.rawValue, fields: readinessFields, into: &batch)
                 if didUnpauseImmediately { audioStartupTrace = nil }
             }
             let receiptFence=audioReceiptFence
@@ -3333,7 +3336,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 acceptedMobileLocalAudioOwner=local.owner
                 acceptedMobileLocalAudioSeekEpoch=local.owner.seekEpoch
                 logAudioStartup("experimentalLocalVerified",fields:"candidateHost=\(Self.diagnosticAudioHost(raw))",into:&batch)
-                finishAudioRecovery(handle,status:.primaryReady,audioURL:raw,into:&batch)
+                let attachedTrackURL = mobileLocalTokenURL?.absoluteString
+                finishAudioRecovery(handle,status:.primaryReady,audioURL:raw,expectedTrackURL:attachedTrackURL,into:&batch)
                 executeDeferredLocalAudioSeek(deferredSeek, handle: handle, into: &batch)
             case .rebuildInconclusive:
                 retireMobileLocalAudioToRawFallback(handle: handle, local: local, into: &batch)
@@ -5307,6 +5311,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 retireUnsubmittedAudioPreparation()
                 let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
                     rangeDescription:nil,underlyingDescription:underlying)
+                hasLoadedOrLoadingMedia=false
                 lastPlaybackFailureReason=reason;hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
                 isWaitingForExternalAudio=false;isWaitingForInitialExternalAudioOpen=false;externalAudioWaitDeadline=nil
                 throw CancellationError()
@@ -5332,6 +5337,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     // playback or a transport/codec penalty.
                     let reason=HLSBridgeFailureReason(layer:.local,category:.cancelled,statusCode:nil,urlHost:nil,
                         rangeDescription:nil,underlyingDescription:"startupSignedOwnerRetired")
+                    hasLoadedOrLoadingMedia=false
                     lastPlaybackFailureReason=reason
                     hasFailedCurrentMedia=true;lastErrorMessage=reason.playbackMessage
                     throw CancellationError()
@@ -5777,7 +5783,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             }
 
             if let initial=referenceRound,let context,let ownerPlayer=viewModel,
-               let fence=ownerPlayer.referenceOwnerFence(for:self) {
+               let fence=ownerPlayer.referenceOwnerFence(for:self,tracksPlaybackIntent:false) {
                 let initialColdProof=source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized
                 let ownerCurrent:@MainActor @Sendable(MacDeclaredPlaybackPlan)->Bool={[weak self,weak ownerPlayer,weak context] plan in
                     guard let self,let ownerPlayer,let context,self.referencePlaybackContext===context,
@@ -7684,6 +7690,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private func handleAppWillResignActive() {
         if tapAttempt != nil || activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil || referenceAudioAdmission != nil || referenceReadyTransportAuthority != nil {
             invalidateTapMeasurement(reason: "inactive")
+        } else {
+            videoRangeRelay?.discardVideoStartupHandoff()
         }
         // Keep video output alive across transient inactive overlays (Control Center,
         // Notification Center, Face ID, permission alerts). GPU suspension runs
@@ -8123,7 +8131,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         isLiveScrubInFlight = false
     }
 
-    private func cancelLiveScrubPreview() {
+    func cancelLiveScrubPreview() {
         liveScrubGeneration &+= 1
         isLiveScrubInFlight = false
         pendingLiveScrubTarget = nil

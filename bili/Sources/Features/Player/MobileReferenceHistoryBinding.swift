@@ -15,6 +15,8 @@ import Foundation
     private let local: MacLocalHistory
     private let lane = SharedPlaybackHistoryProgressLane()
     private var recorded = false
+    private var pendingPresentedRecord = false
+    private var deferredRecordTask: Task<Void, Never>?
     private var submittedInitial = false
     private let explicitResumeAuthorization: (@Sendable () -> Bool)?
     private(set) var nativeInitialAuthorization: (@Sendable () -> Bool)?
@@ -79,13 +81,32 @@ import Foundation
     /// Same scoped local storage and one cloud progress lane as Mac. Called
     /// only for an actual presented stable player. Scope/owner revocation
     /// must never fall through to the old iOS publishing path.
-    func recordPresented() {
-        guard !recorded, isCurrent, let owner = writeOwner,
-              catalog.historyWriteOwner() == owner else { return }
+    @discardableResult private func performLocalRecordIfNeeded() -> Bool {
+        deferredRecordTask?.cancel()
+        deferredRecordTask = nil
+        pendingPresentedRecord = false
+        guard !recorded else { return true }
+        guard isCurrent, let owner = writeOwner,
+              catalog.historyWriteOwner() == owner else { return false }
         recorded = local.record(movie: movie, cid: cid, playbackID: mediaID, scope: owner.scope)
+        return recorded
+    }
+
+    func recordPresented() {
+        guard !recorded, !pendingPresentedRecord, isCurrent, let owner = writeOwner,
+              catalog.historyWriteOwner() == owner else { return }
+        pendingPresentedRecord = true
+        deferredRecordTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, !Task.isCancelled else { return }
+            _ = self.performLocalRecordIfNeeded()
+        }
     }
 
     func saveProgress(_ time: Double, duration: Double?,closing:Bool=false) {
+        if !recorded, pendingPresentedRecord {
+            _ = performLocalRecordIfNeeded()
+        }
         guard recorded, isCurrent, let owner = writeOwner,
               catalog.historyWriteOwner() == owner,
               !coordinator.hasLate,

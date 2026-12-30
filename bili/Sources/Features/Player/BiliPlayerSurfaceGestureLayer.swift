@@ -916,7 +916,12 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     viewModel.cancelUserScrubInteraction()
                     viewModel.playbackClock.clearSeekPreview()
                     resetPreparedScrubProgress()
-                }, onHorizontalSeekCancelPendingChanged: { seekPreviewModel.setCancellationPending($0) },
+                }, onHorizontalSeekCancelPendingChanged: { cancelPending in
+                    seekPreviewModel.setCancellationPending(cancelPending)
+                    if cancelPending {
+                        viewModel.cancelLiveScrubPreview()
+                    }
+                },
                 threeZoneVerticalGestureEnabled: threeZoneVerticalGestureOverride
                     ?? dependencies.libraryStore.playerThreeZoneVerticalGestureEnabled,
                 pinchFullscreenGestureEnabled: pinchFullscreenGestureOverride
@@ -1435,7 +1440,9 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                     isHorizontalSeekCancelPending = cancelPending
                     parent.onHorizontalSeekCancelPendingChanged(cancelPending)
                 }
-                parent.onHorizontalSeekChanged(progress, velocity.x)
+                if !cancelPending {
+                    parent.onHorizontalSeekChanged(progress, velocity.x)
+                }
             case .adjusting(let target, let initialValue, _):
                 guard size.height > 0 else { return }
                 let progress = Double(-translation.y / size.height)

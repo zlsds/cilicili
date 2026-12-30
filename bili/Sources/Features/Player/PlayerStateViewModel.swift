@@ -860,21 +860,34 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let explicitSeek:UInt64
         let wantsAutoplay:Bool
         let allowsPlatformPiP:Bool
+        let tracksPlaybackIntent:Bool
     }
-    func referenceOwnerFence(for candidate:PlayerRenderingEngine,allowsPlatformPiP:Bool=false)->ReferenceOwnerFence? {
+    func referenceOwnerFence(
+        for candidate:PlayerRenderingEngine,
+        allowsPlatformPiP:Bool=false,
+        tracksPlaybackIntent:Bool=true
+    )->ReferenceOwnerFence? {
         guard engine===candidate,!isTerminated,ActivePlaybackCoordinator.shared.isActive(self),
               referencePlaybackContext?.owns(ownerID:referencePlaybackOwnerID)==true,
               !isStandbyPrewarm,allowsPlatformPiP || !isPictureInPictureActive else{return nil}
         return .init(ownerID:referencePlaybackOwnerID,engineID:ObjectIdentifier(engine),
             preparationGeneration:mediaPreparationGeneration,callbackGeneration:engineCallbackGeneration,
-            intentEpoch:referenceIntentEpoch,userSeek:lastUserSeekAt,explicitPause:explicitPauseGeneration,
-            explicitSeek:explicitSeekGeneration,wantsAutoplay:wantsAutoplay,allowsPlatformPiP:allowsPlatformPiP)
+            intentEpoch:referenceIntentEpoch,userSeek:lastUserSeekAt,
+            explicitPause:tracksPlaybackIntent ? explicitPauseGeneration : 0,
+            explicitSeek:explicitSeekGeneration,
+            wantsAutoplay:tracksPlaybackIntent ? wantsAutoplay : false,
+            allowsPlatformPiP:allowsPlatformPiP,
+            tracksPlaybackIntent:tracksPlaybackIntent)
     }
     /// Same-owner surface attachment during cold preparation is expected.
     /// Engine/prepare/callback generation and intent/seek, not view geometry,
     /// own the verified backend request; the native surface has its own gate.
     func referenceOwnerFenceIsCurrent(_ fence:ReferenceOwnerFence,for candidate:PlayerRenderingEngine)->Bool {
-        referenceOwnerFence(for:candidate,allowsPlatformPiP:fence.allowsPlatformPiP)==fence
+        referenceOwnerFence(
+            for:candidate,
+            allowsPlatformPiP:fence.allowsPlatformPiP,
+            tracksPlaybackIntent:fence.tracksPlaybackIntent
+        )==fence
     }
     func commitReferenceRecoveredSource(expected:PlayerStreamSource,replacement:PlayerStreamSource,
                                         fence:ReferenceOwnerFence,engine candidate:PlayerRenderingEngine)->Bool {
@@ -1430,6 +1443,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var liveScrubPreviewTask: Task<Void, Never>?
     @ObservationIgnored private var liveScrubPreviewGeneration = 0
     @ObservationIgnored private var lastLiveScrubDispatchedAt: CFTimeInterval = 0
+    @ObservationIgnored private var userScrubOriginTime: TimeInterval?
+    @ObservationIgnored private var didDispatchLiveScrubPreview = false
     @ObservationIgnored private var deferredStartupResumeTask: Task<Void, Never>?
     @ObservationIgnored private var startupResumeRetryTask: Task<Void, Never>?
     @ObservationIgnored private var startupResumeRetryGeneration = 0
@@ -5249,12 +5264,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         clearActiveUserScrubInteraction()
     }
-    private func cancelLiveScrubPreview() {
+    func cancelLiveScrubPreview() {
         pendingLivePreview = nil
         lastLiveScrubDispatchedAt = 0
         liveScrubPreviewGeneration &+= 1
         liveScrubPreviewTask?.cancel()
         liveScrubPreviewTask = nil
+        engine.cancelLiveScrubPreview()
     }
     func updateLiveScrubPreview(toProgress progress: Double, horizontalVelocity: CGFloat = 0) {
         guard !isTerminated, isUserSeeking, usesNativePlaybackSurfaceController, engine.hasMedia else { return }
@@ -5287,11 +5303,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
         lastLiveScrubDispatchedAt = CACurrentMediaTime()
         // The decoder may preview only buffered media; release still uses the exact seek path.
         guard engine.isTimeBuffered(target.progress * target.duration) else { return }
+        didDispatchLiveScrubPreview = true
         engine.scrubLivePreview(toProgress: target.progress, duration: target.duration)
     }
     private func clearActiveUserScrubInteraction() {
         activeUserScrubSource = nil
         activeUserScrubStartedAt = nil
+        userScrubOriginTime = nil
+        didDispatchLiveScrubPreview = false
     }
     private func recordScrubInteraction(source: PlayerScrubInteractionSource, result: String, progress: Double? = nil,
         elapsedMilliseconds: Double? = nil) {
@@ -5708,6 +5727,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
             scrubSeekTask = nil
             priorCommit.cancel()
         }
+        if !isUserSeeking || userScrubOriginTime == nil {
+            let snapshotTime = engine.snapshot(durationHint: durationHint).currentTime
+            let originTime = snapshotTime.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? currentTime
+            userScrubOriginTime = originTime.isFinite ? max(originTime, 0) : nil
+            didDispatchLiveScrubPreview = false
+        }
         if !isUserSeeking || scrubExternalAudioEpoch == nil {
             scrubExternalAudioEpoch = currentScrubExternalAudioEpoch
         }
@@ -5739,6 +5764,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let externalAudioEpoch = scrubExternalAudioEpoch
         let scrubSource = activeUserScrubSource
         let scrubElapsed = activeUserScrubStartedAt.map { PlayerMetricsLog.elapsedMilliseconds(since: $0) }
+        let originTimeToRestore = didDispatchLiveScrubPreview ? userScrubOriginTime : nil
         cancelScrubSeekTasks(resetUserSeeking: false)
         cancelDeferredBufferingIndicator()
         cancelSeekRecoveryTracking()
@@ -5748,6 +5774,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isBuffering = false
         shouldResumePlaybackAfterUserScrub = false
         clearActiveUserScrubInteraction()
+        let restoredOriginTime: TimeInterval?
+        if let originTimeToRestore, engine.hasMedia {
+            restoredOriginTime = engine.seek(toTime: originTimeToRestore)
+        } else {
+            restoredOriginTime = nil
+        }
         engine.setTemporaryAudioSuppressed(false)
         if let scrubSource {
             recordScrubInteraction(source: scrubSource, result: "cancel", elapsedMilliseconds: scrubElapsed)
@@ -5760,6 +5792,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
             playbackPhase = .paused
             refreshPlaybackState()
             invalidatePictureInPicturePlaybackState()
+        }
+        if let restoredOriginTime {
+            _ = updatePlaybackTime(restoredOriginTime, force: true, countsAsNaturalPlayback: false, isExplicitSeek: false)
         }
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded(force: true)
@@ -6358,6 +6393,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
             } catch {
                 if error is ReferencePlatformPreparationRetired {
                     self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
+                    if self.isPreparing {
+                        self.isPreparing = false
+                        if !self.wantsAutoplay, !self.isPlaying, self.errorMessage == nil {
+                            self.playbackPhase = .paused
+                        }
+                    }
                     return
                 }
                 let stillAuthorized = isDetachedMPVPrepare

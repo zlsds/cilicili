@@ -275,6 +275,8 @@ struct HomeFeedLaunchConfiguration {
     /// Card taps only: lets the root honor the home video playback mode for the current feed (Issue #78).
     /// Startup auto-open keeps `onVideoSelect`.
     var onFeedVideoSelect: ((VideoItem, HomeFeedMode) -> Void)? = nil
+    /// Card taps with the clicked page's view model so multi-page Home pagers validate against the tapped page.
+    var onFeedVideoSelectWithViewModel: ((VideoItem, HomeFeedMode, HomeViewModel) -> Void)? = nil
     /// Opens the dedicated 「视频流」 vertical swipe-feed mode from the Home switcher menu.
     var onOpenPortraitStream: (() -> Void)? = nil
 }
@@ -599,13 +601,24 @@ struct HomeFeedScreenContent: View {
     }
     private func contentActions() -> HomeFeedContentActions {
         let dependencies = self.dependencies
-        let feedVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onFeedVideoSelect.map { select in
-            { [viewModel, actionStore] video in
-                let intent=StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
-                actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
-                StartupAcceptedActionContext.$intent.withValue(intent){select(video,viewModel.mode)}
+        let feedVideoSelect: ((VideoItem) -> Void)? =
+            launchConfiguration.onFeedVideoSelectWithViewModel.map { select in
+                { [viewModel, actionStore] video in
+                    let intent = StartupTapMeasurementLedger.shared.begin(
+                        bvid: video.bvid, cid: video.cid, source: "homeCard")
+                    actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
+                    StartupAcceptedActionContext.$intent.withValue(intent) {
+                        select(video, viewModel.mode, viewModel)
+                    }
+                }
             }
-        }
+            ?? launchConfiguration.onFeedVideoSelect.map { select in
+                { [viewModel, actionStore] video in
+                    let intent=StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
+                    actionStore.preload.pauseVisiblePreload(preserving: video.bvid)
+                    StartupAcceptedActionContext.$intent.withValue(intent){select(video,viewModel.mode)}
+                }
+            }
         let defaultVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onVideoSelect.map { select in
             { [actionStore] video in
                 let intent=StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")

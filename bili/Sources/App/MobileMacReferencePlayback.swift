@@ -365,6 +365,14 @@ nonisolated enum MacReferencePlaybackMode {
         speculativeOwner=nil
         if let producer=ticket.producerID{catalog.cancelExactStartupSpeculation(key:ticket.key,ownerID:producer)}
     }
+    func retireEarlyDASHReservation(for owner:UUID,receipt:MobileMacReferencePlaybackReceipt?=nil) {
+        guard owns(owner) else{return}
+        activeEarlyDASHReservation?.retireBeforeNativeTransfer()
+        activeEarlyDASHReservation=nil
+        if let receipt,receipt.id==owner {
+            receipt.earlyDASHReservation=nil
+        }
+    }
     func retire(_ owner:UUID) {
         guard activeOwner==owner,activeAuthority?.id==owner else{return}
         activeAuthority?.retire();activeAuthority=nil
@@ -573,7 +581,7 @@ nonisolated enum MacReferencePlaybackMode {
                 let reservation=SharedReferenceEarlyDASHReservation.start(plan:plan,mediaID:owner,
                     foregroundProof:receipt.referenceColdPrepareAuthorized,securityOwner:receipt.makeNativeSecurityOwner(api:api),
                     ownerCurrent:confirmed.ownerIsCurrent(),foregroundRetirement:UIApplication.willResignActiveNotification,
-                    onForegroundRetired:{[weak self] in self?.retire(owner)})
+                    onForegroundRetired:{[weak self,weak receipt] in self?.retireEarlyDASHReservation(for:owner,receipt:receipt)})
                 receipt.earlyDASHReservation=reservation
                 activeEarlyDASHReservation=reservation
             }

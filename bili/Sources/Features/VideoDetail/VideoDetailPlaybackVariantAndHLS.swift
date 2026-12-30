@@ -628,8 +628,11 @@ extension VideoDetailViewModel {
         trackBackgroundTask(Task(priority:.utility){[weak self] in
             guard let self else{return}
             if self.stablePlayerViewModel?.wantsAutoplay==true {
-                _=await self.waitForPlaybackStartupReleaseBounded(acceptsFailure:true,
+                let release=await self.waitForPlaybackStartupReleaseBounded(acceptsFailure:true,
                     timeoutNanoseconds:MacStartupSidecarGate.deadlineNanoseconds)
+                if release == .firstFrame {
+                    try? await Task.sleep(nanoseconds:150_000_000)
+                }
             }
             guard !Task.isCancelled,!self.isPlaybackInvalidatedForNavigation,
                   self.macReferenceReceipt===receipt,receipt.isCurrentScope(),

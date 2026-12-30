@@ -1436,6 +1436,7 @@ extension VideoDetailViewModel {
             playbackCompletionTask = nil
             playbackCompletionTaskToken = nil
         }
+        let preservedPageSwitchIntent = currentPlaybackIntent()
         captureVideoListenPlaybackIntentForContentSwitch()
         isPlaybackInvalidatedForNavigation = false
         cancelBackgroundTasks()
@@ -1445,6 +1446,7 @@ extension VideoDetailViewModel {
         didResolveCloudHistoryResume = true
         selectedCID = page.cid
         resetPlaybackStateForSelectedPage()
+        pendingPageSwitchPlaybackIntent = preservedPageSwitchIntent
         startPagePlayURLLoadTask { vm, token in vm.pageLoadingToken == token && vm.selectedCID == page.cid }
     }
     func resetPlaybackStateForSelectedPage() {
@@ -1537,6 +1539,7 @@ extension VideoDetailViewModel {
         selectedCID = targetCID
         hasResolvedDetailMetadata = true
         manuallySelectedPageCID = nil
+        pendingPageSwitchPlaybackIntent = nil
         didResolveCloudHistoryResume = didResolveResume
         pendingPlaybackHistoryResumeTime = nil
         pendingPlaybackHistoryResumeCID = nil

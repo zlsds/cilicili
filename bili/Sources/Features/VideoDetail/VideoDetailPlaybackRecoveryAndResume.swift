@@ -1971,9 +1971,12 @@ extension VideoDetailViewModel {
     func currentPlaybackIntent() -> Bool {
         if let pendingAutomaticPlaybackIntent { return pendingAutomaticPlaybackIntent }
         if let pendingVideoListenPlaybackIntent { return pendingVideoListenPlaybackIntent }
-        guard let player = stablePlayerViewModel else { return libraryStore.videoDetailAutoplayEnabled }
-        let snapshot = player.playbackSnapshot()
-        return player.wantsAutoplay || player.isPlaying || snapshot.isPlaying
+        if let player = stablePlayerViewModel {
+            let snapshot = player.playbackSnapshot()
+            return player.wantsAutoplay || player.isPlaying || snapshot.isPlaying
+        }
+        if let pendingPageSwitchPlaybackIntent { return pendingPageSwitchPlaybackIntent }
+        return libraryStore.videoDetailAutoplayEnabled
     }
     func updateResumeDiagnostics(
         source: String, targetTime: TimeInterval?, cid: Int?, status: String, reason: String,
