@@ -2286,6 +2286,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             }, onCommitTab: { [weak self] targetTab in self?.commitHorizontalTabSwipe(to: targetTab) })
     }()
     private var isSplitSheetContainerInstalled = false
+    private var lastReportedInlineOverlayActive = false
     private lazy var splitSheetContainer: VideoDetailSplitColumnSheetContainerController = {
         VideoDetailSplitColumnSheetContainerController(
             overlay: splitColumnOverlay, viewModel: viewModel, dependencies: dependencies, submitReply: submitReply,
@@ -2388,6 +2389,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             }
         }
         syncSplitSheetCommentThread()
+        bindCompactOverlayVisibility()
         horizontalTabSwipeController.attach(to: view)
         runtimeSettings.$snapshot.map(\.swipeTabSwitchEnabled).removeDuplicates().receive(on: RunLoop.main).sink {
             [weak self] isEnabled in
@@ -2590,14 +2592,46 @@ struct VideoRotationFrameReportFloatingWindow: View {
             contentModel.updatePageColorScheme(colorScheme)
         }
     }
+    private func bindCompactOverlayVisibility() {
+        splitColumnOverlay.$commentDialogSheet.receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.syncInlineOverlayVisibility()
+        }.store(in: &cancellables)
+        splitColumnOverlay.$hasActiveModalCommentComposer.receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.syncInlineOverlayVisibility()
+        }.store(in: &cancellables)
+        splitColumnOverlay.$inlineComposer.receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            if self.splitColumnOverlay.inlineComposer != nil, self.contentModel.isTwoColumnSplitActive {
+                self.ensureSplitSheetContainerInstalledIfNeeded()
+            }
+            self.syncInlineOverlayVisibility()
+        }.store(in: &cancellables)
+        syncInlineOverlayVisibility()
+    }
+    private func syncInlineOverlayVisibility() {
+        let hasCommentThreadSheet: Bool
+        if case .commentThread = sheetRoute.wrappedValue {
+            hasCommentThreadSheet = true
+        } else {
+            hasCommentThreadSheet = false
+        }
+        let isActive = VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
+            hasInstalledSplitInlineComposer: isSplitSheetContainerInstalled && splitSheetContainer.hasVisibleOverlay,
+            hasActiveModalCommentComposer: splitColumnOverlay.hasActiveModalCommentComposer,
+            hasCommentDialogSheet: splitColumnOverlay.commentDialogSheet != nil,
+            hasCommentThreadSheet: hasCommentThreadSheet)
+        guard isActive != lastReportedInlineOverlayActive else { return }
+        lastReportedInlineOverlayActive = isActive
+        contentModel.setHasActiveInlineOverlay(isActive)
+    }
     private func ensureSplitSheetContainerInstalledIfNeeded() {
         guard !isSplitSheetContainerInstalled else { return }
         isSplitSheetContainerInstalled = true
         addChild(splitSheetContainer)
         splitSheetContainer.view.frame = contentModel.splitContentFrame
         splitSheetContainer.view.isHidden = !contentModel.isTwoColumnSplitActive
-        splitSheetContainer.onOverlayVisibilityChange = { [weak self] isVisible in
-            self?.contentModel.setHasActiveInlineOverlay(isVisible)
+        splitSheetContainer.onOverlayVisibilityChange = { [weak self] _ in
+            self?.syncInlineOverlayVisibility()
         }
         view.addSubview(splitSheetContainer.view)
         splitSheetContainer.didMove(toParent: self)
@@ -2671,6 +2705,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         } else if isSplitSheetContainerInstalled {
             splitSheetContainer.updateCommentThreadPresentation(nil)
         }
+        syncInlineOverlayVisibility()
     }
     private func makeRootView() -> VideoDetailSwiftUIContainer {
         VideoDetailSwiftUIContainer(

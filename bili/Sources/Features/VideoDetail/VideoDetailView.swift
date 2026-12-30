@@ -205,6 +205,20 @@ nonisolated enum VideoDetailInitialPushOptimizationPolicy {
     ) -> Bool {
         isTwoColumnSplitActive || hasActiveSplitSheetRoute
     }
+
+    /// Unified inline-overlay visibility predicate shared between compact portrait (where
+    /// `splitSheetContainer` stays lazily uninstalled) and split-column iPad/Duo mode.
+    static func hasActiveInlineOverlay(
+        hasInstalledSplitInlineComposer: Bool,
+        hasActiveModalCommentComposer: Bool,
+        hasCommentDialogSheet: Bool,
+        hasCommentThreadSheet: Bool
+    ) -> Bool {
+        hasInstalledSplitInlineComposer
+            || hasActiveModalCommentComposer
+            || hasCommentDialogSheet
+            || hasCommentThreadSheet
+    }
 }
 
 private struct VideoDetailInitialContent: View {
