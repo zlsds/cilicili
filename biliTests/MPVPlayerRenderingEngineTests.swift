@@ -755,7 +755,7 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         XCTAssertTrue(gate.isClaimed)
     }
 
-    func testNativeStartupTapQualifierSeedsBaselineBeforeRestartAndArmsImmediatelyOnAdvancingRestart() {
+    func testNativeStartupTapQualifierRejectsPreRestartSeedAndNonZeroInitialPTSFrame0() {
         let attempt = UUID()
         let t0: CFTimeInterval = 2_000.0
         let intent = StartupTapIntent(id: UUID(), bvid: "BV1rR27zHEbV", cid: 222, at: t0, source: "macLink")
@@ -770,51 +770,74 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         var qualifier = MPVNativeStartupTapQualifier()
         qualifier.begin(context)
 
-        // Pre-restart FILE_LOADED / unpause seeds baseline=0.0 WITHOUT arming the gate.
+        // Pre-restart / pre-reconfig FILE_LOADED MUST NOT seed baseline (P1-3 guardrail).
         XCTAssertFalse(qualifier.seedBaselineIfNeeded(
-            position: 0.0, generation: 3, fileLoaded: false, seekPending: false, seekEpoch: 0))
-        XCTAssertFalse(qualifier.seedBaselineIfNeeded(
-            position: 0.0, generation: 3, fileLoaded: true, seekPending: true, seekEpoch: 0))
-        XCTAssertFalse(qualifier.seedBaselineIfNeeded(
-            position: 0.0, generation: 3, fileLoaded: true, seekPending: false, seekEpoch: 1))
-        XCTAssertTrue(qualifier.seedBaselineIfNeeded(
             position: 0.0, generation: 3, fileLoaded: true, seekPending: false, seekEpoch: 0))
-        XCTAssertFalse(gate.isArmed)
-        XCTAssertTrue(qualifier.isActive)
-
-        // Still blocked until videoReconfigured + sawPlaybackRestart + unpaused + not coreIdle + audioReady.
         qualifier.videoReconfigured = true
         qualifier.videoWidth = 1920
         qualifier.videoHeight = 1080
+        XCTAssertFalse(qualifier.seedBaselineIfNeeded(
+            position: 0.0, generation: 3, fileLoaded: true, seekPending: false, seekEpoch: 0),
+            "Must not seed baseline before sawPlaybackRestart")
+        XCTAssertNil(qualifier.qualification.baseline)
+        XCTAssertFalse(gate.isArmed)
+
+        // Non-zero initial PTS (0.033s) on PLAYBACK_RESTART seeds baseline without falsely arming on frame 0.
+        qualifier.sawPlaybackRestart = true
         qualifier.isPaused = false
         qualifier.isCoreIdle = false
         qualifier.isPausedForCache = false
         XCTAssertNil(qualifier.observe(
             position: 0.033, generation: 3, fileLoaded: true, audioReady: true,
-            seekPending: false, seekEpoch: 0, at: t0 + 0.10, source: "nativeTimePos"))
+            seekPending: false, seekEpoch: 0, at: t0 + 0.115, source: "nativeRestart"))
+        XCTAssertEqual(qualifier.qualification.baseline, 0.033)
         XCTAssertFalse(gate.isArmed)
 
-        // When PLAYBACK_RESTART arrives with timePos already at 0.033s (> baseline 0.0 + 0.001),
-        // qualifier arms immediately at exact monotonic restartAt instead of consuming Frame #1 as baseline.
-        qualifier.sawPlaybackRestart = true
-        let restartAt = t0 + 0.115
+        // Only a subsequent genuinely advancing frame (> 0.033 + 0.001) arms the gate at real nativeAt.
+        let advanceAt = t0 + 0.135
         let armed = qualifier.observe(
-            position: 0.033, generation: 3, fileLoaded: true, audioReady: true,
-            seekPending: false, seekEpoch: 0, at: restartAt, source: "nativeRestart")
-        XCTAssertEqual(armed?.armedAt, restartAt)
-        XCTAssertEqual(armed?.nativeAt, restartAt)
-        XCTAssertEqual(armed?.observationSource, "nativeRestart")
+            position: 0.066, generation: 3, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: advanceAt, source: "nativePoll")
+        XCTAssertEqual(armed?.armedAt, advanceAt)
+        XCTAssertEqual(armed?.nativeAt, advanceAt)
+        XCTAssertEqual(armed?.observationSource, "nativePoll")
         XCTAssertTrue(gate.isArmed)
         XCTAssertFalse(qualifier.isActive)
-        // StartupDrawableQualification.acceptsDrawable still strictly rejects pre-arm presentations.
-        XCTAssertNil(gate.evaluatePresentation(presentedAt: restartAt - 0.001, observedAt: restartAt + 0.005))
-        XCTAssertNotNil(gate.evaluatePresentation(presentedAt: restartAt + 0.005, observedAt: restartAt + 0.006))
+        XCTAssertNil(gate.evaluatePresentation(presentedAt: advanceAt - 0.001, observedAt: advanceAt + 0.005))
+        XCTAssertNotNil(gate.evaluatePresentation(presentedAt: advanceAt + 0.005, observedAt: advanceAt + 0.006))
+
+        // Post-restart baseline seeding (when restart < audioReady) succeeds once videoReconfigured + sawPlaybackRestart.
+        let attempt2 = UUID()
+        let gate2 = MPVStartupTapPresentationGate(attempt: attempt2)
+        var qualifier2 = MPVNativeStartupTapQualifier()
+        qualifier2.begin(MPVNativeStartupTapContext(
+            intent: intent, attempt: attempt2, generation: 4, seek: 0, expiresAt: t0 + 30, gate: gate2))
+        qualifier2.videoReconfigured = true
+        qualifier2.videoWidth = 1920
+        qualifier2.videoHeight = 1080
+        qualifier2.sawPlaybackRestart = true
+        XCTAssertFalse(qualifier2.seedBaselineIfNeeded(
+            position: 0.0, generation: 4, fileLoaded: true, seekPending: true, seekEpoch: 0))
+        XCTAssertFalse(qualifier2.seedBaselineIfNeeded(
+            position: 0.0, generation: 4, fileLoaded: true, seekPending: false, seekEpoch: 1))
+        XCTAssertTrue(qualifier2.seedBaselineIfNeeded(
+            position: 0.0, generation: 4, fileLoaded: true, seekPending: false, seekEpoch: 0))
+        XCTAssertFalse(gate2.isArmed)
+        qualifier2.isPaused = false
+        qualifier2.isCoreIdle = false
+        let advanceAt2 = t0 + 0.145
+        let armed2 = qualifier2.observe(
+            position: 0.033, generation: 4, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: advanceAt2, source: "nativePoll")
+        XCTAssertEqual(armed2?.armedAt, advanceAt2)
+        XCTAssertTrue(gate2.isArmed)
     }
 
     func testStandbyHandlePolicyWarmthAdoptionStaleTTLAndFailureSafety() {
-        // Only warm when active foreground MPV without an already-active player or unit-test host.
+        // Only warm when active foreground MPV without an active player, active drain, pending standby shutdown, or unit-test host.
         XCTAssertTrue(MPVStandbyHandlePolicy.shouldWarm(
-            isAppActive: true, enginePreference: .mpv, isRunningUnitTests: false, hasActivePlayer: false))
+            isAppActive: true, enginePreference: .mpv, isRunningUnitTests: false,
+            hasActivePlayer: false, activeDrainCount: 0, pendingStandbyShutdownCount: 0))
         XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
             isAppActive: false, enginePreference: .mpv, isRunningUnitTests: false, hasActivePlayer: false))
         XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
@@ -823,6 +846,14 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
             isAppActive: true, enginePreference: .mpv, isRunningUnitTests: true, hasActivePlayer: false))
         XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
             isAppActive: true, enginePreference: .mpv, isRunningUnitTests: false, hasActivePlayer: true))
+        XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
+            isAppActive: true, enginePreference: .mpv, isRunningUnitTests: false,
+            hasActivePlayer: false, activeDrainCount: 1, pendingStandbyShutdownCount: 0),
+            "Must never warm concurrently with a draining active player")
+        XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
+            isAppActive: true, enginePreference: .mpv, isRunningUnitTests: false,
+            hasActivePlayer: false, activeDrainCount: 0, pendingStandbyShutdownCount: 1),
+            "Must never warm concurrently with a discarding standby handle")
 
         let cfg = MPVStandbyHandlePolicy.Config(
             forceHardwareDecode: true, displayFPSOverride: "120", prefersConservativePlayback: false)
@@ -867,6 +898,23 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
             isTwoColumnSplitActive: true, hasActiveSplitSheetRoute: false))
         XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.shouldInstallSplitSheetContainer(
             isTwoColumnSplitActive: false, hasActiveSplitSheetRoute: true))
+
+        // Compact portrait inline-overlay visibility remains accurate even without splitSheetContainer installed (P1-2).
+        XCTAssertFalse(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
+            hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: false,
+            hasCommentDialogSheet: false, hasCommentThreadSheet: false))
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
+            hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: true,
+            hasCommentDialogSheet: false, hasCommentThreadSheet: false))
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
+            hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: false,
+            hasCommentDialogSheet: true, hasCommentThreadSheet: false))
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
+            hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: false,
+            hasCommentDialogSheet: false, hasCommentThreadSheet: true))
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
+            hasInstalledSplitInlineComposer: true, hasActiveModalCommentComposer: false,
+            hasCommentDialogSheet: false, hasCommentThreadSheet: false))
     }
 
     func testIOSAudioBufferOptionLazyScaletempo2AndAudioSessionPrewarmGuard() {

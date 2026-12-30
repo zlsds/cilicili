@@ -1270,9 +1270,13 @@ nonisolated enum MPVStandbyHandlePolicy {
         isAppActive: Bool,
         enginePreference: PlaybackEnginePreference,
         isRunningUnitTests: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
-        hasActivePlayer: Bool = false
+        hasActivePlayer: Bool = false,
+        activeDrainCount: Int = 0,
+        pendingStandbyShutdownCount: Int = 0
     ) -> Bool {
-        guard isAppActive, !isRunningUnitTests, !hasActivePlayer else { return false }
+        guard isAppActive, !isRunningUnitTests, !hasActivePlayer,
+              activeDrainCount == 0, pendingStandbyShutdownCount == 0
+        else { return false }
         return enginePreference == .mpv
     }
 
@@ -1342,10 +1346,11 @@ nonisolated struct MPVNativeStartupTapQualifier: Sendable {
         armedContext = nil
     }
 
-    /// Seed the initial position baseline (e.g. `0.0` at `FILE_LOADED` or right before
-    /// unpause) without ever arming the presentation gate. Arming still strictly requires
-    /// `isVideoReadyForQualification` (`sawPlaybackRestart && !isPaused && !isCoreIdle`)
-    /// plus a strictly greater `position > baseline + 0.001` observed at real `CACurrentMediaTime()`.
+    /// Seed the initial position baseline ONLY once video output is reconfigured and
+    /// `PLAYBACK_RESTART` has already occurred (matching `@MainActor` `tapQualification.seedBaseline`),
+    /// without ever arming the presentation gate. Prevents streams with non-zero initial PTS
+    /// (e.g. `0.033s`) or small initial offsets (`0.1 < resumeTime <= 0.25`) from falsely arming
+    /// on frame 0 without genuine frame-to-frame progression.
     @discardableResult
     mutating func seedBaselineIfNeeded(
         position: Double,
@@ -1359,6 +1364,7 @@ nonisolated struct MPVNativeStartupTapQualifier: Sendable {
               generation == context.generation,
               seekEpoch == 0, !seekPending,
               fileLoaded,
+              sawPlaybackRestart, videoReconfigured, videoWidth > 1, videoHeight > 1,
               position.isFinite, position >= 0
         else { return false }
         return qualification.seedBaseline(position: position, videoReady: true)
@@ -3164,15 +3170,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             let fileLoaded = fileLoadedGeneration == generation && cacheMeta.0
             let nativeAt = CACurrentMediaTime()
-            if !nativeStartupTap.isVideoReadyForQualification {
-                nativeStartupTap.seedBaselineIfNeeded(
-                    position: position,
-                    generation: generation,
-                    fileLoaded: fileLoaded,
-                    seekPending: cacheMeta.1,
-                    seekEpoch: cacheMeta.2)
-                return
-            }
             guard let armed = nativeStartupTap.observe(
                 position: position,
                 generation: generation,
@@ -4853,6 +4850,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
         private var entry: Entry?
         private var postCloseWarmTask: Task<Void, Never>?
+        private var pendingStandbyShutdownCount = 0
         private var observers: [NSObjectProtocol] = []
 
         private init() {
@@ -4893,21 +4891,27 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             guard MPVStandbyHandlePolicy.shouldWarm(
                 isAppActive: isAppActive,
                 enginePreference: enginePreference,
-                hasActivePlayer: hasActivePlayer)
+                hasActivePlayer: hasActivePlayer,
+                activeDrainCount: MPVRuntimeDrainCoordinator.shared.activeDrainCount,
+                pendingStandbyShutdownCount: pendingStandbyShutdownCount)
             else { return }
             let config = Self.currentConfig()
             let now = CACurrentMediaTime()
-            if let existing = entry,
-               MPVStandbyHandlePolicy.canAdopt(
-                   entryConfig: existing.config,
-                   requestedConfig: config,
-                   createdAt: existing.createdAt,
-                   now: now,
-                   didFailInit: existing.bridge.didFailStandbyInit)
-            {
+            if let existing = entry {
+                if MPVStandbyHandlePolicy.canAdopt(
+                    entryConfig: existing.config,
+                    requestedConfig: config,
+                    createdAt: existing.createdAt,
+                    now: now,
+                    didFailInit: existing.bridge.didFailStandbyInit)
+                {
+                    return
+                }
+                // Discard expired/mismatched/failed standby cleanly and do NOT race a brand-new
+                // MoltenVK `mpv_initialize` while the discarded handle is still tearing down.
+                discardEntry()
                 return
             }
-            discardEntry()
             let hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
             let bridge = MPVRuntimeBridge()
             let layerBox = RetainedMPVLayerBox(hostView.metalLayer)
@@ -4951,9 +4955,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 now: now,
                 didFailInit: existing.bridge.didFailStandbyInit)
             else {
-                // Unused standby handle never opened VO/AudioUnit; shut down cleanly without
-                // blocking active player drain barriers.
-                existing.bridge.shutdownAsync()
+                // Unused standby handle never opened VO/AudioUnit; shut down cleanly while tracking
+                // in-flight standby teardown so no concurrent standby handle starts before it exits.
+                retireUnusedStandbyBridge(existing.bridge)
                 return nil
             }
             return (existing.hostView, existing.bridge)
@@ -4977,7 +4981,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.postCloseWarmTask = nil
-                guard MPVRuntimeDrainCoordinator.shared.activeDrainCount == 0 else { return }
                 self.warmIfNeeded(
                     enginePreference: PlayerSettings.shared.playbackEnginePreference,
                     hasActivePlayer: ActivePlaybackCoordinator.shared.currentActivePlayer() != nil)
@@ -4994,7 +4997,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             guard let existing = entry else { return }
             entry = nil
             existing.expirationTask.cancel()
-            existing.bridge.shutdownAsync()
+            retireUnusedStandbyBridge(existing.bridge)
+        }
+
+        private func retireUnusedStandbyBridge(_ bridge: MPVRuntimeBridge) {
+            pendingStandbyShutdownCount += 1
+            bridge.shutdownAsync { [weak self] in
+                guard let self else { return }
+                self.pendingStandbyShutdownCount = max(0, self.pendingStandbyShutdownCount - 1)
+            }
         }
     #else
         private init() {}
