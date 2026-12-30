@@ -348,4 +348,22 @@ final class SharedForegroundStartupAdmissionParityTests: XCTestCase {
         XCTAssertEqual(MacReadyAudioHandoffPolicy.coldDemandDisposition(entry:.manualPage,cache:"miss",source:.foreground,
             response:.wbi,completedAt:101,tap:tap,bvid:bvid,cid:cid,requestedCID:cid,consumedSearchReceipt:false),.entryIneligible)
     }
+
+    func testOverlapAudioPrecheckBudgetAndHedgePolicyOnMac() {
+        XCTAssertEqual(MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds, 0.65, accuracy: 1e-9)
+        let fastPrimary = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/a1.m4s?deadline=4100000000")!
+        let distinctBackup = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/a2.m4s?deadline=4100000000")!
+        let fastHealth = PlaybackCDNRouteHealthSummary(
+            host: "upos-sz-mirrorhw.bilivideo.com", trustedSamples: 4, recentFailures: 0, goodStartups: 4,
+            slowStartups: 0, bufferingEvents: 0, recentBufferingEvents: 0, averageStartupMilliseconds: 75,
+            score: 50, isDegraded: false, isTrustedCandidate: true)
+        XCTAssertEqual(
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                primaryURL: fastPrimary, secondaryURL: distinctBackup, primaryHealth: fastHealth),
+            110_000_000)
+        XCTAssertEqual(
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                primaryURL: fastPrimary, secondaryURL: distinctBackup, primaryHealth: nil),
+            0)
+    }
 }

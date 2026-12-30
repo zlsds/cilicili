@@ -2285,6 +2285,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 self?.contentModel.prepareInteractiveSwipeTargetOffset(to: targetTab)
             }, onCommitTab: { [weak self] targetTab in self?.commitHorizontalTabSwipe(to: targetTab) })
     }()
+    private var isSplitSheetContainerInstalled = false
     private lazy var splitSheetContainer: VideoDetailSplitColumnSheetContainerController = {
         VideoDetailSplitColumnSheetContainerController(
             overlay: splitColumnOverlay, viewModel: viewModel, dependencies: dependencies, submitReply: submitReply,
@@ -2365,14 +2366,12 @@ struct VideoRotationFrameReportFloatingWindow: View {
             hostingController.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         hostingController.didMove(toParent: self)
-        addChild(splitSheetContainer)
-        splitSheetContainer.view.frame = contentModel.splitContentFrame
-        splitSheetContainer.view.isHidden = !contentModel.isTwoColumnSplitActive
-        splitSheetContainer.onOverlayVisibilityChange = { [weak self] isVisible in
-            self?.contentModel.setHasActiveInlineOverlay(isVisible)
+        if VideoDetailInitialPushOptimizationPolicy.shouldInstallSplitSheetContainer(
+            isTwoColumnSplitActive: contentModel.isTwoColumnSplitActive,
+            hasActiveSplitSheetRoute: sheetRoute.wrappedValue != nil)
+        {
+            ensureSplitSheetContainerInstalledIfNeeded()
         }
-        view.addSubview(splitSheetContainer.view)
-        splitSheetContainer.didMove(toParent: self)
         splitColumnOverlay.updateStackedBelowPlayerSheetMaxHeight(contentModel.stackedBelowPlayerSheetMaxHeight)
         if contentModel.videoSheetContext.playerBottomY > 0 {
             splitColumnOverlay.updateVideoSheetContext(contentModel.videoSheetContext)
@@ -2382,8 +2381,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
             guard let self else { return }
             self.splitColumnOverlay.updateStackedBelowPlayerSheetMaxHeight(stackedMaxHeight)
             self.splitColumnOverlay.updateVideoSheetContext(sheetContext)
-            self.splitSheetContainer.updateGeometry(
-                frame: frame, isSplitActive: isSplitActive, sheetHeightFraction: heightFraction)
+            if isSplitActive || self.isSplitSheetContainerInstalled {
+                self.ensureSplitSheetContainerInstalledIfNeeded()
+                self.splitSheetContainer.updateGeometry(
+                    frame: frame, isSplitActive: isSplitActive, sheetHeightFraction: heightFraction)
+            }
         }
         syncSplitSheetCommentThread()
         horizontalTabSwipeController.attach(to: view)
@@ -2588,8 +2590,20 @@ struct VideoRotationFrameReportFloatingWindow: View {
             contentModel.updatePageColorScheme(colorScheme)
         }
     }
+    private func ensureSplitSheetContainerInstalledIfNeeded() {
+        guard !isSplitSheetContainerInstalled else { return }
+        isSplitSheetContainerInstalled = true
+        addChild(splitSheetContainer)
+        splitSheetContainer.view.frame = contentModel.splitContentFrame
+        splitSheetContainer.view.isHidden = !contentModel.isTwoColumnSplitActive
+        splitSheetContainer.onOverlayVisibilityChange = { [weak self] isVisible in
+            self?.contentModel.setHasActiveInlineOverlay(isVisible)
+        }
+        view.addSubview(splitSheetContainer.view)
+        splitSheetContainer.didMove(toParent: self)
+    }
     var hasActiveSplitColumnOverlay: Bool {
-        splitSheetContainer.hasVisibleOverlay || splitColumnOverlay.hasActiveOverlay
+        (isSplitSheetContainerInstalled && splitSheetContainer.hasVisibleOverlay) || splitColumnOverlay.hasActiveOverlay
     }
     func navigateBack() { onNavigateBack() }
     func performReturnToOrigin() { onReturnToOrigin() }
@@ -2652,8 +2666,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     private func syncSplitSheetCommentThread() {
         if case .commentThread(let presentation) = sheetRoute.wrappedValue {
+            ensureSplitSheetContainerInstalledIfNeeded()
             splitSheetContainer.updateCommentThreadPresentation(presentation)
-        } else {
+        } else if isSplitSheetContainerInstalled {
             splitSheetContainer.updateCommentThreadPresentation(nil)
         }
     }

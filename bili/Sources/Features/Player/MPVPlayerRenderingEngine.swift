@@ -1252,11 +1252,51 @@ nonisolated struct MPVNativeStartupTapContext: Sendable {
     let gate: MPVStartupTapPresentationGate
 }
 
-/// Pure native-queue startup video progression qualifier (mirrors Mac's native recheck
-/// schedule `[8, 8, 8, 12, 14] ms`). Uses the exact monotonic `CACurrentMediaTime()`
-/// when `videoAdvance` is actually observed and never modifies `StartupDrawableQualification.acceptsDrawable`.
+/// Pure policy for the 1-slot clean, URL-less / account-less standby `libmpv` handle pool.
+/// Pre-warming `mpv_create` + static options + `mpv_initialize` off `@MainActor` removes
+/// `prepareInitMs` (32–64 ms) from the critical startup path without carrying any URLs,
+/// headers, cookies, credentials, or account state across sessions.
+nonisolated enum MPVStandbyHandlePolicy {
+    struct Config: Equatable, Sendable {
+        let forceHardwareDecode: Bool
+        let displayFPSOverride: String
+        let prefersConservativePlayback: Bool
+    }
+
+    static let maxIdleLifetimeSeconds: TimeInterval = 30.0
+    static let postCloseWarmDelayNanoseconds: UInt64 = 350_000_000
+
+    static func shouldWarm(
+        isAppActive: Bool,
+        enginePreference: PlaybackEnginePreference,
+        isRunningUnitTests: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+        hasActivePlayer: Bool = false
+    ) -> Bool {
+        guard isAppActive, !isRunningUnitTests, !hasActivePlayer else { return false }
+        return enginePreference == .mpv
+    }
+
+    static func canAdopt(
+        entryConfig: Config,
+        requestedConfig: Config,
+        createdAt: CFTimeInterval,
+        now: CFTimeInterval,
+        didFailInit: Bool
+    ) -> Bool {
+        guard !didFailInit, entryConfig == requestedConfig else { return false }
+        guard createdAt.isFinite, now.isFinite, now >= createdAt else { return false }
+        return (now - createdAt) <= maxIdleLifetimeSeconds
+    }
+}
+
+/// Pure native-queue startup video progression qualifier. Covers the full iOS startup
+/// window (170 ms) with lightweight `<10 µs` native polls (cancelled immediately on arm,
+/// pause, seek, or stop) and seeds initial baseline at `FILE_LOADED` / unpause without
+/// ever modifying `StartupDrawableQualification.acceptsDrawable` or backdating `armedAt`.
 nonisolated struct MPVNativeStartupTapQualifier: Sendable {
-    static let recheckDelaysMs: [Int] = [8, 8, 8, 12, 14]
+    static let recheckDelaysMs: [Int] = [
+        8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 12, 14,
+    ]
 
     private(set) var context: MPVNativeStartupTapContext?
     private(set) var qualification = StartupDrawableQualification()
@@ -1300,6 +1340,28 @@ nonisolated struct MPVNativeStartupTapQualifier: Sendable {
         qualification = StartupDrawableQualification()
         lastObservedAt = nil
         armedContext = nil
+    }
+
+    /// Seed the initial position baseline (e.g. `0.0` at `FILE_LOADED` or right before
+    /// unpause) without ever arming the presentation gate. Arming still strictly requires
+    /// `isVideoReadyForQualification` (`sawPlaybackRestart && !isPaused && !isCoreIdle`)
+    /// plus a strictly greater `position > baseline + 0.001` observed at real `CACurrentMediaTime()`.
+    @discardableResult
+    mutating func seedBaselineIfNeeded(
+        position: Double,
+        generation: Int,
+        fileLoaded: Bool,
+        seekPending: Bool,
+        seekEpoch: UInt64
+    ) -> Bool {
+        guard let context, armedContext == nil,
+              !context.gate.isInvalidated, !context.gate.isClaimed,
+              generation == context.generation,
+              seekEpoch == 0, !seekPending,
+              fileLoaded,
+              position.isFinite, position >= 0
+        else { return false }
+        return qualification.seedBaseline(position: position, videoReady: true)
     }
 
     mutating func observe(
@@ -1722,7 +1784,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
     /// Serializes every libmpv C API call and event drain onto a dedicated queue so
     /// the main actor never blocks on libmpv or MoltenVK teardown.
-    nonisolated private final class MPVRuntimeBridge: @unchecked Sendable {
+    nonisolated fileprivate final class MPVRuntimeBridge: @unchecked Sendable {
         typealias EventBatchHandler = @Sendable (Int, [MPVRuntimeEvent]) -> Void
 
         private static let queueKey = DispatchSpecificKey<UInt8>()
@@ -1733,7 +1795,21 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private let drainStateLock = OSAllocatedUnfairLock(initialState: false)
         private let positionCacheLock = OSAllocatedUnfairLock(initialState: MPVPositionCacheState())
         private let unpauseAuthorization = MPVNativeUnpauseAuthorization()
-        private let eventHandler: EventBatchHandler
+        private let eventHandlerLock = OSAllocatedUnfairLock<EventBatchHandler?>(initialState: nil)
+        private let standbyInitFailedLock = OSAllocatedUnfairLock(initialState: false)
+
+        var didFailStandbyInit: Bool {
+            standbyInitFailedLock.withLock { $0 }
+        }
+
+        func bindEventHandler(_ handler: @escaping EventBatchHandler) {
+            eventHandlerLock.withLockUnchecked { $0 = handler }
+        }
+
+        private func eventHandler(_ generation: Int, _ events: [MPVRuntimeEvent]) {
+            let handler = eventHandlerLock.withLockUnchecked { $0 }
+            handler?(generation, events)
+        }
 
         // Accessed exclusively on `queue`.
         private struct HandleConfiguration {
@@ -1811,8 +1887,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var autoBenchStarted = false
         private var autoBenchWorkItem: DispatchWorkItem?
 
-        init(eventHandler: @escaping EventBatchHandler) {
-            self.eventHandler = eventHandler
+        init(eventHandler: EventBatchHandler? = nil) {
+            if let eventHandler {
+                self.eventHandlerLock.withLockUnchecked { $0 = eventHandler }
+            }
             queue.setSpecific(key: Self.queueKey, value: Self.queueValue)
         }
 
@@ -1959,7 +2037,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
             // Keep pitch preservation enabled; mount scaletempo2 lazily only when playback rate != 1.0x
             // to avoid extra audio-filter startup buffering on default 1.0x opens.
-            // Explicitly trim ao_audiounit buffer to 80ms (down from libmpv default 200ms).
+            // Keep libmpv's proven 200ms iOS ao_audiounit buffer to avoid initial fill underrun stalls.
             Self.setOptionString(handle, "audio-pitch-correction", "yes")
             Self.setOptionString(handle, "audio-buffer", MPVPlayerRenderingEngine.audioBufferOption)
             self.hasAppliedScaletempoFilter = false
@@ -2034,6 +2112,30 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        func prewarmStandbyHandle(
+            layerBox: RetainedMPVLayerBox,
+            widValue: Int64,
+            forceHardwareDecode: Bool,
+            displayFPSOverride: String
+        ) {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, self.mpv == nil else { return }
+                let config = HandleConfiguration(
+                    widValue: widValue,
+                    forceHardwareDecode: forceHardwareDecode,
+                    displayFPSOverride: displayFPSOverride)
+                self.retainedLayerBox = layerBox
+                self.handleConfig = config
+                switch self.createHandleLocked(config: config) {
+                case .success:
+                    self.standbyInitFailedLock.withLock { $0 = false }
+                case .failure:
+                    self.standbyInitFailedLock.withLock { $0 = true }
+                    self.releaseLayerBoxOnMain()
+                }
+            }
+        }
+
         func initializeIfNeeded(
             layerBox: RetainedMPVLayerBox,
             widValue: Int64,
@@ -2048,9 +2150,30 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         return
                     }
                     self.currentGeneration = generation
-                    if self.mpv != nil {
-                        continuation.resume(returning: ())
-                        return
+                    if let existing = self.mpv {
+                        if let prior = self.handleConfig {
+                            if prior.widValue != widValue {
+                                // Surface pointer changed unexpectedly; fall back to clean recreation.
+                                self.destroyHandleForRetirementLocked(existing)
+                                self.releaseLayerBoxOnMain()
+                            } else {
+                                if prior.forceHardwareDecode != forceHardwareDecode {
+                                    Self.setPropertyString(existing, "hwdec", forceHardwareDecode ? "videotoolbox" : "auto")
+                                }
+                                if prior.displayFPSOverride != displayFPSOverride {
+                                    Self.setPropertyString(existing, "display-fps-override", displayFPSOverride)
+                                }
+                                self.handleConfig = HandleConfiguration(
+                                    widValue: widValue,
+                                    forceHardwareDecode: forceHardwareDecode,
+                                    displayFPSOverride: displayFPSOverride)
+                                continuation.resume(returning: ())
+                                return
+                            }
+                        } else {
+                            continuation.resume(returning: ())
+                            return
+                        }
                     }
                     let config = HandleConfiguration(
                         widValue: widValue,
@@ -3041,6 +3164,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             let fileLoaded = fileLoadedGeneration == generation && cacheMeta.0
             let nativeAt = CACurrentMediaTime()
+            if !nativeStartupTap.isVideoReadyForQualification {
+                nativeStartupTap.seedBaselineIfNeeded(
+                    position: position,
+                    generation: generation,
+                    fileLoaded: fileLoaded,
+                    seekPending: cacheMeta.1,
+                    seekEpoch: cacheMeta.2)
+                return
+            }
             guard let armed = nativeStartupTap.observe(
                 position: position,
                 generation: generation,
@@ -3348,6 +3480,17 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     didUnpauseImmediately=(unpauseStatus >= 0)
                     if didUnpauseImmediately, nativeStartupTap.isActive {
                         nativeStartupTap.isPaused = false
+                        let cacheMeta = positionCacheLock.withLock {
+                            ($0.generation == currentGeneration && $0.isFileLoaded, $0.requestedSeekTarget != nil, $0.seekGeneration, $0.latestTimePos)
+                        }
+                        if let seedPos = cacheMeta.3 {
+                            nativeStartupTap.seedBaselineIfNeeded(
+                                position: seedPos,
+                                generation: currentGeneration,
+                                fileLoaded: fileLoadedGeneration == currentGeneration && cacheMeta.0,
+                                seekPending: cacheMeta.1,
+                                seekEpoch: cacheMeta.2)
+                        }
                         scheduleStartupVideoAdvanceRecheckLocked(for: currentGeneration)
                     }
                 }
@@ -4692,10 +4835,179 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             authorization.permits(url)
     }
 }
+/// 1-slot clean, URL-less / account-less standby `libmpv` handle pool.
+/// Pre-warms `mpv_create` + static options + `mpv_initialize` off `@MainActor`
+/// on its dedicated `MPVRuntimeBridge.queue`, and discards immediately on memory
+/// warning, app backgrounding, config mismatch, or idle TTL expiration.
+@MainActor final class MPVStandbyHandlePool {
+    static let shared = MPVStandbyHandlePool()
+
+    #if canImport(Libmpv)
+        private struct Entry {
+            let hostView: MPVMetalHostView
+            let bridge: MPVRuntimeBridge
+            let config: MPVStandbyHandlePolicy.Config
+            let createdAt: CFTimeInterval
+            let expirationTask: Task<Void, Never>
+        }
+
+        private var entry: Entry?
+        private var postCloseWarmTask: Task<Void, Never>?
+        private var observers: [NSObjectProtocol] = []
+
+        private init() {
+            let center = NotificationCenter.default
+            observers.append(
+                center.addObserver(
+                    forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.invalidate(reason: "memoryWarning") }
+                })
+            observers.append(
+                center.addObserver(
+                    forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.invalidate(reason: "background") }
+                })
+        }
+
+        static func currentConfig() -> MPVStandbyHandlePolicy.Config {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let screen = scenes.first(where: { $0.activationState == .foregroundActive })?.screen
+                ?? scenes.first?.screen
+                ?? UIScreen.main
+            return MPVStandbyHandlePolicy.Config(
+                forceHardwareDecode: PlayerSettings.shared.forceHardwareDecodeEnabled,
+                displayFPSOverride: MPVDisplaySyncPolicy.displayFPSOverride(
+                    maximumFramesPerSecond: screen.maximumFramesPerSecond),
+                prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
+        }
+
+        func warmIfNeeded(
+            enginePreference: PlaybackEnginePreference,
+            hasActivePlayer: Bool = false
+        ) {
+            postCloseWarmTask?.cancel()
+            postCloseWarmTask = nil
+            let isAppActive = UIApplication.shared.applicationState == .active
+            guard MPVStandbyHandlePolicy.shouldWarm(
+                isAppActive: isAppActive,
+                enginePreference: enginePreference,
+                hasActivePlayer: hasActivePlayer)
+            else { return }
+            let config = Self.currentConfig()
+            let now = CACurrentMediaTime()
+            if let existing = entry,
+               MPVStandbyHandlePolicy.canAdopt(
+                   entryConfig: existing.config,
+                   requestedConfig: config,
+                   createdAt: existing.createdAt,
+                   now: now,
+                   didFailInit: existing.bridge.didFailStandbyInit)
+            {
+                return
+            }
+            discardEntry()
+            let hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+            let bridge = MPVRuntimeBridge()
+            let layerBox = RetainedMPVLayerBox(hostView.metalLayer)
+            let widValue = Int64(Int(bitPattern: Unmanaged.passUnretained(hostView.metalLayer).toOpaque()))
+            bridge.prewarmStandbyHandle(
+                layerBox: layerBox,
+                widValue: widValue,
+                forceHardwareDecode: config.forceHardwareDecode,
+                displayFPSOverride: config.displayFPSOverride)
+            let createdAt = now
+            let expirationTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(MPVStandbyHandlePolicy.maxIdleLifetimeSeconds * 1_000_000_000))
+                } catch {
+                    return
+                }
+                guard let self, self.entry?.createdAt == createdAt else { return }
+                self.invalidate(reason: "idleTimeout")
+            }
+            entry = Entry(
+                hostView: hostView,
+                bridge: bridge,
+                config: config,
+                createdAt: createdAt,
+                expirationTask: expirationTask)
+        }
+
+        fileprivate func takeIfMatching(
+            config: MPVStandbyHandlePolicy.Config
+        ) -> (hostView: MPVMetalHostView, bridge: MPVRuntimeBridge)? {
+            postCloseWarmTask?.cancel()
+            postCloseWarmTask = nil
+            guard let existing = entry else { return nil }
+            entry = nil
+            existing.expirationTask.cancel()
+            let now = CACurrentMediaTime()
+            guard MPVStandbyHandlePolicy.canAdopt(
+                entryConfig: existing.config,
+                requestedConfig: config,
+                createdAt: existing.createdAt,
+                now: now,
+                didFailInit: existing.bridge.didFailStandbyInit)
+            else {
+                // Unused standby handle never opened VO/AudioUnit; shut down cleanly without
+                // blocking active player drain barriers.
+                existing.bridge.shutdownAsync()
+                return nil
+            }
+            return (existing.hostView, existing.bridge)
+        }
+
+        func schedulePostCloseWarmIfEligible(
+            delayNanoseconds: UInt64 = MPVStandbyHandlePolicy.postCloseWarmDelayNanoseconds
+        ) {
+            postCloseWarmTask?.cancel()
+            postCloseWarmTask = nil
+            guard MPVStandbyHandlePolicy.shouldWarm(
+                isAppActive: UIApplication.shared.applicationState == .active,
+                enginePreference: PlayerSettings.shared.playbackEnginePreference,
+                hasActivePlayer: false)
+            else { return }
+            postCloseWarmTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: delayNanoseconds)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.postCloseWarmTask = nil
+                guard MPVRuntimeDrainCoordinator.shared.activeDrainCount == 0 else { return }
+                self.warmIfNeeded(
+                    enginePreference: PlayerSettings.shared.playbackEnginePreference,
+                    hasActivePlayer: ActivePlaybackCoordinator.shared.currentActivePlayer() != nil)
+            }
+        }
+
+        func invalidate(reason _: String = "explicit") {
+            postCloseWarmTask?.cancel()
+            postCloseWarmTask = nil
+            discardEntry()
+        }
+
+        private func discardEntry() {
+            guard let existing = entry else { return }
+            entry = nil
+            existing.expirationTask.cancel()
+            existing.bridge.shutdownAsync()
+        }
+    #else
+        private init() {}
+        func warmIfNeeded(enginePreference _: PlaybackEnginePreference, hasActivePlayer _: Bool = false) {}
+        func schedulePostCloseWarmIfEligible(delayNanoseconds _: UInt64 = MPVStandbyHandlePolicy.postCloseWarmDelayNanoseconds) {}
+        func invalidate(reason _: String = "explicit") {}
+    #endif
+}
+
 @MainActor final class MPVPlayerRenderingEngine: PlayerRenderingEngine {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
-    nonisolated static let audioBufferOption = "0.08"
+    nonisolated static let audioBufferOption = "0.2"
     nonisolated static let initialTargetColorspaceHintOption = "yes"
     nonisolated static let networkTimeoutOption = MPVSharedHTTPPolicy.networkTimeoutOption
 
@@ -5205,6 +5517,25 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     ) {
         self.audioSession = audioSession
         self.declaredAutoVideoPlan = declaredAutoVideoPlan
+        #if canImport(Libmpv)
+            if let standby = MPVStandbyHandlePool.shared.takeIfMatching(config: MPVStandbyHandlePool.currentConfig()) {
+                self.hostView = standby.hostView
+                self.runtime = standby.bridge
+                self.hostView.onDrawableSizeChanged = { [weak self] size in
+                    self?.handleMetalDrawableSizeChanged(size)
+                }
+                standby.bridge.bindEventHandler { [weak self] generation, events in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.handleRuntimeEventBatch(generation: generation, events: events)
+                        }
+                    }
+                }
+                installAudioRouteObserverIfNeeded()
+                registerAppLifecycleObserversIfNeeded()
+                return
+            }
+        #endif
         // Non-1x1 initial frame ensures MoltenVK has a valid initial geometry if prepared before attachSurface.
         self.hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         self.hostView.onDrawableSizeChanged = { [weak self] size in
@@ -6219,6 +6550,16 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     isInitialRound:true,allowsAggressiveBudget:false)
                 let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:.mobile(generation),
                     admitted:Set(plan.runnableURLs),networkEpoch:capturedScope.networkGeneration)
+                let primaryAudioHedgeDelayNs: UInt64 = {
+                    guard plan.runnableURLs.count >= 2 else { return 0 }
+                    let primaryHealth = PlaybackCDNRouteHealthStore.shared.summary(
+                        host: plan.runnableURLs[0].host,
+                        scope: capturedScope)
+                    return MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                        primaryURL: plan.runnableURLs[0],
+                        secondaryURL: plan.runnableURLs[1],
+                        primaryHealth: primaryHealth)
+                }()
                 audioPrecheckTask = Task.detached(priority: .userInitiated) {
                     var outcome=await MPVAudioStartupPrecheck.run(
                         runnableURLs: plan.runnableURLs,
@@ -6228,6 +6569,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         sameTrackBackupURLs: sameTrackBackupURLs,
                         scopeValidator: { capturedScope.isCurrent() },
                         preferDeferredPrimaryForOpenAudio: openAudioPair != nil,
+                        primaryHedgeDelayNanoseconds: primaryAudioHedgeDelayNs,
                         probe: { candidateURL in
                             let index=plan.runnableURLs.firstIndex(of:candidateURL) ?? -1
                             let rawDeclared=[source.audioStream?.baseURL].compactMap{$0}+(source.audioStream?.backupURL ?? [])
@@ -7586,6 +7928,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 activeRuntime.shutdownAsync {
                     MPVDrainingRuntimeRegistry.shared.unregister(drainToken)
                     MPVRuntimeDrainCoordinator.shared.endDrain(drainBarrierToken)
+                    MPVStandbyHandlePool.shared.schedulePostCloseWarmIfEligible()
                 }
             }
         #else

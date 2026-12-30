@@ -1430,6 +1430,9 @@ struct RootTabView: View {
             }
             if isAppActive {
                 MPVRelaySharedSessionPool.preconnectObservedHealthyOrigins(scope: .current())
+                MPVStandbyHandlePool.shared.warmIfNeeded(
+                    enginePreference: dependencies.libraryStore.playbackEnginePreference,
+                    hasActivePlayer: ActivePlaybackCoordinator.shared.currentActivePlayer() != nil)
             }
         }
         let confirmedAdmissionAt = confirmedAdmissionOverride ?? CACurrentMediaTime()

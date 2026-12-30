@@ -607,6 +607,9 @@ nonisolated enum MacReferencePlaybackMode {
         }
         if isAppActiveAtStart {
             MPVRelaySharedSessionPool.preconnectObservedHealthyOrigins(scope: .current())
+            MPVStandbyHandlePool.shared.warmIfNeeded(
+                enginePreference: enginePreference,
+                hasActivePlayer: ActivePlaybackCoordinator.shared.currentActivePlayer() != nil)
         }
         let offMainFence=OffMainStartupFence(foregroundActive:isAppActiveAtStart,
             foregroundRetirement:foregroundNotification)

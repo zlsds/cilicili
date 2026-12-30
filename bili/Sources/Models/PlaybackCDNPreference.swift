@@ -1444,7 +1444,11 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         }
         func isDemoted(_ url: URL) -> Bool {
             let host = (url.host ?? "").lowercased()
-            return avoided.contains(host) || lookupHealth(url).isDegraded
+            let summary = lookupHealth(url)
+            let isObservedSlow = summary.averageStartupMilliseconds.map {
+                $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+            } ?? false
+            return avoided.contains(host) || summary.isDegraded || isObservedSlow
         }
         func isCommonHealthyVideoHost(_ url: URL) -> Bool {
             guard let normalizedVideoHost else { return false }
@@ -1611,9 +1615,12 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         {
             let host = (url.host ?? "").lowercased()
             let summary = lookupHealth(host)
+            let isObservedSlow = summary.averageStartupMilliseconds.map {
+                $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+            } ?? false
             if normalizedConfirmedFailed.contains(host) {
                 knownFailed.append(url)
-            } else if normalizedSoftDemoted.contains(host) || summary.isDegraded {
+            } else if normalizedSoftDemoted.contains(host) || summary.isDegraded || isObservedSlow {
                 if url.isPCDNOrMCDNURL {
                     tier5DemotedMCDN.append(url)
                 } else {

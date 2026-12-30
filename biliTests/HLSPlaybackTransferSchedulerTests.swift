@@ -2170,12 +2170,12 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
     }
 
     func testOverlappedAudioPrecheckStateBeforeAndAfterFileLoadedAndBudget() throws {
-        // Verify 420ms overlap budget while preserving 250ms legacy singleOpenRound1BudgetSeconds.
+        // Verify 650ms overlap budget (aligned with videoOpenRangeTrialMaxBudgetSeconds) while preserving 250ms legacy singleOpenRound1BudgetSeconds.
         XCTAssertEqual(MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds,0.25,accuracy:1e-9)
-        XCTAssertEqual(MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds,0.42,accuracy:1e-9)
+        XCTAssertEqual(MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds,0.65,accuracy:1e-9)
         let overlapBudget=MPVAudioStartupPrecheck.InitialRoundBudget(
             hasOpenReservation:true,isInitialRound:true,allowsAggressiveBudget:true,overlapsVideoLoad:true)
-        XCTAssertEqual(overlapBudget.seconds,0.42,accuracy:1e-9)
+        XCTAssertEqual(overlapBudget.seconds,0.65,accuracy:1e-9)
         let legacyBudget=MPVAudioStartupPrecheck.InitialRoundBudget(
             hasOpenReservation:true,isInitialRound:true,allowsAggressiveBudget:true,overlapsVideoLoad:false)
         XCTAssertEqual(legacyBudget.seconds,0.25,accuracy:1e-9)
@@ -2269,6 +2269,117 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertFalse(permit.wasIssued)
         XCTAssertFalse(permit.permitsIssued(generation:3))
         #endif
+    }
+
+    func testAudioPrecheckHedgeSchedulePolicyAndTightHedgeCancellation() async {
+        let fastPrimary = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/a1.m4s?deadline=4100000000")!
+        let distinctBackup = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/a2.m4s?deadline=4100000000")!
+        let sameHostBackup = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/a2.m4s?deadline=4100000000")!
+
+        let fastHealth = PlaybackCDNRouteHealthSummary(
+            host: "upos-sz-mirrorhw.bilivideo.com", trustedSamples: 5, recentFailures: 0, goodStartups: 5,
+            slowStartups: 0, bufferingEvents: 0, recentBufferingEvents: 0, averageStartupMilliseconds: 65,
+            score: 40, isDegraded: false, isTrustedCandidate: true)
+        let slowHealth = PlaybackCDNRouteHealthSummary(
+            host: "upos-sz-estgoss.bilivideo.com", trustedSamples: 2, recentFailures: 0, goodStartups: 0,
+            slowStartups: 2, bufferingEvents: 0, recentBufferingEvents: 0, averageStartupMilliseconds: 340,
+            score: 260, isDegraded: false, isTrustedCandidate: false)
+
+        // Proven fast primary -> 110ms tight hedge; observed-slow or cold distinct-host -> 0ms immediate; cold same-host -> 110ms.
+        XCTAssertEqual(
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                primaryURL: fastPrimary, secondaryURL: distinctBackup, primaryHealth: fastHealth),
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.fastPrimaryHedgeDelayNanoseconds)
+        XCTAssertEqual(
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                primaryURL: fastPrimary, secondaryURL: distinctBackup, primaryHealth: slowHealth),
+            0)
+        XCTAssertEqual(
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                primaryURL: fastPrimary, secondaryURL: distinctBackup, primaryHealth: nil),
+            0)
+        XCTAssertEqual(
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                primaryURL: fastPrimary, secondaryURL: sameHostBackup, primaryHealth: nil),
+            MPVAudioStartupPrecheck.HedgeSchedulePolicy.fastPrimaryHedgeDelayNanoseconds)
+
+        // Case 1: Fast primary wins before 110ms hedge fires -> secondary candidate is NEVER started (0 wasted request).
+        let startedLock1 = NSLock()
+        var startedURLs1: [URL] = []
+        let outcome1 = await MPVAudioStartupPrecheck.run(
+            runnableURLs: [fastPrimary, distinctBackup],
+            knownFailedURLs: [],
+            budgetSeconds: 0.65,
+            firstByteEvidence: MPVAudioStartupPrecheck.FirstByteEvidence(),
+            sameTrackBackupURLs: [fastPrimary, distinctBackup],
+            preferDeferredPrimaryForOpenAudio: true,
+            primaryHedgeDelayNanoseconds: MPVAudioStartupPrecheck.HedgeSchedulePolicy.fastPrimaryHedgeDelayNanoseconds,
+            probe: { url in
+                startedLock1.withLock { startedURLs1.append(url) }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                return .playable
+            })
+        XCTAssertEqual(outcome1.deferredInitialPrimary, fastPrimary.absoluteString)
+        XCTAssertEqual(startedLock1.withLock { startedURLs1 }, [fastPrimary])
+
+        // Case 2: Stalled primary triggers 110ms hedge -> secondary wins immediately and primary task is cancelled cleanly.
+        let cancelFlagLock = NSLock()
+        var primaryCancelled = false
+        let primaryStartedAt = ContinuousClock.now
+        var secondaryStartedDelayMs: Double?
+        let outcome2 = await MPVAudioStartupPrecheck.run(
+            runnableURLs: [fastPrimary, distinctBackup],
+            knownFailedURLs: [],
+            budgetSeconds: 0.65,
+            firstByteEvidence: MPVAudioStartupPrecheck.FirstByteEvidence(),
+            sameTrackBackupURLs: [fastPrimary, distinctBackup],
+            preferDeferredPrimaryForOpenAudio: true,
+            primaryHedgeDelayNanoseconds: MPVAudioStartupPrecheck.HedgeSchedulePolicy.fastPrimaryHedgeDelayNanoseconds,
+            probe: { url in
+                if url == fastPrimary {
+                    do {
+                        try await Task.sleep(nanoseconds: 600_000_000)
+                    } catch {
+                        cancelFlagLock.withLock { primaryCancelled = true }
+                        return .unconfirmed
+                    }
+                    return .unconfirmed
+                } else {
+                    let d = ContinuousClock.now - primaryStartedAt
+                    let ms = Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
+                    cancelFlagLock.withLock { secondaryStartedDelayMs = ms }
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                    return .playable
+                }
+            })
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(outcome2.deferredInitialPrimary, distinctBackup.absoluteString)
+        XCTAssertNil(outcome2.backupProbeLease, "Single-open win must immediately dispose lease & cancel losing tasks")
+        XCTAssertTrue(cancelFlagLock.withLock { primaryCancelled }, "Losing primary probe must be cancelled immediately on secondary win")
+        let observedHedgeMs = cancelFlagLock.withLock { secondaryStartedDelayMs } ?? 0
+        XCTAssertGreaterThanOrEqual(observedHedgeMs, 80)
+        XCTAssertLessThan(observedHedgeMs, 300)
+
+        // Case 3: Primary failing fast releases secondary immediately without waiting out 110ms hedge delay.
+        let failStart = ContinuousClock.now
+        let outcome3 = await MPVAudioStartupPrecheck.run(
+            runnableURLs: [fastPrimary, distinctBackup],
+            knownFailedURLs: [],
+            budgetSeconds: 0.65,
+            firstByteEvidence: MPVAudioStartupPrecheck.FirstByteEvidence(),
+            sameTrackBackupURLs: [fastPrimary, distinctBackup],
+            preferDeferredPrimaryForOpenAudio: true,
+            primaryHedgeDelayNanoseconds: 350_000_000,
+            probe: { url in
+                if url == fastPrimary {
+                    return .httpFailure(host: "upos-sz-mirrorhw.bilivideo.com", statusCode: 404)
+                }
+                return .playable
+            })
+        let failElapsed = ContinuousClock.now - failStart
+        let failElapsedMs = Double(failElapsed.components.seconds) * 1000 + Double(failElapsed.components.attoseconds) / 1e15
+        XCTAssertEqual(outcome3.deferredInitialPrimary, distinctBackup.absoluteString)
+        XCTAssertLessThan(failElapsedMs, 200, "Fast primary failure must release secondary immediately")
     }
 
     func testVideoRelayPrefersDistinctHostBackupTightensSlowPrimaryHedgeAndDemotesSlowMirrors() {

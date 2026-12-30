@@ -688,8 +688,11 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         signal.record(at: t0 + 0.009) // +5ms (< 33.3ms) must claim immediately during startup window.
         XCTAssertEqual(signal.claim(now: t0 + 0.009), attempt)
 
-        // Native-queue recheck schedule mirrors Mac [8, 8, 8, 12, 14] ms.
-        XCTAssertEqual(MPVNativeStartupTapQualifier.recheckDelaysMs, [8, 8, 8, 12, 14])
+        // Native-queue recheck schedule covers the full 170ms iOS startup window (cancelled immediately on arm).
+        XCTAssertEqual(
+            MPVNativeStartupTapQualifier.recheckDelaysMs,
+            [8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 12, 14])
+        XCTAssertEqual(MPVNativeStartupTapQualifier.recheckDelaysMs.reduce(0, +), 170)
 
         // Native qualifier arms MPVStartupTapPresentationGate directly on the exact monotonic nativeAt.
         let intent = StartupTapIntent(id: UUID(), bvid: "BV17x411w7KC", cid: 111, at: t0, source: "macLink")
@@ -752,8 +755,122 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         XCTAssertTrue(gate.isClaimed)
     }
 
+    func testNativeStartupTapQualifierSeedsBaselineBeforeRestartAndArmsImmediatelyOnAdvancingRestart() {
+        let attempt = UUID()
+        let t0: CFTimeInterval = 2_000.0
+        let intent = StartupTapIntent(id: UUID(), bvid: "BV1rR27zHEbV", cid: 222, at: t0, source: "macLink")
+        let gate = MPVStartupTapPresentationGate(attempt: attempt)
+        let context = MPVNativeStartupTapContext(
+            intent: intent,
+            attempt: attempt,
+            generation: 3,
+            seek: 0,
+            expiresAt: t0 + 30,
+            gate: gate)
+        var qualifier = MPVNativeStartupTapQualifier()
+        qualifier.begin(context)
+
+        // Pre-restart FILE_LOADED / unpause seeds baseline=0.0 WITHOUT arming the gate.
+        XCTAssertFalse(qualifier.seedBaselineIfNeeded(
+            position: 0.0, generation: 3, fileLoaded: false, seekPending: false, seekEpoch: 0))
+        XCTAssertFalse(qualifier.seedBaselineIfNeeded(
+            position: 0.0, generation: 3, fileLoaded: true, seekPending: true, seekEpoch: 0))
+        XCTAssertFalse(qualifier.seedBaselineIfNeeded(
+            position: 0.0, generation: 3, fileLoaded: true, seekPending: false, seekEpoch: 1))
+        XCTAssertTrue(qualifier.seedBaselineIfNeeded(
+            position: 0.0, generation: 3, fileLoaded: true, seekPending: false, seekEpoch: 0))
+        XCTAssertFalse(gate.isArmed)
+        XCTAssertTrue(qualifier.isActive)
+
+        // Still blocked until videoReconfigured + sawPlaybackRestart + unpaused + not coreIdle + audioReady.
+        qualifier.videoReconfigured = true
+        qualifier.videoWidth = 1920
+        qualifier.videoHeight = 1080
+        qualifier.isPaused = false
+        qualifier.isCoreIdle = false
+        qualifier.isPausedForCache = false
+        XCTAssertNil(qualifier.observe(
+            position: 0.033, generation: 3, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: t0 + 0.10, source: "nativeTimePos"))
+        XCTAssertFalse(gate.isArmed)
+
+        // When PLAYBACK_RESTART arrives with timePos already at 0.033s (> baseline 0.0 + 0.001),
+        // qualifier arms immediately at exact monotonic restartAt instead of consuming Frame #1 as baseline.
+        qualifier.sawPlaybackRestart = true
+        let restartAt = t0 + 0.115
+        let armed = qualifier.observe(
+            position: 0.033, generation: 3, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: restartAt, source: "nativeRestart")
+        XCTAssertEqual(armed?.armedAt, restartAt)
+        XCTAssertEqual(armed?.nativeAt, restartAt)
+        XCTAssertEqual(armed?.observationSource, "nativeRestart")
+        XCTAssertTrue(gate.isArmed)
+        XCTAssertFalse(qualifier.isActive)
+        // StartupDrawableQualification.acceptsDrawable still strictly rejects pre-arm presentations.
+        XCTAssertNil(gate.evaluatePresentation(presentedAt: restartAt - 0.001, observedAt: restartAt + 0.005))
+        XCTAssertNotNil(gate.evaluatePresentation(presentedAt: restartAt + 0.005, observedAt: restartAt + 0.006))
+    }
+
+    func testStandbyHandlePolicyWarmthAdoptionStaleTTLAndFailureSafety() {
+        // Only warm when active foreground MPV without an already-active player or unit-test host.
+        XCTAssertTrue(MPVStandbyHandlePolicy.shouldWarm(
+            isAppActive: true, enginePreference: .mpv, isRunningUnitTests: false, hasActivePlayer: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
+            isAppActive: false, enginePreference: .mpv, isRunningUnitTests: false, hasActivePlayer: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
+            isAppActive: true, enginePreference: .avPlayer, isRunningUnitTests: false, hasActivePlayer: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
+            isAppActive: true, enginePreference: .mpv, isRunningUnitTests: true, hasActivePlayer: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.shouldWarm(
+            isAppActive: true, enginePreference: .mpv, isRunningUnitTests: false, hasActivePlayer: true))
+
+        let cfg = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: true, displayFPSOverride: "120", prefersConservativePlayback: false)
+        let mismatchHW = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: false, displayFPSOverride: "120", prefersConservativePlayback: false)
+        let mismatchFPS = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: true, displayFPSOverride: "60", prefersConservativePlayback: false)
+        let mismatchMem = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: true, displayFPSOverride: "120", prefersConservativePlayback: true)
+
+        XCTAssertTrue(MPVStandbyHandlePolicy.canAdopt(
+            entryConfig: cfg, requestedConfig: cfg, createdAt: 100.0, now: 105.0, didFailInit: false))
+        XCTAssertTrue(MPVStandbyHandlePolicy.canAdopt(
+            entryConfig: cfg, requestedConfig: cfg, createdAt: 100.0,
+            now: 100.0 + MPVStandbyHandlePolicy.maxIdleLifetimeSeconds, didFailInit: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.canAdopt(
+            entryConfig: cfg, requestedConfig: cfg, createdAt: 100.0,
+            now: 100.0 + MPVStandbyHandlePolicy.maxIdleLifetimeSeconds + 0.1, didFailInit: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.canAdopt(
+            entryConfig: cfg, requestedConfig: cfg, createdAt: 100.0, now: 101.0, didFailInit: true))
+        XCTAssertFalse(MPVStandbyHandlePolicy.canAdopt(
+            entryConfig: cfg, requestedConfig: mismatchHW, createdAt: 100.0, now: 101.0, didFailInit: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.canAdopt(
+            entryConfig: cfg, requestedConfig: mismatchFPS, createdAt: 100.0, now: 101.0, didFailInit: false))
+        XCTAssertFalse(MPVStandbyHandlePolicy.canAdopt(
+            entryConfig: cfg, requestedConfig: mismatchMem, createdAt: 100.0, now: 101.0, didFailInit: false))
+    }
+
+    func testVideoDetailInitialPushOptimizationPolicy() {
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(
+            hasPrecreatedRoute: true, prefersBlackInitialPlayback: false, isPortraitFeed: false))
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(
+            hasPrecreatedRoute: false, prefersBlackInitialPlayback: true, isPortraitFeed: false))
+        XCTAssertFalse(VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(
+            hasPrecreatedRoute: false, prefersBlackInitialPlayback: false, isPortraitFeed: false))
+        XCTAssertFalse(VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(
+            hasPrecreatedRoute: true, prefersBlackInitialPlayback: true, isPortraitFeed: true))
+
+        XCTAssertFalse(VideoDetailInitialPushOptimizationPolicy.shouldInstallSplitSheetContainer(
+            isTwoColumnSplitActive: false, hasActiveSplitSheetRoute: false))
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.shouldInstallSplitSheetContainer(
+            isTwoColumnSplitActive: true, hasActiveSplitSheetRoute: false))
+        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.shouldInstallSplitSheetContainer(
+            isTwoColumnSplitActive: false, hasActiveSplitSheetRoute: true))
+    }
+
     func testIOSAudioBufferOptionLazyScaletempo2AndAudioSessionPrewarmGuard() {
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.08")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.2")
         XCTAssertEqual(MPVPlayerRenderingEngine.audioFilterOption, "scaletempo2=max-speed=4.0")
 
         // Default 1.0x skips mounting scaletempo2 at startup; non-1.0x applies it lazily.

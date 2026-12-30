@@ -189,6 +189,69 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         XCTAssertEqual(plan.orderedURLs, [url(fastHw), url(cleanUnobserved), url(sparseSlowEst)])
     }
 
+    func testAudioCandidatePlannerAndVariantBuilderDemoteObservedSlowHostsBelowUnprovenCleanMirrors() {
+        let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 43)
+        let slowEst = "upos-sz-estgoss.bilivideo.com"
+        let cleanUnobserved = "upos-sz-mirroralib.bilivideo.com"
+        let fastHw = "upos-sz-mirrorhw.bilivideo.com"
+        var model = PlaybackCDNRouteHealthModel()
+
+        // 2 slow samples (>= 250ms, not yet `isDegraded` which needs >= 3 samples) must still demote estgoss
+        // below BOTH fast trusted and clean unproven declared audio mirrors, even if video matched estgoss.
+        for i in 0..<2 {
+            model.record(sample(slowEst, minutesAgo: Double(i + 1), startupMs: 360, slow: true), scope: scope, now: now)
+        }
+        for i in 0..<3 {
+            model.record(sample(fastHw, minutesAgo: Double(i + 1), startupMs: 80, slow: false), scope: scope, now: now)
+        }
+        let lookup: (String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary = { host, s in
+            model.summary(host: host, scope: s, now: self.now)
+        }
+        let audioStream = DASHStream(
+            id: 30280,
+            url: url(slowEst, path: "upgcxcode/1/audio.m4s"),
+            backupURLs: [
+                url(cleanUnobserved, path: "upgcxcode/1/audio.m4s"),
+                url(fastHw, path: "upgcxcode/1/audio.m4s"),
+            ],
+            bandwidth: 165_000,
+            codecs: "mp4a.40.2")
+
+        let planned = MPVDeclaredAudioCandidatePlanner.plan(
+            selectedStream: audioStream,
+            selectedURL: url(slowEst, path: "upgcxcode/1/audio.m4s"),
+            advertised: [audioStream],
+            isAutomaticSelection: true,
+            scope: scope,
+            knownFailedHosts: [],
+            preferredHealthyVideoHost: slowEst,
+            healthSummary: lookup,
+            isCellularNetwork: false,
+            excludeBiliMCDN: true,
+            now: now)
+        XCTAssertEqual(planned.runnableURLs, [
+            url(fastHw, path: "upgcxcode/1/audio.m4s"),
+            url(cleanUnobserved, path: "upgcxcode/1/audio.m4s"),
+            url(slowEst, path: "upgcxcode/1/audio.m4s"),
+        ])
+
+        let ordered = MPVDeclaredAutoVariantBuilder.orderedAudioURLs(
+            for: audioStream,
+            hint: .none,
+            scope: scope,
+            prefersBackupAudioURL: false,
+            preferredHealthyVideoHost: slowEst,
+            healthSummary: lookup,
+            isCellularNetwork: false,
+            excludeBiliMCDN: true,
+            now: now)
+        XCTAssertEqual(ordered, [
+            url(fastHw, path: "upgcxcode/1/audio.m4s"),
+            url(cleanUnobserved, path: "upgcxcode/1/audio.m4s"),
+            url(slowEst, path: "upgcxcode/1/audio.m4s"),
+        ])
+    }
+
     func testTopHealthyPreconnectOriginsReturnsFastObservedUPOSHostsOnly() {
         let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 55)
         let otherScope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 56)
