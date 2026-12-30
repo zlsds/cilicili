@@ -979,9 +979,10 @@ struct PlayerNativeProgressSlider: View {
             }.frame(width: proxy.size.width, height: proxy.size.height)
 #if os(macOS)
             .onContinuousHover { phase in
-                guard effectiveCanSeek, let onHoverProgressChanged else { return }
+                guard let onHoverProgressChanged else { return }
                 switch phase {
                 case .active(let location):
+                    guard effectiveCanSeek else { onHoverProgressChanged(nil); return }
                     let width = proxy.size.width
                     guard width > 0 else { return }
                     onHoverProgressChanged(Self.clampedProgress(Double(location.x / width)))
@@ -992,12 +993,14 @@ struct PlayerNativeProgressSlider: View {
 #endif
         }.disabled(!effectiveCanSeek).onChange(of: effectiveCanSeek) { _, canSeek in
                 if !canSeek {
+                    onHoverProgressChanged?(nil)
                     hasDeliveredScrubStart = false
                     slideDetents = nil
                     if scrubbingState.isEditing { onScrubCancelled() }
                     scrubbingState.reset()
                 }
             }.onDisappear {
+                onHoverProgressChanged?(nil)
                 let wasEditing = scrubbingState.isEditing
                 scrubbingState.reset()
                 hasDeliveredScrubStart = false
@@ -1653,9 +1656,10 @@ struct PlayerBottomEdgeIdleProgressBar: View {
             .frame(width: width, height: proxy.size.height, alignment: .bottomLeading)
 #if os(macOS)
             .onContinuousHover { phase in
-                guard effectiveCanSeek, let onHoverProgressChanged else { return }
+                guard let onHoverProgressChanged else { return }
                 switch phase {
                 case .active(let location):
+                    guard effectiveCanSeek else { onHoverProgressChanged(nil); return }
                     guard width > 0 else { return }
                     onHoverProgressChanged(PlayerNativeProgressSlider.clampedProgress(Double(location.x / width)))
                 case .ended:
@@ -1668,14 +1672,19 @@ struct PlayerBottomEdgeIdleProgressBar: View {
         .padding(.horizontal, 0)
         .padding(.bottom, 0)
         .onChange(of: effectiveCanSeek) { _, enabled in
-            if !enabled { cancelActiveScrub() }
+            if !enabled {
+                onHoverProgressChanged?(nil)
+                cancelActiveScrub()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.willResignActiveNotification)) { _ in
+            onHoverProgressChanged?(nil)
             if isDragging || scrubbingState.isEditing {
                 cancelActiveScrub()
             }
         }
         .onDisappear {
+            onHoverProgressChanged?(nil)
             if isDragging || scrubbingState.isEditing {
                 cancelActiveScrub()
             } else {

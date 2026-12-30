@@ -45,6 +45,18 @@ nonisolated struct MacRightInspectorStateMachine: Equatable, Sendable {
         activePanel = .comments
     }
 
+    /// Handles explicit Comments triggers (shortcut, fullscreen shelf "评论", detail tab).
+    /// Always returns the inspector to `.comments`; returns `true` when the comments pane
+    /// should remain open (either newly opened or returned from `.chapters`/`.episodes`),
+    /// and `false` only when toggling off an already-active Comments view.
+    mutating func handleCommentsShortcut(isCurrentlyShowingComments: Bool) -> Bool {
+        if activePanel != .comments {
+            activePanel = .comments
+            return true
+        }
+        return !isCurrentlyShowingComments
+    }
+
     mutating func reconcile(hasChapters: Bool, hasEpisodes: Bool) {
         let available = Self.availablePanels(hasChapters: hasChapters, hasEpisodes: hasEpisodes)
         if !available.contains(activePanel) {
@@ -103,6 +115,7 @@ struct MacSeekPreviewState: Equatable {
 
     private var spriteCache: [URL: CGImage] = [:]
     private var spriteCacheOrder: [URL] = []
+    private var spriteTasks: [URL: Task<CGImage?, Never>] = [:]
     private var frameCache: [VideoShotTile: NSImage] = [:]
     private var frameCacheOrder: [VideoShotTile] = []
 
@@ -118,6 +131,7 @@ struct MacSeekPreviewState: Equatable {
     deinit {
         metadataTask?.cancel()
         imageTask?.cancel()
+        spriteTasks.values.forEach { $0.cancel() }
     }
 
     func reset() {
@@ -127,6 +141,8 @@ struct MacSeekPreviewState: Equatable {
         imageGeneration &+= 1
         imageTask?.cancel()
         imageTask = nil
+        spriteTasks.values.forEach { $0.cancel() }
+        spriteTasks.removeAll()
         loadingSpriteURL = nil
         metadataContext = nil
         metadataState = .idle
@@ -260,6 +276,8 @@ struct MacSeekPreviewState: Equatable {
         imageGeneration &+= 1
         imageTask?.cancel()
         imageTask = nil
+        spriteTasks.values.forEach { $0.cancel() }
+        spriteTasks.removeAll()
         loadingSpriteURL = nil
         metadataContext = context
         metadataState = .idle
@@ -324,8 +342,9 @@ struct MacSeekPreviewState: Equatable {
         imageTask?.cancel()
         loadingSpriteURL = tile.sourceURL
         imageTask = Task { @MainActor [weak self] in
-            let sprite = try? await MacPublicImageStore.fullImage(at: tile.sourceURL)
-            guard let self, !Task.isCancelled, self.imageGeneration == generation,
+            guard let self else { return }
+            let sprite = await self.fetchSpriteCoalesced(url: tile.sourceURL, context: context)
+            guard !Task.isCancelled, self.imageGeneration == generation,
                   self.metadataContext == context else { return }
             self.loadingSpriteURL = nil
             self.imageTask = nil
@@ -333,11 +352,31 @@ struct MacSeekPreviewState: Equatable {
                 self.publishPresentation()
                 return
             }
-            self.cacheSprite(sprite, for: tile.sourceURL)
             if let currentTile = self.activeTile, currentTile.sourceURL == tile.sourceURL {
                 self.cropAndApply(sprite: sprite, tile: currentTile, context: context)
             }
         }
+    }
+
+    private func fetchSpriteCoalesced(url: URL, context: PlayerSeekPreviewContext) async -> CGImage? {
+        if let cached = spriteCache[url] { return cached }
+        if let existing = spriteTasks[url] {
+            return await existing.value
+        }
+        let task = Task<CGImage?, Never> { @MainActor [weak self] in
+            let fetched = try? await MacPublicImageStore.fullImage(at: url)
+            guard let self else { return fetched }
+            if self.metadataContext == context, let fetched {
+                self.cacheSprite(fetched, for: url)
+            }
+            return fetched
+        }
+        spriteTasks[url] = task
+        let result = await task.value
+        if spriteTasks[url] == task {
+            spriteTasks[url] = nil
+        }
+        return result
     }
 
     private func cropAndApply(sprite: CGImage, tile: VideoShotTile, context: PlayerSeekPreviewContext) {
@@ -369,15 +408,8 @@ struct MacSeekPreviewState: Equatable {
               let tile = metadata.tile(for: time)
         else { return nil }
         if let cached = frameCache[tile] { return cached }
-        let sprite: CGImage
-        if let cachedSprite = spriteCache[tile.sourceURL] {
-            sprite = cachedSprite
-        } else {
-            guard let fetched = try? await MacPublicImageStore.fullImage(at: tile.sourceURL),
-                  !Task.isCancelled, metadataContext == context else { return nil }
-            cacheSprite(fetched, for: tile.sourceURL)
-            sprite = fetched
-        }
+        guard let sprite = await fetchSpriteCoalesced(url: tile.sourceURL, context: context),
+              !Task.isCancelled, metadataContext == context else { return nil }
         guard let cropped = SharedVideoShotSpriteCropper.crop(sprite: sprite, tile: tile) else { return nil }
         let image = NSImage(cgImage: cropped, size: NSSize(width: cropped.width, height: cropped.height))
         cacheFrame(image, for: tile)

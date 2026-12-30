@@ -149,8 +149,8 @@ nonisolated struct VideoViewPoint: Decodable, Sendable, Equatable {
         }
         let type = (try? c.decode(Int.self, forKey: .type))
             ?? (try? c.decode(String.self, forKey: .type)).flatMap(Int.init)
-        let rawImageURL = (try? c.decodeIfPresent(String.self, forKey: .imgUrl))
-            ?? (try? c.decodeIfPresent(String.self, forKey: .imgURLSnake))
+        let rawImageURL = Self.normalizedImageURL(try? c.decodeIfPresent(String.self, forKey: .imgUrl))
+            ?? Self.normalizedImageURL(try? c.decodeIfPresent(String.self, forKey: .imgURLSnake))
         let start = seconds(.from)
         self.init(from: start ?? 0, to: start == nil ? 0 : (seconds(.to) ?? 0),
             content: (try? c.decode(String.self, forKey: .content)) ?? "", type: type,

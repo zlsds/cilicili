@@ -684,7 +684,10 @@ struct PlayerSeekPreviewOverlay: View {
                     Label(fineHint, systemImage: "arrow.up.and.down")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(1)
+                        .lineLimit(isCompactNonFullscreen ? 2 : 1)
+                        .minimumScaleFactor(0.85)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: previewSize.width)
                 }
             }
         }

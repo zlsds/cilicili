@@ -320,20 +320,23 @@ final class VideoChapterTests: XCTestCase {
             {"view_points":[
                 {"type":2,"from":0,"to":60,"content":"第一章","imgUrl":"//i0.hdslb.com/bfs/vp/ch1.jpg"},
                 {"type":2,"from":60,"to":120,"content":"第二章","img_url":"http://i1.hdslb.com/bfs/vp/ch2.jpg"},
-                {"type":2,"from":120,"to":180,"content":"第三章"}
+                {"type":2,"from":120,"to":150,"content":"空图回退","imgUrl":"   ","img_url":"//i2.hdslb.com/bfs/vp/ch2b.jpg"},
+                {"type":2,"from":150,"to":180,"content":"第三章"}
             ]}
             """#.utf8))
         let points = try XCTUnwrap(payload.viewPoints)
         XCTAssertEqual(points[0].imgURL, "https://i0.hdslb.com/bfs/vp/ch1.jpg")
         XCTAssertEqual(points[1].imgURL, "https://i1.hdslb.com/bfs/vp/ch2.jpg")
-        XCTAssertNil(points[2].imgURL)
+        XCTAssertEqual(points[2].imgURL, "https://i2.hdslb.com/bfs/vp/ch2b.jpg")
+        XCTAssertNil(points[3].imgURL)
 
         let store = VideoChapterStore()
         store.replace(with: points, forCID: 77)
         let timeline = try XCTUnwrap(store.timeline(forCID: 77, duration: 180))
         XCTAssertEqual(timeline.chapters[0].imgURL, "https://i0.hdslb.com/bfs/vp/ch1.jpg")
         XCTAssertEqual(timeline.chapters[1].imgURL, "https://i1.hdslb.com/bfs/vp/ch2.jpg")
-        XCTAssertNil(timeline.chapters[2].imgURL)
+        XCTAssertEqual(timeline.chapters[2].imgURL, "https://i2.hdslb.com/bfs/vp/ch2b.jpg")
+        XCTAssertNil(timeline.chapters[3].imgURL)
     }
 
     func testUnifiedChapterEpisodeSheetPlacementNeverCoversPlayerAndAdaptsToIPadWideGrid() {

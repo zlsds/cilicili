@@ -442,7 +442,7 @@ final class MacVideoDetailTests: XCTestCase {
 
         let vp = try JSONDecoder.bili.decode(
             VideoViewPoint.self,
-            from: Data(#"{"type":2,"from":12,"to":40,"content":"高亮","imgUrl":"//i0.hdslb.com/bfs/vp/1.jpg"}"#.utf8))
+            from: Data(#"{"type":2,"from":12,"to":40,"content":"高亮","imgUrl":"","img_url":"//i0.hdslb.com/bfs/vp/1.jpg"}"#.utf8))
         XCTAssertEqual(vp.imgURL, "https://i0.hdslb.com/bfs/vp/1.jpg")
         let chapter = VideoChapterTimeline.Chapter(start: vp.from, end: vp.to, title: vp.content, imgURL: vp.imgURL)
         XCTAssertEqual(
@@ -450,7 +450,7 @@ final class MacVideoDetailTests: XCTestCase {
             .officialURL(URL(string: "https://i0.hdslb.com/bfs/vp/1.jpg")!))
     }
 
-    func testMacRightInspectorStateTransitionsAndFallback() {
+    @MainActor func testMacRightInspectorStateTransitionsAndCommentsTriggersReturnToComments() throws {
         var machine = MacRightInspectorStateMachine()
         XCTAssertEqual(machine.activePanel, .comments)
         XCTAssertEqual(
@@ -462,6 +462,14 @@ final class MacVideoDetailTests: XCTestCase {
 
         machine.select(.chapters, hasChapters: true, hasEpisodes: true)
         XCTAssertEqual(machine.activePanel, .chapters)
+        // Pressing Comments shortcut while on Chapters must return to Comments and keep comments open.
+        XCTAssertTrue(machine.handleCommentsShortcut(isCurrentlyShowingComments: true))
+        XCTAssertEqual(machine.activePanel, .comments)
+        // Pressing Comments shortcut again while already showing Comments toggles it off.
+        XCTAssertFalse(machine.handleCommentsShortcut(isCurrentlyShowingComments: true))
+        XCTAssertTrue(machine.handleCommentsShortcut(isCurrentlyShowingComments: false))
+
+        machine.select(.chapters, hasChapters: true, hasEpisodes: true)
         machine.toggle(.chapters, hasChapters: true, hasEpisodes: true)
         XCTAssertEqual(machine.activePanel, .comments)
 
@@ -473,6 +481,45 @@ final class MacVideoDetailTests: XCTestCase {
         machine.select(.chapters, hasChapters: true, hasEpisodes: true)
         machine.resetForNewVideo()
         XCTAssertEqual(machine.activePanel, .comments)
+
+        // End-to-end WindowState check: setPanel(.comments) & perform(.comments) return inspector to .comments.
+        let state = WindowState()
+        state.rightInspector.select(.chapters, hasChapters: true, hasEpisodes: true)
+        state.shelfPanel = .comments
+        state.perform(.comments)
+        XCTAssertEqual(state.rightInspector.activePanel, .comments)
+        XCTAssertEqual(state.shelfPanel, .comments)
+
+        state.rightInspector.select(.episodes, hasChapters: false, hasEpisodes: true)
+        state.setPanel(.comments)
+        XCTAssertEqual(state.rightInspector.activePanel, .comments)
+    }
+
+    @MainActor func testMacHoverPreviewCleanupAndScrubPrecedence() throws {
+        let catalog = try makeCatalog(responses: [:])
+        let store = MacVideoShotPreviewStore()
+        store.updateHover(bvid: bvid, cid: 555, progress: 0.4, duration: 100, catalog: catalog)
+        XCTAssertEqual(store.presentation?.mode, .hover)
+        XCTAssertEqual(try XCTUnwrap(store.presentation?.currentTime), 40, accuracy: 0.01)
+
+        // Hover ends cleanly even without a subsequent active event.
+        store.endHover()
+        XCTAssertNil(store.presentation)
+
+        // Active scrub takes precedence over hover and is not cleared by endHover().
+        store.beginScrub(bvid: bvid, cid: 555, progress: 0.6, duration: 100, catalog: catalog)
+        XCTAssertEqual(store.presentation?.mode, .scrub)
+        store.updateHover(bvid: bvid, cid: 555, progress: 0.2, duration: 100, catalog: catalog)
+        XCTAssertEqual(store.presentation?.mode, .scrub)
+        store.endHover()
+        XCTAssertEqual(store.presentation?.mode, .scrub)
+        store.endScrub()
+        XCTAssertNil(store.presentation)
+
+        // Verify hover cleanup hooks stay wired on disappear, fullscreen change, and chrome swap.
+        let desktop = try source("Desktop.swift")
+        XCTAssertTrue(desktop.contains(".onChange(of: activeControlsVisible)"))
+        XCTAssertTrue(desktop.contains("state.videoShotPreview.endHover()"))
     }
 
     func testMacSeekPreviewClampingAndChapterTitleResolution() {
