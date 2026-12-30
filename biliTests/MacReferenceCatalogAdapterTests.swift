@@ -31,7 +31,7 @@ import os
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private enum AdvertisedAVFixture:Equatable {case autoCodec,forcedHEVC,progressive}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false,verifyNativeProgressive:Bool=false,verifyHistoryMini:Bool=false,historySystemMini:Bool=false) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false,verifyNativeProgressive:Bool=false,verifyHistoryMini:Bool=false,historySystemMini:Bool=false,verifyConfirmedReadyProof:Bool=false,readyRequestedQuality:Int=80) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -39,8 +39,8 @@ import os
         // deliberately disabled in their isolated suite. Actual history
         // coordination and late native seek have their own shared fixtures.
         defaults.set(!verifyHistoryMini,forKey:CiliPrivacyStorage.incognito)
-        defaults.set(80,forKey:SharedPlaybackQualityPreference.preferredKey)
-        defaults.set(80,forKey:SharedPlaybackQualityPreference.cellularKey)
+        defaults.set(readyRequestedQuality,forKey:SharedPlaybackQualityPreference.preferredKey)
+        defaults.set(readyRequestedQuality,forKey:SharedPlaybackQualityPreference.cellularKey)
         let fixtureCodec:VideoCodecPreference = if let advertisedAVFixture {
             advertisedAVFixture == .forcedHEVC ? .forceHEVC : .fallbackWithoutAV1
         }else{.forceH264}
@@ -60,7 +60,7 @@ import os
         #else
         let library=LibraryStore(userDefaults:defaults)
         library.setVideoCodecPreference(fixtureCodec)
-        library.setPreferredVideoQuality(80)
+        library.setPreferredVideoQuality(readyRequestedQuality)
         library.setPlaybackEnginePreference(ordinaryMode == .avPlayerPaused ? .avPlayer:.mpv)
         library.setVideoDetailAutoplayEnabled(ordinaryMode != .paused && ordinaryMode != .manualBase && ordinaryMode != .avPlayerPaused)
         if ordinaryMode == .manualBase{library.setPlaybackCDNPreference(.baseURL)}
@@ -313,9 +313,20 @@ import os
             let receipt=try await confirmed.resolve()
             XCTAssertEqual(receipt.trace.cacheDisposition,"ready")
             XCTAssertNil(receipt.trace.coldStartupProof)
+            if ordinaryMode != nil {
+                XCTAssertNil(receipt.trace.readyStartupProof,"Paused/AV/history fixtures cannot mint playing MPV READY authority")
+                XCTAssertFalse(receipt.referenceReadyStartupAuthorized)
+            }
+            if verifyConfirmedReadyProof {
+                XCTAssertNotNil(receipt.trace.readyStartupProof)
+                XCTAssertFalse(receipt.referenceReadyStartupAuthorized,"Unconsumed route is not native startup authority")
+            }
             XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"Unconsumed route cannot take a native preview")
             let plan=try XCTUnwrap(receipt.take(bvid:Self.bvid,cid:Self.cid))
             let trace=receipt.trace,owner=receipt.id
+            if verifyConfirmedReadyProof {
+                XCTAssertFalse(receipt.referenceReadyStartupAuthorized,"Initial history must commit exact zero")
+            }
             XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"Actual initial history decision must commit before any native preview promotion")
             if ordinaryMode == .avPlayerPaused {
                 receipt.commitAssignedPlan()
@@ -326,7 +337,13 @@ import os
                 XCTAssertEqual(receipt.commitInitialResumeTarget(),0)
                 XCTAssertTrue(receipt.matchesSpeculativeStandby(speculative),"Actual captured AV engine may use same READY producer after zero resume commit")
             }else{
-                _=receipt.commitInitialResumeTarget()
+                if verifyConfirmedReadyProof {receipt.commitAssignedPlan()}
+                let resume=receipt.commitInitialResumeTarget()
+                if verifyConfirmedReadyProof {
+                    XCTAssertEqual(resume,0)
+                    XCTAssertTrue(receipt.referenceReadyStartupAuthorized)
+                    XCTAssertFalse(receipt.referenceColdStartupAuthorized)
+                }
                 XCTAssertFalse(receipt.matchesSpeculativeStandby(speculative),"MPV must not adopt speculative AV item")
             }
             let foregroundProgressiveSecurity=receipt.makeNativeSecurityOwner(api:api)
@@ -422,8 +439,9 @@ import os
             } ?? {false}
             let demand=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:movie.bvid,aid:movie.aid,page:nil,cid:nil,
                 confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
-                scope:nil,startupScope:key.scope,ownerIsCurrent:{fixtureForegroundAuthority.isLive})
-            let (plan,_,cid,_)=try await catalog.stream(movie,expectedAuth:auth,referenceOwnerID:owner,
+                scope:verifyConfirmedReadyProof ? catalog.referenceReadyForegroundScope(for:key):nil,
+                startupScope:key.scope,ownerIsCurrent:{fixtureForegroundAuthority.isLive})
+            let (plan,_,cid,readyCommit)=try await catalog.stream(movie,expectedAuth:auth,referenceOwnerID:owner,
                 referenceDemand:demand,onReferenceReady:{box.trace=$0})
             XCTAssertEqual(cid,Self.cid);XCTAssertEqual(box.trace?.cacheDisposition,"ready")
             let trace=try XCTUnwrap(box.trace)
@@ -433,6 +451,131 @@ import os
             XCTAssertFalse(catalog.isCurrentSpeculativeReceipt(speculative),"Unopened READY was actually claimed; old speculative authority is gone")
             XCTAssertTrue(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:owner))
             XCTAssertFalse(catalog.matchesForegroundSpeculativeReceipt(speculative,plan:plan,trace:trace,ownerID:UUID()))
+            if verifyConfirmedReadyProof {
+                let proof=try XCTUnwrap(trace.readyStartupProof)
+                XCTAssertTrue(proof===plan.confirmedReadyStartupProof)
+                XCTAssertEqual(proof.ownerID,owner)
+                XCTAssertEqual(proof.producerID,producer)
+                XCTAssertEqual(proof.producerOrder,speculative.producerOrder)
+                XCTAssertEqual(proof.key,key)
+                XCTAssertEqual(proof.cid,Self.cid)
+                XCTAssertEqual(proof.completedDate,speculative.completedDate)
+                XCTAssertEqual(proof.expiresAt,speculative.expiresAt)
+                XCTAssertEqual(trace.requestedQuality,readyRequestedQuality)
+                XCTAssertEqual(trace.selectedQuality,80)
+                XCTAssertEqual(plan.variant.quality,80,"READY authority must not change selected quality")
+                if readyRequestedQuality>80 {
+                    XCTAssertTrue(plan.manualManifest?.data.verifiedStartupFallback?.isCIDBound==true)
+                    XCTAssertTrue(DesktopCatalog.ReferenceReadyStartupProof.hasExactAcceptedQualityWitness(plan:plan,key:key))
+                    let old=try XCTUnwrap(plan.manualManifest)
+                    var unprovenData=old.data
+                    unprovenData.verifiedStartupFallback=nil
+                    var unproven=plan
+                    unproven.manualManifest = .init(bvid:old.bvid,cid:old.cid,data:unprovenData,
+                        expiresAt:old.expiresAt,backup:old.backup,cellular:old.cellular)
+                    XCTAssertFalse(DesktopCatalog.ReferenceReadyStartupProof.hasExactAcceptedQualityWitness(plan:unproven,key:key))
+                    XCTAssertFalse(proof.matches(ownerID:owner,plan:unproven))
+                }
+                XCTAssertNil(trace.coldStartupProof)
+                XCTAssertNil(plan.confirmedColdAudioCapability)
+                XCTAssertTrue(proof.matches(ownerID:owner,plan:plan))
+                XCTAssertFalse(proof.matches(ownerID:UUID(),plan:plan),"Copy or same-key later consumer is not this owner")
+                XCTAssertFalse(proof.matches(ownerID:owner,plan:speculative.plan),"Original speculative plan is not foreground authority")
+                XCTAssertFalse(proof.matches(ownerID:owner,plan:plan,now:proof.completedDate.addingTimeInterval(StartupSpeculationPolicy.readyTTL+1)))
+                var changed=plan
+                let manifest=try XCTUnwrap(plan.manualManifest)
+                changed.manualManifest = .init(bvid:manifest.bvid,cid:manifest.cid+1,data:manifest.data,
+                    expiresAt:manifest.expiresAt,backup:manifest.backup,cellular:manifest.cellular)
+                XCTAssertFalse(proof.matches(ownerID:owner,plan:changed))
+                #if os(iOS)
+                let attempt=MPVDirectVideoOpenReceipt.Attempt.mobile(1)
+                let otherAttempt=MPVDirectVideoOpenReceipt.Attempt.mobile(2)
+                #else
+                let attempt=MPVDirectVideoOpenReceipt.Attempt.desktop(UUID())
+                let otherAttempt=MPVDirectVideoOpenReceipt.Attempt.desktop(UUID())
+                #endif
+                let round=SharedReferenceDASHPreparation(plan:plan,mediaID:owner,attempt:UUID(),nativeAttempt:attempt)
+                let physicalProducer=round.producerID
+                XCTAssertFalse(proof.permitsPreparation(ownerID:owner,plan:plan,attempt:attempt,producerID:physicalProducer))
+                XCTAssertFalse(proof.claimPreparation(ownerID:UUID(),plan:plan,attempt:attempt,producerID:physicalProducer))
+                XCTAssertTrue(proof.claimPreparation(ownerID:owner,plan:plan,attempt:attempt,producerID:physicalProducer))
+                XCTAssertFalse(proof.claimPreparation(ownerID:owner,plan:plan,attempt:attempt,producerID:physicalProducer))
+                XCTAssertFalse(proof.claimPreparation(ownerID:owner,plan:plan,attempt:otherAttempt,producerID:UUID()))
+                XCTAssertTrue(proof.permitsPreparation(ownerID:owner,plan:plan,attempt:attempt,producerID:physicalProducer))
+                XCTAssertFalse(proof.permitsPreparation(ownerID:owner,plan:plan,attempt:attempt,producerID:UUID()))
+                XCTAssertFalse(proof.permitsPreparation(ownerID:owner,plan:plan,attempt:otherAttempt))
+                let live=try XCTUnwrap(catalog.makeConfirmedReadyStartupSecurityOwner(proof,ownerID:owner,plan:plan,attempt:attempt))
+                XCTAssertTrue(live())
+                // Real lower authorization has separate startup admission
+                // and ongoing security. Dropping the optional READY token
+                // must not kill an already admitted ordinary media owner.
+                let lifetime=SharedReferenceOwnerAuthority(id:UUID())
+                let startup=SharedReferenceOwnerAuthority(id:UUID())
+                let audioAuthorization=SharedForegroundAudioAuthorization(securityOwner:{lifetime.isLive},
+                    startupAdmission:{startup.isLive && live()})
+                XCTAssertTrue(audioAuthorization.permitsLocalStartup())
+                XCTAssertTrue(audioAuthorization.permitsRawFallback())
+                let preferred=try XCTUnwrap(plan.videoCandidates.first)
+                let sessionID:String
+                switch attempt {
+                case .desktop(let id):sessionID=id.uuidString
+                case .mobile(let gen):sessionID="\(Self.bvid)-\(gen)"
+                }
+                let resolved=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:preferred,sessionID:sessionID,excluded:[])
+                let parked:MPVVideoOpenRangeHandoff.Authorization?
+                if case .success(let scope)=resolved,
+                   MPVVideoOpenRangeHandoff.enabled,MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection) {
+                    parked=try XCTUnwrap(SharedReferenceDASHPreparation.videoAuthorization(plan:plan,
+                        relayScope:scope,preferred:preferred,foregroundProof:true,securityOwner:{lifetime.isLive},
+                        startupAdmission:{startup.isLive && live()}))
+                    XCTAssertTrue(parked?.permits(preferred)==true)
+                    XCTAssertTrue(parked?.securityPermits(preferred)==true)
+                }else{parked=nil}
+                startup.retire()
+                XCTAssertFalse(audioAuthorization.permitsLocalStartup())
+                XCTAssertTrue(audioAuthorization.permitsRawFallback())
+                if let parked {
+                    XCTAssertFalse(parked.permits(preferred))
+                    XCTAssertTrue(parked.securityPermits(preferred))
+                }
+                lifetime.retire()
+                XCTAssertFalse(audioAuthorization.permitsRawFallback())
+                if let parked {XCTAssertFalse(parked.securityPermits(preferred))}
+                #if os(iOS)
+                receipt.commitAssignedPlan()
+                #else
+                catalog.commitOpenedStartup(readyCommit,movie:movie,cid:Self.cid)
+                #endif
+                XCTAssertEqual(MacReferenceHTTPFixture.events(),events,"No additional metadata request for confirmed READY authorization")
+                // Once committed, the same raw response may be used by the
+                // ordinary opened cache, never replay this unopened proof.
+                #if os(iOS)
+                let later=try await coordinator.beginCard(video:seed).resolve()
+                XCTAssertNil(later.trace.readyStartupProof)
+                XCTAssertFalse(later.referenceReadyStartupAuthorized)
+                XCTAssertEqual(later.trace.cacheDisposition,"ready")
+                #else
+                let laterOwner=UUID(),box=TraceBox()
+                let laterDemand=DesktopCatalog.ReferenceConfirmedDemand(ownerID:laterOwner,bvid:movie.bvid,aid:movie.aid,page:nil,cid:nil,
+                    confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
+                    scope:catalog.referenceReadyForegroundScope(for:key),startupScope:key.scope,ownerIsCurrent:{true})
+                let (later,_,_,_)=try await catalog.stream(movie,expectedAuth:auth,
+                    referenceOwnerID:laterOwner,referenceDemand:laterDemand,onReferenceReady:{box.trace=$0})
+                XCTAssertNil(later.confirmedReadyStartupProof)
+                XCTAssertNil(box.trace?.readyStartupProof)
+                XCTAssertEqual(box.trace?.cacheDisposition,"ready")
+                #endif
+                XCTAssertEqual(MacReferenceHTTPFixture.events(),events)
+                defaults.set(64,forKey:SharedPlaybackQualityPreference.preferredKey)
+                defaults.set(64,forKey:SharedPlaybackQualityPreference.cellularKey)
+                XCTAssertFalse(live(),"Complete captured startup key changes retire optional READY admission")
+                proof.retirePreparation(ownerID:UUID(),attempt:attempt,producerID:physicalProducer)
+                XCTAssertTrue(proof.permitsPreparation(ownerID:owner,plan:plan,attempt:attempt,producerID:physicalProducer))
+                proof.retirePreparation(ownerID:owner,attempt:attempt,producerID:physicalProducer)
+                XCTAssertFalse(proof.matches(ownerID:owner,plan:plan))
+                XCTAssertFalse(proof.claimPreparation(ownerID:owner,plan:plan,attempt:attempt,producerID:physicalProducer))
+                return
+            }
             if let progressiveLease {
                 let previous=try XCTUnwrap(progressiveLease.localURL)
                 #if os(iOS)
@@ -1308,6 +1451,12 @@ import os
     }
     func testActualSharedSpeculationProducerServesConfirmedWithoutSecondHTTP() async throws {
         try await run(knownCID:false,verifySpeculativeAdapter:true)
+    }
+    func testActualConfirmedUnopenedReadyClaimBindsOnlyOnePreparationWithoutNewHTTP() async throws {
+        try await run(knownCID:false,verifySpeculativeAdapter:true,verifyConfirmedReadyProof:true)
+    }
+    func testActualVerifiedUnavailableReadyPreservesSelectedLowerSpecAndRejectsMissingProof() async throws {
+        try await run(knownCID:false,verifySpeculativeAdapter:true,verifyConfirmedReadyProof:true,readyRequestedQuality:112)
     }
     #if os(iOS)
     func testActualAVStandbyOwnershipRequiresForegroundTakeAndCommittedZeroResume() async throws {
