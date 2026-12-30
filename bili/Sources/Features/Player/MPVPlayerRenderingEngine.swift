@@ -4282,6 +4282,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var videoStartupAuthorizationSeed:MPVMobileVideoStartupAuthorizationSeed?
     private var activeForegroundStartupGrant: SharedForegroundStartupGrant?
     private var referenceAudioAdmission:(generation:Int,token:MacReadyAudioHandoffPolicy.PendingForegroundAdmission)?
+    // The common READY claim is one-shot. This revocable witness belongs to
+    // the actual initial mobile native generation, not a speculative receipt.
+    private var referenceReadyTransportAuthority:SharedReferenceOwnerAuthority?
+    private func retireReferenceReadyTransportAuthority(){
+        referenceReadyTransportAuthority?.retire();referenceReadyTransportAuthority=nil
+    }
     private func retireReferenceAudioAdmission(){referenceAudioAdmission?.token.retire();referenceAudioAdmission=nil}
     private func referenceAudioSurfaceIsReady()->Bool {
         guard let window=hostView.window,let surface=surfaceView,hostView.superview===surface else{return false}
@@ -4293,10 +4299,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             windowVisible:!window.isHidden && window.alpha>0.01 && window.windowScene?.activationState == .foregroundActive,
             viewVisible:visible,retirementObserved:referenceAudioAdmission != nil)
     }
-    private func confirmReferenceAudioPresentation(generation:Int,context:ReferencePlaybackContext?,plan:MacDeclaredPlaybackPlan)->Bool {
+    private func confirmReferenceAudioPresentation(generation:Int,context:ReferencePlaybackContext?,plan:MacDeclaredPlaybackPlan,
+        readyTransportAuthorized:Bool=false)->Bool {
         guard let admission=referenceAudioAdmission,admission.generation==generation else{return false}
         let current=context.map{context in
-            context.isCurrentScope() && context.receipt.referenceColdStartupAuthorized &&
+            context.isCurrentScope() && (context.receipt.referenceColdStartupAuthorized || readyTransportAuthorized) &&
                 context.receipt.referenceStartupOwnerID==context.receipt.id && CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
                 context.canAdoptRecoveredPlan(plan) && MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback) &&
                 viewModel.map{context.owns(ownerID:$0.referencePlaybackOwnerID) && ActivePlaybackCoordinator.shared.isActive($0) &&
@@ -4305,6 +4312,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         return admission.token.confirmPresentation(eligible:current && isCurrentGeneration(generation) && referenceAudioSurfaceIsReady())
     }
     private func retireForegroundStartupGrant() {
+        retireReferenceReadyTransportAuthority()
         retireReferenceAudioAdmission()
         videoStartupAuthorizationSeed?.foregroundGrant?.retire()
         videoStartupAuthorizationSeed = nil
@@ -4807,7 +4815,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     func attachSurface(_ surface: UIView) {
         surfaceView = surface
         if hostView.superview !== surface {
-            if hostView.superview != nil{retireReferenceAudioAdmission()}
+            if hostView.superview != nil{retireReferenceAudioAdmission();retireReferenceReadyTransportAuthority()}
             hostView.removeFromSuperview()
             if surface.bounds.width > 1, surface.bounds.height > 1 {
                 UIView.performWithoutAnimation {
@@ -4827,6 +4835,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     func detachSurface(_ surface: UIView) {
         if hostView.superview === surface {
+            retireReferenceReadyTransportAuthority()
             retireReferenceAudioAdmission()
             hostView.removeFromSuperview()
         }
@@ -5047,6 +5056,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         finishAndEmitPresentationWindow(at: CACurrentMediaTime())
         clearTapDrawableMeasurement()
         referenceRetainedAudioToken=nil;referenceSubmittedVideoPath=nil
+        retireReferenceReadyTransportAuthority()
         retireReferenceAudioAdmission()
         playbackGeneration &+= 1
         let generation = playbackGeneration
@@ -5084,6 +5094,58 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         var referenceRound=earlyClaim?.round ?? capturedReferencePlan.map {
             SharedReferenceDASHPreparation(plan:$0,mediaID:context?.receipt.id ?? source.startupTapIntent?.id ?? UUID(),
                 attempt:tapAttempt ?? UUID(),nativeAttempt:.mobile(generation))
+        }
+        // READY takes only the existing initial media producer after the
+        // definitive zero history decision. No early or duplicate producer.
+        let readySeekEpoch=currentSeekFenceGeneration
+        let readyNativeOwner:SharedReferenceOwnerAuthority?
+        let readyProducerID:UUID?
+        if generation==1,readySeekEpoch==0,source.resumeTime==0,!isAudioOnly,!source.isLiveStream,
+           source.usesAutomaticCDNSelection,confirmedFailedDirectVideoURLs.isEmpty,
+           let context,let plan=capturedReferencePlan,let round=referenceRound,let ownerPlayer=viewModel,
+           context.receipt.referenceReadyStartupAuthorized,context.planGeneration==0,
+           context.owns(ownerID:ownerPlayer.referencePlaybackOwnerID),ActivePlaybackCoordinator.shared.isActive(ownerPlayer),
+           ownerPlayer.wantsAutoplay,!ownerPlayer.isStandbyPrewarm,!ownerPlayer.isPictureInPictureActive,
+           UIApplication.shared.applicationState == .active,
+           MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
+           let proof=plan.confirmedReadyStartupProof,
+           proof.claimPreparation(ownerID:context.receipt.id,plan:plan,attempt:round.nativeAttempt,producerID:round.producerID) {
+            let token=SharedReferenceOwnerAuthority(id:UUID())
+            referenceReadyTransportAuthority=token;readyNativeOwner=token;readyProducerID=round.producerID
+        }else{readyNativeOwner=nil;readyProducerID=nil}
+        var readyNativeEnqueued=false
+        defer{
+            if !readyNativeEnqueued,let token=readyNativeOwner {
+                token.retire()
+                if referenceReadyTransportAuthority===token {referenceReadyTransportAuthority=nil}
+            }
+        }
+        @MainActor func permitsReadyTransport(_ plan:MacDeclaredPlaybackPlan)->Bool {
+            guard let token=readyNativeOwner,token.isLive,referenceReadyTransportAuthority===token,
+                  generation==playbackGeneration,currentSeekFenceGeneration==readySeekEpoch,
+                  let context,context.receipt.referenceReadyStartupAuthorized,context.planGeneration==0,
+                  let round=referenceRound,round.producerID==readyProducerID,
+                  let ownerPlayer=viewModel,context.owns(ownerID:ownerPlayer.referencePlaybackOwnerID),
+                  ActivePlaybackCoordinator.shared.isActive(ownerPlayer),ownerPlayer.wantsAutoplay,
+                  !ownerPlayer.isStandbyPrewarm,!ownerPlayer.isPictureInPictureActive,
+                  UIApplication.shared.applicationState == .active,
+                  MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection),
+                  let proof=plan.confirmedReadyStartupProof,
+                  proof.permitsPreparation(ownerID:context.receipt.id,plan:plan,attempt:round.nativeAttempt,producerID:round.producerID)
+            else{return false}
+            return true
+        }
+        // The READY witness authorizes only the startup offer/claim. It is
+        // deliberately NOT the ongoing signed route/security owner: accepted
+        // media must continue after the READY TTL or optional offer retirement.
+        @MainActor func readyTransportStartupAdmission(_ plan:MacDeclaredPlaybackPlan,
+            context:ReferencePlaybackContext)->(@Sendable ()->Bool)? {
+            guard let token=readyNativeOwner,let producer=readyProducerID,
+                  let proof=plan.confirmedReadyStartupProof else{return nil}
+            let security=context.securityOwner,ownerID=context.receipt.id
+            let attempt=MPVDirectVideoOpenReceipt.Attempt.mobile(generation)
+            return {security() && token.isLive && proof.permitsPreparation(
+                ownerID:ownerID,plan:plan,attempt:attempt,producerID:producer)}
         }
         cancelAnomalyTelemetryWindow()
         stallSummaryTracker.reset()
@@ -5353,14 +5415,16 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 let videoAuthorization:MPVVideoOpenRangeHandoff.Authorization?
                 if let plan=capturedReferencePlan,let context {
-                    let foregroundProof=source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized &&
+                    let foregroundProof=source.resumeTime<=0.25 &&
+                        (context.receipt.referenceColdStartupAuthorized || permitsReadyTransport(plan)) &&
                         context.receipt.referenceStartupOwnerID==context.receipt.id &&
                         CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
                         viewModel.map{ActivePlaybackCoordinator.shared.isActive($0) && $0.wantsAutoplay &&
                             !$0.isStandbyPrewarm && !$0.isPictureInPictureActive}==true &&
                         UIApplication.shared.applicationState == .active
                     videoAuthorization=SharedReferenceDASHPreparation.videoAuthorization(plan:plan,relayScope:relayScope,
-                        preferred:relayScope.approvedURLs.first ?? primaryURL,foregroundProof:foregroundProof,securityOwner:context.securityOwner)
+                        preferred:relayScope.approvedURLs.first ?? primaryURL,foregroundProof:foregroundProof,
+                        securityOwner:context.securityOwner,startupAdmission:readyTransportStartupAdmission(plan,context:context))
                 }else {
                     videoAuthorization=authorizedVideoSeed.flatMap{seed -> MPVVideoOpenRangeHandoff.Authorization? in
                         guard relayScope.approvedURLs.first?.absoluteString==seed.selectedURL.absoluteString,
@@ -5449,7 +5513,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }()
                 if let referenceRound,let referencePlan=capturedReferencePlan,let context,let relay=startedRelay {
                     let foregroundProof=MacReadyAudioHandoffPolicy.permitsReferenceOpenPreflight(
-                        confirmed:source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized &&
+                        confirmed:source.resumeTime<=0.25 &&
+                            (context.receipt.referenceColdStartupAuthorized || permitsReadyTransport(referencePlan)) &&
                             context.receipt.referenceStartupOwnerID==context.receipt.id && CACurrentMediaTime()-context.receipt.confirmedAt<=30,
                         ownerCurrent:context.isCurrentScope() && viewModel.map{context.owns(ownerID:$0.referencePlaybackOwnerID) &&
                             ActivePlaybackCoordinator.shared.isActive($0) && !$0.isStandbyPrewarm && !$0.isPictureInPictureActive}==true,
@@ -5457,18 +5522,21 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     let owners=SharedReferenceDASHPreparation.openAudioOwners(plan:referencePlan,scope:relay.scope,
                         attempt:.mobile(generation),foregroundProof:foregroundProof,chainClean:confirmedFailedDirectVideoURLs.isEmpty)
                     let securityOwner=context.securityOwner
+                    let readyStartupAdmission=readyTransportStartupAdmission(referencePlan,context:context)
                     let foreground=MacReadyAudioHandoffPolicy.PendingForegroundAdmission(requiresPresentationReady:true,
                         retirementNotification:UIApplication.willResignActiveNotification)
                     if !owners.isEmpty,let reserved=relay.reserveOpenAudioInitializations(owners:owners,
                         isCurrentOwner:securityOwner,isCurrentAdmission:{
-                            foreground.isCurrent && securityOwner() && referencePlan.scope.isCurrent() && referencePlan.networkSelection == .current() &&
+                            foreground.isCurrent && securityOwner() && readyStartupAdmission?() != false &&
+                            referencePlan.scope.isCurrent() && referencePlan.networkSelection == .current() &&
                             MPVVideoOpenRangeHandoff.permitsPath(scope:referencePlan.scope,selection:referencePlan.networkSelection) &&
                             !PlaybackEnvironment.current.isLowPowerModeEnabled && !PlaybackEnvironment.current.isThermallyConstrained
                         },enabled:true) {
                         referenceAudioAdmission=(generation,foreground)
                         openAudioReservation=reserved
                         openAudioOwnerAuth = .init(securityOwner:securityOwner,startupAdmission:{
-                            foreground.permitsConsumption && securityOwner() && referencePlan.scope.isCurrent() &&
+                            foreground.permitsConsumption && securityOwner() && readyStartupAdmission?() != false &&
+                                referencePlan.scope.isCurrent() &&
                                 referencePlan.networkSelection == .current() &&
                                 referencePlan.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true &&
                                 MPVVideoOpenRangeHandoff.permitsPath(scope:referencePlan.scope,selection:referencePlan.networkSelection)
@@ -6033,7 +6101,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                    let winner=selected.deferredInitialPrimary,let relay=prepared.relay,self.videoRangeRelay===relay,
                    let auth=openAudioOwnerAuth,!prepared.receipt.exactFailedURLs.contains(winner),
                    MacReadyAudioHandoffPolicy.permitsPinnedVideo(relay.pinnedDeclaredVideoURL(for:selected.video),in:prepared.owner.plan.videoCandidates),
-                   confirmReferenceAudioPresentation(generation:generation,context:context,plan:prepared.owner.plan),
+                   confirmReferenceAudioPresentation(generation:generation,context:context,plan:prepared.owner.plan,
+                       readyTransportAuthorized:permitsReadyTransport(prepared.owner.plan)),
                    auth.permitsLocalStartup(),relay.publishOpenAudioInitialization(reservation,proof:proof,winner:winner,receipt:prepared.receipt) {
                     mobileLocalAudio=MobileExperimentalAudioAttachment(relay:relay,owner:proof.owner,raw:winner,authorization:auth)
                 }else {
@@ -6042,7 +6111,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 openAudioReservation=nil
                 PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
-                    message:"referencePreparationAdmission=submit gen=\(generation) audioRound=\(prepared.owner.roundNumber)")
+                    message:"referencePreparationAdmission=submit gen=\(generation) audioRound=\(prepared.owner.roundNumber) readyClaim=\(permitsReadyTransport(prepared.owner.plan) ? 1:0) localAudio=\(mobileLocalAudio != nil ? 1:0)")
             }else if audioPrecheckTask != nil {
                 let outcome: MPVAudioStartupPrecheck.Outcome
                 if let referenceRound {
@@ -6338,7 +6407,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let authorizedReferenceSignal:Bool = {
                 guard let referenceRound,let context,let relay=startedRelay,self.videoRangeRelay===relay,
                       context.isCurrentScope(),context.securityOwner(),
-                      context.receipt.referenceColdStartupAuthorized,
+                      (context.receipt.referenceColdStartupAuthorized || permitsReadyTransport(referenceRound.plan)),
                       context.receipt.referenceStartupOwnerID==context.receipt.id,
                       CACurrentMediaTime()-context.receipt.confirmedAt<=30,
                       context.receipt.canAdoptRecoveredPlan(referenceRound.plan),
@@ -6350,13 +6419,20 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 else{return false}
                 return true
             }()
-            if (!authorizedTapSignal && !directStartupAllowed && !authorizedReferenceSignal) || actualReferenceResumeTime > 0.25 || !request.isVideoEnabled ||
+            let authorizedReadyTransport=referenceRound.map{permitsReadyTransport($0.plan)}==true && actualReferenceResumeTime==0
+            if (!authorizedTapSignal && !directStartupAllowed && !authorizedReferenceSignal)
+                || (readyNativeOwner != nil && !authorizedReadyTransport)
+                || actualReferenceResumeTime > 0.25 || !request.isVideoEnabled ||
                 viewModel?.wantsAutoplay != true || viewModel?.isPictureInPictureActive != false ||
                 UIApplication.shared.applicationState != .active {
                 activeForegroundStartupGrant?.retire()
+                retireReferenceReadyTransportAuthority()
                 startedRelay?.discardVideoStartupHandoff()
             }
-            if authorizedTapSignal || authorizedReferenceSignal,actualReferenceResumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
+            // Preserve the old cold-only reference health gate; READY does
+            // not become cold evidence merely because it opens local media.
+            let authorizedColdReferenceSignal=authorizedReferenceSignal && context?.receipt.referenceColdStartupAuthorized==true
+            if authorizedTapSignal || authorizedColdReferenceSignal,actualReferenceResumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
                UIApplication.shared.applicationState == .active,
                let relay=startedRelay,self.videoRangeRelay===relay,let localURL=URL(string:resolvedPrimaryURLString) {
                 relay.admitNativeBodyHealthSample(sessionID:"\(source.metricsID)-\(generation)",planScope:audioRecoveryScope,
@@ -6367,12 +6443,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 let pinned=startedRelay.flatMap{relay in URL(string:resolvedPrimaryURLString).flatMap{relay.pinnedDeclaredVideoURL(for:$0)}}
                 if actualReferenceResumeTime > 0.25 ||
                     !MacReadyAudioHandoffPolicy.permitsPinnedVideo(pinned,in:referenceRound.plan.videoCandidates) ||
-                    !confirmReferenceAudioPresentation(generation:generation,context:context,plan:referenceRound.plan) {retireReferenceAudioAdmission()}
+                    !confirmReferenceAudioPresentation(generation:generation,context:context,plan:referenceRound.plan,
+                        readyTransportAuthorized:authorizedReadyTransport) {retireReferenceAudioAdmission()}
             }
             if referenceRound != nil {
                 referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)
             }
             bridge.loadMedia(request,startupTapSignal:startupTapSignal,referencePermit:nativeReferencePermit)
+            readyNativeEnqueued=true
             onLoadingProgressChange?(0.55)
 
             let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
@@ -7604,7 +7682,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     private func handleAppWillResignActive() {
-        if tapAttempt != nil || activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil || referenceAudioAdmission != nil {
+        if tapAttempt != nil || activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil || referenceAudioAdmission != nil || referenceReadyTransportAuthority != nil {
             invalidateTapMeasurement(reason: "inactive")
         }
         // Keep video output alive across transient inactive overlays (Control Center,
@@ -7996,7 +8074,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private func pauseInternal(deactivatesAudioSession: Bool, notifiesStateChange: Bool) {
         guard !isStopped else { return }
         retireReferenceRetainedAudio()
-        if activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil || referenceAudioAdmission != nil {
+        if activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil || referenceAudioAdmission != nil || referenceReadyTransportAuthority != nil {
             retireForegroundStartupGrant()
         }
         pendingPresentationWindowTrigger = nil
