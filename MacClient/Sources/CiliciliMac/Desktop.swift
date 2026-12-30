@@ -5488,7 +5488,10 @@ extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowConte
     @AppStorage(AppAppearanceMode.storageKey) private var appearance = AppAppearanceMode.system
     var body:some Scene {
         WindowGroup("") { BrowserWindow().environmentObject(shortcuts).preferredColorScheme(appearance.preferredColorScheme)
-            .task { MacResourceCacheCenter.scheduleInitialLimitCheck() } }
+            .task {
+                BiliFirstPartyZoneLookup.shared.enableAutomaticRuntimeIfNormalUI()
+                MacResourceCacheCenter.scheduleInitialLimitCheck()
+            } }
           .defaultSize(width:1120,height:730)
           .commands { SidebarCommands(); DesktopCommands(shortcuts:shortcuts) }
         Settings {

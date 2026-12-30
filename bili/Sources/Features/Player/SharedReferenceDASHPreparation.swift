@@ -1,4 +1,5 @@
 import Foundation
+import os
 import QuartzCore
 
 // Mac reference transport and cold startup authority. The exact same physical source is compiled by both targets.
@@ -432,7 +433,7 @@ nonisolated enum MacPlaybackDiagLogger{
     let mediaID:UUID
     let attempt:UUID
     let nativeAttempt:MPVDirectVideoOpenReceipt.Attempt
-    let producerID=UUID()
+    let producerID:UUID
     let roundNumber:Int
     private(set) var audioTask:Task<MacAudioPrecheckResult,Never>?
     private var hasOpenAudioReservation=false
@@ -447,7 +448,19 @@ nonisolated enum MacPlaybackDiagLogger{
 
     init(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,nativeAttempt:MPVDirectVideoOpenReceipt.Attempt,roundNumber:Int=1) {
         self.plan=plan;self.mediaID=mediaID;self.attempt=attempt;self.nativeAttempt=nativeAttempt
+        self.producerID=UUID()
         self.roundNumber=roundNumber
+    }
+
+    init(adoptingPlan plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,
+         nativeAttempt:MPVDirectVideoOpenReceipt.Attempt,producerID:UUID,
+         audioTask:Task<MacAudioPrecheckResult,Never>,
+         videoTask:Task<SharedRelayStartupExecution.Result,Never>?,
+         relay:MPVStableVideoRangeRelay?,hasOpenAudioReservation:Bool,roundNumber:Int=1) {
+        self.plan=plan;self.mediaID=mediaID;self.attempt=attempt;self.nativeAttempt=nativeAttempt
+        self.producerID=producerID;self.roundNumber=roundNumber
+        self.audioTask=audioTask;self.videoTask=videoTask;self.relay=relay
+        self.hasOpenAudioReservation=hasOpenAudioReservation
     }
 
     /// Exact Mac candidate ordering and route cap; never generate new addresses.
@@ -1010,6 +1023,218 @@ nonisolated enum MacPlaybackDiagLogger{
     private init(claim:Claim,mediaID:UUID,generation:Int,securityOwner:@escaping @Sendable()->Bool){
         self.claim=claim;self.ownedRound=claim.round;self.mediaID=mediaID;nativeGeneration=generation;self.securityOwner=securityOwner
     }
+    nonisolated final class OffMainLaunch:@unchecked Sendable {
+        fileprivate struct Payload {
+            let plan:MacDeclaredPlaybackPlan
+            let mediaID:UUID
+            let nativeGeneration:Int
+            let attempt:UUID
+            let producerID:UUID
+            let nativeAttempt:MPVDirectVideoOpenReceipt.Attempt
+            let securityOwner:@Sendable ()->Bool
+            let audioTask:Task<MacAudioPrecheckResult,Never>
+            let videoTask:Task<SharedRelayStartupExecution.Result,Never>?
+            let relay:MPVStableVideoRangeRelay?
+            let initialDirectURL:URL?
+            let deadline:Double
+            let relaySessionID:String
+            let openAudioReservation:MPVStableVideoRangeRelay.OpenAudioReservation?
+            let audioPresentation:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?
+            let audioAuthorization:SharedForegroundAudioAuthorization?
+            let hasOpenAudioReservation:Bool
+        }
+        private enum Phase {
+            case running(Payload)
+            case adopted
+            case retired
+        }
+        private struct State {
+            var phase:Phase
+            var retirementObserver:NSObjectProtocol?
+        }
+        private let state:OSAllocatedUnfairLock<State>
+        let mediaID:UUID
+        let nativeGeneration:Int
+        var isRunning:Bool {
+            state.withLockUnchecked {
+                if case .running = $0.phase { return true }
+                return false
+            }
+        }
+        private init(payload:Payload) {
+            self.mediaID=payload.mediaID
+            self.nativeGeneration=payload.nativeGeneration
+            self.state=OSAllocatedUnfairLock(initialState:State(phase:.running(payload),retirementObserver:nil))
+        }
+        deinit { retire() }
+        private static func log(_ phase:String,mediaID:UUID,attempt:UUID,producerID:UUID,nativeAttempt:MPVDirectVideoOpenReceipt.Attempt,extra:[String:Any]=[:]) {
+            var row:[String:Any]=["event":"referenceDASHPreparation","backend":"macReferenceShared",
+                "phase":phase,"mediaGeneration":mediaID.uuidString,"nativeAttemptID":attempt.uuidString,
+                "logicalProducerID":producerID.uuidString,"audioRound":1,"offMain":true]
+            if case .mobile(let generation)=nativeAttempt{row["nativeGeneration"]=generation}
+            row.merge(extra){_,new in new}
+            MacPlaybackDiagLogger.write(row)
+        }
+        static func start(plan:MacDeclaredPlaybackPlan,mediaID:UUID,nativeGeneration:Int=1,foregroundProof:Bool,
+            securityOwner:@escaping @Sendable ()->Bool,ownerCurrent:@escaping @Sendable ()->Bool,
+            foregroundRetirement:Notification.Name?=nil,
+            debugConfigureSession:(@Sendable (URLSessionConfiguration)->Void)?=nil,
+            debugRelayFactory:(@Sendable (MPVStableVideoRangeRelayScope,MPVVideoOpenRangeHandoff.Authorization?)throws->MPVStableVideoRangeRelay)?=nil)->OffMainLaunch? {
+            guard nativeGeneration==1,ownerCurrent(),securityOwner(),plan.scope.isCurrent(),plan.networkSelection == .current(),
+                  let manifest=plan.manualManifest,manifest.cid>0,PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
+                  plan.networkSelection.isAutomatic,plan.expectsExternalAudio,plan.variant.videoStream != nil,
+                  MPVStableVideoRangeRelayPolicy.stored(),let preferred=plan.videoCandidates.first else{return nil}
+            let attempt=UUID(),producerID=UUID(),nativeAttempt=MPVDirectVideoOpenReceipt.Attempt.mobile(nativeGeneration)
+            let sessionID="\(manifest.bvid)-\(nativeGeneration)"
+            guard case .success(let scope)=SharedReferenceDASHPreparation.resolveScope(plan:plan,preferred:preferred,
+                    sessionID:sessionID,excluded:[]) else{return nil}
+            let started=CACurrentMediaTime(),deadline=started+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000
+            let auth=SharedReferenceDASHPreparation.videoAuthorization(plan:plan,relayScope:scope,
+                preferred:scope.approvedURLs.first ?? preferred,foregroundProof:foregroundProof,securityOwner:securityOwner)
+            let relay:MPVStableVideoRangeRelay?
+            do {
+                #if DEBUG
+                if let debugRelayFactory {relay=try debugRelayFactory(scope,auth)}
+                else {relay=try SharedReferenceDASHPreparation.makeRelay(scope:scope,metricsID:manifest.bvid,authorization:auth)}
+                #else
+                relay=try SharedReferenceDASHPreparation.makeRelay(scope:scope,metricsID:manifest.bvid,authorization:auth)
+                #endif
+            }catch{relay=nil}
+            var direct:URL?,reservation:MPVStableVideoRangeRelay.OpenAudioReservation?
+            var presentation:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?,audioAuth:SharedForegroundAudioAuthorization?
+            if let relay {
+                let owners=SharedReferenceDASHPreparation.openAudioOwners(plan:plan,scope:relay.scope,attempt:nativeAttempt,
+                    foregroundProof:foregroundProof,chainClean:true)
+                if !owners.isEmpty {
+                    let token=MacReadyAudioHandoffPolicy.PendingForegroundAdmission(requiresPresentationReady:true,retirementNotification:foregroundRetirement)
+                    if let offer=relay.reserveOpenAudioInitializations(owners:owners,isCurrentOwner:securityOwner,isCurrentAdmission:{
+                        token.isCurrent && securityOwner() && plan.scope.isCurrent() && plan.networkSelection == .current() &&
+                        MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection)
+                    },enabled:true){
+                        reservation=offer;presentation=token
+                        audioAuth=SharedForegroundAudioAuthorization(securityOwner:securityOwner,startupAdmission:{
+                            token.permitsConsumption && securityOwner() && plan.scope.isCurrent() && plan.networkSelection == .current() &&
+                            PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) &&
+                            MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection)
+                        })
+                        log("openAudioReserved",mediaID:mediaID,attempt:attempt,producerID:producerID,nativeAttempt:nativeAttempt,
+                            extra:["reservedCount":owners.count,"beforeNativeAdapter":true])
+                    }else{token.retire()}
+                }
+            }else{
+                guard ownerCurrent(),securityOwner(),let primary=scope.approvedURLs.first,
+                      BiliDeclaredMediaPolicy.acceptsRelay(primary),
+                      SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(primary,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
+                else{return nil}
+                direct=primary
+            }
+            guard ownerCurrent(),securityOwner() else{
+                presentation?.retire();_=reservation?.freeze(deferredWinner:nil);relay?.stop();return nil
+            }
+            let openAudio:SharedReferenceDASHPreparation.OpenAudio? = if let relay,let reservation {(relay,reservation)}else{nil}
+            let audioTask=Task.detached(priority:.userInitiated) {
+                await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:1,
+                    verifiedWinnerOrigin:nil,compatiblePlan:nil,compatibleAuthorization:nil,
+                    openAudio:openAudio,nativeAttempt:nativeAttempt,debugConfigureSession:debugConfigureSession)
+            }
+            log("audioProducerStarted",mediaID:mediaID,attempt:attempt,producerID:producerID,nativeAttempt:nativeAttempt,
+                extra:["budgetMs":Int(1000*(openAudio != nil ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds:MPVAudioStartupPrecheck.budgetSeconds))])
+            let videoTask:Task<SharedRelayStartupExecution.Result,Never>?
+            if let relay {
+                videoTask=SharedRelayStartupExecution.launch(start:{try await relay.start()},stop:{relay.stop()})
+                log("videoProducerStarted",mediaID:mediaID,attempt:attempt,producerID:producerID,nativeAttempt:nativeAttempt)
+            }else{videoTask=nil}
+            let payload=Payload(plan:plan,mediaID:mediaID,nativeGeneration:nativeGeneration,attempt:attempt,producerID:producerID,
+                nativeAttempt:nativeAttempt,securityOwner:securityOwner,audioTask:audioTask,videoTask:videoTask,relay:relay,
+                initialDirectURL:direct,deadline:deadline,relaySessionID:sessionID,openAudioReservation:reservation,
+                audioPresentation:presentation,audioAuthorization:audioAuth,hasOpenAudioReservation:openAudio != nil)
+            let launch=OffMainLaunch(payload:payload)
+            if let foregroundRetirement {
+                let observer=NotificationCenter.default.addObserver(forName:foregroundRetirement,object:nil,queue:nil){[weak launch] _ in
+                    launch?.retire()
+                }
+                let keep=launch.state.withLockUnchecked { s -> Bool in
+                    if case .running = s.phase { s.retirementObserver=observer; return true }
+                    return false
+                }
+                if !keep { NotificationCenter.default.removeObserver(observer) }
+            }
+            guard ownerCurrent(),securityOwner() else{
+                launch.retire();return nil
+            }
+            log("catalogReadyReservation",mediaID:mediaID,attempt:attempt,producerID:producerID,nativeAttempt:nativeAttempt,
+                extra:["beforeNativeAdapter":true])
+            return launch
+        }
+        func retire() {
+            let tornDown:(Payload?,NSObjectProtocol?)=state.withLockUnchecked { s in
+                let obs=s.retirementObserver;s.retirementObserver=nil
+                switch s.phase {
+                case .running(let payload):
+                    s.phase = .retired
+                    return (payload,obs)
+                case .adopted,.retired:
+                    return (nil,obs)
+                }
+            }
+            if let obs=tornDown.1 { NotificationCenter.default.removeObserver(obs) }
+            if let payload=tornDown.0 {
+                payload.audioPresentation?.retire()
+                _=payload.openAudioReservation?.freeze(deferredWinner:nil)
+                payload.audioTask.cancel()
+                payload.videoTask?.cancel()
+                payload.relay?.stop()
+            }
+        }
+        fileprivate func takeForAdoption()->Payload? {
+            let taken:(Payload?,NSObjectProtocol?)=state.withLockUnchecked { s in
+                let obs=s.retirementObserver;s.retirementObserver=nil
+                switch s.phase {
+                case .running(let payload):
+                    s.phase = .adopted
+                    return (payload,obs)
+                case .adopted,.retired:
+                    return (nil,obs)
+                }
+            }
+            if let obs=taken.1 { NotificationCenter.default.removeObserver(obs) }
+            return taken.0
+        }
+    }
+
+    static func adoptOffMainLaunch(_ launch:OffMainLaunch,ownerCurrent:Bool,
+        foregroundRetirement:Notification.Name?=nil,
+        onForegroundRetired:(@MainActor @Sendable ()->Void)?=nil)->SharedReferenceEarlyDASHReservation? {
+        guard ownerCurrent else{launch.retire();return nil}
+        guard let payload=launch.takeForAdoption() else{return nil}
+        guard ownerCurrent,payload.securityOwner(),payload.plan.scope.isCurrent(),
+              payload.plan.networkSelection == .current(),
+              let manifest=payload.plan.manualManifest,manifest.cid>0,
+              PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else {
+            payload.audioPresentation?.retire()
+            _=payload.openAudioReservation?.freeze(deferredWinner:nil)
+            payload.audioTask.cancel()
+            payload.videoTask?.cancel()
+            payload.relay?.stop()
+            return nil
+        }
+        let round=SharedReferenceDASHPreparation(adoptingPlan:payload.plan,mediaID:payload.mediaID,attempt:payload.attempt,
+            nativeAttempt:payload.nativeAttempt,producerID:payload.producerID,audioTask:payload.audioTask,
+            videoTask:payload.videoTask,relay:payload.relay,hasOpenAudioReservation:payload.hasOpenAudioReservation)
+        let claim=Claim(round:round,relay:payload.relay,initialDirectURL:payload.initialDirectURL,deadline:payload.deadline,
+            relaySessionID:payload.relaySessionID,openAudioReservation:payload.openAudioReservation,
+            audioPresentation:payload.audioPresentation,audioAuthorization:payload.audioAuthorization)
+        let reservationOwner=Self(claim:claim,mediaID:payload.mediaID,generation:payload.nativeGeneration,securityOwner:payload.securityOwner)
+        if let foregroundRetirement {
+            reservationOwner.foregroundObservation=ForegroundObservation(name:foregroundRetirement){[weak reservationOwner] in
+                MainActor.assumeIsolated {
+                    if reservationOwner?.retireForForegroundInactive()==true {onForegroundRetired?()}
+                }
+            }
+        }
+        return reservationOwner
+    }
+
     /// Start only a confirmed foreground *demand* with an authoritative exact
     /// declaration. `nativeGeneration=1` is a real reservation for a new MPV
     /// engine: its actual first prepare must adopt the matching generation.

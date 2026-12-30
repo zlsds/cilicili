@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import os
 import QuartzCore
 import UIKit
 
@@ -53,7 +54,7 @@ nonisolated enum MacReferencePlaybackMode {
         driverEnteredAt:Double,searchReturnedAt:Double,streamRequestedAt:Double,key:DesktopCatalog.StartupWarmKey,
         auth:BiliAccountCredentialSnapshot,foregroundScope:SharedForegroundLinkScope?,
         commit:DesktopCatalog.StartupCacheCommit?,coordinator:MobileMacReferenceCoordinator,isCardDemand:Bool,
-        enginePreference:PlaybackEnginePreference) {
+        enginePreference:PlaybackEnginePreference,nativeSecurityEpoch:SharedReferenceOwnerAuthority?=nil) {
         id=ownerID;referenceOwnerAuthority=ownerAuthority;self.movie=movie;self.video=video;self.cid=cid;self.plan=plan
         self.details=details;self.entryIntent=entryIntent;self.initialWantsPlayback=initialWantsPlayback;self.historyCoordinator=historyCoordinator
         self.explicitHistoryRequest=explicitHistoryRequest
@@ -61,6 +62,7 @@ nonisolated enum MacReferencePlaybackMode {
         self.trace=trace;self.confirmedAt=confirmedAt;self.driverEnteredAt=driverEnteredAt
         self.searchReturnedAt=searchReturnedAt;self.streamRequestedAt=streamRequestedAt
         self.isCardDemand=isCardDemand;self.enginePreference=enginePreference;self.key=key;capturedAuth=auth;self.foregroundScope=foregroundScope;self.commit=commit;self.coordinator=coordinator
+        if let nativeSecurityEpoch { self.nativeSecurityEpoch=nativeSecurityEpoch }
     }
     nonisolated static func ==(lhs:MobileMacReferencePlaybackReceipt,rhs:MobileMacReferencePlaybackReceipt)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
@@ -206,6 +208,7 @@ nonisolated enum MacReferencePlaybackMode {
     let initialWantsPlayback:Bool
     fileprivate nonisolated let task:Task<MobileMacReferencePlaybackReceipt,Error>
     nonisolated let ownerAuthority:SharedReferenceOwnerAuthority
+    private nonisolated let retireOffMainFence:(@Sendable ()->Void)?
     fileprivate weak var coordinator:MobileMacReferenceCoordinator?
     private nonisolated let claimState=ClaimState()
     private nonisolated let retireUnclaimed:@Sendable ()->Void
@@ -217,12 +220,13 @@ nonisolated enum MacReferencePlaybackMode {
     }
     fileprivate init(id:UUID,bvid:String?,requestedCID:Int?,requestedPGCEpisodeID:Int?,requestedPGCSeasonID:Int?,
         confirmedAt:Double,initialWantsPlayback:Bool,task:Task<MobileMacReferencePlaybackReceipt,Error>,
-        ownerAuthority:SharedReferenceOwnerAuthority,coordinator:MobileMacReferenceCoordinator,
+        ownerAuthority:SharedReferenceOwnerAuthority,retireOffMainFence:(@Sendable ()->Void)?=nil,
+        coordinator:MobileMacReferenceCoordinator,
         readmit:@escaping @MainActor (SharedPlaybackEntryDecision,Double?)->Result<MobileMacReferencePending,Error>) {
         self.readmitBody=readmit
         self.id=id;self.bvid=bvid;self.requestedCID=requestedCID;self.confirmedAt=confirmedAt;self.returnedAt=CACurrentMediaTime();self.initialWantsPlayback=initialWantsPlayback;self.task=task;self.coordinator=coordinator
         self.requestedPGCEpisodeID=requestedPGCEpisodeID;self.requestedPGCSeasonID=requestedPGCSeasonID
-        self.ownerAuthority=ownerAuthority
+        self.ownerAuthority=ownerAuthority;self.retireOffMainFence=retireOffMainFence
         retireUnclaimed={[weak coordinator] in
             Task{@MainActor in coordinator?.retire(id)}
         }
@@ -231,7 +235,7 @@ nonisolated enum MacReferencePlaybackMode {
         // SwiftUI may drop a route before mounting the VM. That unclaimed
         // task must end, even if no navigation callback has ever existed.
         // A claimed current receipt is not affected by dropping this wrapper.
-        if claimState.take(){ownerAuthority.retire();task.cancel();retireUnclaimed()}
+        if claimState.take(){ownerAuthority.retire();retireOffMainFence?();task.cancel();retireUnclaimed()}
     }
     nonisolated static func ==(lhs:MobileMacReferencePending,rhs:MobileMacReferencePending)->Bool{lhs.id==rhs.id}
     nonisolated func hash(into hasher:inout Hasher){hasher.combine(id)}
@@ -259,14 +263,112 @@ nonisolated enum MacReferencePlaybackMode {
 }
 
 @MainActor final class MobileMacReferenceCoordinator {
+    /// Lock-protected lifetime and foreground-activity fence shared between
+    /// the `@MainActor` coordinator and the off-`@MainActor` MISS pipeline.
+    /// Ensures retirement, superseding, route drop, or `willResignActive`
+    /// either suppresses early DASH launch or immediately tears down an
+    /// already-launched reservation before `@MainActor` handoff.
+    nonisolated final class OffMainStartupFence:@unchecked Sendable {
+        private struct State {
+            var ownerRetired=false
+            var foregroundActive:Bool
+            var earlyLaunch:SharedReferenceEarlyDASHReservation.OffMainLaunch?
+            var foregroundObserver:NSObjectProtocol?
+        }
+        private let state:OSAllocatedUnfairLock<State>
+        init(foregroundActive:Bool,foregroundRetirement:Notification.Name?) {
+            state=OSAllocatedUnfairLock(initialState:State(foregroundActive:foregroundActive))
+            if foregroundActive,let foregroundRetirement {
+                let observer=NotificationCenter.default.addObserver(forName:foregroundRetirement,object:nil,queue:nil){[weak self] _ in
+                    self?.markForegroundInactive()
+                }
+                let keep=state.withLockUnchecked { s -> Bool in
+                    guard !s.ownerRetired,s.foregroundActive else{return false}
+                    s.foregroundObserver=observer;return true
+                }
+                if !keep { NotificationCenter.default.removeObserver(observer) }
+            }
+        }
+        deinit { retireOwner() }
+        var isOwnerLive:Bool { state.withLockUnchecked { !$0.ownerRetired } }
+        var permitsEarlyReservation:Bool { state.withLockUnchecked { !$0.ownerRetired && $0.foregroundActive } }
+        func markForegroundInactive() {
+            let tornDown:(SharedReferenceEarlyDASHReservation.OffMainLaunch?,NSObjectProtocol?)=state.withLockUnchecked { s in
+                s.foregroundActive=false
+                let launch=s.earlyLaunch;s.earlyLaunch=nil
+                let obs=s.foregroundObserver;s.foregroundObserver=nil
+                return (launch,obs)
+            }
+            if let obs=tornDown.1 { NotificationCenter.default.removeObserver(obs) }
+            tornDown.0?.retire()
+        }
+        func retireOwner() {
+            let tornDown:(SharedReferenceEarlyDASHReservation.OffMainLaunch?,NSObjectProtocol?)=state.withLockUnchecked { s in
+                s.ownerRetired=true
+                let launch=s.earlyLaunch;s.earlyLaunch=nil
+                let obs=s.foregroundObserver;s.foregroundObserver=nil
+                return (launch,obs)
+            }
+            if let obs=tornDown.1 { NotificationCenter.default.removeObserver(obs) }
+            tornDown.0?.retire()
+        }
+        @discardableResult
+        func launchEarlyDASHIfAllowed(_ build:()->SharedReferenceEarlyDASHReservation.OffMainLaunch?)->Bool {
+            let allowed=state.withLockUnchecked { !$0.ownerRetired && $0.foregroundActive && $0.earlyLaunch == nil }
+            guard allowed,let launch=build() else{return false}
+            let stored=state.withLockUnchecked { s -> Bool in
+                guard !s.ownerRetired,s.foregroundActive,s.earlyLaunch == nil else{return false}
+                s.earlyLaunch=launch;return true
+            }
+            if !stored { launch.retire();return false }
+            return true
+        }
+        func takeEarlyLaunchForAdoption()->(launch:SharedReferenceEarlyDASHReservation.OffMainLaunch?,permitsEarlyReservation:Bool) {
+            let taken:(SharedReferenceEarlyDASHReservation.OffMainLaunch?,NSObjectProtocol?,Bool)=state.withLockUnchecked { s in
+                let obs=s.foregroundObserver;s.foregroundObserver=nil
+                let launch=s.earlyLaunch;s.earlyLaunch=nil
+                let valid = !s.ownerRetired && s.foregroundActive
+                return (launch,obs,valid)
+            }
+            if let obs=taken.1 { NotificationCenter.default.removeObserver(obs) }
+            guard taken.2 else {
+                taken.0?.retire()
+                return (nil,false)
+            }
+            return (taken.0,true)
+        }
+    }
+
     let catalog:DesktopCatalog
     private unowned let api:BiliAPIClient
     private var activeOwner:UUID?
     private var activeEnginePreference:PlaybackEnginePreference?
     private var activeAuthority:SharedReferenceOwnerAuthority?
+    private var activeOffMainFence:OffMainStartupFence?
     private var activeHistory:SharedReferenceHistoryCoordinator?
     private var activeEarlyDASHReservation:SharedReferenceEarlyDASHReservation?
     private let allowsEarlyDASHReservation:Bool
+    #if DEBUG
+    var debugAllowsEarlyDASHReservationOverride:Bool?
+    var debugForegroundRetirementNotificationOverride:Notification.Name?
+    var debugEarlyDASHConfigureSession:(@Sendable (URLSessionConfiguration)->Void)?
+    var debugEarlyDASHRelayFactory:(@Sendable (MPVStableVideoRangeRelayScope,MPVVideoOpenRangeHandoff.Authorization?)throws->MPVStableVideoRangeRelay)?
+    var debugOnOffMainEarlyDASHLaunched:(@Sendable (UUID)->Void)?
+    #endif
+    private var effectiveAllowsEarlyDASHReservation:Bool {
+        #if DEBUG
+        return debugAllowsEarlyDASHReservationOverride ?? allowsEarlyDASHReservation
+        #else
+        return allowsEarlyDASHReservation
+        #endif
+    }
+    private var effectiveForegroundRetirementNotification:Notification.Name {
+        #if DEBUG
+        return debugForegroundRetirementNotificationOverride ?? UIApplication.willResignActiveNotification
+        #else
+        return UIApplication.willResignActiveNotification
+        #endif
+    }
     private struct Speculation:Equatable {
         let owner:UUID?
         let key:DesktopCatalog.StartupWarmKey
@@ -376,6 +478,7 @@ nonisolated enum MacReferencePlaybackMode {
     func retire(_ owner:UUID) {
         guard activeOwner==owner,activeAuthority?.id==owner else{return}
         activeAuthority?.retire();activeAuthority=nil
+        activeOffMainFence?.retireOwner();activeOffMainFence=nil
         activeEarlyDASHReservation?.retire();activeEarlyDASHReservation=nil
         activeHistory?.invalidate();activeHistory=nil
         activeOwner=nil;activeEnginePreference=nil;activeTask?.cancel();activeTask=nil
@@ -483,13 +586,20 @@ nonisolated enum MacReferencePlaybackMode {
         // Old viewport cancellation can no longer touch this foreground.
         speculativeOwner=nil
         catalog.cancelPendingStartupWarmup(preserving:bvid)
-        activeAuthority?.retire();activeHistory?.invalidate();activeTask?.cancel()
+        activeAuthority?.retire();activeOffMainFence?.retireOwner();activeOffMainFence=nil
+        activeHistory?.invalidate();activeTask?.cancel()
         activeEarlyDASHReservation?.retire();activeEarlyDASHReservation=nil
         let owner=UUID(),confirmedAt=CACurrentMediaTime(),issuedAt=DispatchTime.now().uptimeNanoseconds
         let ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
+        let nativeSecurityEpoch=SharedReferenceOwnerAuthority(id:UUID())
         let admittedScope=catalog.referenceStartupScopeIdentity()
         let history=SharedReferenceHistoryCoordinator()
-        activeOwner=owner;activeEnginePreference=enginePreference;activeAuthority=ownerAuthority;activeHistory=history
+        let foregroundNotification=effectiveForegroundRetirementNotification
+        let isAppActiveAtStart=UIApplication.shared.applicationState == .active
+        let offMainFence=OffMainStartupFence(foregroundActive:isAppActiveAtStart,
+            foregroundRetirement:foregroundNotification)
+        activeOwner=owner;activeEnginePreference=enginePreference;activeAuthority=ownerAuthority
+        activeOffMainFence=offMainFence;activeHistory=history
         let confirmed=DesktopCatalog.ReferenceConfirmedDemand(ownerID:owner,bvid:bvid,aid:aid,page:page,cid:cid,
             confirmedAt:confirmedAt,issuedAt:issuedAt,scope:foregroundScope,startupScope:admittedScope.scope,
             ownerIsCurrent:{[weak self] in
@@ -502,41 +612,240 @@ nonisolated enum MacReferencePlaybackMode {
                 guard let self,let foregroundScope,enginePreference == .mpv else{return false}
                 return self.stillSupportsReference(owner) && self.matchesColdScope(foregroundScope)
             })
+
+        // Attempt to prepare a guaranteed startup-cache MISS pipeline that runs
+        // /view decode, validation, WBI playurl, MacDeclaredPlaybackPlan, and
+        // EarlyDASHReservation launch completely off @MainActor while SwiftUI
+        // mounts the detail screen. READY/JOINED hits, PGC, and explicit resume
+        // remain on the untouched existing @MainActor stream() path.
+        let authAtStart=catalog.snapshot()
+        let catalogAuthority=api.libraryStore.sharedMacReferenceCatalogAuthority()
+        let offMainTask:Task<DesktopCatalog.OffMainMissResult,Error>?
+        let offMainKey:DesktopCatalog.StartupWarmKey?
+        var historyBegunAtStart=false
+        if pgcRoute == nil,sourceHistoryRequest == nil,(requestedResume ?? 0)<=0.25 {
+            let coldScopeCurrentOffMain:@Sendable ()->Bool = {[weak api] in
+                guard let api,let foregroundScope,enginePreference == .mpv,
+                      ownerAuthority.isLive,nativeSecurityEpoch.isLive,offMainFence.isOwnerLive,
+                      PlaybackEnginePreference.stored(in:catalogAuthority.defaults)==enginePreference,
+                      SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(
+                          SharedDeclaredPlaybackNetworkSelection.current(defaults:catalogAuthority.defaults).preference)
+                else{return false}
+                return api.foregroundLinkScope()==foregroundScope
+            }
+            let extraOwnerCurrentOffMain:@Sendable ()->Bool = {
+                ownerAuthority.isLive && offMainFence.isOwnerLive &&
+                PlaybackEnginePreference.stored(in:catalogAuthority.defaults)==enginePreference &&
+                SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(
+                    SharedDeclaredPlaybackNetworkSelection.current(defaults:catalogAuthority.defaults).preference)
+            }
+            let coldDemandOffMain=DesktopCatalog.OffMainColdDemandContext(
+                ownerID:owner,bvid:bvid,aid:aid,page:page,cid:cid,
+                confirmedAt:confirmedAt,issuedAt:issuedAt,scope:foregroundScope,
+                startupScope:admittedScope.scope,wantsPlayback:wantsPlayback,
+                coldScopeIsCurrent:coldScopeCurrentOffMain)
+            if let prep=try? catalog.prepareOffMainMissStartup(
+                bvid:bvid,aid:aid,page:page,cid:cid,seed:seed,
+                requestedEntry:requestedEntry,entryDecision:entryDecision,
+                requestedResume:requestedResume,wantsPlayback:wantsPlayback,
+                expectedAuth:authAtStart,ownerAuthority:ownerAuthority,
+                coldDemand:coldDemandOffMain,extraOwnerCurrent:extraOwnerCurrentOffMain) {
+                offMainKey=prep.key
+                // Start cloud history prefetch synchronously for known default-part
+                // opens so automatic-resume eligibility is already known at t=0.
+                if let seed {
+                    let initialDecision=entryDecision ?? SharedPlaybackEntryDecision.resolve(
+                        requestedEntry:requestedEntry,explicitResume:requestedResume != nil,
+                        preferredCID:cid,previousBVID:nil,nextBVID:seed.bvid,
+                        previousWantsPlayback:false,autoplay:wantsPlayback,playbackIntentOverride:nil)
+                    history.begin(movie:seed,entryIntent:initialDecision.entry,selectedCID:cid,catalog:catalog)
+                    historyBegunAtStart=true
+                } else if cid == nil,page == nil,
+                          (entryDecision?.entry ?? requestedEntry ?? .newOpen) == .newOpen {
+                    history.begin(movie:Movie(bvid:prep.targetBVID,title:prep.targetBVID,pic:nil,owner:nil),
+                        entryIntent:.newOpen,selectedCID:nil,catalog:catalog)
+                    historyBegunAtStart=true
+                }
+                let hasAutoHistoryAtStart=history.hasAutomaticResumeAdmission ||
+                    (cid == nil && page == nil && catalog.cloudHistoryReadRequest() != nil)
+                let allowsEarly=effectiveAllowsEarlyDASHReservation
+                let canLaunchEarlyOffMain=allowsEarly && enginePreference == .mpv && wantsPlayback &&
+                    (requestedResume ?? 0)<=0.25 && foregroundScope != nil &&
+                    prep.key.scope.networkSelection.isAutomatic && !hasAutoHistoryAtStart && isAppActiveAtStart
+                let expectedKey=prep.key,targetBVID=prep.targetBVID
+                let nativeSecurityOwner:@Sendable ()->Bool = {[weak api] in
+                    guard let api,ownerAuthority.isLive,nativeSecurityEpoch.isLive,
+                          PlaybackEnginePreference.stored(in:catalogAuthority.defaults)==enginePreference else{return false}
+                    if let foregroundScope,api.foregroundLinkScope() != foregroundScope {return false}
+                    let policy=catalogAuthority.accountPolicy()
+                    let currentAuth=api.sessionStore.requestAccountScope(for:.playback,
+                        multiAccountEnabled:policy.multiAccountEnabled,guestModeEnabled:policy.guestModeEnabled).credential
+                    return currentAuth==authAtStart && DesktopCatalog.referenceStartupKeyIsCurrent(bvid:targetBVID,
+                        auth:currentAuth,key:expectedKey,authority:catalogAuthority)
+                }
+                #if DEBUG
+                let debugConfigureSession=debugEarlyDASHConfigureSession
+                let debugRelayFactory=debugEarlyDASHRelayFactory
+                let debugOnLaunched=debugOnOffMainEarlyDASHLaunched
+                #else
+                let debugConfigureSession:(@Sendable (URLSessionConfiguration)->Void)?=nil
+                let debugRelayFactory:(@Sendable (MPVStableVideoRangeRelayScope,MPVVideoOpenRangeHandoff.Authorization?)throws->MPVStableVideoRangeRelay)?=nil
+                let debugOnLaunched:(@Sendable (UUID)->Void)?=nil
+                #endif
+                offMainTask=Task.detached(priority:.userInitiated) {
+                    try await DesktopCatalog.executeOffMainMissStartup(prep) { plan,coldProof,movie,_,_,_ in
+                        guard canLaunchEarlyOffMain,coldProof != nil,
+                              plan.networkSelection.isAutomatic,!movie.isPGC,
+                              plan.expectsExternalAudio,plan.variant.videoStream != nil,
+                              prep.ownerCurrentOffMain(),coldScopeCurrentOffMain(),
+                              offMainFence.permitsEarlyReservation else{return}
+                        let launched=offMainFence.launchEarlyDASHIfAllowed {
+                            SharedReferenceEarlyDASHReservation.OffMainLaunch.start(
+                                plan:plan,mediaID:owner,foregroundProof:true,
+                                securityOwner:nativeSecurityOwner,
+                                ownerCurrent:{prep.ownerCurrentOffMain() && offMainFence.permitsEarlyReservation},
+                                foregroundRetirement:foregroundNotification,
+                                debugConfigureSession:debugConfigureSession,
+                                debugRelayFactory:debugRelayFactory)
+                        }
+                        if launched { debugOnLaunched?(owner) }
+                    }
+                }
+            }else{offMainTask=nil;offMainKey=nil}
+        }else{offMainTask=nil;offMainKey=nil}
+        let startedHistoryAtStart=historyBegunAtStart
+
         let work:@MainActor @Sendable () async throws->MobileMacReferencePlaybackReceipt={[self] in
             let driverEnteredAt=CACurrentMediaTime()
+            var adoptedOffMainLaunch=false
             defer{
+                if !adoptedOffMainLaunch { offMainFence.retireOwner() }
                 // Only clean up the same dropped/canceled pending owner;
                 // never remove a newer route or a still-authorized receipt.
                 if !ownerAuthority.isLive,activeOwner==owner {retire(owner)}
             }
             try Task.checkCancellation()
             guard confirmed.ownerIsCurrent() else{throw CatalogError.changedScope}
+
+            // Fast path: off-@MainActor MISS pipeline completed without waiting
+            // for @MainActor detail-page mount.
+            var fallbackFromOffMain:DesktopCatalog.OffMainMissFallback?
+            if let offMainTask,let offMainKey {
+                let offMainResult=try await withTaskCancellationHandler {
+                    try await offMainTask.value
+                } onCancel: {
+                    offMainFence.retireOwner()
+                    offMainTask.cancel()
+                }
+                try Task.checkCancellation()
+                guard confirmed.ownerIsCurrent(),catalog.snapshot()==authAtStart else{throw CatalogError.changedScope}
+                switch offMainResult {
+                case .ready(let completed):
+                    let (plan,details,actualCID,cacheCommit,trace)=try catalog.finalizeOffMainMissStartup(
+                        completed,auth:authAtStart,key:offMainKey,referenceOwnerID:owner)
+                    let movie=completed.movie,selected=completed.selectedCID
+                    let decision=completed.decision,entry=decision.entry
+                    if !startedHistoryAtStart {
+                        history.begin(movie:movie,entryIntent:entry,selectedCID:selected,catalog:catalog)
+                    }
+                    guard confirmed.ownerIsCurrent(),catalog.snapshot()==authAtStart,
+                          catalog.startupSpeculationIdentity(movie)==offMainKey,
+                          catalog.isCurrentSelection(plan),
+                          let manifest=plan.manualManifest,manifest.cid==actualCID,manifest.bvid==movie.bvid
+                    else{throw CatalogError.changedScope}
+                    let explicitTime=SharedReferenceHistoryCoordinator.explicitResumeTime(entryIntent:entry,
+                        readsHistory:decision.readsHistory,preferredCID:selected ?? actualCID,actualCID:actualCID,
+                        accountResume:requestedResume,savedCID:nil,savedElapsed:nil,
+                        recoverySeconds:entry == .recovery ? requestedResume:nil) ?? 0
+                    let video=VideoItem(bvid:movie.bvid,aid:details.aid ?? movie.aid,title:details.title ?? movie.title,
+                        pic:movie.pic,desc:details.desc,duration:movie.duration,pubdate:movie.pubdate,owner:details.owner,
+                        stat:details.stat,cid:actualCID,pages:details.pages,dimension:details.dimension,
+                        pgcSeasonID:movie.pgcSeasonID,pgcEpisodeID:movie.pgcEpisodeID,ugcSeason:details.ugcSeason)
+                    let receipt=MobileMacReferencePlaybackReceipt(ownerID:owner,ownerAuthority:ownerAuthority,movie:movie,video:video,cid:actualCID,
+                        plan:plan,details:details,entryIntent:entry,initialWantsPlayback:wantsPlayback,historyCoordinator:history,
+                        explicitHistoryRequest:catalogHistoryRequest,explicitResumeTime:explicitTime,
+                        trace:trace,confirmedAt:confirmedAt,driverEnteredAt:driverEnteredAt,searchReturnedAt:completed.searchReturnedAt,
+                        streamRequestedAt:completed.streamRequestedAt,key:offMainKey,auth:authAtStart,foregroundScope:foregroundScope,commit:cacheCommit,
+                        coordinator:self,isCardDemand:isCardDemand,enginePreference:enginePreference,nativeSecurityEpoch:nativeSecurityEpoch)
+                    let takenEarly=offMainFence.takeEarlyLaunchForAdoption()
+                    let canAdoptEarly=takenEarly.permitsEarlyReservation && effectiveAllowsEarlyDASHReservation &&
+                        receipt.referenceColdPrepareAuthorized && !history.hasAutomaticResumeAdmission &&
+                        plan.networkSelection.isAutomatic && !movie.isPGC &&
+                        UIApplication.shared.applicationState == .active && confirmed.ownerIsCurrent()
+                    if let offMainLaunch=takenEarly.launch {
+                        if canAdoptEarly,
+                           let reservation=SharedReferenceEarlyDASHReservation.adoptOffMainLaunch(
+                               offMainLaunch,ownerCurrent:confirmed.ownerIsCurrent(),
+                               foregroundRetirement:foregroundNotification,
+                               onForegroundRetired:{[weak self,weak receipt] in self?.retireEarlyDASHReservation(for:owner,receipt:receipt)}) {
+                            adoptedOffMainLaunch=true
+                            receipt.earlyDASHReservation=reservation
+                            activeEarlyDASHReservation=reservation
+                        } else {
+                            offMainLaunch.retire()
+                        }
+                    } else if canAdoptEarly {
+                        #if DEBUG
+                        let reservation=SharedReferenceEarlyDASHReservation.start(plan:plan,mediaID:owner,
+                            foregroundProof:receipt.referenceColdPrepareAuthorized,securityOwner:receipt.makeNativeSecurityOwner(api:api),
+                            ownerCurrent:confirmed.ownerIsCurrent(),foregroundRetirement:foregroundNotification,
+                            onForegroundRetired:{[weak self,weak receipt] in self?.retireEarlyDASHReservation(for:owner,receipt:receipt)},
+                            debugConfigureSession:debugEarlyDASHConfigureSession,debugRelayFactory:debugEarlyDASHRelayFactory)
+                        #else
+                        let reservation=SharedReferenceEarlyDASHReservation.start(plan:plan,mediaID:owner,
+                            foregroundProof:receipt.referenceColdPrepareAuthorized,securityOwner:receipt.makeNativeSecurityOwner(api:api),
+                            ownerCurrent:confirmed.ownerIsCurrent(),foregroundRetirement:foregroundNotification,
+                            onForegroundRetired:{[weak self,weak receipt] in self?.retireEarlyDASHReservation(for:owner,receipt:receipt)})
+                        #endif
+                        receipt.earlyDASHReservation=reservation
+                        activeEarlyDASHReservation=reservation
+                    }
+                    return receipt
+                case .fallbackToMainActorStream(let fb):
+                    offMainFence.takeEarlyLaunchForAdoption().launch?.retire()
+                    fallbackFromOffMain=fb
+                }
+            }
+
             let auth=catalog.snapshot()
             // Actual shared Mac resolveSearchVideo: explicit CID starts its
             // private raw overlap, default unknown CID defers to actual /view.
             let movie:Movie,selected:Int?,searchReceipt:DesktopCatalog.ResolvedSearchDetailReceipt?
-            if let pgcRoute {
+            let searchReturnedAt:Double
+            if let fb=fallbackFromOffMain {
+                movie=fb.movie;selected=fb.selectedCID;searchReturnedAt=fb.searchReturnedAt
+                if let details=fb.details,!movie.isPGC {
+                    let key=catalog.startupSpeculationIdentity(movie)
+                    searchReceipt=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,
+                        requestedCID:selected,expiresAt:Date().addingTimeInterval(20),
+                        preflightReservation:nil,viewNetworkWindow:fb.viewNetworkWindow)
+                }else{searchReceipt=nil}
+            }else if let pgcRoute {
                 let resolved=try await catalog.resolveSearchPGC(route:pgcRoute,expectedAuth:auth)
                 guard cid==nil || cid==resolved.1 else{throw CatalogError.rejected}
                 movie=resolved.0;selected=resolved.1;searchReceipt=nil
+                searchReturnedAt=CACurrentMediaTime()
             }else if let seed {
                 // Same Mac ordinary card/explicit part: Catalog.stream
                 // verifies the seed/part through the real authoritative /view.
                 movie=seed;selected=cid;searchReceipt=nil
+                searchReturnedAt=CACurrentMediaTime()
             }else{
                 (movie,selected,searchReceipt)=try await catalog.resolveSearchVideo(
                     bvid:bvid,aid:aid,page:page,cid:cid,expectedAuth:auth,
                     permitsExplicitRawOverlap:requestedEntry == nil || requestedEntry == .newOpen || requestedEntry == .manualPage,
                     referenceOwner:ownerAuthority,referenceConfirmedAt:confirmedAt)
+                searchReturnedAt=CACurrentMediaTime()
             }
-            let searchReturnedAt=CACurrentMediaTime()
             try Task.checkCancellation()
             guard confirmed.ownerIsCurrent(),catalog.snapshot()==auth else{throw CatalogError.changedScope}
             let decision=entryDecision ?? SharedPlaybackEntryDecision.resolve(requestedEntry:requestedEntry,
                 explicitResume:requestedResume != nil,preferredCID:selected,previousBVID:nil,nextBVID:movie.bvid,
                 previousWantsPlayback:false,autoplay:wantsPlayback,playbackIntentOverride:nil)
             let entry=decision.entry
-            history.begin(movie:movie,entryIntent:entry,selectedCID:selected,catalog:catalog)
+            if !startedHistoryAtStart {
+                history.begin(movie:movie,entryIntent:entry,selectedCID:selected,catalog:catalog)
+            }
             let key=catalog.startupSpeculationIdentity(movie)
             let traceBox=ReferenceTraceBox()
             // Actual shared Mac stream: same cache claim, owner, WBI/full
@@ -570,18 +879,26 @@ nonisolated enum MacReferencePlaybackMode {
                 explicitHistoryRequest:catalogHistoryRequest,explicitResumeTime:explicitTime,
                 trace:trace,confirmedAt:confirmedAt,driverEnteredAt:driverEnteredAt,searchReturnedAt:searchReturnedAt,
                 streamRequestedAt:streamRequestedAt,key:key,auth:auth,foregroundScope:foregroundScope,commit:cacheCommit,
-                coordinator:self,isCardDemand:isCardDemand,enginePreference:enginePreference)
+                coordinator:self,isCardDemand:isCardDemand,enginePreference:enginePreference,nativeSecurityEpoch:nativeSecurityEpoch)
             // Start only the actual cold transport transaction after authoritative
             // Catalog selection. Automatic history that may still choose an
             // initial nonzero target waits for its existing shared resume decision.
             // Native presentation still claims the exact reservation once.
-            if allowsEarlyDASHReservation,receipt.referenceColdPrepareAuthorized,!history.hasAutomaticResumeAdmission,
+            if effectiveAllowsEarlyDASHReservation,receipt.referenceColdPrepareAuthorized,!history.hasAutomaticResumeAdmission,
                plan.networkSelection.isAutomatic,!movie.isPGC,UIApplication.shared.applicationState == .active,
                confirmed.ownerIsCurrent() {
+                #if DEBUG
                 let reservation=SharedReferenceEarlyDASHReservation.start(plan:plan,mediaID:owner,
                     foregroundProof:receipt.referenceColdPrepareAuthorized,securityOwner:receipt.makeNativeSecurityOwner(api:api),
-                    ownerCurrent:confirmed.ownerIsCurrent(),foregroundRetirement:UIApplication.willResignActiveNotification,
+                    ownerCurrent:confirmed.ownerIsCurrent(),foregroundRetirement:foregroundNotification,
+                    onForegroundRetired:{[weak self,weak receipt] in self?.retireEarlyDASHReservation(for:owner,receipt:receipt)},
+                    debugConfigureSession:debugEarlyDASHConfigureSession,debugRelayFactory:debugEarlyDASHRelayFactory)
+                #else
+                let reservation=SharedReferenceEarlyDASHReservation.start(plan:plan,mediaID:owner,
+                    foregroundProof:receipt.referenceColdPrepareAuthorized,securityOwner:receipt.makeNativeSecurityOwner(api:api),
+                    ownerCurrent:confirmed.ownerIsCurrent(),foregroundRetirement:foregroundNotification,
                     onForegroundRetired:{[weak self,weak receipt] in self?.retireEarlyDASHReservation(for:owner,receipt:receipt)})
+                #endif
                 receipt.earlyDASHReservation=reservation
                 activeEarlyDASHReservation=reservation
             }
@@ -595,7 +912,7 @@ nonisolated enum MacReferencePlaybackMode {
         activeTask=task
         return MobileMacReferencePending(id:owner,bvid:bvid,requestedCID:cid,requestedPGCEpisodeID:pgcRoute?.episodeID,
             requestedPGCSeasonID:pgcRoute?.seasonID,confirmedAt:confirmedAt,initialWantsPlayback:wantsPlayback,task:task,
-            ownerAuthority:ownerAuthority,coordinator:self,readmit:{[weak self] decision,target in
+            ownerAuthority:ownerAuthority,retireOffMainFence:{offMainFence.retireOwner()},coordinator:self,readmit:{[weak self] decision,target in
                 Result {
                     guard let self else{throw CatalogError.changedScope}
                     return try self.beginOwned(bvid:bvid,aid:aid,page:page,cid:cid,seed:seed,pgcRoute:pgcRoute,

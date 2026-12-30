@@ -262,6 +262,7 @@ import UIKit
             return
         }
         hasScheduledStartupWork = true
+        BiliFirstPartyZoneLookup.shared.enableAutomaticRuntimeIfNormalUI()
         StageOneBaselineMetricsStore.shared.markStartupWarmupStarted()
         let api = api
         let dynamicFeedIdentityKey = sessionStore.accountCacheIdentityKey(

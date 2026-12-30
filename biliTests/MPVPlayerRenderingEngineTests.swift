@@ -556,4 +556,124 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         XCTAssertTrue(lowered.contains { $0.hasPrefix("accept-language:") })
         XCTAssertTrue(lowered.contains { $0.hasPrefix("origin:") })
     }
+
+    #if DEBUG
+    func testEarlyRegisteredStartupTapGateIgnoresPreArmAndAcceptsInFlightDrawableOnce() {
+        let layer = MPVMetalLayer()
+        let owner = ObjectIdentifier(self)
+        let attempt = UUID()
+        let gate = MPVStartupTapPresentationGate(attempt: attempt)
+        let intent = StartupTapIntent(id: UUID(), bvid: "BV17x411w7KC", cid: 111, at: CACurrentMediaTime() - 1.0, source: "macLink")
+
+        let lock = NSLock()
+        var claims: [MPVStartupTapPresentationGate.Claim] = []
+        layer.setPresentationHandler(slot: .startupTap, owner: owner) { presentedAt in
+            let observedAt = CACurrentMediaTime()
+            if let claim = gate.evaluatePresentation(presentedAt: presentedAt, observedAt: observedAt) {
+                lock.withLock { claims.append(claim) }
+            }
+        }
+        XCTAssertEqual(layer.activePresentationSlotCount, 1)
+
+        // Pre-arm presentations must be ignored immediately without consuming `claimed` or clearing slot.
+        let beforeArm = CACurrentMediaTime() - 0.05
+        XCTAssertTrue(layer.debugInvokeStartupTapPresentationHandler(presentedTime: beforeArm))
+        XCTAssertTrue(layer.debugInvokeStartupTapPresentationHandler(presentedTime: 0))
+        XCTAssertFalse(gate.isArmed)
+        XCTAssertFalse(gate.isClaimed)
+        XCTAssertEqual(lock.withLock { claims.count }, 0)
+        XCTAssertEqual(layer.activePresentationSlotCount, 1)
+
+        // Arm the already-registered gate (simulating videoAdvanceMs after nextDrawable already captured the handler).
+        let armedAt = CACurrentMediaTime() - 0.015
+        XCTAssertTrue(gate.arm(
+            intent: intent,
+            armedAt: armedAt,
+            generation: 1,
+            seek: 0,
+            runtimeSeekEpoch: 0,
+            nativeAt: armedAt - 0.002,
+            observationSource: "positionCacheSignal"))
+        XCTAssertTrue(gate.isArmed)
+        // Second arm attempt is rejected.
+        XCTAssertFalse(gate.arm(
+            intent: intent,
+            armedAt: armedAt + 0.01,
+            generation: 1,
+            seek: 0,
+            runtimeSeekEpoch: 0,
+            nativeAt: armedAt,
+            observationSource: "positionCacheSignal"))
+
+        // Strict qualification criterion: presentedAt < armedAt MUST be rejected without claiming.
+        XCTAssertTrue(layer.debugInvokeStartupTapPresentationHandler(presentedTime: armedAt - 0.002))
+        XCTAssertFalse(gate.isClaimed)
+        XCTAssertEqual(lock.withLock { claims.count }, 0)
+
+        // In-flight drawable acquired before armedAt whose physical presentation satisfies presentedAt >= armedAt qualifies once.
+        let validPresentedAt = armedAt + 0.010
+        XCTAssertTrue(layer.debugInvokeStartupTapPresentationHandler(presentedTime: validPresentedAt))
+        XCTAssertTrue(gate.isClaimed)
+        XCTAssertEqual(lock.withLock { claims.count }, 1)
+        XCTAssertEqual(lock.withLock { claims.first?.presentedAt }, validPresentedAt)
+        XCTAssertEqual(lock.withLock { claims.first?.context.armedAt }, armedAt)
+        XCTAssertEqual(lock.withLock { claims.first?.context.attempt }, attempt)
+
+        // Subsequent presentations cannot claim a second time.
+        XCTAssertTrue(layer.debugInvokeStartupTapPresentationHandler(presentedTime: validPresentedAt + 0.002))
+        XCTAssertEqual(lock.withLock { claims.count }, 1)
+
+        layer.setPresentationHandler(slot: .startupTap, owner: owner, handler: nil)
+        XCTAssertEqual(layer.activePresentationSlotCount, 0)
+    }
+
+    func testEarlyRegisteredStartupTapGateInvalidationBlocksSubsequentCallbacks() {
+        let layer = MPVMetalLayer()
+        let owner = ObjectIdentifier(self)
+        let attempt = UUID()
+        let gate = MPVStartupTapPresentationGate(attempt: attempt)
+        let intent = StartupTapIntent(id: UUID(), bvid: "BV17x411w7KC", cid: 111, at: CACurrentMediaTime() - 1.0, source: "macLink")
+
+        let lock = NSLock()
+        var claimCount = 0
+        layer.setPresentationHandler(slot: .startupTap, owner: owner) { presentedAt in
+            if gate.evaluatePresentation(presentedAt: presentedAt, observedAt: CACurrentMediaTime()) != nil {
+                lock.withLock { claimCount += 1 }
+            }
+        }
+        let armedAt = CACurrentMediaTime() - 0.01
+        XCTAssertTrue(gate.arm(
+            intent: intent,
+            armedAt: armedAt,
+            generation: 1,
+            seek: 0,
+            runtimeSeekEpoch: 0,
+            nativeAt: armedAt - 0.001,
+            observationSource: "positionCacheSignal"))
+
+        // Invalidate gate (e.g. pause / background / stop / navigation) and clear slot.
+        gate.invalidate()
+        XCTAssertTrue(gate.isInvalidated)
+        XCTAssertFalse(gate.isArmed)
+        XCTAssertNil(gate.evaluatePresentation(presentedAt: armedAt + 0.005, observedAt: CACurrentMediaTime()))
+        XCTAssertTrue(layer.debugInvokeStartupTapPresentationHandler(presentedTime: armedAt + 0.005))
+        XCTAssertEqual(lock.withLock { claimCount }, 0)
+
+        layer.setPresentationHandler(slot: .startupTap, owner: owner, handler: nil)
+        XCTAssertEqual(layer.activePresentationSlotCount, 0)
+        XCTAssertFalse(layer.debugInvokeStartupTapPresentationHandler(presentedTime: armedAt + 0.006))
+
+        // Arming after invalidation is permanently rejected.
+        let gate2 = MPVStartupTapPresentationGate(attempt: UUID())
+        gate2.invalidate()
+        XCTAssertFalse(gate2.arm(
+            intent: intent,
+            armedAt: armedAt,
+            generation: 1,
+            seek: 0,
+            runtimeSeekEpoch: 0,
+            nativeAt: armedAt,
+            observationSource: "positionCacheSignal"))
+    }
+    #endif
 }

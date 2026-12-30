@@ -234,6 +234,8 @@ nonisolated struct MacDeclaredPlaybackPlan:Sendable {
     // A fresh confirmed owner of the actual unopened READY package, never
     // cold HTTP evidence. Only its first physical preparation may bind it.
     var confirmedReadyStartupProof:DesktopCatalog.ReferenceReadyStartupProof? = nil
+    // Diagnostic of the ranking actually used, not part of request/cache key.
+    var effectiveRegionalRoutePreference:PlaybackCDNRegionalPreference?=nil
     func retaining(_ source:MacRenditionManifest) -> Self { var copy=self;copy.manualManifest=source;return copy }
     static func resolve(data:PlayURLData,scope:PlaybackCDNRouteHealthScope,credentialVersion:Int,accountMID:Int?,
         codec:VideoCodecPreference,preferredQuality:Int=SharedPlaybackQualityPreference.defaultPreferred,
@@ -244,10 +246,12 @@ nonisolated struct MacDeclaredPlaybackPlan:Sendable {
         preferredAudioVideoHost:String?=nil) -> Self? {
         // Same variant/quality/codec/HFR policy as mobile; only native admission differs.
         // Do not treat one fragment of a multipart durl as the entire video.
+        let rankedRegion=networkSelection.isAutomatic ? SharedPlaybackVariantSelection.effectiveRegionalPreference(
+            in:data,configured:networkSelection.regionalPreference,scope:scope):.automatic
         var variants=SharedPlaybackVariantSelection.variants(from:data,usesDeclaredAutomaticMPV:networkSelection.isAutomatic,
             cdnPreference:networkSelection.preference,codecPreference:codec,requiresHardwareDecode:requiresHardwareDecode,
             prefersBackupAudioURL:prefersBackupAudioURL,hint:probeEvidence.hint,scope:scope,avoidedAudioHosts:probeEvidence.failedHosts,health:health,isCellularNetwork:isCellularNetwork,
-            declaredNetwork:networkSelection)
+            declaredNetwork:networkSelection,effectiveRegionalPreferenceOverride:rankedRegion)
             .filter(\.isPlayable)
         // Count the candidates already built by selection; no repeat planner or probe.
         let targetDASHCount=variants.filter{$0.quality==preferredQuality && $0.videoStream != nil}.count
@@ -265,21 +269,21 @@ nonisolated struct MacDeclaredPlaybackPlan:Sendable {
                 let video:[URL]
                 if networkSelection.isAutomatic {
                     let route=MPVDeclaredAutoRoutePlan.resolve(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs,
-                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)
+                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion)
                     video=([selected]+route.orderedURLs).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}
                 } else { video=[selected] }
                 guard let audio=v.audioURL,let audioStream=v.audioStream,networkSelection.permitsDeclaredMediaURL(audio) else{continue}
                 let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:audioStream,selectedURL:audio,advertised:data.dash?.audio ?? [],isAutomaticSelection:networkSelection.isAutomatic,scope:scope,
-                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)
+                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion)
                 guard !video.isEmpty,plan.hasDeclaredCandidates else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
-                    redirectTrapContext:exactRendition == nil && networkSelection.isAutomatic ? MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork,probeEvidence:probeEvidence) : nil,audioCompatibilityFallbackStreamIDs:plan.compatibilityFallbackStreamIDs,networkSelection:networkSelection,streamSource:streamSource,targetDASHCandidateCount:targetDASHCount,targetProgressiveCandidateCount:targetProgressiveCount)
+                    redirectTrapContext:exactRendition == nil && networkSelection.isAutomatic ? MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork,probeEvidence:probeEvidence) : nil,audioCompatibilityFallbackStreamIDs:plan.compatibilityFallbackStreamIDs,networkSelection:networkSelection,streamSource:streamSource,targetDASHCandidateCount:targetDASHCount,targetProgressiveCandidateCount:targetProgressiveCount,effectiveRegionalRoutePreference:rankedRegion)
             } else if data.durl?.count==1,let d=data.durl?.first {
                 let video=BiliDeclaredMediaPolicy.candidates(primary:URL(string:d.url),backups:(d.backupURL ?? []).compactMap(URL.init(string:)))
                 guard video.contains(selected) else{continue}
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,
-                    videoCandidates:networkSelection.isAutomatic ? Array(([selected]+video).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}.prefix(3)):[selected],audioCandidates:[],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:requiresHardwareDecode,variant:v,networkSelection:networkSelection,streamSource:streamSource,targetDASHCandidateCount:targetDASHCount,targetProgressiveCandidateCount:targetProgressiveCount)
+                    videoCandidates:networkSelection.isAutomatic ? Array(([selected]+video).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}.prefix(3)):[selected],audioCandidates:[],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:requiresHardwareDecode,variant:v,networkSelection:networkSelection,streamSource:streamSource,targetDASHCandidateCount:targetDASHCount,targetProgressiveCandidateCount:targetProgressiveCount,effectiveRegionalRoutePreference:rankedRegion)
             }
         }
         return nil
@@ -674,7 +678,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             return (value,adoptedWBI,recordedViewWindow)
         }
     }
-    private nonisolated struct StartupRouteOwner:Sendable{
+    fileprivate nonisolated struct StartupRouteOwner:Sendable{
         let scope:StartupWarmScope
         let health=StartupWBIHealthStore()
         let hints=StartupWBIRouteHintStore()
@@ -1090,7 +1094,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         guard riskAccountConfigurationVersion != version else{return}
         riskAccountConfigurationVersion=version
         let prior=riskEpochSyncTask
-        riskEpochSyncTask=Task { [risk] in
+        riskEpochSyncTask=Task.detached(priority:.userInitiated) { [risk] in
             _ = await prior?.value
             return await risk.advanceSessionEpoch()
         }
@@ -3107,19 +3111,10 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         // mapping supplied by authoritative /view fenced this request.
         return data
     }
-    private typealias OffMainStartupWBIRequest = (bvid:String,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,req:URLRequest,account:SessionStore,epoch:DesktopCredentialEpoch,session:URLSession,risk:BiliAPIRiskControl,pendingRiskSync:Task<UInt64,Never>?,authority:SharedReferenceCatalogAuthority)
-    private func buildOffMainStartupWBIRequest(bvid:String,cid:Int,queryQuality:Int,
-        auth:BiliAccountCredentialSnapshot,key:StartupWarmKey)->(keys:WBIKeys,request:OffMainStartupWBIRequest)? {
-        guard let epoch=try? context(for:auth,purpose:.playback) else{return nil}
-        var cachedWBIKeys:WBIKeys?
-        if let keys=epoch.signingKeys,let date=epoch.keysDate,WBISigner.isKeyFresh(storedAt:date) {
-            cachedWBIKeys=keys
-        } else if !auth.isLoggedIn || (auth.accountMID ?? 0) > 0,
-                  let persisted=MacPersistedWBIKeyStore.load(accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),userDefaults:referenceAuthority.defaults) {
-            epoch.signingKeys=persisted.keys;epoch.keysDate=persisted.storedAt
-            cachedWBIKeys=persisted.keys
-        }
-        guard let keys=cachedWBIKeys else{return nil}
+    nonisolated private static func makeSignedOffMainWBIURLRequest(
+        bvid:String,cid:Int,queryQuality:Int,keys:WBIKeys,
+        auth:BiliAccountCredentialSnapshot,apiBase:URL
+    )->URLRequest? {
         let params=BiliSharedPlayURLQuery.piliPlusStyle(bvid:bvid,cid:cid,qn:queryQuality,tryLook:!auth.isLoggedIn)
         guard let url=try? BiliContentEndpoint.resolvedURL(base:apiBase,path:"/x/player/wbi/playurl",query:WBISigner.sign(params,keys:keys)),
               url.scheme=="https",url.host=="api.bilibili.com" else{return nil}
@@ -3131,6 +3126,28 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         req.setValue("https://www.bilibili.com",forHTTPHeaderField:"Origin")
         req.setValue("application/json, text/plain, */*",forHTTPHeaderField:"Accept")
         req.setValue("zh-CN,zh;q=0.9",forHTTPHeaderField:"Accept-Language")
+        return req
+    }
+    private func cachedOffMainWBIKeys(for auth:BiliAccountCredentialSnapshot,epoch:DesktopCredentialEpoch)->WBIKeys? {
+        if let keys=epoch.signingKeys,let date=epoch.keysDate,WBISigner.isKeyFresh(storedAt:date) {
+            return keys
+        }
+        if !auth.isLoggedIn || (auth.accountMID ?? 0) > 0,
+           let persisted=MacPersistedWBIKeyStore.load(
+               accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
+               userDefaults:referenceAuthority.defaults) {
+            epoch.signingKeys=persisted.keys;epoch.keysDate=persisted.storedAt
+            return persisted.keys
+        }
+        return nil
+    }
+    private typealias OffMainStartupWBIRequest = (bvid:String,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,req:URLRequest,account:SessionStore,epoch:DesktopCredentialEpoch,session:URLSession,risk:BiliAPIRiskControl,pendingRiskSync:Task<UInt64,Never>?,authority:SharedReferenceCatalogAuthority)
+    private func buildOffMainStartupWBIRequest(bvid:String,cid:Int,queryQuality:Int,
+        auth:BiliAccountCredentialSnapshot,key:StartupWarmKey)->(keys:WBIKeys,request:OffMainStartupWBIRequest)? {
+        guard let epoch=try? context(for:auth,purpose:.playback),
+              let keys=cachedOffMainWBIKeys(for:auth,epoch:epoch),
+              let req=Self.makeSignedOffMainWBIURLRequest(bvid:bvid,cid:cid,queryQuality:queryQuality,keys:keys,auth:auth,apiBase:apiBase)
+        else{return nil}
         scheduleRiskEpochSync()
         return (keys,(bvid,auth,key,req,account,epoch,session,risk,riskEpochSyncTask,referenceAuthority))
     }
@@ -3677,6 +3694,574 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             requestedCID:selected,expiresAt:Date().addingTimeInterval(20),
             preflightReservation:verifiedReservation,viewNetworkWindow:viewNetworkWindowBox.withLock{$0}))
     }
+    nonisolated struct OffMainColdDemandContext:Sendable {
+        let ownerID:UUID
+        let bvid:String?
+        let aid,page,cid:Int?
+        let confirmedAt:Double
+        let issuedAt:UInt64
+        let scope:SharedForegroundLinkScope?
+        let startupScope:StartupWarmScope
+        let wantsPlayback:Bool
+        let coldScopeIsCurrent:@Sendable ()->Bool
+    }
+    nonisolated static func admitColdStartupProof(
+        demand:OffMainColdDemandContext,
+        ownerCurrent:Bool,
+        movie:Movie,
+        details:Details,
+        cid:Int,
+        raw:PlayURLData,
+        completedAt:Double,
+        entryIntent:PlaybackLoadEntryIntent,
+        selectedCID:Int?,
+        resolvedSearchDetailsUsed:Bool,
+        key:StartupWarmKey,
+        quality:Int,
+        cacheDisposition:String,
+        requestSource:StartupPlayURLRequestSource,
+        responseOrigin:MacStartupResponseOrigin
+    )->ReferenceColdStartupProof? {
+        guard ownerCurrent,demand.wantsPlayback,demand.coldScopeIsCurrent(),
+              let authenticatedScope=demand.scope,demand.startupScope==key.scope,
+              let actualOrigin=raw.audioRecoveryLaneOrigin,
+              details.bvid==movie.bvid,
+              actualOrigin.requestStartedAt>=demand.issuedAt,
+              authenticatedScope.requestedQuality==quality,
+              authenticatedScope.matches(actualOrigin.scope,bvid:movie.bvid,cid:cid)
+        else{return nil}
+        let exactInput=(demand.bvid==nil || demand.bvid==movie.bvid)
+            && (demand.aid==nil || demand.aid==details.aid)
+            && (demand.bvid != nil || demand.aid != nil)
+        let explicitRequestedPart=(demand.cid==cid || (demand.cid==nil && demand.page != nil &&
+            details.pages?.contains(where:{$0.page==demand.page && $0.cid==cid})==true))
+        let entryAllowed=entryIntent == .newOpen && demand.cid==nil && demand.page==nil
+            || entryIntent == .manualPage && resolvedSearchDetailsUsed && selectedCID==cid && explicitRequestedPart
+        let decision=SharedForegroundStartupAdmission.disposition(entryAllowed:entryAllowed,
+            cacheMiss:cacheDisposition=="miss",foreground:requestSource == .foreground,
+            responseIsWBI:responseOrigin == .wbi,
+            identityMatches:exactInput && cid>0 && completedAt.isFinite &&
+                completedAt>=demand.confirmedAt && completedAt-demand.confirmedAt<=30)
+        guard decision == .admitted else{return nil}
+        return ReferenceColdStartupProof(ownerID:demand.ownerID,entry:entryIntent,bvid:movie.bvid,
+            cid:cid,requestedQuality:quality,origin:actualOrigin)
+    }
+
+    /// Immutable snapshot captured synchronously on `@MainActor` at `t=0` for a
+    /// guaranteed startup-cache MISS. Executing the resulting pipeline requires
+    /// zero `@MainActor` hops through `/view` decode, WBI `playurl` adoption or
+    /// fetch, `MacDeclaredPlaybackPlan` construction, and optional early DASH
+    /// reservation launch.
+    nonisolated struct OffMainMissPreparation:@unchecked Sendable {
+        let targetBVID:String
+        let admission:BiliPlaybackLinkAdmission
+        let seed:Movie?
+        let explicitCID:Int?
+        let requestedEntry:PlaybackLoadEntryIntent?
+        let entryDecision:SharedPlaybackEntryDecision?
+        let requestedResume:Double?
+        let wantsPlayback:Bool
+        let auth:BiliAccountCredentialSnapshot
+        let key:StartupWarmKey
+        let epoch:DesktopCredentialEpoch
+        fileprivate let routeOwner:StartupRouteOwner
+        let liveProbeEvidence:SharedPlaybackCDNLiveProbeOwner.Evidence
+        let wbiKeys:WBIKeys?
+        let pendingRiskSync:Task<UInt64,Never>?
+        let detailRequest:URLRequest
+        let apiBase:URL
+        let account:SessionStore
+        let authority:SharedReferenceCatalogAuthority
+        let session:URLSession
+        let risk:BiliAPIRiskControl
+        let environment:PlaybackEnvironment
+        let demandOrder:UInt64
+        let confirmedAt:Double
+        let ownerAuthority:SharedReferenceOwnerAuthority
+        let coldDemand:OffMainColdDemandContext
+        let extraOwnerCurrent:@Sendable ()->Bool
+        let permitsExplicitRawOverlap:Bool
+        let startedAt:Double
+        let scopeEndAt:Double
+        let cacheEndAt:Double
+
+        func ownerCurrentOffMain()->Bool {
+            guard !Task.isCancelled,!epoch.isRetired,ownerAuthority.isLive,extraOwnerCurrent() else{return false}
+            let policy=authority.accountPolicy()
+            let liveScope=account.requestAccountScope(for:.playback,multiAccountEnabled:policy.multiAccountEnabled,
+                guestModeEnabled:policy.guestModeEnabled)
+            guard liveScope==epoch.scope,liveScope.credential==auth,key.scope.network.isCurrent() else{return false}
+            return DesktopCatalog.referenceStartupKeyIsCurrent(bvid:targetBVID,auth:liveScope.credential,key:key,authority:authority)
+        }
+    }
+
+    nonisolated struct OffMainMissCompleted:Sendable {
+        let movie:Movie
+        let details:Details
+        let selectedCID:Int?
+        let actualCID:Int
+        let decision:SharedPlaybackEntryDecision
+        let plan:MacDeclaredPlaybackPlan
+        fileprivate let startupData:StartupData
+        let coldProof:ReferenceColdStartupProof?
+        let searchReturnedAt:Double
+        let streamRequestedAt:Double
+        let readyAt:Double
+        let viewDecodedAt:Double
+        let confirmedAt:Double
+        let reuseHintLabel:String
+        let demandOrder:UInt64
+        let foregroundTiming:SharedForegroundPlayURLTiming
+    }
+
+    nonisolated struct OffMainMissFallback:Sendable {
+        let movie:Movie
+        let selectedCID:Int?
+        let details:Details?
+        let viewNetworkWindow:(start:Double,end:Double)?
+        let searchReturnedAt:Double
+    }
+
+    nonisolated enum OffMainMissResult:Sendable {
+        case ready(OffMainMissCompleted)
+        case fallbackToMainActorStream(OffMainMissFallback)
+    }
+
+    /// Synchronously checks that the startup broker has neither a READY nor a
+    /// pending JOINED entry for this `bvid` and snapshots all immutable inputs
+    /// needed to run the hot MISS path completely off `@MainActor`.
+    /// Returns `nil` for READY/JOINED hits, PGC routes, or inputs without a
+    /// known `bvid`, preserving the existing `@MainActor` `stream()` path 100%.
+    func prepareOffMainMissStartup(
+        bvid:String?,aid:Int?,page:Int?,cid:Int?,seed:Movie?,
+        requestedEntry:PlaybackLoadEntryIntent?,entryDecision:SharedPlaybackEntryDecision?,
+        requestedResume:Double?,wantsPlayback:Bool,expectedAuth auth:BiliAccountCredentialSnapshot,
+        ownerAuthority:SharedReferenceOwnerAuthority,coldDemand:OffMainColdDemandContext,
+        extraOwnerCurrent:@escaping @Sendable ()->Bool
+    ) throws -> OffMainMissPreparation? {
+        try Task.checkCancellation()
+        guard snapshot()==auth,ownerAuthority.isLive else{throw CatalogError.changedScope}
+        let targetBVID=seed?.bvid ?? bvid
+        guard let targetBVID,!targetBVID.isEmpty else{return nil}
+        if let seed {
+            guard !seed.isPGC,Self.watchPage(seed) != nil else{return nil}
+        }
+        let admission=BiliPlaybackLinkAdmission(bvid:bvid,aid:aid,page:page,cid:cid)
+        let detailQuery:[String:String]
+        if let seed {
+            detailQuery=["bvid":seed.bvid]
+        }else{
+            switch admission.lookup {
+            case .deferred(let value),.bvid(let value):detailQuery=["bvid":value]
+            case .aid,.invalid:return nil
+            }
+        }
+        let startedAt=CACurrentMediaTime()
+        let key=Self.buildStartupKey(bvid:targetBVID,auth:auth,authority:referenceAuthority)
+        guard key.scope.network.isCurrent() else{throw CatalogError.changedScope}
+        let scopeEndAt=CACurrentMediaTime()
+        trimReadyStartupPackages()
+        // Never intercept READY or JOINED (pending) broker entries: the existing
+        // stream() path owns READY proofs, pending joins, and standby bindings.
+        guard startupBroker.ready(for:key)==nil,startupBroker.pending(for:key)==nil else{return nil}
+        cancelPendingStartupWarmup()
+        let cacheEndAt=CACurrentMediaTime()
+        let epoch=try context(for:auth,purpose:.playback)
+        let wbiKeys=cachedOffMainWBIKeys(for:auth,epoch:epoch)
+        scheduleRiskEpochSync()
+        let detailRequest=try protectedGETRequest(BiliContentEndpoint.detailPath,detailQuery,auth:auth,purpose:.playback)
+        let permitsExplicitRawOverlap=requestedEntry == nil || requestedEntry == .newOpen || requestedEntry == .manualPage
+        return OffMainMissPreparation(
+            targetBVID:targetBVID,admission:admission,seed:seed,explicitCID:cid,
+            requestedEntry:requestedEntry,entryDecision:entryDecision,requestedResume:requestedResume,
+            wantsPlayback:wantsPlayback,auth:auth,key:key,epoch:epoch,
+            routeOwner:routeOwner(for:key.scope),liveProbeEvidence:currentLiveProbeEvidence(),
+            wbiKeys:wbiKeys,pendingRiskSync:riskEpochSyncTask,detailRequest:detailRequest,
+            apiBase:apiBase,account:account,authority:referenceAuthority,session:session,risk:risk,
+            environment:PlaybackEnvironment.current,demandOrder:SharedStartupCacheWriteOrder.next(),
+            confirmedAt:coldDemand.confirmedAt,ownerAuthority:ownerAuthority,coldDemand:coldDemand,
+            extraOwnerCurrent:extraOwnerCurrent,permitsExplicitRawOverlap:permitsExplicitRawOverlap,
+            startedAt:startedAt,scopeEndAt:scopeEndAt,cacheEndAt:cacheEndAt)
+    }
+
+    nonisolated static func executeOffMainMissStartup(
+        _ prep:OffMainMissPreparation,
+        onColdPlanReady:(@Sendable (MacDeclaredPlaybackPlan,ReferenceColdStartupProof?,Movie,Int,PlaybackLoadEntryIntent,Int?)->Void)?=nil
+    ) async throws -> OffMainMissResult {
+        try Task.checkCancellation()
+        guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
+        let quality=prep.key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
+        let initialQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:quality)
+        let detailStart=CACurrentMediaTime()
+        var foregroundTiming=SharedForegroundPlayURLTiming(startedAt:prep.startedAt)
+        foregroundTiming.scopeBegin=prep.startedAt
+        foregroundTiming.scopeEnd=prep.scopeEndAt
+        foregroundTiming.cacheBegin=prep.scopeEndAt
+        foregroundTiming.cacheEnd=prep.cacheEndAt
+        foregroundTiming.requestBegin=detailStart
+
+        // 1) Launch optional parallel off-main WBI overlap (explicit link CID or card seed CID).
+        var linkReservation:SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>?
+        var cardHintedCID:Int?
+        var cardHintedWBI:PreloadedSearchWBI?
+        if let keys=prep.wbiKeys {
+            if prep.seed == nil,prep.permitsExplicitRawOverlap,
+               let candidate=prep.admission.overlapCandidate,
+               let req=makeSignedOffMainWBIURLRequest(bvid:candidate.bvid,cid:candidate.cid,queryQuality:initialQueryQuality,
+                   keys:keys,auth:prep.auth,apiBase:prep.apiBase),
+               let reservation=SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>(part:candidate,scope:prep.key) {
+                let handle=PreloadedSearchWBI(cid:candidate.cid,queryQuality:initialQueryQuality,keys:keys,key:prep.key,
+                    rawOwnerID:reservation.ownerID)
+                if reservation.attach(handle,cancel:{handle.cancel()}) {
+                    let rawOwnerID=reservation.ownerID
+                    let initialReq:OffMainStartupWBIRequest=(candidate.bvid,prep.auth,prep.key,req,prep.account,prep.epoch,
+                        prep.session,prep.risk,prep.pendingRiskSync,prep.authority)
+                    let hintKey=StartupWBIRouteHintKey(bvid:candidate.bvid,cid:candidate.cid,requestedQuality:quality,
+                        accountMID:prep.auth.accountMID,credentialVersion:prep.auth.version)
+                    let preflightTask=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) {
+                        await Self.executeOffMainStartupPreflight(
+                            routeOwner:prep.routeOwner,hintKey:hintKey,canSuppressWBI:true,
+                            networkClass:prep.environment.networkClass,initialRequest:initialReq,rawOwnerID:rawOwnerID,
+                            rawAdmissionCurrent:{prep.ownerCurrentOffMain() && reservation.permitsProducer(ownerID:rawOwnerID)},
+                            onHTTPTask:{handle.attachHTTP($0)})
+                    }
+                    handle.attachPreflight(preflightTask)
+                    linkReservation=reservation
+                }
+            } else if let seed=prep.seed,
+                      let hinted=SharedStartupSeedCID.requestHint(bvid:seed.bvid,seedCID:seed.startupCID,selectedCID:prep.explicitCID),
+                      let req=makeSignedOffMainWBIURLRequest(bvid:seed.bvid,cid:hinted,queryQuality:initialQueryQuality,
+                          keys:keys,auth:prep.auth,apiBase:prep.apiBase) {
+                let handle=PreloadedSearchWBI(cid:hinted,queryQuality:initialQueryQuality,keys:keys,key:prep.key)
+                let initialReq:OffMainStartupWBIRequest=(seed.bvid,prep.auth,prep.key,req,prep.account,prep.epoch,
+                    prep.session,prep.risk,prep.pendingRiskSync,prep.authority)
+                let hintKey=StartupWBIRouteHintKey(bvid:seed.bvid,cid:hinted,requestedQuality:quality,
+                    accountMID:prep.auth.accountMID,credentialVersion:prep.auth.version)
+                let preflightTask=Task.detached(priority:PlaybackEntryIntent.confirmedDemand.priority) {
+                    await Self.executeOffMainStartupPreflight(
+                        routeOwner:prep.routeOwner,hintKey:hintKey,canSuppressWBI:false,
+                        networkClass:prep.environment.networkClass,initialRequest:initialReq,
+                        rawAdmissionCurrent:{prep.ownerCurrentOffMain()},
+                        onHTTPTask:{handle.attachHTTP($0)})
+                }
+                handle.attachPreflight(preflightTask)
+                cardHintedCID=hinted
+                cardHintedWBI=handle
+            }
+        }
+        defer {
+            linkReservation?.retire()
+            cardHintedWBI?.cancel()
+        }
+
+        // 2) Fetch & decode authoritative /view completely off @MainActor.
+        let viewNetworkWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
+        let viewRead=try await withTaskCancellationHandler {
+            if let pendingRiskSync=prep.pendingRiskSync { _ = await pendingRiskSync.value }
+            return try await Self.readProtectedOffMain(VideoItem.self,request:prep.detailRequest,
+                session:prep.session,epoch:prep.epoch,risk:prep.risk,
+                ownerCurrent:{prep.ownerCurrentOffMain()},
+                onNetworkWindow:{start,end in viewNetworkWindowBox.withLock{$0=(start,end)}})
+        } onCancel: {
+            linkReservation?.retire()
+            cardHintedWBI?.cancel()
+        }
+        try Task.checkCancellation()
+        guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
+        let item=viewRead.payload
+        let viewWindow=viewNetworkWindowBox.withLock{$0}
+        let searchReturnedAt=CACurrentMediaTime()
+
+        let movie:Movie
+        let selectedCID:Int?
+        if let seed=prep.seed {
+            movie=seed;selectedCID=prep.explicitCID
+        }else{
+            let resolvedMovie=Movie(item)
+            guard Self.watchPage(resolvedMovie) != nil else{throw CatalogError.rejected}
+            let part:BiliPlaybackLinkAdmission.ExactPart?
+            do {
+                part=try prep.admission.verifiedPart(actualBVID:item.bvid,actualAID:item.aid,defaultCID:item.cid,pages:item.pages)
+            } catch is BiliPlaybackLinkAdmission.IdentityMismatch {
+                throw CatalogError.rejected
+            }
+            movie=resolvedMovie;selectedCID=part?.cid
+        }
+        if movie.isPGC {
+            return .fallbackToMainActorStream(.init(movie:movie,selectedCID:selectedCID,details:nil,
+                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt))
+        }
+        guard item.bvid==prep.targetBVID,let defaultCID=item.cid,defaultCID>0 else{throw CatalogError.rejected}
+        let actualCID=selectedCID ?? defaultCID
+        guard actualCID>0,actualCID==defaultCID || item.pages?.contains(where:{$0.cid==actualCID})==true else{
+            throw CatalogError.rejected
+        }
+        let details=Details(cid:defaultCID,desc:item.desc,pages:item.pages,dimension:item.dimension,aid:item.aid,
+            ugcSeason:item.ugcSeason,title:item.title,owner:item.owner,stat:item.stat,bvid:item.bvid)
+        let decision=prep.entryDecision ?? SharedPlaybackEntryDecision.resolve(
+            requestedEntry:prep.requestedEntry,explicitResume:prep.requestedResume != nil,
+            preferredCID:selectedCID,previousBVID:nil,nextBVID:movie.bvid,
+            previousWantsPlayback:false,autoplay:prep.wantsPlayback,playbackIntentOverride:nil)
+        let entry=decision.entry
+        let streamRequestedAt=CACurrentMediaTime()
+        let detailWorkMs=prep.seed != nil ? (searchReturnedAt-detailStart)*1000 : 0
+
+        func fallback()->OffMainMissResult {
+            .fallbackToMainActorStream(.init(movie:movie,selectedCID:selectedCID,details:details,
+                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt))
+        }
+
+        // 3) Adopt parallel WBI OR run serial WBI completely off @MainActor.
+        let playURLStartedAt=CACurrentMediaTime()
+        var wbiOutcome:PreloadedSearchWBI.OffMainWBIHTTPOutcome?
+        var adoptedParallelWBI=false
+        var reuseHintLabel="serialNoSeed"
+
+        if prep.seed == nil {
+            if (entry == .newOpen || entry == .manualPage),
+               let reservation=linkReservation,let selectedCID,reservation.part.cid==selectedCID,
+               reservation.verify(admission:prep.admission,authoritativeBVID:item.bvid,
+                   authoritativeAID:item.aid,defaultCID:item.cid,pages:item.pages,currentScope:prep.key),
+               let transfer=reservation.take(ownerID:reservation.ownerID,bvid:item.bvid,cid:selectedCID,currentScope:prep.key) {
+                let handle=transfer.handle
+                defer { handle.cancel() }
+                if handle.cid==selectedCID,handle.key==prep.key,handle.rawOwnerID==transfer.ownerID,
+                   handle.queryQuality==initialQueryQuality,
+                   let preflight=await handle.awaitPreflight() {
+                    let suppressed=preflight.suppression != nil || preflight.hint == .webpageOnly
+                    if !suppressed,let live=preflight.inFlight {
+                        defer { live.task.retire() }
+                        let completed=await live.task.exclusiveValue()
+                        try Task.checkCancellation()
+                        guard prep.ownerCurrentOffMain(),live.task.authority.permitsConsumption else{throw CatalogError.changedScope}
+                        wbiOutcome=completed
+                        adoptedParallelWBI=true
+                        reuseHintLabel="verifiedParallel"
+                    }
+                }
+            }
+            if !adoptedParallelWBI { linkReservation?.retire();linkReservation=nil }
+        } else if let hinted=cardHintedCID,let handle=cardHintedWBI {
+            if SharedStartupSeedCID.canConsume(hint:hinted,bvid:movie.bvid,
+                authoritativeBVID:details.bvid,authoritativeCID:actualCID) {
+                if let preflight=await handle.awaitPreflight(),let live=preflight.inFlight {
+                    defer { live.task.retire() }
+                    let completed=await live.task.exclusiveValue()
+                    try Task.checkCancellation()
+                    guard prep.ownerCurrentOffMain(),live.task.authority.permitsConsumption else{throw CatalogError.changedScope}
+                    wbiOutcome=completed
+                    adoptedParallelWBI=true
+                    reuseHintLabel="verifiedParallel"
+                }
+            } else {
+                reuseHintLabel="seedRejected"
+            }
+            if !adoptedParallelWBI { handle.cancel();cardHintedWBI=nil }
+        }
+
+        let hintKey=StartupWBIRouteHintKey(bvid:movie.bvid,cid:actualCID,requestedQuality:quality,
+            accountMID:prep.auth.accountMID,credentialVersion:prep.auth.version)
+        let knownPage=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:actualCID,
+            authoritativeBVID:details.bvid,pages:details.pages)
+        let canSuppressWBI=knownPage != nil
+
+        if !adoptedParallelWBI {
+            guard let keys=prep.wbiKeys,
+                  let req=makeSignedOffMainWBIURLRequest(bvid:movie.bvid,cid:actualCID,queryQuality:initialQueryQuality,
+                      keys:keys,auth:prep.auth,apiBase:prep.apiBase)
+            else{return fallback()}
+            let suppression=await prep.routeOwner.health.suppressionStatus()
+            let hint=await prep.routeOwner.hints.hint(for:hintKey)
+            guard !canSuppressWBI || (suppression == nil && hint != .webpageOnly) else{return fallback()}
+            try Task.checkCancellation()
+            guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
+
+            func runSerialWBI() async throws -> PreloadedSearchWBI.OffMainWBIHTTPOutcome {
+                let requestStartedAt=DispatchTime.now().uptimeNanoseconds
+                let wbiWindowBox=OSAllocatedUnfairLock<(start:Double,end:Double)?>(initialState:nil)
+                do {
+                    let read=try await Self.readProtectedOffMain(PlayURLData.self,request:req,
+                        session:prep.session,epoch:prep.epoch,risk:prep.risk,
+                        ownerCurrent:{prep.ownerCurrentOffMain()},
+                        onNetworkWindow:{start,end in wbiWindowBox.withLock{$0=(start,end)}})
+                    return (.success(read.payload),requestStartedAt,wbiWindowBox.withLock{$0})
+                } catch {
+                    return (.failure(error),requestStartedAt,wbiWindowBox.withLock{$0})
+                }
+            }
+
+            if prep.seed != nil,
+               SharedColdForegroundDemandAdmission.allows(bvid:movie.bvid,seedCID:cardHintedCID,
+                   selectedCID:selectedCID,isPGC:movie.isPGC),
+               let sharedOwner=SharedAuthoritativeDemandOwner(bvid:movie.bvid,authoritativeBVID:details.bvid,
+                   defaultCID:details.cid,selectedCID:actualCID,pages:details.pages,scope:prep.key) {
+                do {
+                    wbiOutcome=try await sharedOwner.request(current:{
+                        (.init(bvid:movie.bvid,cid:actualCID,page:knownPage?.page),
+                         prep.ownerCurrentOffMain() ? prep.key:nil)
+                    },operation:{
+                        try await runSerialWBI()
+                    })
+                } catch is CancellationError where !Task.isCancelled && !prep.ownerCurrentOffMain() {
+                    throw CatalogError.changedScope
+                }
+            } else {
+                wbiOutcome=try await runSerialWBI()
+            }
+        }
+
+        try Task.checkCancellation()
+        guard prep.ownerCurrentOffMain(),let completedWBI=wbiOutcome else{throw CatalogError.changedScope}
+        let rawPayload:PlayURLData
+        do {
+            rawPayload=try completedWBI.result.get()
+        } catch let error as CancellationError {
+            throw error
+        } catch CatalogError.changedScope {
+            throw CatalogError.changedScope
+        } catch {
+            // Let @MainActor stream() run WBI key-refresh / webpage hedge / fallback transaction.
+            return fallback()
+        }
+
+        // 4) Codec projection, quality validation, and route-health recording off @MainActor.
+        let projectionPolicy=Self.startupProjectionPolicy(for:prep.key)
+        let validatedData:PlayURLData
+        do {
+            let prepared=try SharedPlayURLCodecPolicy.preparePiliPlusResponse(rawPayload,
+                policy:projectionPolicy,requestedQuality:quality)
+            let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(prepared.data,
+                projection:prepared.projection,selectedQuality:prepared.selectedQuality,
+                requestedQuality:quality,bvid:movie.bvid,cid:actualCID)
+            validatedData=validated.data
+        } catch {
+            // Quality target unavailable or needs rescue query / webpage fallback / unavailable proof.
+            return fallback()
+        }
+        try Task.checkCancellation()
+        guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
+
+        var proven=validatedData
+        if let originScope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:actualCID,
+            accountMID:prep.auth.accountMID,credentialVersion:prep.auth.version,
+            networkGeneration:prep.key.scope.network.networkGeneration,
+            configured:prep.key.scope.streamSource,authenticated:prep.auth.isLoggedIn) {
+            proven.audioRecoveryLaneOrigin = .init(scope:originScope,profile:.piliPlusWBI,
+                requestStartedAt:completedWBI.requestStartedAt)
+        }
+
+        let wbiCompletedAt=CACurrentMediaTime()
+        let playURLWorkMs=max(0,(wbiCompletedAt-playURLStartedAt)*1000)
+        if canSuppressWBI {
+            let elapsedMs=max(1,Int(playURLWorkMs.rounded()))
+            _=await prep.routeOwner.performance.record(route:.wbi,networkClass:prep.environment.networkClass,
+                elapsedMilliseconds:elapsedMs,accepted:true)
+            _=await prep.routeOwner.health.recordSuccess()
+        }
+        try Task.checkCancellation()
+        guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
+
+        // 5) Build MacDeclaredPlaybackPlan + ColdStartupProof off @MainActor.
+        let expiresAt=PlayURLMediaExpiration.expirationDate(for:proven,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
+        guard PlayURLMediaExpiration.isReusable(expirationDate:expiresAt) else{return fallback()}
+        guard var plan=MacDeclaredPlaybackPlan.resolve(
+            data:proven,scope:prep.key.scope.network,credentialVersion:prep.auth.version,
+            accountMID:prep.auth.accountMID,codec:prep.key.scope.codec,preferredQuality:quality,
+            requiresHardwareDecode:prep.key.scope.requiresHardwareDecode,prefersBackupAudioURL:prep.key.scope.backupAudio,
+            shouldPreferEfficientVideo:prep.environment.shouldPreferConservativePlayback,
+            isCellularNetwork:prep.key.scope.isCellularNetwork,networkSelection:prep.key.scope.networkSelection,
+            streamSource:prep.key.scope.streamSource,probeEvidence:prep.liveProbeEvidence),
+              plan.variant.satisfiesPreferredQuality(quality),
+              (plan.variant.videoStream != nil && plan.variant.audioStream != nil) ||
+                  SharedReferenceDASHPreparation.isSingleProgressive(plan)
+        else{return fallback()}
+
+        plan=plan.retaining(.init(bvid:movie.bvid,cid:actualCID,data:proven,expiresAt:expiresAt,
+            backup:prep.key.scope.backupAudio,cellular:prep.key.scope.isCellularNetwork))
+
+        let completedAt=CACurrentMediaTime()
+        let (wbiWindow,wbiScope)=Self.resolveWBIWindowObservation(
+            responseOrigin:.wbi,winningAttemptWindow:completedWBI.networkWindow,lastAttemptWindow:completedWBI.networkWindow)
+        let networkClock=MacStartupNetworkClock(
+            viewNetworkStartAt:viewWindow?.start,viewNetworkEndAt:viewWindow?.end,
+            wbiNetworkStartAt:wbiWindow?.start,wbiNetworkEndAt:wbiWindow?.end)
+        let startupData=StartupData(details:details,cid:actualCID,raw:proven,expiresAt:expiresAt,
+            detailWorkMs:detailWorkMs,playURLWorkMs:playURLWorkMs,completedAt:completedAt,completedDate:Date(),
+            requestSource:.foreground,responseOrigin:.wbi,networkClock:networkClock,wbiWindowScope:wbiScope)
+        let coldProof=Self.admitColdStartupProof(
+            demand:prep.coldDemand,ownerCurrent:prep.ownerCurrentOffMain(),
+            movie:movie,details:details,cid:actualCID,raw:proven,completedAt:completedAt,
+            entryIntent:entry,selectedCID:selectedCID,resolvedSearchDetailsUsed:prep.seed == nil,
+            key:prep.key,quality:quality,cacheDisposition:"miss",
+            requestSource:.foreground,responseOrigin:.wbi)
+
+        foregroundTiming.resultAt=completedAt
+        let readyAt=CACurrentMediaTime()
+
+        // 6) Launch EarlyDASHReservation RIGHT HERE off @MainActor before returning!
+        try Task.checkCancellation()
+        guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
+        onColdPlanReady?(plan,coldProof,movie,actualCID,entry,selectedCID)
+
+        return .ready(.init(
+            movie:movie,details:details,selectedCID:selectedCID,actualCID:actualCID,
+            decision:decision,plan:plan,startupData:startupData,coldProof:coldProof,
+            searchReturnedAt:prep.seed == nil ? searchReturnedAt : prep.startedAt,
+            streamRequestedAt:streamRequestedAt,readyAt:readyAt,viewDecodedAt:viewRead.decodedAt,
+            confirmedAt:prep.confirmedAt,reuseHintLabel:reuseHintLabel,
+            demandOrder:prep.demandOrder,foregroundTiming:foregroundTiming))
+    }
+
+    func finalizeOffMainMissStartup(
+        _ completed:OffMainMissCompleted,
+        auth:BiliAccountCredentialSnapshot,
+        key:StartupWarmKey,
+        referenceOwnerID:UUID
+    ) throws -> (MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?,ReferenceTrace) {
+        try Task.checkCancellation()
+        let movie=completed.movie,actualCID=completed.actualCID,entryIntent=completed.decision.entry
+        guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key,
+              isCurrentSelection(completed.plan),
+              completed.selectedCID==nil || actualCID==completed.selectedCID
+        else{throw CatalogError.changedScope}
+        let quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
+        let value=completed.startupData
+        let canCache = !movie.isPGC && entryIntent.allowsStartupCache &&
+            (completed.selectedCID==nil || completed.selectedCID==value.details.cid)
+        let commit:StartupCacheCommit?
+        if canCache,acceptsStartupReadyPlan(value,plan:completed.plan,key:key,movie:movie),
+           Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL {
+            commit = .init(key:key,data:value,ownerID:UUID(),admissionOrder:completed.demandOrder)
+        } else { commit = nil }
+        if let start=value.networkClock.viewNetworkStartAt,let end=value.networkClock.viewNetworkEndAt,
+           start>=completed.confirmedAt,end>=start,completed.viewDecodedAt>=end {
+            func ms(_ v:Double)->String{String(format:"%.1f",(v-completed.confirmedAt)*1000)}
+            SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:
+                "referenceDetailTimingV1 owner=\(referenceOwnerID.uuidString) viewStartMs=\(ms(start)) viewEndMs=\(ms(end)) decodedMs=\(ms(completed.viewDecodedAt)) actorReturnedMs=\(ms(completed.viewDecodedAt))")
+        }
+        SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,
+            message:"startupCIDPath=\(completed.reuseHintLabel)")
+        if entryIntent == .newOpen {
+            SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,
+                message:"foregroundPlayURLTimingV1 platform=mac outcome=miss requestScope=detailAndPlayURL " +
+                    completed.foregroundTiming.fields(readyAt:completed.readyAt))
+        }
+        SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=miss")
+        let referenceTrace=ReferenceTrace(
+            ownerID:referenceOwnerID,coldStartupProof:completed.coldProof,
+            producerOrder:completed.demandOrder,producerOwnerID:commit?.ownerID,
+            cacheDisposition:"miss",origin:value.responseOrigin,requestSource:value.requestSource,
+            cid:value.cid,requestedQuality:quality,selectedQuality:completed.plan.variant.quality,
+            networkEpoch:key.scope.network.networkGeneration,
+            joinBudgetNanoseconds:SharedStartupSeedCID.maximumSpeculativeJoinNanoseconds,
+            detailsWorkMs:value.detailWorkMs,playURLWorkMs:value.playURLWorkMs,
+            networkClock:value.networkClock,wbiWindowScope:value.wbiWindowScope,
+            readyAt:completed.readyAt,readyStartupProof:nil)
+        SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,
+            message:"backend=macReferenceShared phase=apiReady owner=\(referenceTrace.ownerID?.uuidString ?? "unknown") producer=\(referenceTrace.producerOrder) cache=miss origin=\(referenceTrace.origin.rawValue) cid=\(value.cid) q=\(quality) selectedQ=\(completed.plan.variant.quality) networkEpoch=\(referenceTrace.networkEpoch) joinBudgetNs=\(referenceTrace.joinBudgetNanoseconds)")
+        return (completed.plan,completed.details,value.cid,commit,referenceTrace)
+    }
+
     /// Non-measurement confirmed route authority. Minted by the actual
     /// platform adapter before creating its single foreground Catalog task.
     /// It is not a tap and never grants a native handoff on its own.
@@ -4020,30 +4605,18 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             StartupTapMeasurementLedger.shared.evidence(tap,values:["macReadyAudioCapability":reason])
         }
         var referenceProof:ReferenceColdStartupProof?
-        if let demand=referenceDemand,referenceOwnerID==demand.ownerID,demand.ownerIsCurrent(),
-           demand.wantsPlayback,demand.coldScopeIsCurrent(),let authenticatedScope=demand.scope,
-           demand.startupScope==key.scope,
-           let actualOrigin=value.raw.audioRecoveryLaneOrigin,
-           value.details.bvid==movie.bvid,
-           actualOrigin.requestStartedAt>=demand.issuedAt,
-           authenticatedScope.requestedQuality==quality,
-           authenticatedScope.matches(actualOrigin.scope,bvid:movie.bvid,cid:value.cid) {
-            let exactInput=(demand.bvid==nil || demand.bvid==movie.bvid)
-                && (demand.aid==nil || demand.aid==value.details.aid)
-                && (demand.bvid != nil || demand.aid != nil)
-            let explicitRequestedPart=(demand.cid==value.cid || (demand.cid==nil && demand.page != nil &&
-                value.details.pages?.contains(where:{$0.page==demand.page && $0.cid==value.cid})==true))
-            let entryAllowed=entryIntent == .newOpen && demand.cid==nil && demand.page==nil
-                || entryIntent == .manualPage && resolvedDetails != nil && selectedCID==value.cid && explicitRequestedPart
-            let decision=SharedForegroundStartupAdmission.disposition(entryAllowed:entryAllowed,
-                cacheMiss:measuredCache=="miss",foreground:value.requestSource == .foreground,
-                responseIsWBI:value.responseOrigin == .wbi,
-                identityMatches:exactInput && value.cid>0 && value.completedAt.isFinite &&
-                    value.completedAt>=demand.confirmedAt && value.completedAt-demand.confirmedAt<=30)
-            if decision == .admitted {
-                referenceProof=ReferenceColdStartupProof(ownerID:demand.ownerID,entry:entryIntent,bvid:movie.bvid,
-                    cid:value.cid,requestedQuality:quality,origin:actualOrigin)
-            }
+        if let demand=referenceDemand,referenceOwnerID==demand.ownerID {
+            let offMainDemand=OffMainColdDemandContext(
+                ownerID:demand.ownerID,bvid:demand.bvid,aid:demand.aid,page:demand.page,cid:demand.cid,
+                confirmedAt:demand.confirmedAt,issuedAt:demand.issuedAt,scope:demand.scope,
+                startupScope:demand.startupScope,wantsPlayback:demand.wantsPlayback,
+                coldScopeIsCurrent:{MainActor.assumeIsolated{demand.coldScopeIsCurrent()}})
+            referenceProof=Self.admitColdStartupProof(
+                demand:offMainDemand,ownerCurrent:demand.ownerIsCurrent(),
+                movie:movie,details:value.details,cid:value.cid,raw:value.raw,completedAt:value.completedAt,
+                entryIntent:entryIntent,selectedCID:selectedCID,resolvedSearchDetailsUsed:resolvedDetails != nil,
+                key:key,quality:quality,cacheDisposition:measuredCache,
+                requestSource:value.requestSource,responseOrigin:value.responseOrigin)
         }
         // Retain the actual exact signed declaration first, then bind a
         // typed confirmed READY proof to that plan. Never store it in raw
@@ -4152,7 +4725,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         for (k,v) in Self.startupNetworkEvidence(
             clock:value.networkClock,wbiWindowScope:value.wbiWindowScope,tapAt:intent.at,cache:cache) { fields[k]=v }
         StartupTapMeasurementLedger.shared.initialRegionalEvidence(intent,
-            values:plan.networkSelection.regionalPreference.diagnosticFields(data:value.raw,
+            values:(plan.effectiveRegionalRoutePreference ?? plan.networkSelection.regionalPreference).diagnosticFields(data:value.raw,
                 videoStream:plan.variant.videoStream,audioStream:plan.variant.audioStream,
                 progressiveVideo:plan.variant.isProgressiveFastStart,
                 plannedVideoURL:plan.videoCandidates.first,plannedAudioURL:plan.audioCandidates.first,

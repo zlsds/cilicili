@@ -369,12 +369,42 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
             return .init(region:region,carrier:carrier)
         }
     }
+    /// Ephemeral affinity to exact observed labels, not geographic location.
+    /// No hardcoded province, adjacency table, guessed carrier or host.
+    struct LearnedRouteAffinity: Hashable, Sendable {
+        let region:String
+        let carrier:String?
+    }
+    /// First-party API egress hint, never physical-device location or POP.
+    /// Actual clean declared URLs and existing health tiers remain authority.
+    struct ZoneRouteAffinity:Hashable,Sendable {
+        let provinceCode:String?
+        let operatorHint:BiliFirstPartyZoneProfile.Operator?
+        func rank(_ route:DeclaredRegion)->Int {
+            let proximity=RegionalProvinceData.geographicRank(origin:provinceCode,regionalLabel:route.region)
+            if let operatorHint {
+                // Carrier match is stronger than weak geographic proximity
+                // but only inside the caller's existing clean health tier.
+                if operatorHint.matchesDeclaredCarrier(route.carrier){return proximity ?? 50}
+                if let proximity{return 64+proximity}
+                return Int.max
+            }
+            return proximity ?? Int.max
+        }
+    }
     let regionCodes:[String]
     let carrierCode:String?
+    var learnedRouteAffinity:LearnedRouteAffinity? = nil
+    var zoneRouteAffinity:ZoneRouteAffinity? = nil
     static let automatic=Self(regionCodes:[],carrierCode:nil)
-    var isAutomatic:Bool {regionCodes.isEmpty}
+    static func automaticFromZone(_ profile:BiliFirstPartyZoneProfile)->Self? {
+        let code=RegionalProvinceData.provinceCode(providerLabel:profile.province)
+        guard code != nil || profile.operatorHint != nil else{return nil}
+        return .init(regionCodes:[],carrierCode:nil,zoneRouteAffinity:.init(provinceCode:code,operatorHint:profile.operatorHint))
+    }
+    var isAutomatic:Bool {regionCodes.isEmpty && learnedRouteAffinity==nil && zoneRouteAffinity==nil}
     var storageValue:String {regionCodes.joined(separator:",")+"|"+(carrierCode ?? "")}
-    var displayTitle:String {isAutomatic ? "自动":regionCodes.joined(separator:", ") + (carrierCode.map{" / "+$0} ?? "")}
+    var displayTitle:String {regionCodes.isEmpty ? "自动":regionCodes.joined(separator:", ") + (carrierCode.map{" / "+$0} ?? "")}
 
     private static func isASCIICodeByte(_ byte:UInt8)->Bool {
         (97...122).contains(byte) || (48...57).contains(byte)
@@ -416,7 +446,13 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
     /// health tier. Nonmatching/unknown regions stay usable in original order.
     func rank(_ url:URL)->Int { rank(DeclaredRegion.parse(url)) }
     private func rank(_ route:DeclaredRegion?)->Int {
-        guard !isAutomatic,let route,let index=regionCodes.firstIndex(of:route.region) else{return Int.max}
+        guard let route else{return Int.max}
+        if let affinity=zoneRouteAffinity,regionCodes.isEmpty{return affinity.rank(route)}
+        if let affinity=learnedRouteAffinity,regionCodes.isEmpty {
+            guard affinity.region==route.region else{return Int.max}
+            return affinity.carrier==nil || affinity.carrier==route.carrier ? 0:1
+        }
+        guard let index=regionCodes.firstIndex(of:route.region) else{return Int.max}
         return index*2+(carrierCode==nil || carrierCode==route.carrier ? 0:1)
     }
     func preferredCleanOrder(_ urls:[URL],isEligible:(URL)->Bool)->[URL] {
@@ -478,12 +514,25 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
             let labels=raw.compactMap(DeclaredRegion.label),exactLabels=exact.compactMap(DeclaredRegion.label)
             let eligible=exact.filter{DeclaredRegion.parse($0) != nil &&
                 SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN)}
+            fields[prefix+"RegionRankingSource"]=zoneRouteAffinity != nil ? "automaticFirstPartyZone":
+                (learnedRouteAffinity != nil ? "automaticLearnedRoute":(isAutomatic ? "automaticNeutral":"manual"))
             fields[prefix+"RawRegionalCount"]=String(labels.count)
             fields[prefix+"RawMatchedRegionalCount"]=String(labels.filter{rank($0) != Int.max}.count)
             fields[prefix+"SpecRegionalCount"]=String(exactLabels.count)
             fields[prefix+"SpecMatchedRegionalCount"]=String(exactLabels.filter{rank($0) != Int.max}.count)
             fields[prefix+"EligibleRegionalCount"]=String(eligible.count)
             fields[prefix+"EligibleMatchedRegionalCount"]=String(eligible.filter{rank($0) != Int.max}.count)
+            if let zone=zoneRouteAffinity {
+                let cleanLabels=eligible.compactMap(DeclaredRegion.parse)
+                fields[prefix+"ZoneProvinceKnown"]=zone.provinceCode==nil ? "0":"1"
+                fields[prefix+"ZoneCarrierKnown"]=zone.operatorHint==nil ? "0":"1"
+                fields[prefix+"EligibleZoneGeographicMatchCount"]=String(cleanLabels.filter{
+                    RegionalProvinceData.geographicRank(origin:zone.provinceCode,regionalLabel:$0.region) != nil
+                }.count)
+                fields[prefix+"EligibleZoneCarrierMatchCount"]=String(cleanLabels.filter{
+                    zone.operatorHint?.matchesDeclaredCarrier($0.carrier)==true
+                }.count)
+            }
             let status=policyApplies ? self.status(for:exact,selected:planned,eligible:eligible):"policyInactive"
             fields[prefix+"RegionPreferenceStatus"]=status=="selectedDeclared" ? "plannedSelectedDeclared":
                 (status=="availableNotSelected" ? "availableNotPlanned":status)

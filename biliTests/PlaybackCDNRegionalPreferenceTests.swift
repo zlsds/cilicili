@@ -7,6 +7,155 @@ import QuartzCore
 @testable import bili
 #endif
 
+/// All zone tests inject synthetic transport. No actual IP lookup or
+/// account/credential access; no response containing real IP is used.
+final class BiliFirstPartyZoneLookupTests:XCTestCase {
+    private typealias Lookup=BiliFirstPartyZoneLookup
+    private struct State:Sendable {
+        var now:TimeInterval=100
+        var scope:PlaybackCDNRouteHealthScope? = .init(networkClass:"wifi",networkGeneration:10)
+        var calls=0
+        var allowsAutomatic=true
+        var gate:CheckedContinuation<Lookup.Outcome,Never>?
+    }
+    private static func lookup(_ state:OSAllocatedUnfairLock<State>,automatic:Bool=false)->Lookup {
+        Lookup(scopeProvider:{state.withLock{$0.scope}},clock:{state.withLock{$0.now}},transport:{_ in
+            await withCheckedContinuation{ continuation in
+                state.withLock{$0.calls+=1;$0.gate=continuation}
+            }
+        },automaticRuntimeEnabled:automatic,automaticScopeAllowed:{scope in
+            state.withLock{$0.allowsAutomatic && $0.scope==scope}
+        })
+    }
+    private static func complete(_ state:OSAllocatedUnfairLock<State>,_ outcome:Lookup.Outcome) {
+        let gate=state.withLock{value in let gate=value.gate;value.gate=nil;return gate}
+        gate?.resume(returning:outcome)
+    }
+    private static func eventually(_ predicate:()->Bool)async->Bool {
+        for _ in 0..<100 {
+            if predicate(){return true}
+            try? await Task.sleep(nanoseconds:10_000_000)
+        }
+        return predicate()
+    }
+    private let profile=BiliFirstPartyZoneProfile(province:"北京",operatorHint:.unicom)
+    func testFixedAnonymousRequestConfigurationAndSmallTypedDecode()throws {
+        let req=Lookup.request(),config=Lookup.configuration()
+        XCTAssertEqual(req.url?.absoluteString,"https://api.bilibili.com/x/web-interface/zone")
+        XCTAssertEqual(req.httpMethod,"GET");XCTAssertNil(req.url?.query)
+        XCTAssertNil(req.value(forHTTPHeaderField:"Cookie"));XCTAssertNil(req.value(forHTTPHeaderField:"Authorization"))
+        XCTAssertNil(req.value(forHTTPHeaderField:"Referer"));XCTAssertNil(req.httpBody)
+        XCTAssertFalse(req.httpShouldHandleCookies);XCTAssertNil(config.httpCookieStorage)
+        XCTAssertNil(config.urlCredentialStorage);XCTAssertNil(config.urlCache);XCTAssertFalse(config.waitsForConnectivity)
+        let good=Data(#"{"code":0,"data":{"country":"中国","country_code":86,"province":"北京","isp":"中国联通","addr":"synthetic-do-not-retain","latitude":1,"longitude":2,"city":"synthetic-city"}}"#.utf8)
+        XCTAssertEqual(Lookup.decode(good),.success(profile))
+        let carrierOnly=Data(#"{"code":0,"data":{"country":"中国","isp":"移动"}}"#.utf8)
+        XCTAssertEqual(Lookup.decode(carrierOnly),.success(.init(province:nil,operatorHint:.mobile)))
+        let malformed=Data(#"{"code":0,"data":{"country":"中国","country_code":86,"province":"123.456","isp":"mystery"}}"#.utf8)
+        XCTAssertEqual(Lookup.decode(malformed),.unusable)
+        let foreign=Data(#"{"code":0,"data":{"country":"中国","country_code":1,"isp":"电信"}}"#.utf8)
+        XCTAssertEqual(Lookup.decode(foreign),.unusable)
+        XCTAssertEqual(Lookup.decode(Data(#"{"code":-352,"data":[]}"#.utf8)),.denied)
+        XCTAssertEqual(Lookup.decode(Data(repeating:0,count:Lookup.maximumResponseBytes+1)),.transient)
+    }
+    func testSingleFlightEpochRejectionAndExpirationWithoutStartupAwait()async {
+        let state=OSAllocatedUnfairLock(initialState:State())
+        let lookup=Self.lookup(state)
+        let first=state.withLock{$0.scope!}
+        XCTAssertNil(lookup.cachedProfile(scope:first))
+        XCTAssertTrue(lookup.refreshIfNeeded())
+        for _ in 0..<10{XCTAssertFalse(lookup.refreshIfNeeded())}
+        let started=await Self.eventually{state.withLock{$0.calls==1}}
+        XCTAssertTrue(started)
+        XCTAssertNil(lookup.cachedProfile(scope:first))
+        Self.complete(state,.success(profile))
+        let published=await Self.eventually{lookup.cachedProfile(scope:first)==self.profile}
+        XCTAssertTrue(published)
+        XCTAssertFalse(lookup.refreshIfNeeded())
+        state.withLock{$0.now=2000}
+        XCTAssertNil(lookup.cachedProfile(scope:first))
+        XCTAssertTrue(lookup.refreshIfNeeded())
+        let secondStarted=await Self.eventually{state.withLock{$0.calls==2}}
+        XCTAssertTrue(secondStarted)
+        let second=PlaybackCDNRouteHealthScope(networkClass:"cellular",networkGeneration:11)
+        state.withLock{$0.scope=second}
+        XCTAssertFalse(lookup.refreshIfNeeded()) // cancellation is not drain
+        XCTAssertNil(lookup.cachedProfile(scope:first));XCTAssertNil(lookup.cachedProfile(scope:second))
+        Self.complete(state,.success(profile))
+        // Wait for the cancelled transport to complete. The old held result
+        // must never be published to the new scope; even after drain there
+        // is a global failure cooldown.
+        let drained=await Self.eventually{!lookup.refreshInFlight}
+        XCTAssertTrue(drained)
+        XCTAssertNil(lookup.cachedProfile(scope:second));XCTAssertFalse(lookup.refreshIfNeeded())
+        XCTAssertEqual(state.withLock{$0.calls},2)
+        state.withLock{$0.now=3000}
+        let freshStarted=await Self.eventually{lookup.refreshIfNeeded()}
+        XCTAssertTrue(freshStarted)
+        let freshObserved=await Self.eventually{state.withLock{$0.calls==3}}
+        XCTAssertTrue(freshObserved)
+        let fresh=BiliFirstPartyZoneProfile(province:nil,operatorHint:.telecom)
+        Self.complete(state,.success(fresh))
+        let freshPublished=await Self.eventually{lookup.cachedProfile(scope:second)==fresh}
+        XCTAssertTrue(freshPublished)
+        XCTAssertNil(lookup.cachedProfile(scope:first))
+    }
+    func testAutomaticLookupIsLazyOncePerExactPathAndManualSwitchCannotPublish()async {
+        let state=OSAllocatedUnfairLock(initialState:State())
+        let disabled=Self.lookup(state)
+        let first=state.withLock{$0.scope!}
+        XCTAssertNil(disabled.automaticProfileAndSchedule(scope:first))
+        XCTAssertFalse(disabled.refreshInFlight)
+        XCTAssertEqual(state.withLock{$0.calls},0)
+        let enabled=Self.lookup(state,automatic:true)
+        // A held worker proves the synchronous rank path returns without
+        // waiting for the optional first-party response.
+        XCTAssertNil(enabled.automaticProfileAndSchedule(scope:first))
+        let started=await Self.eventually{state.withLock{$0.calls==1}}
+        XCTAssertTrue(started);XCTAssertTrue(enabled.refreshInFlight)
+        for _ in 0..<20{XCTAssertNil(enabled.automaticProfileAndSchedule(scope:first))}
+        XCTAssertEqual(state.withLock{$0.calls},1)
+        state.withLock{$0.allowsAutomatic=false}
+        Self.complete(state,.success(profile))
+        let drained=await Self.eventually{!enabled.refreshInFlight}
+        XCTAssertTrue(drained)
+        XCTAssertNil(enabled.cachedProfile(scope:first))
+        // Returning to automatic in the same exact scope cannot create a
+        // second flight, even if the old response was not published.
+        state.withLock{$0.allowsAutomatic=true;$0.now=2000}
+        XCTAssertNil(enabled.automaticProfileAndSchedule(scope:first));XCTAssertFalse(enabled.refreshInFlight)
+        XCTAssertEqual(state.withLock{$0.calls},1)
+        let second=PlaybackCDNRouteHealthScope(networkClass:"cellular",networkGeneration:11)
+        state.withLock{$0.scope=second}
+        XCTAssertNil(enabled.automaticProfileAndSchedule(scope:second))
+        let secondStarted=await Self.eventually{state.withLock{$0.calls==2}}
+        XCTAssertTrue(secondStarted)
+        Self.complete(state,.success(.init(province:"天津",operatorHint:.telecom)))
+        let published=await Self.eventually{enabled.cachedProfile(scope:second)?.operatorHint == .telecom}
+        XCTAssertTrue(published)
+        XCTAssertEqual(enabled.automaticProfileAndSchedule(scope:second)?.province,"天津")
+        XCTAssertNil(enabled.automaticProfileAndSchedule(scope:first))
+        state.withLock{$0.now=4000}
+        // TTL expiry is neutral, not a new same-generation request.
+        XCTAssertNil(enabled.automaticProfileAndSchedule(scope:second));XCTAssertFalse(enabled.refreshInFlight)
+        XCTAssertEqual(state.withLock{$0.calls},2)
+    }
+    func testExplicitDenialStopsEvenNewPathAndElapsedTime()async {
+        let state=OSAllocatedUnfairLock(initialState:State()),lookup=Self.lookup(state)
+        let first=state.withLock{$0.scope!}
+        XCTAssertTrue(lookup.refreshIfNeeded())
+        let started=await Self.eventually{state.withLock{$0.calls==1}}
+        XCTAssertTrue(started)
+        Self.complete(state,.denied)
+        let denied=await Self.eventually{lookup.refreshDeniedForProcess && !lookup.refreshInFlight}
+        XCTAssertTrue(denied)
+        state.withLock{$0.now=100_000;$0.scope = .init(networkClass:"cellular",networkGeneration:12)}
+        XCTAssertFalse(lookup.refreshIfNeeded())
+        XCTAssertNil(lookup.cachedProfile(scope:first))
+        XCTAssertEqual(state.withLock{$0.calls},1)
+    }
+}
+
 final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
     private let primary=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/test.mp4?sig=one%2Btwo")!
     private let local=URL(string:"https://cn-bj-cu-bcache-01.bilivideo.com/test.mp4?sig=second%2bvalue")!
@@ -31,6 +180,199 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
             goodStartups:trusted ? 6:1,slowStartups:slow,bufferingEvents:buffering,recentBufferingEvents:0,
             averageStartupMilliseconds:100,score:score,isDegraded:failed,isTrustedCandidate:trusted && !failed,
             totalFailures:failed ? 2:failures)
+    }
+    private func recordRegionalWitnesses(_ model:inout PlaybackCDNRouteHealthModel,url:URL,now:Date,
+        scope:PlaybackCDNRouteHealthScope?=nil,proof:Bool=true,native:Bool=true,spacing:TimeInterval=12) {
+        let scoped=scope ?? self.scope
+        for index in 0..<3 {
+            let sample=PlaybackCDNRouteHealthSample(host:url.host!,networkClass:scoped.networkClass,
+                recordedAt:now.addingTimeInterval(-60+Double(index)*spacing),succeeded:true,isStartup:true,
+                slowStartup:false,buffered:false,startupMilliseconds:120)
+            model.record(sample,scope:scoped,now:now,cleanRegionalProofURL:proof ? url:nil)
+        }
+        if native {
+            let sample=PlaybackCDNRouteHealthSample(host:url.host!,networkClass:scoped.networkClass,
+                recordedAt:now.addingTimeInterval(-5),succeeded:true,isStartup:false,slowStartup:false,buffered:false,
+                startupMilliseconds:nil,nativeVideoLegToFirstObservedBodyMilliseconds:95)
+            model.record(sample,scope:scoped,now:now,cleanRegionalProofURL:proof ? url:nil)
+        }
+    }
+    func testAutomaticLearnedAffinityRequiresActualCleanURLAndNativeBodyWithinSameLiveNetwork()throws{
+        let now=Date(timeIntervalSince1970:200000)
+        var model=PlaybackCDNRouteHealthModel()
+        recordRegionalWitnesses(&model,url:local,now:now)
+        let observed=model.learnedRegionalPreference(scope:scope,now:now)
+        XCTAssertEqual(observed.learnedRouteAffinity?.region,"bj")
+        XCTAssertEqual(observed.learnedRouteAffinity?.carrier,"cu")
+        XCTAssertEqual(observed.storageValue,PlaybackCDNRegionalPreference.automatic.storageValue)
+        XCTAssertEqual(route([neighbor,localCarrier,local,mcdn],preference:observed).orderedURLs,
+            [local,localCarrier,primary,neighbor])
+        let better=[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:30)]
+        XCTAssertEqual(route([local],preference:observed,health:better).primaryURL,primary)
+        let nearTie=[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:14)]
+        XCTAssertEqual(route([local],preference:observed,health:nearTie).primaryURL,local)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:.init(networkClass:"wifi",networkGeneration:1000),now:now),.automatic)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:.init(networkClass:"cellular",networkGeneration:999),now:now),.automatic)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:scope,now:now.addingTimeInterval(7201)),.automatic)
+        let persisted=try JSONDecoder().decode(PlaybackCDNRouteHealthModel.self,from:JSONEncoder().encode(model))
+        XCTAssertEqual(persisted.learnedRegionalPreference(scope:scope,now:now),.automatic)
+        // Distinct conflicting labels are not a physical-region lookup.
+        recordRegionalWitnesses(&model,url:other,now:now)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:scope,now:now),.automatic)
+    }
+    func testAutomaticAffinityRejectsHostOnlyMCDNAndRepeatedNearInstantStartupEvents(){
+        let now=Date(timeIntervalSince1970:200000)
+        var model=PlaybackCDNRouteHealthModel()
+        recordRegionalWitnesses(&model,url:local,now:now,proof:false)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:scope,now:now),.automatic)
+        model=PlaybackCDNRouteHealthModel()
+        recordRegionalWitnesses(&model,url:URL(string:"https://cn-bj-cu-bcache-01.bilivideo.com/test?os=mcdn")!,now:now)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:scope,now:now),.automatic)
+        model=PlaybackCDNRouteHealthModel()
+        recordRegionalWitnesses(&model,url:local,now:now,native:false)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:scope,now:now),.automatic)
+        model=PlaybackCDNRouteHealthModel()
+        recordRegionalWitnesses(&model,url:local,now:now,spacing:1)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:scope,now:now),.automatic)
+        model=PlaybackCDNRouteHealthModel()
+        recordRegionalWitnesses(&model,url:local,now:now)
+        model.record(.init(host:local.host!,networkClass:scope.networkClass,recordedAt:now,succeeded:false,
+            isStartup:false,slowStartup:false,buffered:false,startupMilliseconds:nil),
+            scope:scope,now:now,cleanRegionalProofURL:local)
+        XCTAssertEqual(model.learnedRegionalPreference(scope:scope,now:now),.automatic)
+    }
+    func testSharedVariantResolveOnlyConsultsLearnedPreferenceForActualDeclaredRegionalCandidate()throws{
+        func data(_ backup:URL?)throws->PlayURLData {
+            let backups=backup.map{["\($0.absoluteString)"]} ?? []
+            let json:[String:Any]=["quality":80,"accept_quality":[80],"dash":[
+                "video":[["id":80,"baseUrl":primary.absoluteString,"backupUrl":backups,
+                    "bandwidth":1800000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"]],
+                "audio":[["id":30232,"baseUrl":primary.absoluteString,"bandwidth":128000,"codecs":"mp4a.40.2"]]]]
+            return try JSONDecoder().decode(PlayURLData.self,from:JSONSerialization.data(withJSONObject:json))
+        }
+        let now=Date(timeIntervalSince1970:200000)
+        var model=PlaybackCDNRouteHealthModel()
+        recordRegionalWitnesses(&model,url:local,now:now)
+        let learned=model.learnedRegionalPreference(scope:scope,now:now)
+        var calls=0
+        let provider:(PlaybackCDNRouteHealthScope)->PlaybackCDNRegionalPreference={ observed in
+            XCTAssertEqual(observed,self.scope);calls+=1;return learned
+        }
+        XCTAssertEqual(SharedPlaybackVariantSelection.effectiveRegionalPreference(in:try data(nil),
+            configured:.automatic,scope:scope,learned:provider),.automatic)
+        XCTAssertEqual(SharedPlaybackVariantSelection.effectiveRegionalPreference(in:try data(local),
+            configured:preferred,scope:scope,learned:provider),preferred)
+        XCTAssertEqual(calls,0)
+        let declared=try data(local)
+        let resolved=SharedPlaybackVariantSelection.effectiveRegionalPreference(in:declared,
+            configured:.automatic,scope:scope,learned:provider)
+        XCTAssertEqual(calls,1);XCTAssertEqual(resolved,learned)
+        let variants=SharedPlaybackVariantSelection.variants(from:declared,usesDeclaredAutomaticMPV:true,
+            cdnPreference:.automatic,codecPreference:.init(codecOrder:[.h264]),requiresHardwareDecode:false,
+            prefersBackupAudioURL:false,scope:scope,health:{host,_ in .empty(host:host)},isCellularNetwork:false,
+            effectiveRegionalPreferenceOverride:resolved)
+        XCTAssertEqual(variants.first?.videoURL,local)
+        XCTAssertEqual(variants.first?.quality,80)
+    }
+    func testGeneratedProvinceDataAndDocumentedExactAliases(){
+        XCTAssertEqual(RegionalProvinceData.provinces.count,31)
+        XCTAssertEqual(RegionalProvinceData.provinceCode(providerLabel:"北京"),"bj")
+        XCTAssertEqual(RegionalProvinceData.provinceCode(providerLabel:"北京市"),"bj")
+        XCTAssertEqual(RegionalProvinceData.provinceCode(providerLabel:"新疆"),"xj")
+        XCTAssertEqual(RegionalProvinceData.provinceCode(providerLabel:"內蒙古自治區"),"nm")
+        XCTAssertNil(RegionalProvinceData.provinceCode(providerLabel:"unknown"))
+        let beijing=RegionalProvinceData.provinces["bj"]!
+        XCTAssertEqual(Set(beijing.adjacent),["tj","he"])
+        XCTAssertTrue(Set(["sx","sd","nm"]).isSubset(of:Set(beijing.near)))
+        XCTAssertEqual(RegionalProvinceData.geographicRank(origin:"bj",regionalLabel:"bj"),0)
+        XCTAssertNotNil(RegionalProvinceData.geographicRank(origin:"bj",regionalLabel:"hbsjz"))
+        XCTAssertNotNil(RegionalProvinceData.geographicRank(origin:"bj",regionalLabel:"sxty"))
+        XCTAssertNil(RegionalProvinceData.geographicRank(origin:"bj",regionalLabel:"hb"))
+        XCTAssertNil(RegionalProvinceData.geographicRank(origin:"bj",regionalLabel:"hn"))
+        XCTAssertNil(RegionalProvinceData.geographicRank(origin:"bj",regionalLabel:"sx"))
+        XCTAssertNil(RegionalProvinceData.geographicRank(origin:"bj",regionalLabel:"hbwh"))
+        XCTAssertNil(RegionalProvinceData.geographicRank(origin:"gd",regionalLabel:"bj"))
+        XCTAssertEqual(RegionalProvinceData.geographicRank(origin:"gd",regionalLabel:"gd"),0)
+        for (code,province) in RegionalProvinceData.provinces {
+            XCTAssertFalse(province.adjacent.contains(code));XCTAssertFalse(province.near.contains(code))
+            XCTAssertTrue(Set(province.adjacent).isDisjoint(with:Set(province.near)))
+            for neighbor in province.adjacent {
+                XCTAssertTrue(RegionalProvinceData.provinces[neighbor]?.adjacent.contains(code)==true)
+            }
+        }
+    }
+    func testFirstPartyZoneCarrierAndGeographyOnlyInsideCleanDeclaredHealthTier(){
+        let zone=PlaybackCDNRegionalPreference.automaticFromZone(.init(province:"北京",operatorHint:.unicom))!
+        let heSame=URL(string:"https://cn-hbsjz-cu-01-01.bilivideo.com/test.mp4?sig=opaque")!
+        let remoteSame=URL(string:"https://cn-sh-cu-01-01.bilivideo.com/test.mp4?sig=opaque")!
+        let ambiguousOther=URL(string:"https://cn-hb-ct-01-01.bilivideo.com/test.mp4?sig=opaque")!
+        let eligible=[neighbor,localCarrier,heSame,remoteSame,local,ambiguousOther,mcdn]
+        let result=route(eligible,preference:zone)
+        XCTAssertEqual(result.orderedURLs,[local,heSame,remoteSame,localCarrier,neighbor,primary,ambiguousOther])
+        XCTAssertEqual(Set(result.orderedURLs),Set([primary]+eligible.filter{$0 != mcdn}))
+        XCTAssertEqual(zone.rank(ambiguousOther),Int.max)
+        // Same operator is only weak secondary evidence; trusted healthy
+        // materially better UPOS and verified live hint remain authoritative.
+        let faster=[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:50)]
+        XCTAssertEqual(route([local],preference:zone,health:faster).primaryURL,primary)
+        let nearTie=[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:14)]
+        XCTAssertEqual(route([local],preference:zone,health:nearTie).primaryURL,local)
+        XCTAssertEqual(route([local],preference:zone,hint:.init(preference:.cos,isFresh:true,ageSeconds:1)).primaryURL,primary)
+        XCTAssertEqual(route([local],preference:zone,failed:[local.host!]).primaryURL,primary)
+        XCTAssertEqual(zone.storageValue,PlaybackCDNRegionalPreference.automatic.storageValue)
+        XCTAssertNil(PlaybackCDNRegionalPreference.automaticFromZone(.init(province:"unknown",operatorHint:nil)))
+        let otherZone=PlaybackCDNRegionalPreference.automaticFromZone(.init(province:"上海",operatorHint:nil))!
+        XCTAssertEqual(route([local,other],preference:otherZone).primaryURL,other)
+        let onlyOperator=PlaybackCDNRegionalPreference.automaticFromZone(.init(province:nil,operatorHint:.mobile))!
+        let cmcc=URL(string:"https://ec-jssz-cmcc-01-01.bilivideo.com/test.mp4")!
+        XCTAssertEqual(route([local,cmcc],preference:onlyOperator).primaryURL,cmcc)
+    }
+    func testSharedAutomaticPreferenceUsesZoneBeforeObservedAndNeverConsultsOnManualOrNoDeclaration()throws{
+        func data(_ backup:URL?)throws->PlayURLData {
+            let backups=backup.map{[$0.absoluteString]} ?? []
+            let json:[String:Any]=["quality":80,"accept_quality":[80],"dash":[
+                "video":[["id":80,"baseUrl":primary.absoluteString,"backupUrl":backups,
+                    "bandwidth":1800000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"]],
+                "audio":[["id":30232,"baseUrl":primary.absoluteString,"bandwidth":128000,"codecs":"mp4a.40.2"]]]]
+            return try JSONDecoder().decode(PlayURLData.self,from:JSONSerialization.data(withJSONObject:json))
+        }
+        var zones=0,observations=0
+        let observed=PlaybackCDNRegionalPreference(regionCodes:[],carrierCode:nil,
+            learnedRouteAffinity:.init(region:"sh",carrier:"ct"))
+        let lookup:(PlaybackCDNRouteHealthScope)->BiliFirstPartyZoneProfile?={current in
+            XCTAssertEqual(current,self.scope);zones+=1
+            return .init(province:"北京",operatorHint:.unicom)
+        }
+        let learned:(PlaybackCDNRouteHealthScope)->PlaybackCDNRegionalPreference={_ in observations+=1;return observed}
+        XCTAssertEqual(SharedPlaybackVariantSelection.effectiveRegionalPreference(in:try data(nil),
+            configured:.automatic,scope:scope,learned:learned,zone:lookup),.automatic)
+        XCTAssertEqual(SharedPlaybackVariantSelection.effectiveRegionalPreference(in:try data(local),
+            configured:preferred,scope:scope,learned:learned,zone:lookup),preferred)
+        XCTAssertEqual(SharedPlaybackVariantSelection.effectiveRegionalPreference(in:try data(mcdn),
+            configured:.automatic,scope:scope,learned:learned,zone:lookup),.automatic)
+        XCTAssertEqual(zones,0);XCTAssertEqual(observations,0)
+        let declared=try data(local)
+        let selected=SharedPlaybackVariantSelection.effectiveRegionalPreference(in:declared,
+            configured:.automatic,scope:scope,learned:learned,zone:lookup)
+        XCTAssertEqual(zones,1);XCTAssertEqual(observations,0)
+        XCTAssertEqual(selected.zoneRouteAffinity?.provinceCode,"bj")
+        let variants=SharedPlaybackVariantSelection.variants(from:declared,usesDeclaredAutomaticMPV:true,
+            cdnPreference:.automatic,codecPreference:.init(codecOrder:[.h264]),requiresHardwareDecode:false,
+            prefersBackupAudioURL:false,scope:scope,health:{host,_ in .empty(host:host)},isCellularNetwork:false,
+            effectiveRegionalPreferenceOverride:selected)
+        XCTAssertEqual(variants.first?.videoURL,local);XCTAssertEqual(variants.first?.quality,80)
+        let fields=selected.diagnosticFields(data:declared,videoStream:variants.first?.videoStream,
+            audioStream:variants.first?.audioStream,progressiveVideo:false,plannedVideoURL:variants.first?.videoURL,
+            plannedAudioURL:variants.first?.audioURL,excludeBiliMCDN:true,videoPolicyApplies:true,audioPolicyApplies:true)
+        XCTAssertEqual(fields["videoRegionRankingSource"],"automaticFirstPartyZone")
+        XCTAssertEqual(fields["videoEligibleZoneGeographicMatchCount"],"1")
+        XCTAssertEqual(fields["videoEligibleZoneCarrierMatchCount"],"1")
+        XCTAssertEqual(fields["videoZoneProvinceKnown"],"1")
+        XCTAssertEqual(fields["videoZoneCarrierKnown"],"1")
+        XCTAssertFalse(fields.values.contains(where:{$0=="bj" || $0=="cu" || $0.contains("https://") || $0.contains("北京")}))
+        XCTAssertEqual(SharedPlaybackVariantSelection.effectiveRegionalPreference(in:declared,
+            configured:.automatic,scope:scope,learned:learned,zone:{_ in nil}),observed)
+        XCTAssertEqual(observations,1)
     }
     func testParseOnlyExplicitDomesticDeclaredRegionalLabel(){
         XCTAssertEqual(PlaybackCDNRegionalPreference.DeclaredRegion.parse(local)?.region,"bj")

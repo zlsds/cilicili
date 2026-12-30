@@ -169,6 +169,102 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"],"No additional request after logical owner retires")
     }
 
+    @MainActor func testOffMainEarlyDASHLaunchRunsWhileMainActorBlockedAndAdoptsCleanly() async throws {
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
+        ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+        let mediaID=UUID()
+        let upstream=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+            handler:{_,_ in .chunks([Data([65])],terminalError:nil)})
+        let launchedReady=DispatchSemaphore(value:0)
+        let launchBox=OSAllocatedUnfairLock<SharedReferenceEarlyDASHReservation.OffMainLaunch?>(initialState:nil)
+        let offMainThreadFlag=OSAllocatedUnfairLock(initialState:false)
+        let worker=Task.detached(priority:.userInitiated) {
+            offMainThreadFlag.withLock{$0 = !Thread.isMainThread}
+            let launch=SharedReferenceEarlyDASHReservation.OffMainLaunch.start(
+                plan:plan,mediaID:mediaID,foregroundProof:false,securityOwner:{true},ownerCurrent:{true},
+                debugConfigureSession:fixture.config,
+                debugRelayFactory:{scope,_ in try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:upstream)})
+            launchBox.withLock{$0=launch}
+            let deadline=Date().addingTimeInterval(2)
+            while Date()<deadline {
+                if !upstream.recordedRanges.isEmpty,!ReferenceDASHAudioFixtureProtocol.requests.withLock({$0}).isEmpty {break}
+                try? await Task.sleep(nanoseconds:5_000_000)
+            }
+            launchedReady.signal()
+        }
+        // Deliberately block @MainActor until off-main launch AND both CDN probes run.
+        XCTAssertEqual(launchedReady.wait(timeout:.now()+3),.success,
+            "Off-main EarlyDASHReservation launch and CDN range probes must progress while @MainActor is blocked")
+        _ = await worker.value
+        XCTAssertTrue(offMainThreadFlag.withLock{$0})
+        XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+        XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"])
+
+        let launch=try XCTUnwrap(launchBox.withLock{$0})
+        XCTAssertTrue(launch.isRunning)
+        let reservation=try XCTUnwrap(SharedReferenceEarlyDASHReservation.adoptOffMainLaunch(launch,ownerCurrent:true))
+        defer{reservation.retire()}
+        XCTAssertFalse(launch.isRunning)
+        XCTAssertNil(SharedReferenceEarlyDASHReservation.adoptOffMainLaunch(launch,ownerCurrent:true),"Adoption must be one-shot")
+        let claim=try XCTUnwrap(reservation.take(plan:plan,generation:1,ownerCurrent:true))
+        XCTAssertEqual(claim.round.nativeAttempt,.mobile(1))
+        XCTAssertEqual(claim.round.mediaID,mediaID)
+        let relay=try XCTUnwrap(claim.relay);defer{relay.stop()}
+        let recovery=SharedReferenceDASHRecoveryOwner(mediaID:mediaID,movie:fixture.movie,cid:fixture.cid,catalog:fixture.catalog)
+        let result=try await claim.round.execute(recovery:recovery,initialDirectURL:claim.initialDirectURL,initialExcludedVideo:[],
+            relaySessionID:claim.relaySessionID,metricsID:fixture.movie.bvid,deadline:claim.deadline,
+            ownerCurrent:{fixture.catalog.isCurrentSelection($0)},foregroundProof:{false},securityOwner:{true},nativeOwner:{_ in nil},
+            onPlanCommit:{_,_ in XCTFail("Healthy off-main reservation cannot change plan");return false},onRound:{_ in XCTFail("No duplicate producer")},
+            onRelay:{_ in XCTFail("No duplicate relay")},onVideoFailures:{_ in XCTFail("Healthy fixture")})
+        XCTAssertTrue(result.owner===claim.round);XCTAssertTrue(result.relay===relay)
+        XCTAssertTrue(claim.round.take(selection:result.selection,ownerCurrent:true,actualRelay:relay))
+        XCTAssertTrue(reservation.markNativeTransferred(claim.round))
+        XCTAssertEqual(upstream.recordedRanges,["bytes=0-0"])
+        XCTAssertEqual(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0},["GET bytes=0-0"])
+    }
+
+    @MainActor func testOffMainEarlyDASHLaunchRetiresOnForegroundLossOrOwnerInvalidationBeforeAdoption() async throws {
+        let fixture=try referenceExecuteFixture(),plan=fixture.plan
+        ReferenceDASHAudioFixtureProtocol.requests.withLock{$0=[]}
+        let upstreamA=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+            handler:{_,_ in .stallAfter([])})
+        // 1) Suppressed when ownerCurrent is false before launch.
+        let suppressed=SharedReferenceEarlyDASHReservation.OffMainLaunch.start(
+            plan:plan,mediaID:UUID(),foregroundProof:false,securityOwner:{true},ownerCurrent:{false},
+            debugConfigureSession:fixture.config,
+            debugRelayFactory:{scope,_ in try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:upstreamA)})
+        XCTAssertNil(suppressed)
+        XCTAssertTrue(upstreamA.recordedRanges.isEmpty)
+        XCTAssertTrue(ReferenceDASHAudioFixtureProtocol.requests.withLock{$0}.isEmpty)
+
+        // 2) Retired immediately when foregroundRetirement notification fires before @MainActor adoption.
+        let notification=Notification.Name("offmain-early-dash-retire-\(UUID())")
+        let upstreamB=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+            handler:{_,_ in .stallAfter([])})
+        let launchB=try XCTUnwrap(SharedReferenceEarlyDASHReservation.OffMainLaunch.start(
+            plan:plan,mediaID:UUID(),foregroundProof:false,securityOwner:{true},ownerCurrent:{true},
+            foregroundRetirement:notification,debugConfigureSession:fixture.config,
+            debugRelayFactory:{scope,_ in try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:upstreamB)}))
+        for _ in 0..<100 {if !upstreamB.recordedRanges.isEmpty{break};try await Task.sleep(nanoseconds:5_000_000)}
+        XCTAssertEqual(upstreamB.recordedRanges,["bytes=0-0"])
+        NotificationCenter.default.post(name:notification,object:nil)
+        XCTAssertFalse(launchB.isRunning)
+        XCTAssertNil(SharedReferenceEarlyDASHReservation.adoptOffMainLaunch(launchB,ownerCurrent:true))
+
+        // 3) Retired cleanly if owner invalidates right before adoption.
+        let upstreamC=ScriptedRangeTransport(fullPayload:Data(repeating:65,count:8192),strongETags:["\"fixture-proof\""],
+            handler:{_,_ in .stallAfter([])})
+        let launchC=try XCTUnwrap(SharedReferenceEarlyDASHReservation.OffMainLaunch.start(
+            plan:plan,mediaID:UUID(),foregroundProof:false,securityOwner:{true},ownerCurrent:{true},
+            debugConfigureSession:fixture.config,
+            debugRelayFactory:{scope,_ in try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:upstreamC)}))
+        XCTAssertTrue(launchC.isRunning)
+        for _ in 0..<100 {if !upstreamC.recordedRanges.isEmpty{break};try await Task.sleep(nanoseconds:5_000_000)}
+        XCTAssertNil(SharedReferenceEarlyDASHReservation.adoptOffMainLaunch(launchC,ownerCurrent:false))
+        XCTAssertFalse(launchC.isRunning)
+        try await Task.sleep(nanoseconds:30_000_000)
+    }
+
     /// Actual common prepare with synthetic upstream only. A valid 206
     /// response followed by zero body bytes is not an object rejection. Both
     /// physical native adapters get at most the same exact raw declaration.

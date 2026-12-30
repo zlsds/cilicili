@@ -420,6 +420,94 @@ nonisolated private final class WeakMPVMetalLayerBox: @unchecked Sendable {
 /// 1. Reject `<= 1` drawable dimensions to avoid MoltenVK 1x1 swapchain flicker (`mpv#13651`).
 /// 2. Marshal `wantsExtendedDynamicRangeContent` mutations onto the main thread so
 ///    `target-colorspace-hint` EDR toggles from libmpv's render thread succeed reliably.
+/// Lock-protected arming gate for early-registered `.startupTap` presentation callbacks.
+/// Installed on `MPVMetalLayer` as soon as `tapAttempt` is bound so drawables acquired
+/// via `nextDrawable()` shortly before `videoAdvanceMs` already carry `addPresentedHandler`.
+/// Before `arm(...)` is called (`armedAt == nil`), callbacks return immediately without
+/// consuming `claimed`. Once armed, only the first physical presentation satisfying
+/// `StartupDrawableQualification.acceptsDrawable(presentedAt:armedAt:observedAt:)` claims.
+nonisolated final class MPVStartupTapPresentationGate: @unchecked Sendable {
+    struct ArmedContext: Sendable {
+        let intent: StartupTapIntent
+        let attempt: UUID
+        let armedAt: CFTimeInterval
+        let generation: Int
+        let seek: UInt64
+        let runtimeSeekEpoch: UInt64
+        let nativeAt: CFTimeInterval
+        let observationSource: String
+    }
+    struct Claim: Sendable {
+        let context: ArmedContext
+        let presentedAt: CFTimeInterval
+        let observedAt: CFTimeInterval
+    }
+    private struct State: Sendable {
+        var armed: ArmedContext?
+        var claimed = false
+        var invalidated = false
+    }
+
+    let attempt: UUID
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(attempt: UUID) {
+        self.attempt = attempt
+    }
+
+    @discardableResult
+    func arm(
+        intent: StartupTapIntent,
+        armedAt: CFTimeInterval,
+        generation: Int,
+        seek: UInt64,
+        runtimeSeekEpoch: UInt64,
+        nativeAt: CFTimeInterval,
+        observationSource: String
+    ) -> Bool {
+        state.withLockUnchecked { s in
+            guard !s.invalidated, !s.claimed, s.armed == nil else { return false }
+            s.armed = ArmedContext(
+                intent: intent,
+                attempt: attempt,
+                armedAt: armedAt,
+                generation: generation,
+                seek: seek,
+                runtimeSeekEpoch: runtimeSeekEpoch,
+                nativeAt: nativeAt,
+                observationSource: observationSource)
+            return true
+        }
+    }
+
+    func evaluatePresentation(
+        presentedAt: CFTimeInterval,
+        observedAt: CFTimeInterval = CACurrentMediaTime()
+    ) -> Claim? {
+        state.withLockUnchecked { s in
+            guard !s.invalidated, !s.claimed, let armed = s.armed else { return nil }
+            guard StartupDrawableQualification.acceptsDrawable(
+                presentedAt: presentedAt,
+                armedAt: armed.armedAt,
+                observedAt: observedAt)
+            else { return nil }
+            s.claimed = true
+            return Claim(context: armed, presentedAt: presentedAt, observedAt: observedAt)
+        }
+    }
+
+    func invalidate() {
+        state.withLockUnchecked { s in
+            s.invalidated = true
+            s.armed = nil
+        }
+    }
+
+    var isArmed: Bool { state.withLockUnchecked { $0.armed != nil && !$0.invalidated } }
+    var isClaimed: Bool { state.withLockUnchecked { $0.claimed } }
+    var isInvalidated: Bool { state.withLockUnchecked { $0.invalidated } }
+}
+
 nonisolated final class MPVMetalLayer: CAMetalLayer {
     enum PresentationSlot: Int, CaseIterable, Sendable {
         case diagnostics = 0
@@ -521,6 +609,17 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
         func debugInvokeWindowPresentationHandler(presentedTime: Double, at now: Double) -> Bool {
             guard let handler = debugWindowPresentationHandler() else { return false }
             handler(presentedTime, now)
+            return true
+        }
+
+        func debugStartupTapPresentationHandler() -> (@Sendable (Double) -> Void)? {
+            presentation.withLockUnchecked { $0.startupTap?.handler }
+        }
+
+        @discardableResult
+        func debugInvokeStartupTapPresentationHandler(presentedTime: Double) -> Bool {
+            guard let handler = debugStartupTapPresentationHandler() else { return false }
+            handler(presentedTime)
             return true
         }
     #endif
@@ -4174,6 +4273,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var playbackGeneration = 0
     private var resumeFrameObservation: (generation:Int, token:StartupResumeMeasurement)?
     private var tapAttempt:UUID?
+    private nonisolated(unsafe) var tapPresentationGate: MPVStartupTapPresentationGate?
+    private nonisolated(unsafe) var tapPresentationLayer: MPVMetalLayer?
     private var tapQualification=StartupDrawableQualification()
     private var tapPositionFence=StartupTapPositionFence()
     private var tapLastNativeObservationAt: CFTimeInterval?
@@ -4666,6 +4767,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     deinit {
+        tapPresentationGate?.invalidate()
+        tapPresentationGate = nil
+        tapPresentationLayer?.setPresentationHandler(slot: .startupTap, owner: ObjectIdentifier(self), handler: nil)
+        tapPresentationLayer = nil
         anomalyTelemetryTask?.cancel()
         anomalyTelemetryTask = nil
         presentationWindowTask?.cancel()
@@ -4851,6 +4956,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         surface.bringSubviewToFront(hostView)
         hostView.isHidden = false
+        syncStartupTapPresentationHandlerIfNeeded()
         refreshSurfaceLayout()
         updatePresentationActivity()
     }
@@ -5092,7 +5198,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             resumeTime:source.resumeTime,isAudioOnly:isAudioOnly,isLive:source.isLiveStream,isFile:primaryURL.isFileURL) {
             StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"coldStartPosition"])
             tapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:source.metricsID)
-            if let id=tapAttempt{StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"prepareMs",at:tapPrepareStartedAt)}
+            if let id=tapAttempt{
+                StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"prepareMs",at:tapPrepareStartedAt)
+                installStartupTapPresentationGate(for:id)
+            }
         }
         #endif
         let earlyClaim:SharedReferenceEarlyDASHReservation.Claim?
@@ -7825,8 +7934,106 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             StartupTapMeasurementLedger.shared.stage(intent,attempt:attempt,name:name,at:at)
         }
     }
+    @discardableResult
+    private func installStartupTapPresentationGate(for attempt: UUID) -> MPVStartupTapPresentationGate {
+        let owner = ObjectIdentifier(self)
+        tapPresentationGate?.invalidate()
+        tapPresentationLayer?.setPresentationHandler(slot: .startupTap, owner: owner, handler: nil)
+        let gate = MPVStartupTapPresentationGate(attempt: attempt)
+        tapPresentationGate = gate
+        bindStartupTapPresentationHandler(gate: gate, to: hostView.metalLayer)
+        return gate
+    }
+
+    private func bindStartupTapPresentationHandler(gate: MPVStartupTapPresentationGate, to layer: MPVMetalLayer) {
+        let owner = ObjectIdentifier(self)
+        if let previousLayer = tapPresentationLayer, previousLayer !== layer {
+            previousLayer.setPresentationHandler(slot: .startupTap, owner: owner, handler: nil)
+        }
+        tapPresentationLayer = layer
+        // Unpresented/zero callbacks and pre-arm presentations return immediately without
+        // claiming. Only one valid timestamp >= armedAt schedules a MainActor handoff.
+        layer.setPresentationHandler(slot: .startupTap, owner: owner) { [weak self, weak layer, gate] presentedAt in
+            let observedAt = CACurrentMediaTime()
+            guard let claim = gate.evaluatePresentation(presentedAt: presentedAt, observedAt: observedAt) else { return }
+            Task { @MainActor [weak self, weak layer] in
+                self?.completeTapDrawableQualification(claim: claim, layer: layer, owner: owner)
+            }
+        }
+    }
+
+    private func syncStartupTapPresentationHandlerIfNeeded() {
+        guard let attempt = tapAttempt,
+              let gate = tapPresentationGate,
+              gate.attempt == attempt,
+              !gate.isInvalidated
+        else { return }
+        if tapPresentationLayer !== hostView.metalLayer {
+            bindStartupTapPresentationHandler(gate: gate, to: hostView.metalLayer)
+        }
+    }
+
+    private func completeTapDrawableQualification(
+        claim: MPVStartupTapPresentationGate.Claim,
+        layer: MPVMetalLayer?,
+        owner: ObjectIdentifier
+    ) {
+        let context = claim.context
+        guard let layer, tapAttempt == context.attempt, tapDrawableArmed else { return }
+        guard hostView.metalLayer === layer else {
+            layer.setPresentationHandler(slot: .startupTap, owner: owner, handler: nil)
+            invalidateTapMeasurement(reason: "presentationLayerChanged")
+            return
+        }
+        guard isCurrentGeneration(context.generation),
+              currentSeekFenceGeneration == context.seek,
+              StartupTapMeasurementLedger.shared.active(context.intent, attempt: context.attempt)
+        else {
+            invalidateTapMeasurement(reason: "presentationFenceChanged")
+            return
+        }
+        guard isTapSurfaceEligible(),
+              wantsPlayback,
+              !isMPVPaused,
+              !isWaitingForExternalAudio,
+              !isPausedForCache,
+              !hasFailedCurrentMedia
+        else {
+            invalidateTapMeasurement(reason: "presentationSurfaceOrPlaybackChanged")
+            return
+        }
+        #if canImport(Libmpv)
+        guard let latest = runtime?.latestPositionSnapshot(forGeneration: context.generation),
+              latest.isFileLoaded,
+              latest.requestedSeekTarget == nil,
+              latest.seekGeneration == context.runtimeSeekEpoch
+        else {
+            invalidateTapMeasurement(reason: "presentationRuntimeSeekChanged")
+            return
+        }
+        #endif
+        StartupTapMeasurementLedger.shared.evidence(context.intent, values: [
+            "qualificationGate": "qualified",
+            "positionEvidence": "nativePositionCacheDistinctSamples",
+            "positionSignal": context.observationSource,
+            "lastNativePositionMs": String(format: "%.1f", (context.nativeAt - context.intent.at) * 1000)
+        ])
+        clearTapDrawableMeasurement()
+        StartupTapMeasurementLedger.shared.complete(
+            context.intent,
+            attempt: context.attempt,
+            presentedAt: claim.presentedAt,
+            armedAt: context.armedAt,
+            observedAt: claim.observedAt)
+    }
+
     private func clearTapDrawableMeasurement(){
-        hostView.metalLayer.setPresentationHandler(slot:.startupTap,owner:ObjectIdentifier(self),handler:nil)
+        let owner = ObjectIdentifier(self)
+        tapPresentationGate?.invalidate()
+        tapPresentationGate = nil
+        tapPresentationLayer?.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
+        tapPresentationLayer = nil
+        hostView.metalLayer.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
         #if canImport(Libmpv)
         if let attempt=tapAttempt {runtime?.clearStartupTapPositionSignal(forGeneration:playbackGeneration,attempt:attempt)}
         #endif
@@ -7949,43 +8156,21 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         runtime?.clearStartupTapPositionSignal(forGeneration:playbackGeneration,attempt:attempt)
         #endif
         let generation=playbackGeneration,seek=currentSeekFenceGeneration
-        let layer=hostView.metalLayer,owner=ObjectIdentifier(self)
-        // Unpresented/zero callbacks are not failures. Only one valid timestamp
-        // schedules a MainActor handoff; stale callbacks cannot clear a newer slot.
-        let claimed=OSAllocatedUnfairLock(initialState:false)
-        layer.setPresentationHandler(slot:.startupTap,owner:owner){[weak self,weak layer] presentedAt in
-            let observedAt=CACurrentMediaTime()
-            guard StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt),
-                claimed.withLockUnchecked({value in if value{return false};value=true;return true}) else{return}
-            Task{@MainActor [weak self,weak layer] in
-                guard let self,let layer,self.tapAttempt==attempt,self.tapDrawableArmed else{return}
-                guard self.hostView.metalLayer === layer else{
-                    layer.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
-                    self.invalidateTapMeasurement(reason:"presentationLayerChanged");return
-                }
-                guard self.isCurrentGeneration(generation),self.currentSeekFenceGeneration==seek,
-                    StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) else{
-                    self.invalidateTapMeasurement(reason:"presentationFenceChanged");return
-                }
-                guard self.isTapSurfaceEligible(),self.wantsPlayback,!self.isMPVPaused,
-                    !self.isWaitingForExternalAudio,!self.isPausedForCache,!self.hasFailedCurrentMedia else{
-                    self.invalidateTapMeasurement(reason:"presentationSurfaceOrPlaybackChanged");return
-                }
-                #if canImport(Libmpv)
-                guard let latest=self.runtime?.latestPositionSnapshot(forGeneration:generation),
-                    latest.isFileLoaded,latest.requestedSeekTarget==nil,latest.seekGeneration==runtimeSeekEpoch else{
-                    self.invalidateTapMeasurement(reason:"presentationRuntimeSeekChanged");return
-                }
-                #endif
-                StartupTapMeasurementLedger.shared.evidence(intent,values:[
-                    "qualificationGate":"qualified","positionEvidence":"nativePositionCacheDistinctSamples",
-                    "positionSignal":observationSource,
-                    "lastNativePositionMs":String(format:"%.1f",(nativeAt-intent.at)*1000)])
-                self.clearTapDrawableMeasurement()
-                StartupTapMeasurementLedger.shared.complete(intent,attempt:attempt,
-                    presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
-            }
+        let gate: MPVStartupTapPresentationGate
+        if let existing=tapPresentationGate, existing.attempt==attempt, !existing.isInvalidated {
+            gate=existing
+            syncStartupTapPresentationHandlerIfNeeded()
+        } else {
+            gate=installStartupTapPresentationGate(for:attempt)
         }
+        gate.arm(
+            intent:intent,
+            armedAt:armedAt,
+            generation:generation,
+            seek:seek,
+            runtimeSeekEpoch:runtimeSeekEpoch,
+            nativeAt:nativeAt,
+            observationSource:observationSource)
         #endif
     }
 

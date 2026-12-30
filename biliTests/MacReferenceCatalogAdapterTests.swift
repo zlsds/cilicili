@@ -1564,6 +1564,222 @@ import os
         try await run(knownCID:false,pendingCase:.supersedeHeld)
     }
     #endif
+
+    func testOffMainMissStartupCompletesViewWBIAndPlanWhileMainActorBlocked() async throws {
+        let namespace="cc.bili.tests.offmain-miss.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        defaults.set(true,forKey:CiliPrivacyStorage.incognito)
+        defaults.set(80,forKey:SharedPlaybackQualityPreference.preferredKey)
+        defaults.set(80,forKey:SharedPlaybackQualityPreference.cellularKey)
+        defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
+        let configuration=URLSessionConfiguration.ephemeral
+        configuration.protocolClasses=[MacReferenceHTTPFixture.self]
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        #if os(macOS)
+        let account=SessionStore(keychain:.inMemoryOnly(service:namespace))
+        #else
+        let account=SessionStore(keychain:.inMemory(service:namespace))
+        #endif
+        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"],credentialKind:.web)
+        let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
+        let wbiKeys=WBIKeys(imgKey:"0123456789abcdef0123456789abcdef",subKey:"fedcba9876543210fedcba9876543210")
+        MacPersistedWBIKeyStore.save(
+            keys:wbiKeys,storedAt:Date(),
+            accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
+            userDefaults:defaults)
+        let authority=SharedReferenceCatalogAuthority(defaults:defaults,accountPolicy:{
+            .init(multiAccountEnabled:true,guestModeEnabled:false,privacyGeneration:0)
+        })
+        let catalog=DesktopCatalog(account:account,configuration:configuration,historyDefaults:defaults,referenceAuthority:authority)
+        let owner=UUID(),ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
+        let scope=SharedForegroundLinkScope(accountMID:try XCTUnwrap(auth.accountMID),credentialVersion:auth.version,
+            networkGeneration:NetworkPathSnapshot.shared.networkGeneration,configured:.stored(in:defaults),requestedQuality:80)
+        let coldDemand=DesktopCatalog.OffMainColdDemandContext(
+            ownerID:owner,bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,
+            confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
+            scope:scope,startupScope:catalog.referenceStartupScopeIdentity().scope,
+            wantsPlayback:true,coldScopeIsCurrent:{ownerAuthority.isLive})
+        let prep=try XCTUnwrap(try catalog.prepareOffMainMissStartup(
+            bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,seed:nil,
+            requestedEntry:nil,entryDecision:nil,requestedResume:nil,wantsPlayback:true,
+            expectedAuth:auth,ownerAuthority:ownerAuthority,coldDemand:coldDemand,
+            extraOwnerCurrent:{ownerAuthority.isLive}))
+
+        let readySem=DispatchSemaphore(value:0)
+        let boxLock=NSLock()
+        var callbackRanOffMain=false
+        var callbackCID=0
+        var callbackHasColdProof=false
+        let offMainTask=Task.detached(priority:.userInitiated) {
+            try await DesktopCatalog.executeOffMainMissStartup(prep) { plan,coldProof,_,actualCID,_,_ in
+                boxLock.withLock {
+                    callbackRanOffMain = !Thread.isMainThread
+                    callbackCID = actualCID
+                    callbackHasColdProof = coldProof?.ownerID == owner && !plan.videoCandidates.isEmpty && !plan.audioCandidates.isEmpty
+                }
+                readySem.signal()
+            }
+        }
+        // Deliberately block @MainActor until /view decode + WBI + MacDeclaredPlaybackPlan complete off-main!
+        XCTAssertEqual(readySem.wait(timeout:.now()+3),.success,
+            "Off-main MISS pipeline must finish /view + WBI + MacDeclaredPlaybackPlan while @MainActor is blocked")
+        let result=try await offMainTask.value
+        guard case .ready(let completed)=result else {
+            XCTFail("Expected .ready from off-main MISS pipeline")
+            return
+        }
+        XCTAssertTrue(boxLock.withLock{callbackRanOffMain})
+        XCTAssertEqual(boxLock.withLock{callbackCID},Self.cid)
+        XCTAssertTrue(boxLock.withLock{callbackHasColdProof})
+        let (plan,_,actualCID,_,trace)=try catalog.finalizeOffMainMissStartup(completed,auth:auth,key:prep.key,referenceOwnerID:owner)
+        XCTAssertEqual(actualCID,Self.cid)
+        XCTAssertEqual(trace.cacheDisposition,"miss")
+        XCTAssertEqual(trace.coldStartupProof?.ownerID,owner)
+        XCTAssertFalse(plan.videoCandidates.isEmpty)
+        let events=MacReferenceHTTPFixture.events()
+        XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
+        XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
+    }
+
+    #if os(iOS) && DEBUG
+    private final class OffMainStubRangeStream:HLSRemoteRangeTransportStream,@unchecked Sendable {
+        let httpResponse:HTTPURLResponse
+        let chunks:AsyncThrowingStream<Data,Error>
+        init(url:URL){
+            httpResponse=HTTPURLResponse(url:url,statusCode:206,httpVersion:"HTTP/1.1",headerFields:[
+                "Content-Range":"bytes 0-0/8192","Content-Length":"1","ETag":"\"offmain-stub\"","Accept-Ranges":"bytes"
+            ])!
+            chunks=AsyncThrowingStream{ c in c.yield(Data([65])); c.finish() }
+        }
+        func response() async throws -> URLResponse { httpResponse }
+        func cancel() {}
+    }
+    private final class OffMainStubRangeTransport:HLSRemoteRangeTransport,@unchecked Sendable {
+        private let lock=NSLock()
+        private var ranges:[String]=[]
+        var recordedRanges:[String]{lock.withLock{ranges}}
+        func reset(){lock.withLock{ranges=[]}}
+        func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
+            let range=request.value(forHTTPHeaderField:"Range") ?? "-"
+            lock.withLock{ranges.append(range)}
+            return OffMainStubRangeStream(url:request.url ?? URL(string:"https://upos-sz-mirrorcos.bilivideo.com/v.m4s")!)
+        }
+    }
+
+    func testMobileCoordinatorOffMainMissLaunchesEarlyDASHWhileMainActorBlockedAndRespectsFence() async throws {
+        let namespace="cc.bili.tests.mobile-offmain.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        defaults.set(true,forKey:CiliPrivacyStorage.incognito)
+        defaults.set(80,forKey:SharedPlaybackQualityPreference.preferredKey)
+        defaults.set(80,forKey:SharedPlaybackQualityPreference.cellularKey)
+        defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
+        let library=LibraryStore(userDefaults:defaults)
+        library.setVideoCodecPreference(.forceH264)
+        library.setPreferredVideoQuality(80)
+        library.setPlaybackEnginePreference(.mpv)
+        library.setVideoDetailAutoplayEnabled(true)
+        let account=SessionStore(keychain:.inMemory(service:namespace))
+        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"],credentialKind:.web)
+        let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
+        MacPersistedWBIKeyStore.save(
+            keys:WBIKeys(imgKey:"0123456789abcdef0123456789abcdef",subKey:"fedcba9876543210fedcba9876543210"),
+            storedAt:Date(),
+            accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
+            userDefaults:defaults)
+
+        let fixtureConfig=URLSessionConfiguration.ephemeral
+        fixtureConfig.protocolClasses=[MacReferenceHTTPFixture.self]
+        let oldConfiguration=URLSessionConfiguration.ephemeral
+        oldConfiguration.protocolClasses=[MacReferenceLegacyTrap.self]
+        MacReferenceLegacyTrap.reset()
+        let api=BiliAPIClient(session:URLSession(configuration:oldConfiguration),sessionStore:account,
+            libraryStore:library,homeRecommendDiagnosticsStore:.shared)
+        let coordinator=MobileMacReferenceCoordinator(api:api,transportConfiguration:fixtureConfig)
+        api.macReferenceCoordinator=coordinator
+        let resignNotification=Notification.Name("test-mobile-offmain-resign-\(UUID())")
+        let stubTransport=OffMainStubRangeTransport()
+        coordinator.debugAllowsEarlyDASHReservationOverride=true
+        coordinator.debugForegroundRetirementNotificationOverride=resignNotification
+        coordinator.debugEarlyDASHConfigureSession={ config in
+            config.protocolClasses=[ProgressiveStandbyRangeFixture.self]
+        }
+
+        // 1) beginLink explicit CID: off-main MISS finishes AND launches EarlyDASHReservation while @MainActor is blocked!
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        stubTransport.reset()
+        let launchedSem=DispatchSemaphore(value:0)
+        let relayCreatedCount=OSAllocatedUnfairLock(initialState:0)
+        coordinator.debugEarlyDASHRelayFactory={ scope,auth in
+            relayCreatedCount.withLock{$0+=1}
+            return try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:stubTransport,metricsID:Self.bvid,
+                experimentalVideoAuthorization:auth)
+        }
+        coordinator.debugOnOffMainEarlyDASHLaunched={ _ in
+            launchedSem.signal()
+        }
+        let pending=try coordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,sourceURL:nil)
+        // Block @MainActor BEFORE resolve() to simulate heavy SwiftUI detail mount.
+        XCTAssertEqual(launchedSem.wait(timeout:.now()+3),.success,
+            "EarlyDASHReservation must launch off @MainActor while @MainActor is blocked")
+        XCTAssertEqual(relayCreatedCount.withLock{$0},1)
+        let receipt=try await pending.resolve()
+        defer{receipt.retire()}
+        XCTAssertNotNil(receipt.earlyDASHReservation,"Receipt must adopt the already-running off-main EarlyDASHReservation")
+        XCTAssertEqual(relayCreatedCount.withLock{$0},1,"Adopting off-main reservation must not create a second relay")
+        XCTAssertTrue(receipt.referenceColdPrepareAuthorized)
+        receipt.retire()
+
+        // 2) Transient willResignActive BEFORE EarlyDASH launch suppresses EarlyDASHReservation cleanly while ordinary playback still resolves.
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
+        stubTransport.reset()
+        relayCreatedCount.withLock{$0=0}
+        let launchedDuringInactive=OSAllocatedUnfairLock(initialState:false)
+        coordinator.debugOnOffMainEarlyDASHLaunched={ _ in launchedDuringInactive.withLock{$0=true} }
+        let pendingInactive=try coordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,sourceURL:nil)
+        try await waitForFixtureEvent("viewStart")
+        NotificationCenter.default.post(name:resignNotification,object:nil)
+        MacReferenceHTTPFixture.releaseHeldView()
+        let receiptInactive=try await pendingInactive.resolve()
+        defer{receiptInactive.retire()}
+        XCTAssertFalse(launchedDuringInactive.withLock{$0},"willResignActive before launch must suppress off-main EarlyDASHReservation")
+        XCTAssertEqual(relayCreatedCount.withLock{$0},0)
+        XCTAssertNil(receiptInactive.earlyDASHReservation)
+        receiptInactive.retire()
+
+        // 3) Retirement after off-main EarlyDASHReservation already started (before @MainActor resolve) retires cleanly and throws changedScope.
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        stubTransport.reset()
+        let launchedBeforeRetireSem=DispatchSemaphore(value:0)
+        coordinator.debugOnOffMainEarlyDASHLaunched={ _ in launchedBeforeRetireSem.signal() }
+        let pendingRetire=try coordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,sourceURL:nil)
+        XCTAssertEqual(launchedBeforeRetireSem.wait(timeout:.now()+3),.success)
+        pendingRetire.retire()
+        do {
+            _ = try await pendingRetire.resolve()
+            XCTFail("Retired pending owner must not resolve")
+        } catch CatalogError.changedScope {}
+        XCTAssertFalse(coordinator.owns(pendingRetire.id))
+
+        // 4) Account scope change while /view is in flight suppresses EarlyDASHReservation and rejects stale owner.
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
+        stubTransport.reset()
+        relayCreatedCount.withLock{$0=0}
+        let launchedAfterAccountSwitch=OSAllocatedUnfairLock(initialState:false)
+        coordinator.debugOnOffMainEarlyDASHLaunched={ _ in launchedAfterAccountSwitch.withLock{$0=true} }
+        let pendingAccountSwitch=try coordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,sourceURL:nil)
+        try await waitForFixtureEvent("viewStart")
+        try account.logout()
+        MacReferenceHTTPFixture.releaseHeldView()
+        do {
+            _ = try await pendingAccountSwitch.resolve()
+            XCTFail("Account scope change must reject stale off-main owner")
+        } catch CatalogError.changedScope {}
+        XCTAssertFalse(launchedAfterAccountSwitch.withLock{$0})
+        XCTAssertEqual(relayCreatedCount.withLock{$0},0)
+    }
+    #endif
     private func waitForFixtureEvent(_ event:String) async throws {
         for _ in 0..<300 {
             if MacReferenceHTTPFixture.events().contains(event){return}
