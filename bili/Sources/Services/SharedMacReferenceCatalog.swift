@@ -3987,7 +3987,8 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let wbiKeys=cachedOffMainWBIKeys(for:auth,epoch:epoch)
         scheduleRiskEpochSync()
         let detailRequest=try protectedGETRequest(BiliContentEndpoint.detailPath,detailQuery,auth:auth,purpose:.playback)
-        let permitsExplicitRawOverlap=requestedEntry == nil || requestedEntry == .newOpen || requestedEntry == .manualPage
+        let resolvedRequestedEntry=entryDecision?.entry ?? requestedEntry
+        let permitsExplicitRawOverlap=resolvedRequestedEntry == nil || resolvedRequestedEntry == .newOpen || resolvedRequestedEntry == .manualPage
         return OffMainMissPreparation(
             targetBVID:targetBVID,admission:admission,seed:seed,explicitCID:cid,
             requestedEntry:requestedEntry,entryDecision:entryDecision,requestedResume:requestedResume,
@@ -4045,7 +4046,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                     handle.attachPreflight(preflightTask)
                     linkReservation=reservation
                 }
-            } else if let seed=prep.seed,
+            } else if prep.permitsExplicitRawOverlap,let seed=prep.seed,
                       let hinted=SharedStartupSeedCID.requestHint(bvid:seed.bvid,seedCID:seed.startupCID,selectedCID:prep.explicitCID),
                       let req=makeSignedOffMainWBIURLRequest(bvid:seed.bvid,cid:hinted,queryQuality:initialQueryQuality,
                           keys:keys,auth:prep.auth,apiBase:prep.apiBase) {
