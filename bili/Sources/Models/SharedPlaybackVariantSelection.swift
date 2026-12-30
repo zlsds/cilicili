@@ -3,6 +3,31 @@ import Foundation
 /// One selection policy compiled by the native mobile and desktop targets.
 /// Request acquisition and platform-specific admission remain outside this policy.
 nonisolated enum SharedPlaybackVariantSelection {
+    /// Resolve preference once per response, outside immutable request/cache
+    /// ownership. Observed health can change without invalidating that owner.
+    static func effectiveRegionalPreference(in data:PlayURLData,configured:PlaybackCDNRegionalPreference,
+        scope:PlaybackCDNRouteHealthScope,
+        learned:((PlaybackCDNRouteHealthScope)->PlaybackCDNRegionalPreference)?=nil,
+        zone:((PlaybackCDNRouteHealthScope)->BiliFirstPartyZoneProfile?)?=nil)->PlaybackCDNRegionalPreference {
+        guard configured.isAutomatic else{return configured}
+        func hasRegion(_ raw:String)->Bool {
+            URL(string:raw).flatMap(PlaybackCDNRegionalPreference.DeclaredRegion.parse) != nil
+        }
+        let streams=(data.dash?.video ?? [])+(data.dash?.audio ?? [])
+        if streams.contains(where:{ hasRegion($0.baseURL) || $0.backupPlayURLs.contains(where:{
+            PlaybackCDNRegionalPreference.DeclaredRegion.parse($0) != nil
+        }) }) || (data.durl ?? []).contains(where:{ hasRegion($0.url) || ($0.backupURL ?? []).contains(where:hasRegion) }) {
+            // A manual region has already returned above. First-party
+            // egress metadata is a weak affinity only; if absent, retain
+            // corroborated observed route labels or neutral ordering.
+            let profile:BiliFirstPartyZoneProfile?
+            if let zone {profile=zone(scope)}
+            else {profile=BiliFirstPartyZoneLookup.shared.automaticProfileAndSchedule(scope:scope)}
+            if let profile,let affinity=PlaybackCDNRegionalPreference.automaticFromZone(profile){return affinity}
+            return learned?(scope) ?? PlaybackCDNRouteHealthStore.shared.learnedRegionalPreference(scope:scope)
+        }
+        return configured
+    }
     static func variants(from data: PlayURLData, usesDeclaredAutomaticMPV: Bool,
         cdnPreference: PlaybackCDNPreference, codecPreference: VideoCodecPreference,
         requiresHardwareDecode: Bool, prefersBackupAudioURL: Bool,
@@ -11,7 +36,8 @@ nonisolated enum SharedPlaybackVariantSelection {
         health: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil,
-        regionalPreference:PlaybackCDNRegionalPreference = .automatic) -> [PlayVariant] {
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        effectiveRegionalPreferenceOverride:PlaybackCDNRegionalPreference?=nil) -> [PlayVariant] {
         if usesDeclaredAutomaticMPV {
             return MPVDeclaredAutoVariantBuilder.playVariants(from: data, hint: hint, scope: scope,
                 codecPreference: codecPreference, requiresHardwareDecode: requiresHardwareDecode,
@@ -19,7 +45,8 @@ nonisolated enum SharedPlaybackVariantSelection {
                 liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts, healthSummary: health,
                 isCellularNetwork: isCellularNetwork,
                 excludeBiliMCDN: declaredNetwork?.excludeBiliMCDN ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
-                regionalPreference:declaredNetwork?.regionalPreference ?? regionalPreference)
+                regionalPreference:effectiveRegionalPreferenceOverride ?? effectiveRegionalPreference(in:data,
+                    configured:declaredNetwork?.regionalPreference ?? regionalPreference,scope:scope))
         }
         return data.playVariants(cdnPreference: cdnPreference, codecPreference: codecPreference,
             requiresHardwareDecode: requiresHardwareDecode, prefersBackupAudioURL: prefersBackupAudioURL,

@@ -92,6 +92,252 @@ nonisolated struct PlaybackCDNRouteHealthScope: Hashable, Sendable {
     }
 }
 
+/// First-party API egress hint, not a physical-device or CDN POP location.
+/// No cookies, account data, IP field, coordinate, city, or response logging.
+/// This module is dormant until a future explicit non-startup caller enables
+/// refresh. Playback reads the cache synchronously and never waits for a lookup.
+nonisolated struct BiliFirstPartyZoneProfile:Equatable,Sendable {
+    enum Operator:String,Sendable {
+        case telecom="ct",unicom="cu",mobile="cm"
+        init?(reported:String?) {
+            switch reported?.trimmingCharacters(in:.whitespacesAndNewlines) {
+            case "电信","中国电信":self = .telecom
+            case "联通","中国联通":self = .unicom
+            case "移动","中国移动":self = .mobile
+            default:return nil
+            }
+        }
+        func matchesDeclaredCarrier(_ label:String)->Bool {
+            label==rawValue || (self == .mobile && label=="cmcc")
+        }
+    }
+    let province:String?
+    let operatorHint:Operator?
+}
+
+nonisolated final class BiliFirstPartyZoneLookup:@unchecked Sendable {
+    enum Outcome:Equatable,Sendable {case success(BiliFirstPartyZoneProfile),unusable,transient,denied}
+    private struct Envelope:Decodable {
+        struct Zone:Decodable {
+            let country:String?
+            let countryCode:Int?
+            let province:String?
+            let isp:String?
+            enum CodingKeys:String,CodingKey {case country,province,isp;case countryCode="country_code"}
+        }
+        let code:Int
+        // Decode only the permitted fields. Denials may return null/array.
+        let data:Zone?
+        enum CodingKeys:String,CodingKey {case code,data}
+        init(from decoder:Decoder)throws {
+            let c=try decoder.container(keyedBy:CodingKeys.self)
+            code=try c.decode(Int.self,forKey:.code)
+            data=code==0 ? try c.decodeIfPresent(Zone.self,forKey:.data):nil
+        }
+    }
+    static let maximumResponseBytes=8_192
+    static let endpoint=URL(string:"https://api.bilibili.com/x/web-interface/zone")!
+    static let shared=BiliFirstPartyZoneLookup()
+    private static let successTTL:TimeInterval=30*60
+    private static let failureTTL:TimeInterval=15*60
+    private static let minimumStartGap:TimeInterval=60
+    typealias ScopeProvider=@Sendable ()->PlaybackCDNRouteHealthScope?
+    typealias Transport=@Sendable (PlaybackCDNRouteHealthScope)async->Outcome
+    private struct Entry {
+        let scope:PlaybackCDNRouteHealthScope
+        let profile:BiliFirstPartyZoneProfile
+        let expiresAt:TimeInterval
+    }
+    private struct Flight {
+        let id:UUID
+        let scope:PlaybackCDNRouteHealthScope
+        var task:Task<Void,Never>?
+    }
+    private let lock=NSLock()
+    private let scopeProvider:ScopeProvider
+    private let clock:@Sendable ()->TimeInterval
+    private let transport:Transport?
+    private let automaticScopeAllowed:@Sendable(PlaybackCDNRouteHealthScope)->Bool
+    private var automaticRuntimeEnabled:Bool
+    private var automaticAttemptedScopes=Set<PlaybackCDNRouteHealthScope>()
+    private var entry:Entry?
+    private var flight:Flight?
+    private var nextStartAt:TimeInterval=0
+    private var deniedForProcess=false
+    init(scopeProvider:@escaping ScopeProvider={BiliFirstPartyZoneLookup.currentScope()},
+        clock:@escaping @Sendable ()->TimeInterval={ProcessInfo.processInfo.systemUptime},
+        transport:Transport?=nil,automaticRuntimeEnabled:Bool=false,
+        automaticScopeAllowed:@escaping @Sendable(PlaybackCDNRouteHealthScope)->Bool={BiliFirstPartyZoneLookup.currentAutomaticScopeAllowed($0)}) {
+        self.scopeProvider=scopeProvider;self.clock=clock;self.transport=transport
+        self.automaticRuntimeEnabled=automaticRuntimeEnabled;self.automaticScopeAllowed=automaticScopeAllowed
+    }
+    static func currentAutomaticScopeAllowed(_ scope:PlaybackCDNRouteHealthScope)->Bool {
+        guard currentScope()==scope else{return false}
+        let selection=SharedDeclaredPlaybackNetworkSelection.current(isCellularNetwork:scope.networkClass=="cellular")
+        return selection.isAutomatic && selection.regionalPreference.isAutomatic
+    }
+    /// Normal platform UI calls this common entry. It sends no HTTP itself;
+    /// unit-test hosts and diagnostic-only windows cannot enable live lookup.
+    func enableAutomaticRuntimeIfNormalUI() {
+        let environment=ProcessInfo.processInfo.environment
+        guard environment["XCTestConfigurationFilePath"]==nil,environment["XCTestBundlePath"]==nil else{return}
+        lock.withLock{automaticRuntimeEnabled=true}
+    }
+    /// Called only after decoding an actual clean signed regional candidate.
+    /// Read a current profile synchronously; start at most one detached
+    /// utility attempt per exact live path scope, with no startup await.
+    func automaticProfileAndSchedule(scope:PlaybackCDNRouteHealthScope)->BiliFirstPartyZoneProfile? {
+        guard lock.withLock({automaticRuntimeEnabled}),scopeProvider()==scope,
+              automaticScopeAllowed(scope) else{return nil}
+        if let profile=cachedProfile(scope:scope){return profile}
+        _=admitRefresh(expectedScope:scope,automatic:true)
+        return nil
+    }
+    static func currentScope()->PlaybackCDNRouteHealthScope? {
+        guard NetworkPathSnapshot.shared.networkUnavailable==false,
+              NetworkPathSnapshot.shared.diagnosticPathStatus=="satisfied" else{return nil}
+        let scope=PlaybackCDNRouteHealthScope.current()
+        return ["wifi","cellular"].contains(scope.networkClass) ? scope:nil
+    }
+    static func decode(_ data:Data)->Outcome {
+        guard data.count<=maximumResponseBytes,
+              let envelope=try? JSONDecoder().decode(Envelope.self,from:data) else{return .transient}
+        guard envelope.code==0 else{return .denied}
+        guard let zone=envelope.data,zone.country=="中国",
+              zone.countryCode==nil || zone.countryCode==86 else{return .unusable}
+        let province=zone.province.flatMap { raw -> String? in
+            let value=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+            // Exact recognized public-data province name only. No guessed
+            // aliases, numeric identifiers, punctuation, or raw API payload.
+            guard !value.isEmpty,value.count<=16,
+                  RegionalProvinceData.provinceCode(providerLabel:value) != nil else{return nil}
+            return value
+        }
+        let carrier=BiliFirstPartyZoneProfile.Operator(reported:zone.isp)
+        guard province != nil || carrier != nil else{return .unusable}
+        return .success(.init(province:province,operatorHint:carrier))
+    }
+    /// One exact no-credential request, independent of account/API URLCache.
+    static func request()->URLRequest {
+        var request=URLRequest(url:endpoint,cachePolicy:.reloadIgnoringLocalAndRemoteCacheData,timeoutInterval:3)
+        request.httpMethod="GET"
+        request.httpShouldHandleCookies=false
+        request.setValue("application/json",forHTTPHeaderField:"Accept")
+        return request
+    }
+    static func configuration()->URLSessionConfiguration {
+        let c=URLSessionConfiguration.ephemeral
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        c.urlCache=nil;c.httpCookieStorage=nil;c.httpShouldSetCookies=false;c.urlCredentialStorage=nil
+        c.httpAdditionalHeaders=[:]
+        c.waitsForConnectivity=false;c.allowsConstrainedNetworkAccess=false
+        c.timeoutIntervalForRequest=3;c.timeoutIntervalForResource=5;c.httpMaximumConnectionsPerHost=1
+        return c
+    }
+    private static func fetch(scope:PlaybackCDNRouteHealthScope,authorization:@Sendable()->Bool={true})async->Outcome {
+        guard !Task.isCancelled,currentScope()==scope,authorization() else{return .transient}
+        let session=URLSession(configuration:configuration(),delegate:MacAPIRedirectFence(),delegateQueue:nil)
+        // Cancel an unconsumed oversized/denied response rather than letting
+        // URLSession drain the rest after this bounded lookup returns.
+        defer{session.invalidateAndCancel()}
+        do {
+            guard !Task.isCancelled,currentScope()==scope,authorization() else{return .transient}
+            let (bytes,response)=try await session.bytes(for:request())
+            guard let http=response as? HTTPURLResponse,http.statusCode==200,http.url==endpoint else{return .denied}
+            guard response.expectedContentLength<=Int64(maximumResponseBytes),currentScope()==scope,authorization()
+            else{return .transient}
+            var payload=Data()
+            for try await byte in bytes {
+                guard !Task.isCancelled,payload.count<maximumResponseBytes else{return .transient}
+                if payload.count%256==0 {
+                    guard currentScope()==scope,authorization() else{return .transient}
+                }
+                payload.append(byte)
+            }
+            guard !Task.isCancelled,currentScope()==scope,authorization() else{return .transient}
+            return decode(payload)
+        }catch{return .transient}
+    }
+    /// Read-only lifecycle evidence, useful for deterministic offline tests.
+    var refreshInFlight:Bool {lock.withLock{flight != nil}}
+    var refreshDeniedForProcess:Bool {lock.withLock{deniedForProcess}}
+    /// No stale or untrusted old generation may be used as a geographic hint.
+    func cachedProfile(scope:PlaybackCDNRouteHealthScope)->BiliFirstPartyZoneProfile? {
+        guard scopeProvider()==scope else{return nil}
+        let now=clock()
+        return lock.withLock {
+            guard !deniedForProcess,scopeProvider()==scope,let entry,entry.scope==scope,entry.expiresAt>now else{return nil}
+            return entry.profile
+        }
+    }
+    /// Starts at most one utility request globally; never an await on startup.
+    /// A path change invalidates the old receipt and asks its task to cancel.
+    /// The next caller may enter only after actual flight termination.
+    @discardableResult func refreshIfNeeded()->Bool {
+        admitRefresh(expectedScope:nil,automatic:false)
+    }
+    private func admitRefresh(expectedScope:PlaybackCDNRouteHealthScope?,automatic:Bool)->Bool {
+        guard let scope=scopeProvider(),expectedScope.map({$0==scope}) != false else{return false}
+        let now=clock()
+        let reservation:(id:UUID?,cancel:Task<Void,Never>?)=lock.withLock {
+            guard !deniedForProcess,scopeProvider()==scope else{return(nil,nil)}
+            if automatic {
+                guard automaticRuntimeEnabled,automaticScopeAllowed(scope),!automaticAttemptedScopes.contains(scope)
+                else{return(nil,nil)}
+            }
+            if let flight{return(nil,flight.scope==scope ? nil:flight.task)}
+            if let entry,entry.scope==scope,entry.expiresAt>now{return(nil,nil)}
+            guard now>=nextStartAt else{return(nil,nil)}
+            let id=UUID()
+            flight=Flight(id:id,scope:scope,task:nil)
+            if automatic {
+                automaticAttemptedScopes=automaticAttemptedScopes.filter{$0.networkGeneration==scope.networkGeneration}
+                automaticAttemptedScopes.insert(scope)
+            }
+            nextStartAt=now+Self.minimumStartGap
+            return(id,nil)
+        }
+        reservation.cancel?.cancel()
+        guard let id=reservation.id else{return false}
+        let task=Task.detached(priority:.utility){[weak self] in
+            guard let self else{return}
+            let authorized:@Sendable()->Bool={self.scopeProvider()==scope && (!automatic || self.automaticScopeAllowed(scope))}
+            guard !Task.isCancelled,authorized() else{
+                self.finish(id:id,scope:scope,automatic:automatic,outcome:.transient);return
+            }
+            let outcome:Outcome
+            if let transport=self.transport {outcome=await transport(scope)}
+            else {outcome=await Self.fetch(scope:scope,authorization:authorized)}
+            self.finish(id:id,scope:scope,automatic:automatic,
+                outcome:Task.isCancelled && outcome != .denied ? .transient:outcome)
+        }
+        let stillOwned=lock.withLock {
+            guard flight?.id==id else{return false}
+            flight?.task=task;return true
+        }
+        if !stillOwned{task.cancel()}
+        return true
+    }
+    private func finish(id:UUID,scope:PlaybackCDNRouteHealthScope,automatic:Bool,outcome:Outcome) {
+        let now=clock()
+        lock.withLock {
+            guard flight?.id==id else{return}
+            flight=nil
+            switch outcome {
+            case .denied:
+                deniedForProcess=true;entry=nil
+            case .success(let profile) where scopeProvider()==scope && (!automatic || automaticScopeAllowed(scope)):
+                entry=Entry(scope:scope,profile:profile,expiresAt:now+Self.successTTL)
+            case .success:
+                // Stale response never publishes into the new epoch.
+                break
+            case .transient,.unusable:
+                nextStartAt=max(nextStartAt,now+Self.failureTTL)
+            }
+        }
+    }
+}
+
 nonisolated struct PlaybackCDNRouteHealthSummary: Equatable, Sendable {
     let host: String
     let trustedSamples: Int
@@ -129,6 +375,13 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
     // Keep prior launches separate even when their generation numbers happen to match.
     private(set) var historicalSamplesByKey: [String: [PlaybackCDNRouteHealthSample]] = [:]
     private(set) var stickyPrimaryByScope: [String: String] = [:]
+    // Actual clean URL evidence is live-path only. Host-only historical samples
+    // cannot prove the absence of an MCDN query or a real successful media leg.
+    private struct RegionalWitness: Equatable, Sendable {
+        let region:PlaybackCDNRegionalPreference.DeclaredRegion
+        let sample:PlaybackCDNRouteHealthSample
+    }
+    private var regionalWitnesses:[String:[RegionalWitness]]=[:]
 
     enum CodingKeys: String, CodingKey { case samplesByKey, stickyPrimaryByScope }
 
@@ -149,7 +402,8 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
     }
 
     mutating func record(
-        _ sample: PlaybackCDNRouteHealthSample, scope: PlaybackCDNRouteHealthScope, now: Date = Date()
+        _ sample: PlaybackCDNRouteHealthSample, scope: PlaybackCDNRouteHealthScope, now: Date = Date(),
+        cleanRegionalProofURL:URL?=nil
     ) {
         guard let host = PlaybackCDNRouteEndpoint.hostOnly(sample.host), !scope.isUnknown else { return }
         let normalized = PlaybackCDNRouteHealthSample(
@@ -172,13 +426,53 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         list.append(normalized)
         if list.count > Self.maxSamplesPerHost { list.removeFirst(list.count - Self.maxSamplesPerHost) }
         samplesByKey[key] = list
+        var witnesses=(regionalWitnesses[key] ?? []).filter{ list.contains($0.sample) }
+        if let url=cleanRegionalProofURL,PlaybackCDNRouteEndpoint.hostOnly(url.host)==host,
+           let region=PlaybackCDNRegionalPreference.DeclaredRegion.parse(url),
+           normalized.succeeded,!normalized.slowStartup,!normalized.buffered,
+           (normalized.isStartup && normalized.startupMilliseconds.map{(1...899).contains($0)}==true)
+            || (!normalized.isStartup && normalized.nativeVideoLegToFirstObservedBodyMilliseconds.map{(0...60_000).contains($0)}==true) {
+            let witness=RegionalWitness(region:region,sample:normalized)
+            if !witnesses.contains(witness){witnesses.append(witness)}
+        }
+        regionalWitnesses[key]=witnesses.isEmpty ? nil:witnesses
         if samplesByKey.count > Self.maxHosts {
             let excess = samplesByKey.count - Self.maxHosts
             let oldestKeys = samplesByKey.sorted {
                 ($0.value.last?.recordedAt ?? .distantPast) < ($1.value.last?.recordedAt ?? .distantPast)
             }.prefix(excess).map(\.key)
-            for key in oldestKeys { samplesByKey.removeValue(forKey: key) }
+            for key in oldestKeys { samplesByKey.removeValue(forKey:key);regionalWitnesses.removeValue(forKey:key) }
         }
+    }
+
+    /// A conservative observed-route preference; not device geolocation.
+    /// Require repeated fast starts on one clean exact host, separately
+    /// corroborated by a real native body leg, all on this path generation.
+    func learnedRegionalPreference(scope:PlaybackCDNRouteHealthScope,now:Date=Date())->PlaybackCDNRegionalPreference {
+        guard ["wifi","cellular"].contains(scope.networkClass) else{return .automatic}
+        var regions=Set<String>(),carriers=Set<String>()
+        for (key,witnesses) in regionalWitnesses where key.hasPrefix(scope.key+"|") {
+            let recent=witnesses.filter {
+                let age=now.timeIntervalSince($0.sample.recordedAt)
+                return age>=0 && age<=Self.candidateWindow
+            }
+            guard let route=recent.first?.region,recent.allSatisfy({$0.region==route}),
+                  recent.contains(where:{!$0.sample.isStartup && $0.sample.nativeVideoLegToFirstObservedBodyMilliseconds != nil})
+            else{continue}
+            let health=summary(host:recent.first?.sample.host,scope:scope,now:now)
+            guard health.trustedSamples>=Self.minimumTrustedSamples,health.isTrustedCandidate,
+                  PlaybackCDNRegionalPreference.canPreferCleanHealth(health) else{continue}
+            let starts=recent.filter{$0.sample.isStartup}.map{$0.sample.recordedAt}.sorted()
+            var count=0,last:Date?
+            for startedAt in starts where last.map({startedAt.timeIntervalSince($0)>=10}) != false {
+                count+=1;last=startedAt
+            }
+            guard count>=3 else{continue}
+            regions.insert(route.region);carriers.insert(route.carrier)
+        }
+        guard regions.count==1,let region=regions.first else{return .automatic}
+        return .init(regionCodes:[],carrierCode:nil,learnedRouteAffinity:.init(region:region,
+            carrier:carriers.count==1 ? carriers.first:nil))
     }
 
     func summary(host rawHost: String?, networkClass: String, now: Date = Date()) -> PlaybackCDNRouteHealthSummary {
@@ -543,10 +837,11 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         nativeVideoLegToFirstObservedBodyMilliseconds: Int? = nil, now: Date = Date()
     ) {
         guard let host = url?.host else { return }
-        record(
+        recordObserved(
             host: host, scope: scope, succeeded: succeeded, isStartup: isStartup, slowStartup: slowStartup,
             buffered: buffered, startupMilliseconds: startupMilliseconds,
-            nativeVideoLegToFirstObservedBodyMilliseconds: nativeVideoLegToFirstObservedBodyMilliseconds, now: now)
+            nativeVideoLegToFirstObservedBodyMilliseconds: nativeVideoLegToFirstObservedBodyMilliseconds, now: now,
+            cleanRegionalProofURL:url)
     }
 
     func record(
@@ -564,6 +859,14 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil,
         nativeVideoLegToFirstObservedBodyMilliseconds: Int? = nil, now: Date = Date()
     ) {
+        recordObserved(host:host,scope:scope,succeeded:succeeded,isStartup:isStartup,slowStartup:slowStartup,
+            buffered:buffered,startupMilliseconds:startupMilliseconds,
+            nativeVideoLegToFirstObservedBodyMilliseconds:nativeVideoLegToFirstObservedBodyMilliseconds,now:now,
+            cleanRegionalProofURL:nil)
+    }
+    private func recordObserved(host:String?,scope:PlaybackCDNRouteHealthScope,succeeded:Bool,isStartup:Bool,
+        slowStartup:Bool,buffered:Bool,startupMilliseconds:Int?,nativeVideoLegToFirstObservedBodyMilliseconds:Int?,
+        now:Date,cleanRegionalProofURL:URL?) {
         guard let host else { return }
         guard NetworkPathSnapshot.shared.networkUnavailable != true else { return }
         loadStoreIfNeeded()
@@ -574,10 +877,19 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
                     isStartup: isStartup, slowStartup: slowStartup, buffered: buffered,
                     startupMilliseconds: startupMilliseconds,
                     nativeVideoLegToFirstObservedBodyMilliseconds: nativeVideoLegToFirstObservedBodyMilliseconds),
-                scope: scope, now: now)
+                scope: scope, now: now, cleanRegionalProofURL:scope.isCurrent() ? cleanRegionalProofURL:nil)
             persistDirty = true
         }
         schedulePersist()
+    }
+
+    func learnedRegionalPreference(scope:PlaybackCDNRouteHealthScope,now:Date=Date())->PlaybackCDNRegionalPreference {
+        guard scope.isCurrent(),NetworkPathSnapshot.shared.networkUnavailable != true else{return .automatic}
+        loadStoreIfNeeded()
+        return lock.withLock {
+            guard scope.isCurrent(),NetworkPathSnapshot.shared.networkUnavailable != true else{return .automatic}
+            return model.learnedRegionalPreference(scope:scope,now:now)
+        }
     }
 
     func summary(host: String?, networkClass: String, now: Date = Date()) -> PlaybackCDNRouteHealthSummary {
