@@ -2137,8 +2137,9 @@ import os
             try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),"history continuation still forbids early raw WBI")
         resumeReceipt.retire()
 
-        // 4) `beginHistory` (`sourceHistoryRequest != nil`, `resume > 0`) uses off-main MISS + EarlyDASHReservation
-        //    with `referenceTransportOptimizationAuthorized == true` and `referenceColdStartupAuthorized == false`.
+        // 4) `beginHistory` (`sourceHistoryRequest != nil`, `resume > 0`, seeded `.historyContinuation`)
+        //    uses off-main MISS + EarlyDASHReservation with `referenceTransportOptimizationAuthorized == true`,
+        //    `referenceColdStartupAuthorized == false`, AND strictly completes `/view` before starting WBI.
         MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
         relayCreatedCount.withLock{$0=0}
         let historyReq=try XCTUnwrap(api.cloudHistoryReadRequest())
@@ -2152,7 +2153,31 @@ import os
         XCTAssertNotNil(historyReceipt.take(bvid:Self.bvid,cid:Self.cid))
         XCTAssertTrue(historyReceipt.referenceTransportOptimizationAuthorized)
         XCTAssertFalse(historyReceipt.referenceColdStartupAuthorized)
+        let historyEvents=MacReferenceHTTPFixture.events()
+        XCTAssertEqual(historyEvents.filter{$0=="viewStart"}.count,1)
+        XCTAssertEqual(historyEvents.filter{$0=="wbiStart"}.count,1)
+        XCTAssertLessThan(try XCTUnwrap(historyEvents.firstIndex(of:"viewBody")),
+            try XCTUnwrap(historyEvents.firstIndex(of:"wbiStart")),
+            "seeded history continuation must complete /view before starting WBI")
         historyReceipt.retire()
+
+        // 4b) Changing history privacy/incognito mid-/view fails off-main `beginHistory` closed immediately
+        //     without launching WBI or EarlyDASHReservation.
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
+        relayCreatedCount.withLock{$0=0}
+        let historyReq2=try XCTUnwrap(api.cloudHistoryReadRequest())
+        let historyPrivacyPending=try linkCoordinator.beginHistory(video:cardSeed,cid:Self.cid,target:64,sourceRequest:historyReq2)
+        try await waitForFixtureEvent("viewStart")
+        defaults.set(true,forKey:CiliPrivacyStorage.incognito)
+        MacReferenceHTTPFixture.releaseHeldView()
+        do {
+            _ = try await historyPrivacyPending.resolve()
+            XCTFail("History identity/privacy change mid-flight must fail off-main beginHistory closed")
+        } catch CatalogError.changedScope {}
+        XCTAssertEqual(relayCreatedCount.withLock{$0},0,"Off-main history privacy change must suppress EarlyDASHReservation")
+        XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0,
+            "Off-main history privacy change must fail before issuing WBI")
+        defaults.set(false,forKey:CiliPrivacyStorage.incognito)
 
         // 5) `StartupTapMeasurementLedger.markResumeStartPositionCohort` records `resumeStartPosition`
         //    without polluting `coldStartPosition`.

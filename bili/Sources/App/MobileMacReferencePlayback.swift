@@ -693,9 +693,24 @@ nonisolated enum MacReferencePlaybackMode {
         var offMainDriverEnteredAt:Double?=nil
         var historyBegunAtStart=false
         if pgcRoute == nil {
+            let historyIdentityCurrentOffMain:(@Sendable ()->Bool)?
+            if let sourceHistoryRequest {
+                if let catalogHistoryRequest,
+                   let catalogHistoryAuth=catalog.cloudHistoryNativeAuthorization(catalogHistoryRequest) {
+                    historyIdentityCurrentOffMain={[weak api] in
+                        guard let api else{return false}
+                        return api.cloudHistoryReadRequest()==sourceHistoryRequest && catalogHistoryAuth()
+                    }
+                } else {
+                    historyIdentityCurrentOffMain={false}
+                }
+            } else {
+                historyIdentityCurrentOffMain=nil
+            }
             let coldScopeCurrentOffMain:@Sendable ()->Bool = {[weak api] in
                 guard let api,let foregroundScope,enginePreference == .mpv,
                       ownerAuthority.isLive,nativeSecurityEpoch.isLive,offMainFence.isOwnerLive,
+                      historyIdentityCurrentOffMain?() ?? true,
                       PlaybackEnginePreference.stored(in:catalogAuthority.defaults)==enginePreference,
                       SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(
                           SharedDeclaredPlaybackNetworkSelection.current(defaults:catalogAuthority.defaults).preference)
@@ -704,6 +719,7 @@ nonisolated enum MacReferencePlaybackMode {
             }
             let extraOwnerCurrentOffMain:@Sendable ()->Bool = {
                 ownerAuthority.isLive && offMainFence.isOwnerLive &&
+                (historyIdentityCurrentOffMain?() ?? true) &&
                 PlaybackEnginePreference.stored(in:catalogAuthority.defaults)==enginePreference &&
                 SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(
                     SharedDeclaredPlaybackNetworkSelection.current(defaults:catalogAuthority.defaults).preference)
@@ -741,6 +757,7 @@ nonisolated enum MacReferencePlaybackMode {
                 let expectedKey=prep.key,targetBVID=prep.targetBVID
                 let nativeSecurityOwner:@Sendable ()->Bool = {[weak api] in
                     guard let api,ownerAuthority.isLive,nativeSecurityEpoch.isLive,
+                          historyIdentityCurrentOffMain?() ?? true,
                           PlaybackEnginePreference.stored(in:catalogAuthority.defaults)==enginePreference else{return false}
                     if let foregroundScope,api.foregroundLinkScope() != foregroundScope {return false}
                     let policy=catalogAuthority.accountPolicy()
