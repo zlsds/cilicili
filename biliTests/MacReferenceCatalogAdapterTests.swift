@@ -1803,6 +1803,86 @@ import os
         XCTAssertEqual(queries,[112,80],"@MainActor stream() must reuse completed off-main qn=112 without firing a duplicate qn=112 request")
     }
 
+    @MainActor func testSingleProgressiveDURLSkipsDASHExecuteAndSubmitsDirectly() throws {
+        #if os(iOS)
+        // Guard contract: iOS MPVPlayerRenderingEngine must not enter SharedReferenceDASHPreparation.execute()
+        // for integrated single-DURL progressive plans (which have no DASH relay or audio task).
+        XCTAssertFalse(
+            MPVPlayerRenderingEngine.shouldExecuteReferenceDASHRound(
+                hasReferenceRound: true,
+                isReferenceProgressive: true))
+        XCTAssertTrue(
+            MPVPlayerRenderingEngine.shouldExecuteReferenceDASHRound(
+                hasReferenceRound: true,
+                isReferenceProgressive: false))
+        XCTAssertFalse(
+            MPVPlayerRenderingEngine.shouldExecuteReferenceDASHRound(
+                hasReferenceRound: false,
+                isReferenceProgressive: false))
+        #endif
+
+        let progressiveURL = URL(string: "https://upos-sz-estgoss.bilivideo.com/upgcxcode/11/22/44566581144/44566581144-1-112.mp4?deadline=4100000000")!
+        let json = """
+        {
+          "quality": 112,
+          "accept_quality": [112, 80, 64],
+          "durl": [
+            {
+              "order": 1,
+              "length": 60000,
+              "size": 1048576,
+              "url": "\(progressiveURL.absoluteString)"
+            }
+          ]
+        }
+        """
+        let data = try JSONDecoder.bili.decode(PlayURLData.self, from: Data(json.utf8))
+        let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 1)
+        let expiry = Date(timeIntervalSince1970: 4_100_000_000)
+        let resolved = try XCTUnwrap(
+            MacDeclaredPlaybackPlan.resolve(
+                data: data,
+                scope: scope,
+                credentialVersion: 1,
+                accountMID: 310011,
+                codec: .forceH264,
+                preferredQuality: 112,
+                isCellularNetwork: false))
+        let plan = resolved.retaining(
+            MacRenditionManifest(
+                bvid: "BV1J2UvzBEFH",
+                cid: 44_566_581_144,
+                data: data,
+                expiresAt: expiry,
+                backup: false,
+                cellular: false))
+        XCTAssertTrue(SharedReferenceDASHPreparation.isSingleProgressive(plan))
+        XCTAssertNil(plan.variant.videoStream)
+        XCTAssertNil(plan.variant.audioStream)
+        XCTAssertFalse(plan.expectsExternalAudio)
+        XCTAssertTrue(plan.audioCandidates.isEmpty)
+
+        let round = SharedReferenceDASHPreparation(
+            plan: plan,
+            mediaID: UUID(),
+            attempt: UUID(),
+            nativeAttempt: .mobile(1))
+        guard case .submit(let selection) = round.prepareProgressive(video: progressiveURL, ownerCurrent: true) else {
+            return XCTFail("Expected .submit for single-DURL progressive direct preparation")
+        }
+        XCTAssertEqual(selection.video, progressiveURL)
+        XCTAssertTrue(selection.audioFiles.isEmpty)
+        XCTAssertNil(selection.fallbackAudio)
+        XCTAssertNil(selection.deferredInitialPrimary)
+        XCTAssertNil(round.relay)
+        XCTAssertNil(round.audioTask)
+        XCTAssertNil(round.videoTask)
+
+        // Native submit grant must succeed cleanly with actualRelay == nil and be single-use.
+        XCTAssertTrue(round.take(selection: selection, ownerCurrent: true, actualRelay: nil))
+        XCTAssertFalse(round.take(selection: selection, ownerCurrent: true, actualRelay: nil))
+    }
+
     #if os(iOS) && DEBUG
     private final class OffMainStubRangeStream:HLSRemoteRangeTransportStream,@unchecked Sendable {
         let httpResponse:HTTPURLResponse

@@ -27,7 +27,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
     func testPersistentlyDegradedPrimaryPromotesTrustedStableCandidate() {
         var model = PlaybackCDNRouteHealthModel()
         addSamples(&model, host: hosts[0], count: 3, startupMs: 2_300, slow: true, buffered: true)
-        model.record(sample(hosts[0], minutesAgo: 2, succeeded: false))
+        model.record(sample(hosts[0], minutesAgo: 2, succeeded: false), now: now)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 320)
         addSamples(&model, host: hosts[2], count: 4, startupMs: 330)
         let urls = hosts.map { url($0) }
@@ -43,7 +43,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
 
     func testSingleFailureOrSingleSampleDoesNotReorder() {
         var model = PlaybackCDNRouteHealthModel()
-        model.record(sample(hosts[0], minutesAgo: 1, succeeded: false))
+        model.record(sample(hosts[0], minutesAgo: 1, succeeded: false), now: now)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
         let urls = hosts.map { url($0) }
         XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now), urls)

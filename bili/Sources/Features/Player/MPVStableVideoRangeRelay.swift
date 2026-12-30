@@ -20,6 +20,13 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let maxRedirects = 5
     static let preflightTimeoutNanoseconds: UInt64 = 2_500_000_000
     static let videoOpenRangeTrialMaxBudgetSeconds: TimeInterval = 0.9
+    /// Preflight first-byte latency above this threshold is recorded as a slow startup
+    /// so consistently slow CDN mirrors are demoted in route health without hardcoded hostnames.
+    static let slowStartupPreflightMilliseconds = 350
+    /// Reduced hedge delay when the primary host has observed slow/degraded startup health
+    /// and an independent distinct-host backup candidate is available.
+    static let slowPrimaryHedgeDelayNanoseconds: UInt64 = 100_000_000
+    static let slowPrimaryHedgeThresholdMilliseconds = 300
     /// Minimum remaining budget inside the fixed 2.5s startup deadline before attempting
     /// a single sequential backup anchor probe (leaves headroom for backup probe + listener bind).
     static let minimumBackupProbeRemainingSeconds: TimeInterval = 0.6
@@ -526,12 +533,15 @@ nonisolated struct MPVOpenAudioRequestTransport:HLSRemoteRangeTransport {
     func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
         let descriptor=lease.descriptor
         let useInitial=usesInitialLease?() ?? initial
+        let hasStrongETag = !descriptor.strongETag.isEmpty
+        let expectedIfRange: String? = hasStrongETag ? descriptor.strongETag : nil
         guard !Task.isCancelled,ownsRequest(),permitsNewRequest(),
+              (useInitial || hasStrongETag),
               request.url?.absoluteString==descriptor.anchorURL.absoluteString,
               request.httpMethod=="GET",request.httpBody==nil,request.httpBodyStream==nil,
               !request.httpShouldHandleCookies,
               request.value(forHTTPHeaderField:"Accept-Encoding")=="identity",
-              request.value(forHTTPHeaderField:"If-Range")==descriptor.strongETag,
+              request.value(forHTTPHeaderField:"If-Range")==expectedIfRange,
               let range=HTTPByteRange(httpHeaderValue:request.value(forHTTPHeaderField:"Range")),
               range.start>=0,range.endInclusive>=range.start,range.endInclusive<descriptor.totalLength,
               request.value(forHTTPHeaderField:"Range")=="bytes=\(range.start)-\(range.endInclusive)",
@@ -1021,9 +1031,17 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                       parsed.range.start==0,parsed.range.endInclusive==parsed.totalLength-1 else{
                     reportDeterministicIfExact();onRejection?("invalidContentRange");return nil
                 }
+                let rawETag = response.value(forHTTPHeaderField:"ETag")?.trimmingCharacters(in:.whitespacesAndNewlines)
+                let hasRawETag = rawETag.map { !$0.isEmpty } ?? false
+                // Single-open audio leg 1 streams contiguously from byte 0 on one open TLS connection;
+                // accept absent ETag headers (common on some official UPOS mirrors) while still strictly
+                // rejecting weak/malformed ETags when present and requiring strong ETag for any video relay
+                // or multi-range audio resume/seek.
+                let requireStrongETag = !initialOnly || hasRawETag
                 guard let valid=try? HLSRemoteObjectIdentityValidator.validateStrict(response,requestedRange:parsed.range,
-                    expectedTotalLength:parsed.totalLength,expectedStrongETag:nil,requireStrongETag:true),
-                      let etag=valid.strongETag else{reportDeterministicIfExact();onRejection?("invalidIdentityOrETag");return nil}
+                    expectedTotalLength:parsed.totalLength,expectedStrongETag:nil,requireStrongETag:requireStrongETag),
+                      (!requireStrongETag || valid.strongETag != nil) else{reportDeterministicIfExact();onRejection?("invalidIdentityOrETag");return nil}
+                let etag = valid.strongETag ?? ""
                 let headerValidatedAt = CACurrentMediaTime()
                 onTiming?(PrepareTiming(headerValidatedAt: headerValidatedAt, bodyVerifiedAt: nil))
                 var iterator=stream.chunks.makeAsyncIterator()
@@ -1158,11 +1176,12 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         }
         // The streamer asks for the concrete complete interval and If-Range;
         // the prefetched open-ended response already proves that same interval.
+        let expectedIfRange: String? = descriptor.strongETag.isEmpty ? nil : descriptor.strongETag
         guard !Task.isCancelled,authorization.leaseClock()<deadline,authorization.permits(descriptor.anchorURL),authorization.canOffer(),
               request.url?.absoluteString==descriptor.anchorURL.absoluteString,
               request.httpMethod==originalRequest.httpMethod,
               request.value(forHTTPHeaderField:"Range")=="bytes=0-\(descriptor.totalLength-1)",
-              request.value(forHTTPHeaderField:"If-Range")==descriptor.strongETag,
+              request.value(forHTTPHeaderField:"If-Range")==expectedIfRange,
               Self.normalizedHeaders(request)==Self.normalizedHeaders(originalRequest),
               request.httpShouldHandleCookies==originalRequest.httpShouldHandleCookies,
               request.cachePolicy==originalRequest.cachePolicy,request.timeoutInterval==originalRequest.timeoutInterval,
@@ -1746,7 +1765,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         else { return }
         PlaybackCDNRouteHealthStore.shared.record(
             url: leg.url, scope: leg.scope, succeeded: succeeded, isStartup: isStartup,
-            slowStartup: (startupMilliseconds ?? 0) >= 900, startupMilliseconds: startupMilliseconds,
+            slowStartup: (startupMilliseconds ?? 0) >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds,
+            startupMilliseconds: startupMilliseconds,
             nativeVideoLegToFirstObservedBodyMilliseconds: succeeded ? leg.nativeVideoLegToFirstObservedBodyMilliseconds : nil)
     }
 
@@ -2290,7 +2310,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     func advanceExperimentalAudioSeek(for owner:MPVAudioRelayBindingExperiment.Owner,to seekEpoch:UInt64)->Bool {
         guard let route=stateLock.withLock({state in
             state.audioReservation?.owner==owner && state.audioRoute?.owner==owner ? state.audioRoute:nil
-        }),route.exposed,route.permitsNewRequest() else{return false}
+        }),route.exposed,route.permitsNewRequest(),!route.body.descriptor.strongETag.isEmpty else{return false}
         let retired=stateLock.withLock {state -> [UInt64]? in
             guard !state.isClosed,state.audioRoute?.id==route.id,
                   state.audioReservation?.owner==owner,state.audioRoute?.exposed==true,
@@ -3168,7 +3188,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             responseLength:range.length,totalLength:request.range==nil ? nil:total,
             servedRange:request.range==nil ? nil:range,closesConnection:true)
         var header=response.headerData
-        if let end=header.range(of:Data("\r\n\r\n".utf8)) {
+        let hasStrongETag = !descriptor.strongETag.isEmpty
+        if hasStrongETag, let end=header.range(of:Data("\r\n\r\n".utf8)) {
             header.insert(contentsOf:"\r\nETag: \(descriptor.strongETag)".utf8,at:end.lowerBound)
         }
         let sink=NWConnectionRangeSink(connection:connection)
@@ -3206,7 +3227,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 guard !state.isClosed,
                       let current = state.audioRoute, current.id == route.id,
                       current.lifetime.seekEpoch == route.lifetime.seekEpoch,
-                      (!isOpenRange || current.lifetime.accepted),
+                      (!isOpenRange || (current.lifetime.accepted && hasStrongETag)),
                       current.resumes < MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes else { return false }
                 state.audioRoute?.resumes = current.resumes + 1
                 return true
@@ -3228,14 +3249,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         let policy = HLSRemoteIdentityPolicy(
             expectedTotalLength: total,
-            expectedStrongETag: descriptor.strongETag,
+            expectedStrongETag: hasStrongETag ? descriptor.strongETag : nil,
             downstreamSilentDeadlineSeconds: MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
             maxResumes: HLSMidStreamResumePolicy.maxMidStreamResumes,
             stableProgressResetBytes: 64 * 1024,
             stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
             stallTimeoutSeconds: preAcceptedOpen ? 0.40 : MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
             dynamicStallTimeoutSeconds: dynamicStall,
-            allowSingleSourceTransientResume: isOpenRange,
+            allowSingleSourceTransientResume: isOpenRange && hasStrongETag,
             requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
             currentNetworkGeneration: { NetworkPathSnapshot.shared.networkGeneration },
             onBeforeResumeAttempt: chargeAudioResume,
@@ -3346,9 +3367,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
         let primaryBudget = deadlineAt - CACurrentMediaTime()
         guard primaryBudget > 0.05 else { return ProbeResult(failureCategory: "timeout") }
-        let backupURL = scope.isAutomaticSelection
-            ? scope.approvedURLs.dropFirst().first(where: { $0 != primaryURL && DASHAudioRecovery.accepts($0) })
-            : nil
+        let backupURL = Self.preferredBackupURL(
+            primaryURL: primaryURL,
+            approvedURLs: scope.approvedURLs,
+            isAutomaticSelection: scope.isAutomaticSelection)
         // Reserve backup probe + listener bind headroom when an automatic backup candidate exists
         // so a primary SYN/TLS timeout can still try the backup inside the 2.5s startup deadline.
         let primaryTimeout: TimeInterval =
@@ -3418,6 +3440,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         return (primaryURL, lease)
                     }
                     let hedgeGate = MPVOpenRangeHedgeGate()
+                    let hedgeDelayNanoseconds = Self.startupHedgeDelayNanoseconds(
+                        primaryURL: primaryURL,
+                        backupURL: hedgeBackupURL)
+                    let hedgeDelayMs = Int(hedgeDelayNanoseconds / 1_000_000)
                     return await withTaskGroup(of: (URL, MPVVideoOpenRangeHandoff)?.self) { group in
                         group.addTask {
                             guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:primaryURL,headers:upstreamHeaders,
@@ -3430,7 +3456,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                             return (primaryURL, lease)
                         }
                         group.addTask {
-                            let startReason = await hedgeGate.waitForBackupWithReason()
+                            let startReason = await hedgeGate.waitForBackupWithReason {
+                                try await Task.sleep(nanoseconds: hedgeDelayNanoseconds)
+                            }
                             guard startReason.shouldStartBackup else {
                                 hedgeTelemetryLock.withLock { h in
                                     if h.backupCancelReason == "none" {
@@ -3453,7 +3481,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                                 return nil
                             }
                             hedgeTelemetryLock.withLock { h in
-                                h.backupTriggerReason = startReason == .hedgeDelayElapsed ? "hedgeDelay150ms" : "primaryAttemptEnded"
+                                h.backupTriggerReason = startReason == .hedgeDelayElapsed ? "hedgeDelay\(hedgeDelayMs)ms" : "primaryAttemptEnded"
                                 h.backupStartedMs = elapsedMsSincePrimaryStart(now)
                             }
                             guard let lease = await MPVVideoOpenRangeHandoff.prepare(url:hedgeBackupURL,headers:upstreamHeaders,
@@ -3528,14 +3556,6 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     }
                     if published,!Task.isCancelled,ownerAuth.permits(winURL),ownerAuth.canOffer() {
                         let elapsed=Int(((CACurrentMediaTime()-primaryStart)*1000).rounded())
-                        if winURL != primaryURL {
-                            trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":0,"claimed":0,"hedgedBackup":1])
-                        }
-                        let winningTransport = winURL == primaryURL ? primaryProbeTransport : backupProbeTransport
-                        if let leg = winningTransport.probeLeg(url: winURL, requiresDelivery: false) {
-                            recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: elapsed)
-                        }
-                        recordCandidateEvidence(url:winURL,disposition:.confirmedPlayable,reason:"openRangeFirstBytes",statusCode:206,elapsedMilliseconds:elapsed)
                         let finalHedge = hedgeTelemetryLock.withLock { h -> HedgeTelemetry in
                             var copy = h
                             if copy.winnerRole == "none" {
@@ -3543,6 +3563,20 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                             }
                             return copy
                         }
+                        let healthStartupMs: Int
+                        if winURL != primaryURL, let backupStartMs = finalHedge.backupStartedMs {
+                            healthStartupMs = max(0, elapsed - backupStartMs)
+                        } else {
+                            healthStartupMs = elapsed
+                        }
+                        if winURL != primaryURL {
+                            trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":0,"claimed":0,"hedgedBackup":1])
+                        }
+                        let winningTransport = winURL == primaryURL ? primaryProbeTransport : backupProbeTransport
+                        if let leg = winningTransport.probeLeg(url: winURL, requiresDelivery: false) {
+                            recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: healthStartupMs)
+                        }
+                        recordCandidateEvidence(url:winURL,disposition:.confirmedPlayable,reason:"openRangeFirstBytes",statusCode:206,elapsedMilliseconds:healthStartupMs)
                         return ProbeResult(descriptor:lease.descriptor,failureCategory:"none",
                             backupState:winURL == primaryURL ? Self.primarySuccessBackupState(hasBackupCandidates:backupURL != nil) : "hedgedWinner",
                             hedgeTelemetry:finalHedge)
@@ -3804,6 +3838,50 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     /// Permits one sequential backup anchor probe after a prompt terminal route failure,
     /// unqualified object identity, or `.timedOut` when sufficient preflight budget remains.
     /// Never on cancellation, auth/rate-limit (401/403/429), or TLS/certificate failures.
+    /// Prefer an approved backup candidate on a distinct host so hedging and sequential
+    /// fallback do not retry the exact same slow/failing mirror host when an independent
+    /// mirror is available in `approvedURLs`.
+    static func preferredBackupURL(
+        primaryURL: URL,
+        approvedURLs: [URL],
+        isAutomaticSelection: Bool,
+        accepts: (URL) -> Bool = { DASHAudioRecovery.accepts($0) }
+    ) -> URL? {
+        guard isAutomaticSelection else { return nil }
+        let primaryHost = primaryURL.host?.lowercased()
+        let candidates = approvedURLs.dropFirst().filter { $0 != primaryURL && accepts($0) }
+        if let primaryHost,
+           let distinctHost = candidates.first(where: { $0.host?.lowercased() != primaryHost })
+        {
+            return distinctHost
+        }
+        return candidates.first
+    }
+
+    /// Tighten the startup hedge delay only when the primary host has observed slow/degraded
+    /// startup health and the backup candidate is on an independent host.
+    static func startupHedgeDelayNanoseconds(
+        primaryURL: URL,
+        backupURL: URL,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil
+    ) -> UInt64 {
+        let primaryHost = primaryURL.host?.lowercased()
+        let backupHost = backupURL.host?.lowercased()
+        guard let primaryHost, let backupHost, primaryHost != backupHost else {
+            return MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds
+        }
+        let summary = healthSummary?(primaryHost, scope)
+            ?? PlaybackCDNRouteHealthStore.shared.summary(host: primaryHost, scope: scope)
+        let isSlowPrimary = summary.isDegraded
+            || (summary.averageStartupMilliseconds.map {
+                $0 >= MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeThresholdMilliseconds
+            } ?? false)
+        return isSlowPrimary
+            ? MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds
+            : MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds
+    }
+
     static func canProbeBackupAfterPrimaryFailure(
         error: Error,
         isCancelled: Bool,

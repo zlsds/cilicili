@@ -853,6 +853,56 @@ final class SharedPlaybackCoreTests: XCTestCase {
         layer.clear()
         XCTAssertNil(layer.debugRawObservationTicket())
     }
+
+    @MainActor func testMacMeasuredMetalLayerPrearmQualifiedCapturesInFlightDrawableOnlyAfterArm() {
+        let layer = MacMeasuredMetalLayer()
+        let attemptA = UUID(), attemptB = UUID()
+
+        // 1. Pre-register at loadfile before videoAdvanceMs arms the qualified timestamp.
+        layer.prearmQualified(id: attemptA)
+        let inFlightCheckoutID = layer.debugCheckoutQualifiedOwnerID()
+        XCTAssertEqual(inFlightCheckoutID, attemptA)
+
+        // 2. Presentations before armQualified() must return false without consuming claim.
+        XCTAssertFalse(layer.debugDeliverQualifiedPresentation(
+            checkoutOwnerID: attemptA, presentedAt: 99.95, observedAt: 99.96))
+
+        // 3. Arm with armedAt = 100.0; presentations with presentedAt < armedAt are strictly rejected.
+        final class DeliveryBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(UUID, Double, Double)] = []
+            func append(_ item: (UUID, Double, Double)) { lock.withLock { items.append(item) } }
+            var snapshot: [(UUID, Double, Double)] { lock.withLock { items } }
+        }
+        let delivered = DeliveryBox()
+        layer.armQualified(id: attemptA, at: 100.0) { id, presentedAt, observedAt in
+            delivered.append((id, presentedAt, observedAt))
+        }
+        XCTAssertFalse(layer.debugDeliverQualifiedPresentation(
+            checkoutOwnerID: attemptA, presentedAt: 99.99, observedAt: 100.01))
+        XCTAssertTrue(delivered.snapshot.isEmpty)
+
+        // 4. First in-flight drawable checked out during pre-arm whose presentedAt >= armedAt claims once.
+        XCTAssertTrue(layer.debugDeliverQualifiedPresentation(
+            checkoutOwnerID: attemptA, presentedAt: 100.01, observedAt: 100.02))
+        let firstSnapshot = delivered.snapshot
+        XCTAssertEqual(firstSnapshot.count, 1)
+        XCTAssertEqual(firstSnapshot.first?.0, attemptA)
+        XCTAssertEqual(firstSnapshot.first?.1 ?? 0, 100.01, accuracy: 1e-6)
+        XCTAssertEqual(firstSnapshot.first?.2 ?? 0, 100.02, accuracy: 1e-6)
+
+        // 5. One-shot: subsequent presentations for attemptA are ignored.
+        XCTAssertFalse(layer.debugDeliverQualifiedPresentation(
+            checkoutOwnerID: attemptA, presentedAt: 100.05, observedAt: 100.06))
+        XCTAssertEqual(delivered.snapshot.count, 1)
+
+        // 6. Generation-scoped cancellation: cancelling old attemptA does not clear newer attemptB.
+        layer.prearmQualified(id: attemptB)
+        layer.cancelPrearmedQualified(id: attemptA)
+        XCTAssertEqual(layer.debugCheckoutQualifiedOwnerID(), attemptB)
+        layer.cancelPrearmedQualified(id: attemptB)
+        XCTAssertNil(layer.debugCheckoutQualifiedOwnerID())
+    }
     #endif
 
     @MainActor func testRawDiagnosticJoinIdentityCannotLeakAcrossNativeRetry() throws {

@@ -1968,6 +1968,152 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(unverifiedReason,"unverifiedNoRedirects")
     }
 
+    func testSingleOpenAudioAcceptsAbsentETagForLeg1WhileRejectingWeakETagAndPostLeg1Resume() async throws {
+        let url=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let payload=Data(repeating:66,count:8192)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+
+        // Single-open audio leg 1 accepts valid 206 + Content-Range + identity when ETag is absent (Bilibili UPOS mirrorbd/estgoss).
+        let absentFixture=VideoHandoffFixture(payload:payload,failure:.absentETag)
+        let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let observed=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:slot,videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:absentFixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertEqual(observed?.disposition,.playable)
+        XCTAssertEqual(observed?.phase,"verifiedInitializer")
+        XCTAssertEqual(observed?.status,206)
+        let proof=try XCTUnwrap(slot.freeze(deferredWinner:url.absoluteString))
+        let lease=try XCTUnwrap(proof.take(currentOwner:owner,deferredWinner:url,receipt:.init(admitted:[url])))
+        XCTAssertEqual(lease.descriptor.strongETag,"")
+
+        // Leg 1 consumes the already-open stream without If-Range; post-leg1 range resume MUST be refused without a strong ETag.
+        let consumed=OSAllocatedUnfairLock(initialState:false)
+        let transport=MPVOpenAudioRequestTransport(lease:lease,base:absentFixture,initial:true,
+            ownsRequest:{true},permitsNewRequest:{true},
+            usesInitialLease:{consumed.withLock{v in guard !v else{return false};v=true;return true}})
+        let req1=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),
+            headers:[:],ifRangeStrongETag:nil,forceIdentityEncoding:true,
+            requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        XCTAssertNil(req1.value(forHTTPHeaderField:"If-Range"))
+        let resp1=try await transport.start(request:req1).response() as? HTTPURLResponse
+        XCTAssertEqual(resp1?.statusCode,206)
+        let req2=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:4096,endInclusive:8191),
+            headers:[:],ifRangeStrongETag:nil,forceIdentityEncoding:true,
+            requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+        do {
+            _ = try await transport.start(request:req2).response()
+            XCTFail("Post-leg1 range resume without strong ETag must be rejected")
+        } catch is CancellationError {
+            // Expected fail-closed rejection
+        }
+        XCTAssertEqual(absentFixture.ranges,["bytes=0-"],"Absent-ETag audio route must never open a second upstream range leg")
+
+        // Present weak ETag is STILL strictly rejected as invalidIdentityOrETag.
+        let weakFixture=VideoHandoffFixture(payload:payload,failure:.weakETag)
+        let weakObserved=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
+            requiredBytes:1024,headers:[:],base:weakFixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertEqual(weakObserved?.disposition,.unconfirmed)
+        XCTAssertEqual(weakObserved?.phase,"spentUnconfirmed:invalidIdentityOrETag")
+
+        // Video open-range handoff (initialOnly == false) STILL requires a strong ETag.
+        let videoReject=OSAllocatedUnfairLock<String?>(initialState:nil)
+        let videoLease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:VideoHandoffFixture(payload:payload,failure:.absentETag),
+            authorization:auth,deadlineAt:CACurrentMediaTime()+1,initialOnly:false,
+            onRejection:{reason in videoReject.withLock{if $0==nil{$0=reason}}})
+        XCTAssertNil(videoLease)
+        XCTAssertEqual(videoReject.withLock{$0},"invalidIdentityOrETag")
+    }
+
+    func testVideoRelayPrefersDistinctHostBackupTightensSlowPrimaryHedgeAndDemotesSlowMirrors() {
+        let estgoss1=URL(string:"https://upos-sz-estgoss.bilivideo.com/v1.m4s?os=upos&a=1")!
+        let estgoss2=URL(string:"https://upos-sz-estgoss.bilivideo.com/v1.m4s?os=upos&a=2")!
+        let mirrorcos=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/v1.m4s?os=upos")!
+        let mirrorhw=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/v1.m4s?os=upos")!
+
+        // Distinct-host backup wins over same-host duplicate URL (prevents hedging estgoss against estgoss or mirrorbd against mirrorbd).
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.preferredBackupURL(
+                primaryURL: estgoss1,
+                approvedURLs: [estgoss1, estgoss2, mirrorcos],
+                isAutomaticSelection: true),
+            mirrorcos)
+        // Falls back to same-host alternate URL only when no distinct host exists.
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.preferredBackupURL(
+                primaryURL: estgoss1,
+                approvedURLs: [estgoss1, estgoss2],
+                isAutomaticSelection: true),
+            estgoss2)
+        // Manual mode never selects an automatic backup.
+        XCTAssertNil(
+            MPVStableVideoRangeRelay.preferredBackupURL(
+                primaryURL: estgoss1,
+                approvedURLs: [estgoss1, mirrorcos],
+                isAutomaticSelection: false))
+
+        // Slow/degraded primary with distinct-host backup tightens hedge delay to 100ms; healthy primary stays 150ms.
+        let scope=PlaybackCDNRouteHealthScope(networkClass:"wifi",protocolFamily:"automatic",networkGeneration:9)
+        let now=Date()
+        var model=PlaybackCDNRouteHealthModel()
+        for i in 0..<3 {
+            model.record(
+                PlaybackCDNRouteHealthSample(
+                    host:estgoss1.host!,networkClass:"wifi",recordedAt:now.addingTimeInterval(-Double(i+1)*10),
+                    succeeded:true,isStartup:true,
+                    slowStartup:450 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds,
+                    buffered:false,startupMilliseconds:450),
+                scope:scope,now:now)
+            model.record(
+                PlaybackCDNRouteHealthSample(
+                    host:mirrorcos.host!,networkClass:"wifi",recordedAt:now.addingTimeInterval(-Double(i+1)*10),
+                    succeeded:true,isStartup:true,
+                    slowStartup:125 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds,
+                    buffered:false,startupMilliseconds:125),
+                scope:scope,now:now)
+        }
+        let lookup:(String,PlaybackCDNRouteHealthScope)->PlaybackCDNRouteHealthSummary={host,s in
+            model.summary(host:host,scope:s,now:now)
+        }
+        XCTAssertTrue(model.summary(host:estgoss1.host!,scope:scope,now:now).isDegraded)
+        XCTAssertFalse(model.summary(host:mirrorcos.host!,scope:scope,now:now).isDegraded)
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
+                primaryURL:estgoss1,backupURL:mirrorcos,scope:scope,healthSummary:lookup),
+            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
+                primaryURL:mirrorcos,backupURL:mirrorhw,scope:scope,healthSummary:lookup),
+            MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds)
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
+                primaryURL:estgoss1,backupURL:estgoss2,scope:scope,healthSummary:lookup),
+            MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds)
+
+        // Route planner demotes degraded 450ms host below both trusted fast host (tier 0) and unproven mirror (tier 1).
+        let plan=MPVDeclaredAutoRoutePlan.resolve(
+            primary:estgoss1,backups:[mirrorhw,mirrorcos],
+            requestedPreference:.automatic,scope:scope,healthSummary:lookup,
+            isCellularNetwork:false,excludeBiliMCDN:true,now:now)
+        XCTAssertEqual(plan.orderedURLs,[mirrorcos,mirrorhw,estgoss1])
+
+        // Audio candidate planner diversifies distinct hosts across the leading clean band so duplicate-host
+        // declarations [hostA_1, hostA_2, hostB, hostC] do not starve an independent mirror out of the 3 concurrent slots.
+        let dupA1=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/a1.m4s?os=upos&k=1")!
+        let dupA2=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/a1.m4s?os=upos&k=2")!
+        let audioB=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/a1.m4s?os=upos")!
+        let audioC=URL(string:"https://upos-sz-mirroralib.bilivideo.com/a1.m4s?os=upos")!
+        let audioStream=DASHStream(id:30280,url:dupA1,backupURLs:[dupA2,audioB,audioC],bandwidth:128_000,codecs:"mp4a.40.2")
+        let audioPlan=MPVDeclaredAudioCandidatePlanner.plan(
+            selectedStream:audioStream,selectedURL:dupA1,advertised:[audioStream],
+            isAutomaticSelection:true,scope:scope,knownFailedHosts:[],
+            preferredHealthyVideoHost:dupA1.host,
+            healthSummary:{host,_ in .empty(host:host)},
+            isCellularNetwork:false,excludeBiliMCDN:true,now:now)
+        XCTAssertEqual(audioPlan.runnableURLs,[dupA1,audioB,audioC,dupA2])
+    }
+
     func testSingleOpenAudioAdmitsPermittedPartnerRedirectAndResumesPostAcceptance() async throws {
         let url=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio.m4s?deadline=4100000000")!
         let partnerURL=URL(string:"https://edge-01.yirujs.com/audio.m4s?deadline=4100000000")!
@@ -3753,7 +3899,7 @@ private final class StartupLegRecorder: @unchecked Sendable {
 }
 
 private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Sendable {
-    enum Failure:Sendable,Equatable {case foreignURL,weakETag,partialRange,empty,oversized,negativeStatus,forbidden,unavailable,shortEOF,transportError,stallHeader,partialBodyAfterInitializer,audioCapExceeded}
+    enum Failure:Sendable,Equatable {case foreignURL,weakETag,absentETag,partialRange,empty,oversized,negativeStatus,forbidden,unavailable,shortEOF,transportError,stallHeader,partialBodyAfterInitializer,audioCapExceeded}
     let payload:Data
     let failure:Failure?
     let observedNoRedirects:Bool?
@@ -3798,11 +3944,15 @@ private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Senda
         let responseURL = failure == .foreignURL
             ? URL(string:"https://upos-sz-mirrorhw.bilivideo.com/foreign")!
             : (customResponderURL ?? request.url!)
+        var headerFields:[String:String]=[
+            "Content-Range":"bytes 0-\(failure == .partialRange ? payload.count-2:payload.count-1)/\(payload.count)",
+            "Content-Length":"\(failure == .partialRange ? payload.count-1:payload.count)",
+            "Location":"https://unapproved.invalid/fixture"]
+        if failure != .absentETag {
+            headerFields["ETag"] = failure == .weakETag ? "W/\"video-proof\"":"\"video-proof\""
+        }
         let response=HTTPURLResponse(url:responseURL,
-            statusCode:failure == .negativeStatus ? 302:(failure == .forbidden ? 403:(failure == .unavailable ? 503:206)),httpVersion:"HTTP/1.1",headerFields:[
-                "Content-Range":"bytes 0-\(failure == .partialRange ? payload.count-2:payload.count-1)/\(payload.count)",
-                "ETag":failure == .weakETag ? "W/\"video-proof\"":"\"video-proof\"",
-                "Location":"https://unapproved.invalid/fixture"])!
+            statusCode:failure == .negativeStatus ? 302:(failure == .forbidden ? 403:(failure == .unavailable ? 503:206)),httpVersion:"HTTP/1.1",headerFields:headerFields)!
         let chunks:AsyncThrowingStream<Data,Error>
         if let beforeTailRead {
             let reads=OSAllocatedUnfairLock(initialState:0)

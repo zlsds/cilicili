@@ -71,6 +71,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     }
     private let observationLock=NSLock()
     private var observation:(UUID,@Sendable(UUID,CFTimeInterval)->Void)?
+    private var prearmedQualifiedID:UUID?
     private var qualifiedObservation:(UUID,Double,@Sendable(UUID,Double,Double)->Void)?
     private var rawObservation: (state: MacRawDrawableObservation, handler: @Sendable(MacRawDrawableObservation.Sample)->Void)?
     private var statsID:UUID?
@@ -92,8 +93,23 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             ge60Count=0
         }
     }
+    func prearmQualified(id:UUID){
+        observationLock.withLock{
+            prearmedQualifiedID=id
+            if qualifiedObservation?.0 != id { qualifiedObservation=nil }
+        }
+    }
     func armQualified(id:UUID,at:Double,handler:@escaping @Sendable(UUID,Double,Double)->Void){
-        observationLock.withLock{qualifiedObservation=(id,at,handler)}
+        observationLock.withLock{
+            prearmedQualifiedID=id
+            qualifiedObservation=(id,at,handler)
+        }
+    }
+    func cancelPrearmedQualified(id:UUID){
+        observationLock.withLock{
+            if prearmedQualifiedID==id { prearmedQualifiedID=nil }
+            if qualifiedObservation?.0==id { qualifiedObservation=nil }
+        }
     }
     func armRaw(id: UUID, at: Double, handler: @escaping @Sendable(MacRawDrawableObservation.Sample)->Void) {
         observationLock.withLock { rawObservation = (.init(id:id,armedAt:at),handler) }
@@ -108,13 +124,38 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     func debugRawObservationTicket() -> MacRawDrawableObservation.Ticket? {
         observationLock.withLock { rawObservation?.state.ticket }
     }
+    func debugCheckoutQualifiedOwnerID() -> UUID? {
+        observationLock.withLock { qualifiedObservation?.0 ?? prearmedQualifiedID }
+    }
+    @discardableResult
+    func debugDeliverQualifiedPresentation(checkoutOwnerID: UUID, presentedAt: Double, observedAt: Double) -> Bool {
+        guard presentedAt.isFinite, presentedAt > 0 else { return false }
+        let qualified: (UUID, @Sendable (UUID, Double, Double) -> Void)? = observationLock.withLock {
+            guard let current = self.qualifiedObservation,
+                  current.0 == checkoutOwnerID,
+                  StartupDrawableQualification.acceptsDrawable(
+                      presentedAt: presentedAt,
+                      armedAt: current.1,
+                      observedAt: observedAt)
+            else { return nil }
+            self.qualifiedObservation = nil
+            if self.prearmedQualifiedID == checkoutOwnerID { self.prearmedQualifiedID = nil }
+            return (current.0, current.2)
+        }
+        if let (id, callback) = qualified {
+            callback(id, presentedAt, observedAt)
+            return true
+        }
+        return false
+    }
     #endif
     func cancelQualified(){
-        observationLock.withLock{qualifiedObservation=nil;rawObservation=nil}
+        observationLock.withLock{prearmedQualifiedID=nil;qualifiedObservation=nil;rawObservation=nil}
     }
     func clear(){
         observationLock.withLock{
             observation=nil
+            prearmedQualifiedID=nil
             qualifiedObservation=nil
             rawObservation=nil
             statsID=nil
@@ -146,7 +187,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         let captured=observationLock.withLock{
             let checkoutAt = rawObservation != nil ? CACurrentMediaTime():0
             if let rawObservation, !rawObservation.state.acceptsCheckout(at:checkoutAt) { self.rawObservation=nil }
-            return (statsID,qualifiedObservation,rawObservation?.state.ticket,checkoutAt)
+            return (statsID,qualifiedObservation?.0 ?? prearmedQualifiedID,rawObservation?.state.ticket,checkoutAt)
         }
         guard captured.0 != nil || captured.1 != nil || captured.2 != nil else{return drawable}
         drawable.addPresentedHandler{[weak self] presented in
@@ -167,10 +208,11 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
                     self.lastPresentedTime=ts;self.presentedCount+=1
                     if let current=self.observation,current.0==id{normal=(id,current.1);self.observation=nil}
                 }
-                if let snapshot=captured.1,let current=self.qualifiedObservation,
-                   current.0==snapshot.0,current.1==snapshot.1,
+                if let ownerID=captured.1,let current=self.qualifiedObservation,
+                   current.0==ownerID,
                    StartupDrawableQualification.acceptsDrawable(presentedAt:ts,armedAt:current.1,observedAt:observedAt){
                     qualified=(current.0,current.2);self.qualifiedObservation=nil
+                    if self.prearmedQualifiedID==ownerID { self.prearmedQualifiedID=nil }
                 }
                 var raw: ([MacRawDrawableObservation.Sample], @Sendable(MacRawDrawableObservation.Sample)->Void)?
                 if let capturedTicket=captured.2,var current=self.rawObservation,current.state.ticket==capturedTicket {

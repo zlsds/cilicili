@@ -5914,7 +5914,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 return true
             }
 
-            if let initial=referenceRound,let context,let ownerPlayer=viewModel,
+            if Self.shouldExecuteReferenceDASHRound(
+                hasReferenceRound: referenceRound != nil,
+                isReferenceProgressive: referenceProgressive
+            ), let initial=referenceRound,let context,let ownerPlayer=viewModel,
                let fence=ownerPlayer.referenceOwnerFence(for:self,tracksPlaybackIntent:false) {
                 let initialColdProof=source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized
                 let ownerCurrent:@MainActor @Sendable(MacDeclaredPlaybackPlan)->Bool={[weak self,weak ownerPlayer,weak context] plan in
@@ -5977,7 +5980,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     case .noVideoDeclaration:throw PlayerEngineError.unsupportedMedia
                     }
                 }
-            }else if referenceRound != nil{
+            }else if Self.shouldExecuteReferenceDASHRound(
+                hasReferenceRound: referenceRound != nil,
+                isReferenceProgressive: referenceProgressive
+            ){
                 try failRetiredPreparationOwner("referencePresentationOwnerMissing")
             }
             if referenceRound==nil,let relay = startedRelay, let relayTask = relayStartTask {
@@ -8835,6 +8841,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 && UIApplication.shared.applicationState == .active,
             isAudioOnly: source?.playbackContentMode == .audioOnly,
             isEOFOrStatic: isEOFReached)
+    }
+
+    nonisolated static func shouldExecuteReferenceDASHRound(
+        hasReferenceRound: Bool,
+        isReferenceProgressive: Bool
+    ) -> Bool {
+        hasReferenceRound && !isReferenceProgressive
     }
 
     private func deactivateAudioSessionIfPossible(immediate: Bool = false) {

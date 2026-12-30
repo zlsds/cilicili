@@ -1530,7 +1530,9 @@ struct VideoDetailView: View {
             performanceContext: .video(resolvedSeed),
             lifecycleActions: PlaybackDetailPageLifecycleActions(
                 onAppear: {
-                    guard let viewModel = holder.viewModel else { return }
+                    guard let viewModel = holder.viewModel,
+                        viewModel.isRouteVisibleForPlaybackReturn == nil
+                    else { return }
                     let generation = viewModel.navigationLifecycleGeneration
                     Task { await viewModel.resumePlaybackAfterCoveredNavigationIfNeeded(expectedGeneration: generation) }
                 },

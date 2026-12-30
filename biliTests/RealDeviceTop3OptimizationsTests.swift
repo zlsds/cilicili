@@ -247,6 +247,137 @@ final class RealDeviceTop3OptimizationsTests: XCTestCase {
         vm.markExitingVideoDetailRoute(); vm.finishPlaybackStopAfterNavigationTransition()
         XCTAssertNil(vm.stablePlayerViewModel); XCTAssertEqual(engine.stopCallCount, 1)
     }
+
+    func testInteractiveEdgeSwipeBackVisibilityPolicyBlocksWhileTransitionCoordinatorActive() {
+        // Mid-interactive-pop: UIKit already places B as topViewController and sets isViewActive = true,
+        // but transitionCoordinator / nav.transitionCoordinator is non-nil. Must NOT report visible for return!
+        XCTAssertFalse(
+            VideoDetailRouteVisibilityPolicy.isRouteVisibleForPlaybackReturn(
+                isViewActive: true,
+                hasWindow: true,
+                hasTransitionCoordinator: true,
+                hasNavigationTransitionCoordinator: false,
+                hasNavigationController: true,
+                isTopViewController: true,
+                isMovingFromParent: false,
+                isBeingDismissed: false,
+                isRemovedOrLeavingNavigationHierarchy: false))
+        XCTAssertFalse(
+            VideoDetailRouteVisibilityPolicy.isRouteVisibleForPlaybackReturn(
+                isViewActive: true,
+                hasWindow: true,
+                hasTransitionCoordinator: false,
+                hasNavigationTransitionCoordinator: true,
+                hasNavigationController: true,
+                isTopViewController: true,
+                isMovingFromParent: false,
+                isBeingDismissed: false,
+                isRemovedOrLeavingNavigationHierarchy: false))
+        // Once transition completes (both transition coordinators are nil), top route B is visible for return.
+        XCTAssertTrue(
+            VideoDetailRouteVisibilityPolicy.isRouteVisibleForPlaybackReturn(
+                isViewActive: true,
+                hasWindow: true,
+                hasTransitionCoordinator: false,
+                hasNavigationTransitionCoordinator: false,
+                hasNavigationController: true,
+                isTopViewController: true,
+                isMovingFromParent: false,
+                isBeingDismissed: false,
+                isRemovedOrLeavingNavigationHierarchy: false))
+        // Standalone/modal host without UINavigationController remains visible when active and not dismissing.
+        XCTAssertTrue(
+            VideoDetailRouteVisibilityPolicy.isRouteVisibleForPlaybackReturn(
+                isViewActive: true,
+                hasWindow: true,
+                hasTransitionCoordinator: false,
+                hasNavigationTransitionCoordinator: false,
+                hasNavigationController: false,
+                isTopViewController: nil,
+                isMovingFromParent: false,
+                isBeingDismissed: false,
+                isRemovedOrLeavingNavigationHierarchy: false))
+    }
+
+    @MainActor func testInteractivePopBackBlocksPrematureReturnPreservesCancelledTopAndHandsOffCleanly() async {
+        RelatedVideoSuspendedPlaybackRegistry.shared.reset()
+        defer { RelatedVideoSuspendedPlaybackRegistry.shared.reset() }
+        let (vmB, engineB, playerB) = makeDetailViewModel(bvid: "BV157ydz5ELt")
+        let (vmC, engineC, playerC) = makeDetailViewModel(bvid: "BV1Ygy7zvEBj")
+        defer {
+            vmB.stopPlaybackForDeallocation()
+            vmC.stopPlaybackForDeallocation()
+        }
+        vmB.libraryStore.setAutoPictureInPictureOnExitEnabled(false)
+        vmC.libraryStore.setAutoPictureInPictureOnExitEnabled(false)
+
+        var isInteractiveTransitionActive = false
+        var topRouteIsB = false
+        vmB.isRouteVisibleForPlaybackReturn = {
+            VideoDetailRouteVisibilityPolicy.isRouteVisibleForPlaybackReturn(
+                isViewActive: topRouteIsB,
+                hasWindow: true,
+                hasTransitionCoordinator: isInteractiveTransitionActive,
+                hasNavigationTransitionCoordinator: isInteractiveTransitionActive,
+                hasNavigationController: true,
+                isTopViewController: topRouteIsB,
+                isMovingFromParent: false,
+                isBeingDismissed: false,
+                isRemovedOrLeavingNavigationHierarchy: false)
+        }
+
+        // B -> C: suspend B, activate C.
+        ActivePlaybackCoordinator.shared.activate(playerB)
+        vmB.markRelatedVideoNavigation()
+        vmB.stopPlaybackForNavigation()
+        vmB.finishPlaybackStopAfterNavigationTransition()
+        ActivePlaybackCoordinator.shared.activate(playerC)
+        XCTAssertTrue(ActivePlaybackCoordinator.shared.isActive(playerC))
+        XCTAssertEqual(engineB.stopCallCount, 0)
+        XCTAssertTrue(vmB.isPlaybackInvalidatedForNavigation)
+        XCTAssertTrue(vmB.isAwaitingRelatedVideoReturnPlayback)
+
+        // (a) Interactive edge-swipe starts: UIKit sets topViewController = B while transitionCoordinator != nil.
+        isInteractiveTransitionActive = true
+        topRouteIsB = true
+        vmC.markExitingVideoDetailRoute()
+        await vmB.resumePlaybackAfterCoveredNavigationIfNeeded()
+        // B must NOT hijack playback or consume its pending return flags mid-swipe; C remains active!
+        XCTAssertTrue(vmB.isPlaybackInvalidatedForNavigation)
+        XCTAssertTrue(vmB.isAwaitingRelatedVideoReturnPlayback)
+        XCTAssertTrue(ActivePlaybackCoordinator.shared.isActive(playerC))
+        XCTAssertFalse(ActivePlaybackCoordinator.shared.isActive(playerB))
+
+        // (b) Cancelled interactive pop: C clears exiting flag and keeps playing smoothly.
+        isInteractiveTransitionActive = false
+        topRouteIsB = false
+        vmC.clearExitingVideoDetailRoute()
+        XCTAssertNotNil(vmC.stablePlayerViewModel)
+        XCTAssertEqual(engineC.stopCallCount, 0)
+        XCTAssertTrue(ActivePlaybackCoordinator.shared.isActive(playerC))
+
+        // (c) Committed pop: C tears down synchronously in transition completion BEFORE B's viewDidAppear resume.
+        isInteractiveTransitionActive = true
+        topRouteIsB = true
+        vmC.markExitingVideoDetailRoute()
+        vmC.stopPlaybackForNavigation()
+        vmC.finishPlaybackStopAfterNavigationTransition()
+        XCTAssertEqual(engineC.stopCallCount, 1)
+        XCTAssertNil(vmC.stablePlayerViewModel)
+
+        // Transition finishes: B's viewDidAppear runs with transitionCoordinator == nil and cleanly resumes.
+        isInteractiveTransitionActive = false
+        await vmB.resumePlaybackAfterCoveredNavigationIfNeeded()
+        XCTAssertFalse(vmB.isPlaybackInvalidatedForNavigation)
+        XCTAssertFalse(vmB.isAwaitingRelatedVideoReturnPlayback)
+        XCTAssertNotNil(vmB.stablePlayerViewModel)
+        XCTAssertEqual(engineB.stopCallCount, 0)
+        XCTAssertTrue(ActivePlaybackCoordinator.shared.isActive(playerB))
+
+        // Defense in depth: a late/redundant stop on already-popped playerC must never deactivate newly active playerB.
+        playerC.stop()
+        XCTAssertTrue(ActivePlaybackCoordinator.shared.isActive(playerB))
+    }
     @MainActor private func makeDetailViewModel(bvid: String) -> (
         VideoDetailViewModel, PlayerLifecycleEngineSpy, PlayerStateViewModel
     ) {

@@ -1674,13 +1674,34 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
                 PlaybackCDNRegionalPreference.canPreferSparseHealth(lookupHealth(($0.host ?? "").lowercased()))
             }
         }
+        // Diversify distinct hosts across the clean non-demoted prefix so duplicate-host
+        // declarations (e.g. [hostA_1, hostA_2, hostB, hostC]) do not waste concurrent
+        // audio precheck slots on the exact same slow/failing host.
+        let cleanLeading = Self.prioritizeDistinctHosts(tier0Common + orderedTrustedClean + regionalNeutral)
         // Keep all clean declared routes ahead of PCDN/MCDN routes so
         // MPVAudioStartupPrecheck's clean-wave guard never serializes a
         // clean route behind an intervening PCDN/302/os=mcdn candidate.
         return Plan(
-            runnableURLs: tier0Common + orderedTrustedClean + regionalNeutral
+            runnableURLs: cleanLeading
                 + tier3DemotedClean + tier4UnprovenMCDN + tier5DemotedMCDN,
             knownFailedURLs: knownFailed)
+    }
+
+    private static func prioritizeDistinctHosts(_ urls: [URL]) -> [URL] {
+        guard urls.count > 1 else { return urls }
+        var seenHosts = Set<String>()
+        var firstPerHost: [URL] = []
+        var duplicates: [URL] = []
+        firstPerHost.reserveCapacity(urls.count)
+        for url in urls {
+            let host = (url.host ?? "").lowercased()
+            if !host.isEmpty, seenHosts.insert(host).inserted {
+                firstPerHost.append(url)
+            } else {
+                duplicates.append(url)
+            }
+        }
+        return firstPerHost + duplicates
     }
 }
 
