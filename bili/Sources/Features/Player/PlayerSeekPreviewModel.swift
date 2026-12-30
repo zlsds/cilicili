@@ -510,21 +510,21 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
         }
     }
     /// Visible chapter cards consume the same metadata, decoded sprite keys
-    /// and bounded cropped-frame cache as the scrubber. Never create a scrub
-    /// session or an independent metadata request just to render a shelf.
+    /// and bounded cropped-frame cache as the scrubber. Foreground chapter
+    /// thumbnails are user-requested on demand and must work even when paused,
+    /// on cellular, on AVPlayer, or immediately after playback starts.
     func chapterFrame(
         api: BiliAPIClient?, context: PlayerSeekPreviewContext, time: TimeInterval, player: PlayerStateViewModel,
         isDemandCurrent: @MainActor () -> Bool
     ) async -> UIImage? {
         guard !Task.isCancelled, presentation == nil, !player.isTerminated,
-            player.hasPresentedPlayback, time.isFinite, time >= 0, isDemandCurrent() else { return nil }
+            time.isFinite, time >= 0, isDemandCurrent() else { return nil }
         let network = NetworkPathSnapshot.shared.networkGeneration
         let binding = player.engineBindingRevision
         if let api {
-            if metadataContext != context {
-                warmIfEligible(api: api, context: context, player: player)
-            } else if case .idle = metadataState {
-                warmIfEligible(api: api, context: context, player: player)
+            resetMetadataContextIfNeeded(context)
+            if case .idle = metadataState {
+                scheduleMetadataLoad(api: api, context: context, warming: false, foregroundChapterDemand: true)
             }
         }
         if metadataContext == context, let pending = metadataLoadTask { await pending.value }
@@ -539,11 +539,8 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
         var sprite = await RemoteImageCache.shared.image(for: tile.sourceURL, scale: 1, targetPixelSize: nil)
         guard isCurrent() else { return nil }
         if sprite == nil {
-            // Only visible card demand may use the shared cache loader, and
-            // only while the same readiness/buffer gate permits extra traffic.
-            guard player.canWarmSeekPreview else { return nil }
             sprite = await RemoteImageCache.shared.load(
-                url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .prefetch)
+                url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .visible)
         }
         guard isCurrent(), let sprite else { return nil }
         if let cached = frameCache[tile] { return cached }
@@ -591,11 +588,12 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
         }
     }
     private func scheduleMetadataLoad(api: BiliAPIClient, context: PlayerSeekPreviewContext, warming: Bool = false,
+        foregroundChapterDemand: Bool = false,
         warmTimeIfEligible: @escaping @MainActor () -> TimeInterval? = { nil }) {
         metadataLoadGeneration &+= 1
         let generation = metadataLoadGeneration
         metadataState = .waiting
-        let delay = warming ? 0 : Self.metadataDelayNanoseconds(for: activeSource)
+        let delay = (warming || foregroundChapterDemand) ? 0 : Self.metadataDelayNanoseconds(for: activeSource)
         record("preview source=\(activeSource?.rawValue ?? "-") state=waiting")
         metadataLoadTask = Task(priority: warming ? .utility : .userInitiated) { @MainActor [weak self, api, context] in
             do {
@@ -603,6 +601,7 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
                 guard let self, !Task.isCancelled, self.metadataLoadGeneration == generation,
                     self.metadataContext == context else { return }
                 guard (self.activeContext == context && self.presentation != nil)
+                    || foregroundChapterDemand
                     || (self.warmMetadata && warmTimeIfEligible() != nil) else {
                     if self.warmMetadata { self.cancelWarmup() }
                     return

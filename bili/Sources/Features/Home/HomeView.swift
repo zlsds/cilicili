@@ -236,9 +236,42 @@ nonisolated enum HomeTopBannerPresentationPolicy {
     }
 }
 
+nonisolated enum HomePadRefreshButtonPlacement: String, CaseIterable, Identifiable, Codable, Sendable {
+    case topBar
+    case floating
+
+    static let storageKey = "cc.bili.home.padRefreshButtonPlacement.v1"
+    static let defaultValue: Self = .topBar
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .topBar: "顶栏右侧"
+        case .floating: "右下角悬浮"
+        }
+    }
+
+    static func normalized(_ rawValue: String?) -> Self {
+        rawValue.flatMap(Self.init(rawValue:)) ?? defaultValue
+    }
+
+    static func stored(in defaults: UserDefaults = .standard) -> Self {
+        normalized(defaults.string(forKey: storageKey))
+    }
+}
+
 nonisolated enum HomeFloatingRefreshPolicy {
-    static func showsFloatingRefreshButton(userInterfaceIdiom: UIUserInterfaceIdiom) -> Bool {
-        userInterfaceIdiom == .pad
+    static func showsFloatingRefreshButton(
+        userInterfaceIdiom: UIUserInterfaceIdiom,
+        placement: HomePadRefreshButtonPlacement = .defaultValue
+    ) -> Bool {
+        userInterfaceIdiom == .pad && placement == .floating
+    }
+    static func showsTopBarRefreshButton(
+        userInterfaceIdiom: UIUserInterfaceIdiom,
+        placement: HomePadRefreshButtonPlacement = .defaultValue
+    ) -> Bool {
+        userInterfaceIdiom == .pad && placement == .topBar
     }
     static func hidesLastSeenMarkerCard(userInterfaceIdiom: UIUserInterfaceIdiom) -> Bool {
         userInterfaceIdiom == .pad || userInterfaceIdiom == .phone
@@ -350,6 +383,7 @@ struct HomeView: View {
     @Environment(\.defaultHomePageOption) private var defaultHomePageOption
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.usesDuoVerticalBar) private var usesDuoVerticalBar
+    @AppStorage(HomePadRefreshButtonPlacement.storageKey) private var padRefreshButtonPlacement: HomePadRefreshButtonPlacement = .defaultValue
     let launchConfiguration: HomeFeedLaunchConfiguration
     let actionStore: HomeFeedScreenActionStore
     private let viewModel: HomeViewModel
@@ -501,10 +535,12 @@ struct HomeView: View {
                     }
                 }
             }
-        }.contentMargins(.top, 12, for: .scrollContent)
+        }.contentMargins(.top, idiom == .pad ? 4 : 12, for: .scrollContent)
             .safeAreaPadding(.top, usesDuoVerticalBar ? RootFloatingFeedTitleLayout.inlineTopSafeAreaPadding : 0)
             .overlay(alignment: .bottomTrailing) {
-                if isFeedPage && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom) {
+                if isFeedPage && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(
+                    userInterfaceIdiom: idiom, placement: padRefreshButtonPlacement)
+                {
                     let isCompactWidth = horizontalSizeClass == .compact
                     HomeFloatingRefreshOverlayButton(
                         viewModel: activeViewModel,
@@ -533,6 +569,18 @@ struct HomeView: View {
                     actions: topBarActions, liveViewModel: activeSelection == .live ? liveFeedHolder.viewModel : nil,
                     dailyPicksViewModel: activeSelection == .dailyPicks ? dailyPicksHolder.viewModel : nil,
                     usesDuoVerticalBar: usesDuoVerticalBar,
+                    showsFeedRefreshButton: isFeedPage && HomeFloatingRefreshPolicy.showsTopBarRefreshButton(
+                        userInterfaceIdiom: idiom, placement: padRefreshButtonPlacement),
+                    isRefreshingFeed: activeViewModel.isRefreshing || activeViewModel.isUserRefreshing,
+                    feedRefreshAccessibilityLabel: activeViewModel.mode == .popular ? "刷新热门" : "刷新推荐",
+                    onRefreshFeed: {
+                        Task {
+                            if !activeActionStore.scroll.isAtTop {
+                                activeActionStore.scroll.requestScrollToTop(animated: true)
+                            }
+                            await activeViewModel.refreshFromUserPull()
+                        }
+                    },
                     onRefreshLive: { Task { await liveFeedHolder.refresh() } }, onSelect: selectPage,
                     onOpenPortraitStream: launchConfiguration.onOpenPortraitStream,
                     channelMotion: usesPager ? channelMotion : nil, pagerTitles: pagerTitles)
@@ -724,7 +772,8 @@ struct HomeFeedScreenContent: View {
         }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }
             .overlay(alignment: .bottomTrailing) {
                 if showsFloatingRefreshButton
-                    && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom)
+                    && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(
+                        userInterfaceIdiom: idiom, placement: HomePadRefreshButtonPlacement.stored())
                 {
                     let isCompactWidth = horizontalSizeClass == .compact
                     HomeFloatingRefreshOverlayButton(

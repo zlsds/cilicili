@@ -222,9 +222,13 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
 
     @MainActor func testUserRefreshDoublesBatchCountAndFloatingRefreshIsPadOnly() async throws {
         XCTAssertEqual(HomeViewModel.userRefreshRecommendationCount, 20)
-        XCTAssertTrue(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .pad))
+        XCTAssertFalse(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .pad))
+        XCTAssertTrue(HomeFloatingRefreshPolicy.showsTopBarRefreshButton(userInterfaceIdiom: .pad))
+        XCTAssertTrue(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .pad, placement: .floating))
+        XCTAssertFalse(HomeFloatingRefreshPolicy.showsTopBarRefreshButton(userInterfaceIdiom: .pad, placement: .floating))
         XCTAssertTrue(HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: .pad))
         XCTAssertFalse(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .phone))
+        XCTAssertFalse(HomeFloatingRefreshPolicy.showsTopBarRefreshButton(userInterfaceIdiom: .phone))
         XCTAssertTrue(HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: .phone))
 
         await BiliAPIResponseMemoryCache.shared.clear()

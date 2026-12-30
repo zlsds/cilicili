@@ -4345,6 +4345,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             progressReporter: progressReporter,
             historyVideo: overlaySnapshot.recordsPlaybackHistory ? overlaySnapshot.historyVideo : nil,
             historyCID: overlaySnapshot.historyCID, historyDuration: overlaySnapshot.historyDuration,
+            previewVideo: overlaySnapshot.historyVideo,
+            previewCID: overlaySnapshot.selectedCID ?? overlaySnapshot.historyVideo.cid,
             configuration: configuration, isPictureInPictureEnabled: effectivePictureInPictureEnabled,
             videoGravity: viewModel.videoAspectMode.videoGravity, holdCurrentFrameForSeek: holdCurrentFrameForSeek,
             prepareUserSeekWarmup: prepareUserSeekWarmupIfNeeded,

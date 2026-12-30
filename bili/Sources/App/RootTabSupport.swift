@@ -29,7 +29,7 @@ enum AppTab: String, CaseIterable, Codable, Identifiable, Hashable {
     var unselectedSystemImage: String {
         switch self {
         case .home: "house"
-        case .dynamic: "safari"
+        case .dynamic: "rectangle.stack"
         case .favorites: "star"
         case .messages: "bell"
         case .watchLater: "clock.badge.checkmark"
@@ -42,7 +42,7 @@ enum AppTab: String, CaseIterable, Codable, Identifiable, Hashable {
     var selectedSystemImage: String {
         switch self {
         case .home: "house.fill"
-        case .dynamic: "safari.fill"
+        case .dynamic: "rectangle.stack.fill"
         case .favorites: "star.fill"
         case .messages: "bell.fill"
         case .watchLater: "clock.badge.checkmark.fill"
@@ -261,29 +261,19 @@ struct BottomBarBackButton: View {
     }
 }
 
+nonisolated enum NavigationBackButtonPlacementPolicy {
+    /// Decision 1: Secondary navigation pages use the system top navigation bar back button
+    /// and native iOS 26/27 interactive swipe-back rather than hiding it for a bottom-bar back button.
+    static let usesNativeTopNavigationBackButton = true
+}
+
 private struct BottomBarBackButtonModifier: ViewModifier {
     let isEnabled: Bool
     let showsToolbar: Bool
     let allowsHistoryMenu: Bool
     let onBack: (() -> Void)?
     func body(content: Content) -> some View {
-        if isEnabled {
-            content.navigationBarBackButtonHidden(true).toolbar {
-                if showsToolbar {
-                    ToolbarItem(placement: .bottomBar) {
-                        BottomBarBackButton(allowsHistoryMenu: allowsHistoryMenu, onBack: onBack)
-                    }
-                    ToolbarSpacer(.flexible, placement: .bottomBar)
-                }
-            }.toolbarBackground(.automatic, for: .bottomBar).toolbarVisibility(
-                showsToolbar ? .visible : .automatic, for: .bottomBar
-            ).nativeBottomScrollEdgeBlur(isEnabled: showsToolbar).background {
-                VideoDetailSystemBackGestureBridge(onNavigationGestureBegan: {}, allowsSingleControllerNavigation: false)
-                    .frame(width: 0, height: 0).allowsHitTesting(false)
-            }
-        } else {
-            content
-        }
+        content
     }
 }
 

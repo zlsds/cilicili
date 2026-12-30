@@ -79,8 +79,8 @@ final class AppleHIGPartTwoNavigationAndGlassTests: XCTestCase {
         }
         XCTAssertEqual(AppTab.home.unselectedSystemImage, "house")
         XCTAssertEqual(AppTab.home.selectedSystemImage, "house.fill")
-        XCTAssertEqual(AppTab.dynamic.unselectedSystemImage, "safari")
-        XCTAssertEqual(AppTab.dynamic.selectedSystemImage, "safari.fill")
+        XCTAssertEqual(AppTab.dynamic.unselectedSystemImage, "rectangle.stack")
+        XCTAssertEqual(AppTab.dynamic.selectedSystemImage, "rectangle.stack.fill")
         XCTAssertEqual(AppTab.mine.unselectedSystemImage, "person")
         XCTAssertEqual(AppTab.mine.selectedSystemImage, "person.fill")
         XCTAssertEqual(AppTab.history.unselectedSystemImage, "clock")

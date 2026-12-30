@@ -58,10 +58,16 @@ final class AppleHIGPartThreePlayerAndSheetsTests: XCTestCase {
         XCTAssertEqual(VideoDetailCoinSheetState.resolve(currentCoinCount: 1), .available(remaining: 1))
         XCTAssertEqual(VideoDetailCoinSheetState.resolve(currentCoinCount: 2), .alreadyFull)
         XCTAssertEqual(VideoDetailCoinSheetState.resolve(currentCoinCount: 3), .alreadyFull)
-        XCTAssertNotNil(UIImage(systemName: BiliCoinSymbol.outline))
-        XCTAssertNotNil(UIImage(systemName: BiliCoinSymbol.filled))
+        XCTAssertEqual(BiliCoinSymbol.outline, "BiliCoin")
+        XCTAssertEqual(BiliCoinSymbol.filled, "BiliCoinFill")
+        XCTAssertTrue(BiliCoinSymbol.isCoinSymbol(BiliCoinSymbol.outline))
+        XCTAssertTrue(BiliCoinSymbol.isCoinSymbol(BiliCoinSymbol.filled))
+        XCTAssertFalse(BiliCoinSymbol.isCoinSymbol("hand.thumbsup"))
+        XCTAssertNotNil(UIImage(named: BiliCoinSymbol.outline))
+        XCTAssertNotNil(UIImage(named: BiliCoinSymbol.filled))
         XCTAssertFalse(BiliCoinSymbol.outline.contains("bitcoin"))
         XCTAssertFalse(BiliCoinSymbol.filled.contains("bitcoin"))
+        XCTAssertNotEqual(BiliCoinSymbol.outline, "c.circle")
     }
 
     @MainActor func testSubtitleLayerRespectsSystemCaptionCharacterSize() {

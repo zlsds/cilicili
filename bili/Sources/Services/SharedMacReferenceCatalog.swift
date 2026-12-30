@@ -2171,6 +2171,18 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         try await postInteraction("/x/web-interface/archive/like", body, EmptyBiliPayload.self, auth: auth).checkCode()
     }
 
+    func addToWatchLater(aid: Int?, bvid: String?, expectedAuth auth: BiliAccountCredentialSnapshot) async throws {
+        var body: [String: String] = ["cross_domain": "true", "source": "web_normal"]
+        if let aid, aid > 0 {
+            body["aid"] = String(aid)
+        } else if let trimmed = bvid?.trimmedNil {
+            body["bvid"] = trimmed
+        } else {
+            throw CatalogError.rejected
+        }
+        try await postInteraction("/x/v2/history/toview/add", body, EmptyBiliPayload.self, auth: auth).checkCode()
+    }
+
     func addVideoCoin(aid: Int, count: Int, selectLike: Bool, expectedAuth auth: BiliAccountCredentialSnapshot)
         async throws -> Bool? {
         guard aid > 0, (1...2).contains(count) else { throw CatalogError.rejected }

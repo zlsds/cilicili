@@ -739,12 +739,14 @@ struct LowThresholdPullToRefreshBridge: UIViewRepresentable {
 
 private struct HomeFeedBottomSafeAreaPadding: ViewModifier {
     let isRegularWidth: Bool
+    @AppStorage(HomePadRefreshButtonPlacement.storageKey) private var padRefreshButtonPlacement: HomePadRefreshButtonPlacement = .defaultValue
     @ViewBuilder func body(content: Content) -> some View {
         if isRegularWidth {
             content.safeAreaPadding(
                 .bottom,
                 HomeFloatingRefreshPolicy.showsFloatingRefreshButton(
-                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) ? 84 : 20)
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                    placement: padRefreshButtonPlacement) ? 84 : 20)
         } else {
             content.rootFloatingTabBarContentPadding()
         }

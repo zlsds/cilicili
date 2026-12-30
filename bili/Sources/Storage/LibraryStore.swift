@@ -344,6 +344,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var showsVideoCoverStats = false
     @Published private(set) var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     @Published private(set) var padGridColumnDensity: PadGridColumnDensity = .defaultValue
+    @Published private(set) var padHomeRefreshButtonPlacement: HomePadRefreshButtonPlacement = .defaultValue
     @Published private(set) var oledPureBlackEnabled = false
     @Published private(set) var darkModeCoverDimmingEnabled = false
     @Published private(set) var remoteImageDiagnosticsEnabled = RemoteImageDiagnosticsSettings.defaultIsEnabled
@@ -985,6 +986,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         videoCoverAspectRatio = VideoCoverAspectRatio.normalized(
             userDefaults.string(forKey: VideoCoverAspectRatio.storageKey))
         padGridColumnDensity = PadGridColumnDensity.normalized(userDefaults.string(forKey: PadGridColumnDensity.storageKey))
+        padHomeRefreshButtonPlacement = HomePadRefreshButtonPlacement.normalized(
+            userDefaults.string(forKey: HomePadRefreshButtonPlacement.storageKey))
         oledPureBlackEnabled = readBool(Self.oledPureBlackEnabledKey, default: false)
         darkModeCoverDimmingEnabled = readBool(Self.darkModeCoverDimmingEnabledKey, default: false)
         remoteImageDiagnosticsEnabled = readBool(
@@ -1900,6 +1903,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setPadGridColumnDensity(_ density: PadGridColumnDensity) {
         storeRaw(\.padGridColumnDensity, density, key: PadGridColumnDensity.storageKey)
+    }
+    func setPadHomeRefreshButtonPlacement(_ placement: HomePadRefreshButtonPlacement) {
+        storeRaw(\.padHomeRefreshButtonPlacement, placement, key: HomePadRefreshButtonPlacement.storageKey)
     }
     func setOledPureBlackEnabled(_ isEnabled: Bool) {
         store(\.oledPureBlackEnabled, isEnabled, key: Self.oledPureBlackEnabledKey)

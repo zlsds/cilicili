@@ -3,11 +3,55 @@ import XCTest
 final class ShortcutTests:XCTestCase {
     func testDefaultsAndRejects() {
         var m=KeyMap(); XCTAssertEqual(m.values.count,DesktopCommand.allCases.count)
+        XCTAssertEqual(m.values[.recommend], BindingKey("1"))
+        XCTAssertEqual(m.values[.popular], BindingKey("2"))
+        XCTAssertEqual(m.values[.dynamic], BindingKey("3"))
+        XCTAssertEqual(m.values[.favorites], BindingKey("4"))
+        XCTAssertEqual(m.values[.watchLater], BindingKey("5"))
+        XCTAssertEqual(m.values[.history], BindingKey("6"))
+        XCTAssertEqual(m.values[.refresh], BindingKey("r"))
+        XCTAssertEqual(m.values[.navigateBack], BindingKey("["))
         XCTAssertFalse(m.set(BindingKey(","),for:.openFile))
         XCTAssertFalse(m.set(BindingKey("q"),for:.openFile))
         XCTAssertFalse(m.set(BindingKey("2"),for:.openFile))
         XCTAssertTrue(m.set(BindingKey("b",option:true),for:.openFile))
         XCTAssertEqual(KeyMap(data:m.data).values,m.values)
+    }
+
+    @MainActor func testWindowStateBrowseSectionCacheAndDesktopInteractionHelpers() {
+        let state = WindowState()
+        XCTAssertEqual(WindowState.Section.browseSidebarSections, [.recommend, .popular, .dynamic])
+        XCTAssertEqual(WindowState.Section.librarySidebarSections, [.favorites, .watchLater, .history])
+        XCTAssertFalse(state.available(.navigateBack))
+
+        let recMovie = Movie(bvid: "BV1cacheRec11", title: "Rec 1", pic: nil, owner: nil)
+        state.section = .recommend
+        state.listing = [recMovie]
+        state.saveCurrentBrowseCache()
+        XCTAssertTrue(state.hasValidBrowseCache(for: .recommend))
+
+        // Switching to popular and back to recommend restores cached listing without wiping it.
+        state.browse(.popular)
+        XCTAssertEqual(state.section, .popular)
+        XCTAssertTrue(state.listing.isEmpty)
+        let popMovie = Movie(bvid: "BV1cachePop22", title: "Pop 1", pic: nil, owner: nil)
+        state.listing = [popMovie]
+        state.browse(.recommend)
+        XCTAssertEqual(state.section, .recommend)
+        XCTAssertEqual(state.listing.map(\.bvid), ["BV1cacheRec11"])
+        state.browse(.popular)
+        XCTAssertEqual(state.listing.map(\.bvid), ["BV1cachePop22"])
+
+        // Search focus request bumps monotonically
+        let beforeFocus = state.focusSearchRequestID
+        state.requestFocusSearch()
+        XCTAssertEqual(state.focusSearchRequestID, beforeFocus + 1)
+
+        // Drop validation accepts local video files and rejects non-video / non-file URLs
+        XCTAssertTrue(WindowState.isSupportedLocalVideoFile(URL(fileURLWithPath: "/tmp/sample.mp4")))
+        XCTAssertTrue(WindowState.isSupportedLocalVideoFile(URL(fileURLWithPath: "/tmp/clip.mkv")))
+        XCTAssertFalse(WindowState.isSupportedLocalVideoFile(URL(fileURLWithPath: "/tmp/notes.txt")))
+        XCTAssertFalse(WindowState.isSupportedLocalVideoFile(URL(string: "https://example.com/a.mp4")!))
     }
 
     func testPlayerPresentationAndKeyPolicy() {

@@ -57,8 +57,9 @@ struct MineView: View {
     private func padContent(_ viewModel: MineViewModel, accountMessageViewModel: AccountMessageCenterViewModel) -> some View {
         GeometryReader { proxy in
             let layout = MineSplitPaneLayout.resolve(width: proxy.size.width, isRegular: horizontalSizeClass == .regular)
-            let route = holder.selectedWideRoute
-            let showsRail = layout != nil || route == nil
+            let effectiveRoute = MineSplitPaneLayout.resolvedWideRoute(
+                selected: holder.selectedWideRoute, isWideSplit: layout != nil, isLoggedIn: sessionStore.isLoggedIn)
+            let showsRail = layout != nil || effectiveRoute == nil
             HStack(spacing: 0) {
                 if showsRail {
                     VStack(alignment: .leading, spacing: 0) {
@@ -75,9 +76,9 @@ struct MineView: View {
                             routeAction: layout != nil ? { next in
                                 isSearchFocused.wrappedValue = false
                                 holder.selectedWideRoute = next
-                            } : nil, tracksFloatingTitle: false)
+                            } : nil, tracksFloatingTitle: false, usesNativeSearchBar: false)
                             .environment(\.mineSplitPaneHorizontalInset, layout?.railInset ?? 16)
-                            .environment(\.mineWideSelectedRoute, layout != nil ? route : nil)
+                            .environment(\.mineWideSelectedRoute, layout != nil ? effectiveRoute : nil)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
                     .background(Color(uiColor: .systemGroupedBackground))
@@ -86,7 +87,7 @@ struct MineView: View {
                     .clipped()
                 }
                 if layout != nil { Divider().frame(width: MineSplitPaneLayout.dividerWidth) }
-                if let route {
+                if let route = effectiveRoute {
                     VStack(spacing: 0) {
                         // Preserve the selected detail when a Stage Manager resize or
                         // rotation collapses the split. This back action returns to Mine.
@@ -117,18 +118,31 @@ struct MineView: View {
                         .frame(width: layout.detailWidth, height: proxy.size.height)
                 }
             }.frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+                .onAppear {
+                    if layout != nil, holder.selectedWideRoute == nil {
+                        holder.selectedWideRoute = MineSplitPaneLayout.defaultWideRoute(isLoggedIn: sessionStore.isLoggedIn)
+                    }
+                }
+                .onChange(of: layout != nil) { _, isWide in
+                    if isWide, holder.selectedWideRoute == nil {
+                        holder.selectedWideRoute = MineSplitPaneLayout.defaultWideRoute(isLoggedIn: sessionStore.isLoggedIn)
+                    }
+                }
         }
     }
 
     @ViewBuilder private func content(
         _ viewModel: MineViewModel, accountMessageViewModel: AccountMessageCenterViewModel,
-        routeAction: ((MineOverlayRoute) -> Void)? = nil, tracksFloatingTitle: Bool = true
+        routeAction: ((MineOverlayRoute) -> Void)? = nil, tracksFloatingTitle: Bool = true,
+        usesNativeSearchBar: Bool = true
     ) -> some View {
         MineContentView(
             viewModel: viewModel, accountMessageViewModel: accountMessageViewModel, sessionStore: sessionStore,
             libraryStore: dependencies.libraryStore, onQRCodeLogin: { loginSheet = .qrCode },
             onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: routeAction ?? onOpenRoute,
-            searchText: $searchText, isSearchFocused: isSearchFocused, titleState: tracksFloatingTitle ? titleState : nil
+            searchText: $searchText, isSearchFocused: isSearchFocused,
+            titleState: tracksFloatingTitle ? titleState : nil,
+            usesNativeSearchBar: usesNativeSearchBar
         ).task(
             id: MineAccountRefreshTaskID(
                 mainCredentialVersion: sessionStore.playbackCredentialVersion,
@@ -247,6 +261,15 @@ nonisolated struct MineSplitPaneLayout: Equatable, Sendable {
         return Self(railWidth: rail, detailWidth: detail, railInset: 10,
             detailInset: min(32, max(16, floor(detail * 0.035))))
     }
+    static func defaultWideRoute(isLoggedIn: Bool) -> MineOverlayRoute {
+        isLoggedIn ? .history : .interfaceSettings
+    }
+    static func resolvedWideRoute(
+        selected: MineOverlayRoute?, isWideSplit: Bool, isLoggedIn: Bool
+    ) -> MineOverlayRoute? {
+        if let selected { return selected }
+        return isWideSplit ? defaultWideRoute(isLoggedIn: isLoggedIn) : nil
+    }
 }
 
 extension EnvironmentValues {
@@ -298,11 +321,14 @@ struct MineContentView: View {
     @Binding var searchText: String
     var isSearchFocused: FocusState<Bool>.Binding
     var titleState: FeedChromeTitleState? = nil
+    var usesNativeSearchBar: Bool = true
     @State private var isConfirmingLogout = false
     @State private var selectedRelationKind: MineAccountRelationKind?
     var body: some View {
-        Form {
-            inlineSearchSection
+        let formContent = Form {
+            if !usesNativeSearchBar {
+                inlineSearchSection
+            }
             if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 normalSections
             } else {
@@ -331,6 +357,13 @@ struct MineContentView: View {
                 .bottomBarBackButton()
                 .navigationHistoryTitle(kind.title)
             }
+        if usesNativeSearchBar {
+            formContent
+                .searchable(text: $searchText, prompt: "搜索设置与功能")
+                .searchFocused(isSearchFocused)
+        } else {
+            formContent
+        }
     }
     private var inlineSearchSection: some View {
         Section {
@@ -779,23 +812,23 @@ struct MineLoginPanelView: View {
     let onSMSLogin: () -> Void
     let onWebLogin: () -> Void
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "person.crop.circle.badge.checkmark").font(.system(size: 42, weight: .semibold))
+        VStack(spacing: 14) {
+            Image(systemName: "person.crop.circle.badge.checkmark").font(.system(size: 38, weight: .semibold))
                 .foregroundStyle(appTintColor).accessibilityHidden(true)
-            Text(message.isEmpty ? "想让 App 端首页推荐更接近官方，优先用短信验证码；想稳定登录可用扫码。" : message).font(.subheadline)
-                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(message.isEmpty ? "登录账号以同步推荐、动态与观看记录。" : message).font(.footnote)
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).lineLimit(2)
             VStack(spacing: 9) {
                 loginButton(
-                    "App 短信验证码登录", subtitle: "更适合 App 端推荐，可能需要安全验证", badge: "推荐", systemImage: "message.badge",
+                    "短信验证码登录", subtitle: "更适合 App 端个性化推荐", badge: "推荐", systemImage: "message.badge",
                     tint: appTintColor, badgeTone: .prominent, action: onSMSLogin)
                 loginButton(
-                    "App 扫码登录", subtitle: "更稳定；当前更适合配合网页端推荐", badge: "稳定", systemImage: "qrcode", tint: .blue,
+                    "扫码登录", subtitle: "稳定快捷，支持多端扫码", badge: nil, systemImage: "qrcode", tint: .blue,
                     badgeTone: .blue, action: onQRCodeLogin)
                 loginButton(
-                    "网页登录", subtitle: "备用登录方式，首页推荐个性化较弱", badge: "备用", systemImage: "globe", tint: .secondary,
+                    "网页登录", subtitle: "使用网页端 Cookie 登录", badge: nil, systemImage: "globe", tint: .secondary,
                     badgeTone: .neutral, action: onWebLogin)
             }
-        }.frame(maxWidth: .infinity).padding(.vertical)
+        }.frame(maxWidth: .infinity).padding(.vertical, 12)
     }
     private func badgeForeground(for tone: MinePresentationPolicy.LoginBadgeTone) -> Color {
         switch tone {
@@ -812,7 +845,7 @@ struct MineLoginPanelView: View {
         }
     }
     private func loginButton(
-        _ title: String, subtitle: String, badge: String, systemImage: String, tint: Color,
+        _ title: String, subtitle: String, badge: String?, systemImage: String, tint: Color,
         badgeTone: MinePresentationPolicy.LoginBadgeTone, action: @escaping () -> Void
     ) -> some View {
         let isProminent = badgeTone == .prominent
@@ -821,22 +854,27 @@ struct MineLoginPanelView: View {
             Haptics.light()
             action()
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: systemImage).font(.title3.weight(.semibold)).foregroundStyle(tint).frame(width: 26)
+            HStack(spacing: 10) {
+                Image(systemName: systemImage).font(.title3.weight(.semibold)).foregroundStyle(tint).frame(width: 24)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                        Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(badgeForeground(for: badgeTone))
-                            .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Capsule().fill(badgeBackground(for: badgeTone)))
+                            .lineLimit(1).minimumScaleFactor(0.85)
+                        if let badge {
+                            Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(badgeForeground(for: badgeTone))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Capsule().fill(badgeBackground(for: badgeTone)))
+                                .fixedSize()
+                        }
                     }
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 4)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
-            }.padding(12).frame(maxWidth: .infinity, minHeight: MinePresentationPolicy.minimumInteractiveHitHeight, alignment: .leading)
+            }.padding(.horizontal, 12).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: MinePresentationPolicy.minimumInteractiveHitHeight, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: radius, style: .continuous).fill(
                         isProminent ? tint.opacity(0.10) : Color(uiColor: .secondarySystemGroupedBackground))

@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 import XCTest
@@ -5,6 +6,67 @@ import XCTest
 @testable import bili
 
 final class AppleHIGPartTwentyCraftTests: XCTestCase {
+    @MainActor
+    func testPhase1DesignPolishPolicies() {
+        // Decision 1: native top navigation back button & iPad detail bottom clearance
+        XCTAssertTrue(NavigationBackButtonPlacementPolicy.usesNativeTopNavigationBackButton)
+        let padBottomClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(isPad: true)
+        let phoneBottomClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(isPad: false)
+        XCTAssertGreaterThan(padBottomClearance, phoneBottomClearance)
+        XCTAssertGreaterThanOrEqual(padBottomClearance, 84)
+        XCTAssertGreaterThanOrEqual(phoneBottomClearance, 64)
+
+        // Decision 3: wide capsule strip threshold for iPad portrait/landscape
+        XCTAssertFalse(VideoDetailActionStripPresentationPolicy.usesWideCapsuleStrip(contentWidth: 390))
+        XCTAssertFalse(VideoDetailActionStripPresentationPolicy.usesWideCapsuleStrip(contentWidth: 519))
+        XCTAssertTrue(VideoDetailActionStripPresentationPolicy.usesWideCapsuleStrip(contentWidth: 520))
+        XCTAssertTrue(VideoDetailActionStripPresentationPolicy.usesWideCapsuleStrip(contentWidth: 760))
+        XCTAssertFalse(VideoDetailActionStripPresentationPolicy.usesWideCapsuleStrip(contentWidth: .nan))
+
+        // iPad Mine wide default selection eliminates 73% blank pane
+        XCTAssertEqual(MineSplitPaneLayout.defaultWideRoute(isLoggedIn: true), .history)
+        XCTAssertEqual(MineSplitPaneLayout.defaultWideRoute(isLoggedIn: false), .interfaceSettings)
+        XCTAssertEqual(
+            MineSplitPaneLayout.resolvedWideRoute(selected: nil, isWideSplit: true, isLoggedIn: true),
+            .history)
+        XCTAssertEqual(
+            MineSplitPaneLayout.resolvedWideRoute(selected: nil, isWideSplit: true, isLoggedIn: false),
+            .interfaceSettings)
+        XCTAssertNil(MineSplitPaneLayout.resolvedWideRoute(selected: nil, isWideSplit: false, isLoggedIn: true))
+        XCTAssertEqual(
+            MineSplitPaneLayout.resolvedWideRoute(selected: .playbackSettings, isWideSplit: true, isLoggedIn: true),
+            .playbackSettings)
+
+        // Preview context remains available even when history recording is off (historyVideo == nil)
+        let deps = AppDependencies()
+        let playerVM = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Preview Test", referer: "https://www.bilibili.com")
+        defer { playerVM.stop() }
+        let sampleVideo = VideoItem(
+            bvid: "BV1preview1174", aid: 1174, title: "Preview Test", pic: nil, desc: nil,
+            duration: 180, pubdate: nil, owner: nil, stat: nil, cid: 991174,
+            pages: nil, dimension: nil)
+        let builder = BiliPlayerViewRuntimeContextBuilder(
+            dependencies: deps, libraryStore: deps.libraryStore, viewModel: playerVM,
+            surfaceState: PlayerSurfaceStateModel(viewModel: playerVM),
+            playbackControlsVisibility: PlayerPlaybackControlsVisibilityModel(),
+            rotationTransitionSnapshotModel: PlayerRotationTransitionSnapshotModel(),
+            seekTransitionSnapshotModel: PlayerRotationTransitionSnapshotModel(),
+            appBackgroundRecoverySnapshotModel: PlayerRotationTransitionSnapshotModel(),
+            speedBoostModel: PlayerSpeedBoostModel(),
+            seekPreviewModel: PlayerSeekPreviewModel(),
+            playbackProgressCoordinator: PlayerPlaybackProgressCoordinator(),
+            progressReporter: PlayerPlaybackProgressReporter(),
+            historyVideo: nil, historyCID: nil, historyDuration: 180,
+            previewVideo: sampleVideo, previewCID: 991174,
+            configuration: BiliPlayerViewOptions().configuration(),
+            isPictureInPictureEnabled: false, videoGravity: .resizeAspect,
+            holdCurrentFrameForSeek: {}, prepareUserSeekWarmup: { _, _ in }, resetPreparedScrubProgress: {})
+        XCTAssertNotNil(builder.context.renderContext.seekPreviewAPI)
+        XCTAssertEqual(builder.context.renderContext.seekPreviewContext?.bvid, "BV1preview1174")
+        XCTAssertEqual(builder.context.renderContext.seekPreviewContext?.cid, 991174)
+    }
+
     func testHomeTopBarUnreadAndMarkerPaginationPolicies() {
         let lightTraits = UITraitCollection(userInterfaceStyle: .light)
         let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
@@ -84,7 +146,10 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
         XCTAssertEqual(HomeTopBarAvatarLayoutPolicy.avatarDiameter, 34, accuracy: 0.001)
         XCTAssertTrue(HomeTopBarAvatarLayoutPolicy.usesSystemLiquidGlassPlatter)
         XCTAssertTrue(HomeTopBarAvatarLayoutPolicy.usesNativeBarButtonItemBadge)
-        XCTAssertTrue(HomeTopBarAvatarLayoutPolicy.opensMessagesDirectly)
+        XCTAssertFalse(HomeTopBarAvatarLayoutPolicy.opensMessagesDirectly)
+        XCTAssertTrue(HomeTopBarAvatarLayoutPolicy.opensProfileDirectly)
+        XCTAssertEqual(HomeTopBarUnreadPolicy.avatarAccessibilityLabel(isLoggedIn: true), "个人账号")
+        XCTAssertEqual(HomeTopBarUnreadPolicy.avatarAccessibilityLabel(isLoggedIn: false), "未登录")
         XCTAssertNil(HomeTopBarAvatarLayoutPolicy.normalizedUnreadBadgeText("50", isLoggedIn: false))
         XCTAssertNil(HomeTopBarAvatarLayoutPolicy.normalizedUnreadBadgeText("  ", isLoggedIn: true))
         XCTAssertEqual(HomeTopBarAvatarLayoutPolicy.normalizedUnreadBadgeText("50", isLoggedIn: true), "50")
@@ -311,10 +376,8 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
                     )
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    HomeTopBarProfileButtonContent(
+                    HomeTopBarMessagesButtonContent(
                         unreadBadgeText: "50",
-                        usesVerticalBar: false,
-                        action: {},
                         onOpenMessages: {}
                     )
                 }

@@ -1252,6 +1252,18 @@ nonisolated enum VideoRecommendationFilterStorage {
     static func blockedNames(in defaults:UserDefaults = .standard)->[String:String] {
         defaults.dictionary(forKey:blockedUPNames) as? [String:String] ?? [:]
     }
+    @discardableResult static func addBlockedMID(_ mid:Int64,name:String?,in defaults:UserDefaults = .standard)->Bool {
+        guard mid > 0 else{return false}
+        var mids=blockedMIDs(in:defaults)
+        let inserted=mids.insert(mid).inserted
+        if let trimmed=name?.trimmingCharacters(in:.whitespacesAndNewlines),!trimmed.isEmpty {
+            var names=blockedNames(in:defaults)
+            names[String(mid)]=trimmed
+            defaults.set(names,forKey:blockedUPNames)
+        }
+        if inserted { defaults.set(mids.sorted().map(String.init),forKey:blockedUPMIDs) }
+        return inserted
+    }
     @discardableResult static func removeBlockedMID(_ mid:Int64,in defaults:UserDefaults = .standard)->Bool {
         var mids=blockedMIDs(in:defaults)
         guard mids.remove(mid) != nil else{return false}

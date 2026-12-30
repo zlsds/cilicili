@@ -390,7 +390,12 @@ private struct ArticleDetailView: View {
                 if let value = item.value {
                     let countText = BiliFormatters.compactCount(value)
                     HStack(spacing: 4) {
-                        Image(systemName: item.icon).accessibilityHidden(true)
+                        if BiliCoinSymbol.isCoinSymbol(item.icon) {
+                            BiliCoinIconView(isFilled: item.icon == BiliCoinSymbol.filled, size: 13)
+                                .accessibilityHidden(true)
+                        } else {
+                            Image(systemName: item.icon).accessibilityHidden(true)
+                        }
                         Text(countText).monospacedDigit()
                     }.accessibilityElement(children: .combine).accessibilityLabel("\(item.label) \(countText)")
                 }
@@ -660,15 +665,12 @@ struct DetailBottomInteractionToolbar: ToolbarContent {
     }
     @ToolbarContentBuilder var body: some ToolbarContent {
         if usesDuoVerticalBar {
-            ToolbarItem(placement: .bottomBar) { BottomBarBackButton() }
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItemGroup(placement: .bottomBar) {
                 commentButton
                 likeButton
             }
         } else {
-            ToolbarItem(placement: .bottomBar) { BottomBarBackButton() }
-            ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) { commentButton }
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) { likeButton }

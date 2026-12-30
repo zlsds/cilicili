@@ -48,7 +48,7 @@ enum MacVideoAction: CaseIterable {
         case .coin:
             let coined = state?.isCoined == true
             return Appearance(title: coined ? "已投币" : "投币",
-                symbol: coined ? "bitcoinsign.circle.fill" : "bitcoinsign.circle", isSelected: coined)
+                symbol: coined ? BiliCoinSymbol.filled : BiliCoinSymbol.outline, isSelected: coined)
         case .favorite:
             let favorite = state?.isFavorited == true
             return Appearance(title: favorite ? "已收藏" : "收藏",
@@ -273,7 +273,11 @@ struct MacVideoActions: View {
 
     private func actionLabel(_ title: String, symbol: String, count: Int?, iconOnly: Bool) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: symbol)
+            if BiliCoinSymbol.isCoinSymbol(symbol) {
+                BiliCoinIconView(isFilled: symbol == BiliCoinSymbol.filled, size: 15)
+            } else {
+                Image(systemName: symbol)
+            }
             if !iconOnly {
                 if let count { Text(DesktopFeedCard.count(count)).monospacedDigit() }
                 else { Text(title) }

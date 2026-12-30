@@ -605,7 +605,10 @@ struct VideoDetailCoinSheetHost: View {
                                 if isSubmitting {
                                     ProgressView().tint(.white)
                                 } else {
-                                    Label("确认投 \(selectedCoinCount) 枚硬币", systemImage: BiliCoinSymbol.outline)
+                                    HStack(spacing: 6) {
+                                        BiliCoinIconView(isFilled: false, size: 17)
+                                        Text("确认投 \(selectedCoinCount) 枚硬币")
+                                    }
                                 }
                             }.frame(maxWidth: .infinity)
                         }.buttonStyle(.borderedProminent).tint(appTintFillColor).controlSize(.large).disabled(
@@ -630,8 +633,7 @@ struct VideoDetailCoinSheetHost: View {
         } label: {
             VStack(spacing: 4) {
                 HStack(spacing: 4) {
-                    Image(systemName: isSelected ? BiliCoinSymbol.filled : BiliCoinSymbol.outline)
-                        .font(.system(size: 16, weight: .semibold))
+                    BiliCoinIconView(isFilled: isSelected, size: 16)
                     Text("\(count) 枚").font(.title3.weight(.bold)).monospacedDigit()
                 }.foregroundStyle(isSelected ? softBadgeTextColor : .primary)
                 Text(enabled ? subtitle : "已达上限").font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1525,7 +1527,8 @@ struct VideoDetailView: View {
             allowsDuoVerticalBarWhileChromeHidden: isPortraitSwipeFeedBottomBarVisible,
             forcesDarkToolbarAppearance: isPortraitFeedTopToolbarActive || isPortraitFeedDarkChromeActive,
             background: .black,
-            navigationBarBackgroundVisibility: .hidden, hidesBackButton: true,
+            navigationBarBackgroundVisibility: .hidden,
+            hidesBackButton: UIDevice.current.userInterfaceIdiom != .pad || hidesSystemChrome || isPortraitFeedTopToolbarActive,
             statusBarStyle: (usesAdaptiveStatusBarStyle && !hidesSystemChrome) ? .default : .lightContent,
             performanceContext: .video(resolvedSeed),
             lifecycleActions: PlaybackDetailPageLifecycleActions(

@@ -681,6 +681,8 @@ struct BiliPlayerViewRuntimeContextBuilder {
     let historyVideo: VideoItem?
     let historyCID: Int?
     let historyDuration: TimeInterval?
+    var previewVideo: VideoItem? = nil
+    var previewCID: Int? = nil
     let configuration: BiliPlayerViewConfiguration
     let isPictureInPictureEnabled: Bool
     let videoGravity: AVLayerVideoGravity
@@ -689,6 +691,11 @@ struct BiliPlayerViewRuntimeContextBuilder {
     let resetPreparedScrubProgress: () -> Void
     var context: BiliPlayerViewRuntimeContext {
         BiliPlayerViewRuntimeContext(lifecycleActions: lifecycleActions, renderContext: renderContext)
+    }
+    private var effectivePreviewVideo: VideoItem? { previewVideo ?? historyVideo }
+    private var effectivePreviewCID: Int? { previewCID ?? historyCID ?? effectivePreviewVideo?.cid }
+    private var resolvedSeekPreviewContext: PlayerSeekPreviewContext? {
+        PlayerSeekPreviewContext(bvid: effectivePreviewVideo?.bvid ?? "", cid: effectivePreviewCID)
     }
     private var progressContext: PlayerPlaybackProgressContext {
         PlayerPlaybackProgressContext(
@@ -706,7 +713,7 @@ struct BiliPlayerViewRuntimeContextBuilder {
     }
     private var allowsPlaybackActivation: Bool { configuration.allowsPlaybackActivation?() ?? true }
     private var renderContext: BiliPlayerViewRenderContext {
-        let fallbackCoverURL = (historyVideo?.pic?.normalizedBiliURL()).flatMap { cover in
+        let fallbackCoverURL = (effectivePreviewVideo?.pic?.normalizedBiliURL()).flatMap { cover in
             let width = PlaybackEnvironment.current.shouldPreferConservativePlayback ? 480 : 720
             let height = Int((Double(width) * 9.0 / 16.0).rounded())
             return URL(string: cover.biliCoverThumbnailURL(width: width, height: height)) ?? URL(string: cover)
@@ -717,8 +724,8 @@ struct BiliPlayerViewRuntimeContextBuilder {
             seekTransitionSnapshotModel: seekTransitionSnapshotModel,
             appBackgroundRecoverySnapshotModel: appBackgroundRecoverySnapshotModel,
             rotationFallbackCoverURL: fallbackCoverURL, speedBoostModel: speedBoostModel,
-            seekPreviewModel: seekPreviewModel, seekPreviewAPI: historyVideo == nil ? nil : dependencies.api,
-            seekPreviewContext: PlayerSeekPreviewContext(bvid: historyVideo?.bvid ?? "", cid: historyCID),
+            seekPreviewModel: seekPreviewModel, seekPreviewAPI: effectivePreviewVideo == nil ? nil : dependencies.api,
+            seekPreviewContext: resolvedSeekPreviewContext,
             configuration: configuration, isPictureInPictureEnabled: isPictureInPictureEnabled,
             holdCurrentFrameForSeek: holdCurrentFrameForSeek, prepareUserSeekWarmup: prepareUserSeekWarmup,
             resetPreparedScrubProgress: resetPreparedScrubProgress)
@@ -735,10 +742,10 @@ struct BiliPlayerViewRuntimeContextBuilder {
     }
     private func startProgressReporter() {
         let ctx = progressContext
+        let previewContext = resolvedSeekPreviewContext
         progressReporter.start(clock: viewModel.playbackClock) { time in
             playbackProgressCoordinator.saveProgress(time, context: ctx)
-            guard let previewContext = PlayerSeekPreviewContext(bvid: historyVideo?.bvid ?? "", cid: historyCID),
-                allowsPlaybackActivation else { return }
+            guard let previewContext, allowsPlaybackActivation else { return }
             seekPreviewModel.warmIfEligible(api: dependencies.api, context: previewContext, player: viewModel)
         }
     }
