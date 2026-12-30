@@ -162,6 +162,44 @@ final class RealDeviceTop3OptimizationsTests: XCTestCase {
             XCTAssertNil(detailVM.stablePlayerViewModel)
         }
     }
+
+    @MainActor func testPrecreatedVideoDetailRouteStoreClaimsOnceAndDisposesUnclaimedOrSuperseded() async {
+        let store = PrecreatedVideoDetailRouteStore()
+        var disposedBVIDs: [String] = []
+
+        // 1. Pre-created VM is claimed once by exact routeID; wrong routeID returns nil without disposing.
+        let (vmA, _, _) = makeDetailViewModel(bvid: "BV1precreateA")
+        let routeA = UUID()
+        let wrongRoute = UUID()
+        store.store(routeID: routeA, viewModel: vmA, timeoutNanoseconds: 5_000_000_000) { disposedBVIDs.append($0.detail.bvid) }
+        XCTAssertTrue(store.hasUnclaimedEntry)
+        XCTAssertNil(store.claim(routeID: wrongRoute))
+        XCTAssertTrue(disposedBVIDs.isEmpty)
+        let claimedA = store.claim(routeID: routeA)
+        XCTAssertTrue(claimedA === vmA)
+        XCTAssertFalse(store.hasUnclaimedEntry)
+        XCTAssertNil(store.claim(routeID: routeA), "Pre-created VM must only be claimed once")
+        XCTAssertTrue(disposedBVIDs.isEmpty, "Claimed VM must not be disposed by store")
+
+        // 2. Replacing slot with a newer route immediately disposes the prior unclaimed VM.
+        let (vmB, _, _) = makeDetailViewModel(bvid: "BV1precreateB")
+        let (vmC, _, _) = makeDetailViewModel(bvid: "BV1precreateC")
+        store.store(routeID: UUID(), viewModel: vmB, timeoutNanoseconds: 5_000_000_000) { disposedBVIDs.append($0.detail.bvid) }
+        store.store(routeID: UUID(), viewModel: vmC, timeoutNanoseconds: 5_000_000_000) { disposedBVIDs.append($0.detail.bvid) }
+        XCTAssertEqual(disposedBVIDs, ["BV1precreateB"])
+
+        // 3. Explicit discard (e.g., cilicili://home or pop) disposes the unclaimed VM immediately.
+        store.discardUnclaimed()
+        XCTAssertEqual(disposedBVIDs, ["BV1precreateB", "BV1precreateC"])
+        XCTAssertFalse(store.hasUnclaimedEntry)
+
+        // 4. Unclaimed timeout disposes VM cleanly without leaks.
+        let (vmD, _, _) = makeDetailViewModel(bvid: "BV1precreateD")
+        store.store(routeID: UUID(), viewModel: vmD, timeoutNanoseconds: 30_000_000) { disposedBVIDs.append($0.detail.bvid) }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(disposedBVIDs, ["BV1precreateB", "BV1precreateC", "BV1precreateD"])
+        XCTAssertFalse(store.hasUnclaimedEntry)
+    }
     @MainActor func testDeepRelatedVideoStackEvictsOlderSuspendedPlayerKeepingAtMostOne() {
         RelatedVideoSuspendedPlaybackRegistry.shared.reset()
         defer { RelatedVideoSuspendedPlaybackRegistry.shared.reset() }

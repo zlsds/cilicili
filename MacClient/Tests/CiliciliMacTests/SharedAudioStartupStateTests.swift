@@ -300,6 +300,36 @@ final class SharedAudioStartupStateTests: XCTestCase {
         receipt.invalidate()
         XCTAssertNil(MacNativeAudioEvidence.selectedReceiptIndex(of:first.absoluteString,in:ordered,selected:true,receipt:receipt))
     }
+
+    func testAwaitingPrecheckStaysPausedUntilOutcomeAndDeliversBeforeOrAfterFileLoaded() throws {
+        let primary = try XCTUnwrap(URL(string: "https://upos-sz-mirrorcos.bilivideo.com/a1.m4s?deadline=4100000000"))
+        let backup = try XCTUnwrap(URL(string: "https://upos-sz-mirrorhw.bilivideo.com/a2.m4s?deadline=4100000000"))
+        let receipt = SharedAudioAttemptReceipt(admitted: [primary, backup])
+        let t0 = DispatchTime(uptimeNanoseconds: 20_000_000_000)
+
+        var before = SharedAudioStartupState()
+        before.beginAwaitingPrecheck(mediaURL: "video", outerBudget: 6.7)
+        before.loadStart = t0
+        XCTAssertEqual(before.deliverAudioPrecheckOutcome(
+            primary: nil, deferred: primary.absoluteString, fallback: [backup.absoluteString],
+            receipt: receipt, exhausted: false, now: t0 + 0.04), .storedForFileLoaded)
+        XCTAssertEqual(before.reduce(.fileLoaded(selected: false, now: t0 + 0.08)), .attachDeferred(primary.absoluteString))
+
+        var after = SharedAudioStartupState()
+        after.beginAwaitingPrecheck(mediaURL: "video", outerBudget: 6.7)
+        after.loadStart = t0
+        if case .armDeadline(let dl) = after.reduce(.fileLoaded(selected: false, now: t0 + 0.04)) {
+            XCTAssertNotNil(dl)
+        } else {
+            XCTFail("Expected .armDeadline while awaitingPrecheck")
+        }
+        XCTAssertEqual(after.reduce(.check(now: t0 + 0.06, mediaMatches: true, exactReady: false, selected: false)), .wait)
+        XCTAssertEqual(after.deliverAudioPrecheckOutcome(
+            primary: nil, deferred: primary.absoluteString, fallback: [backup.absoluteString],
+            receipt: receipt, exhausted: false, now: t0 + 0.09), .attachNow(primary: primary.absoluteString, isDeferredPrimary: true))
+        XCTAssertEqual(after.expectedURL, primary.absoluteString)
+        XCTAssertEqual(after.remaining, [backup.absoluteString])
+    }
 }
 
 

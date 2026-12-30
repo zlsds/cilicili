@@ -736,11 +736,27 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
             var spent=false
             var sealed=false
             var proof:AudioInitializationProof?
+            var inFlightCancel:(@Sendable ()->Void)?
         }
         private let state=OSAllocatedUnfairLock(initialState:State())
         init(owner:MPVAudioRelayBindingExperiment.Owner,source:URL){self.owner=owner;self.source=source}
         fileprivate func reserve()->Bool{
             state.withLock{value in guard !value.spent,!value.sealed else{return false};value.spent=true;return true}
+        }
+        fileprivate func registerInFlightCancel(_ cancel:@escaping @Sendable ()->Void)->Bool {
+            let alreadySealed=state.withLock{value -> Bool in
+                if value.sealed {return true}
+                value.inFlightCancel=cancel
+                return false
+            }
+            if alreadySealed {
+                cancel()
+                return false
+            }
+            return true
+        }
+        fileprivate func clearInFlightCancel() {
+            state.withLock{ $0.inFlightCancel=nil }
         }
         /// Publish BEFORE the existing probe returns playable. The ordinary
         /// scheduler can freeze a different winner concurrently; late offers
@@ -755,11 +771,17 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
             return accepted
         }
         func freeze(deferredWinner:String?)->AudioInitializationProof? {
-            let proof=state.withLock{value in
+            let (proof,cancel)=state.withLock{value -> (AudioInitializationProof?, (@Sendable ()->Void)?) in
                 value.sealed=true
-                let proof=value.proof;value.proof=nil;return proof
+                let proof=value.proof;value.proof=nil
+                let cancel=value.inFlightCancel;value.inFlightCancel=nil
+                return (proof,cancel)
             }
-            guard deferredWinner==source.absoluteString else{proof?.discard();return nil}
+            guard deferredWinner==source.absoluteString else{
+                cancel?()
+                proof?.discard()
+                return nil
+            }
             return proof
         }
         deinit{_ = freeze(deferredWinner:nil)}
@@ -837,6 +859,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         let recordRejection:@Sendable (String)->Void={reason in
             rejectionReason.withLock{if $0==nil{$0=reason}}
         }
+        defer { slot.clearInFlightCancel() }
         let lease=await prepare(url:url,headers:headers,base:base,authorization:authorization,
             deadlineAt:deadline,onDisallowedRedirect:{error in
                 if !error.excludedByMCDNPolicy{confirmedStatus.withLock{$0=error.statusCode}}
@@ -846,7 +869,8 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     confirmedStatus.withLock{$0=status}
                 }
             },minimumInitialBytes:requiredBytes,maximumParkedBytes:HLSAudioTailHandoffExperiment.maximumParkedBytes,
-            initialOnly:true,onStarted:{started.withLock{$0=true}},onRejection:recordRejection,onTiming:onTiming)
+            initialOnly:true,onStarted:{started.withLock{$0=true}},onRejection:recordRejection,onTiming:onTiming,
+            onInFlightCancel:{cancel in slot.registerInFlightCancel(cancel)})
         if let lease,authorization.permits(url),authorization.canOffer() {
             return .ready(.init(owner:owner,required:requiredBytes,lease:lease))
         }
@@ -955,7 +979,8 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                         initialOnly:Bool=false,onStarted:@Sendable ()->Void={},
                         hedgeGate:MPVOpenRangeHedgeGate?=nil,
                         onRejection:(@Sendable (String)->Void)?=nil,
-                        onTiming:(@Sendable (PrepareTiming)->Void)?=nil) async -> Self? {
+                        onTiming:(@Sendable (PrepareTiming)->Void)?=nil,
+                        onInFlightCancel:((@escaping @Sendable ()->Void)->Bool)?=nil) async -> Self? {
         guard minimumInitialBytes>0,minimumInitialBytes<=maximumParkedBytes,
               maximumParkedBytes<=maximumInitialBytes,
               !Task.isCancelled,authorization.permits(url),authorization.canOffer(),deadlineAt>CACurrentMediaTime(),
@@ -971,6 +996,11 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         let transferred=OSAllocatedUnfairLock(initialState:false)
         let abandon:@Sendable ()->Void={
             if transferred.withLock({state in guard !state else{return false};state=true;return true}){stream.cancel()}
+        }
+        if let onInFlightCancel, !onInFlightCancel(abandon) {
+            onRejection?("cancelled")
+            abandon()
+            return nil
         }
         // Audio is substituted into the existing 420ms precheck; the
         // parked task must stop even when the header/body does not arrive.
@@ -1031,13 +1061,12 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                       parsed.range.start==0,parsed.range.endInclusive==parsed.totalLength-1 else{
                     reportDeterministicIfExact();onRejection?("invalidContentRange");return nil
                 }
-                let rawETag = response.value(forHTTPHeaderField:"ETag")?.trimmingCharacters(in:.whitespacesAndNewlines)
-                let hasRawETag = rawETag.map { !$0.isEmpty } ?? false
                 // Single-open audio leg 1 streams contiguously from byte 0 on one open TLS connection;
-                // accept absent ETag headers (common on some official UPOS mirrors) while still strictly
-                // rejecting weak/malformed ETags when present and requiring strong ETag for any video relay
-                // or multi-range audio resume/seek.
-                let requireStrongETag = !initialOnly || hasRawETag
+                // accept absent, weak, or unquoted ETag headers (strongETag = "") while still validating
+                // HTTP 206, Content-Range, Content-Length, identity encoding, and exact URL. Post-leg1
+                // If-Range resume and advanceExperimentalAudioSeek stay disabled when strongETag is empty.
+                // Video relays (initialOnly == false) still strictly require a strong quoted ETag.
+                let requireStrongETag = !initialOnly
                 guard let valid=try? HLSRemoteObjectIdentityValidator.validateStrict(response,requestedRange:parsed.range,
                     expectedTotalLength:parsed.totalLength,expectedStrongETag:nil,requireStrongETag:requireStrongETag),
                       (!requireStrongETag || valid.strongETag != nil) else{reportDeterministicIfExact();onRejection?("invalidIdentityOrETag");return nil}
@@ -2184,6 +2213,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return .init(id:id,path:"/mpv-audio/\(token).m4s",
             slots:slots,authorization:authorization)
     }
+    /// True when the relay's loopback listener is live and holding an audio reservation
+    /// (even if video anchor preflight fell back to `.direct` without `pinnedDescriptor`).
+    var isAliveForAudioOnly: Bool {
+        stateLock.withLock { !$0.isClosed && $0.isStarted && $0.listenerError == nil && $0.audioReservation != nil }
+    }
+
     func runOpenAudioCandidate(_ reservation:OpenAudioReservation,source:URL,
         requiredBytes:Int,deadlineAt:CFTimeInterval) async -> MPVVideoOpenRangeHandoff.OpenAudioCandidateObservation? {
         guard let slot=reservation.slot(for:source) else{return nil}
@@ -2578,7 +2613,15 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 outcome: isCancelled ? "cancelled" : "directFallback",
                 reason: isCancelled ? "cancelled" : (probeResult.failureCategory == "none" ? "preflightEmpty" : probeResult.failureCategory),
                 selectedURL: nil, elapsedMs: elapsedMs)
-            stop()
+            // Keep the already-bound loopback NWListener alive when video falls back to `.direct`
+            // on a non-cancelled, non-listener-error failure so `serveExperimentalAudio` can serve
+            // a verified single-open audio initializer independently of `pinnedDescriptor`.
+            let preserveAudioOnlyListener = !isCancelled && stateLock.withLock { state in
+                !state.isClosed && state.listenerError == nil && state.audioReservation != nil
+            }
+            if !preserveAudioOnlyListener {
+                stop()
+            }
             throw PlayerEngineError.unsupportedMedia
         }
         let rejectedPrimaryURL = probeResult.rejectedPrimaryURL
@@ -3858,8 +3901,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return candidates.first
     }
 
-    /// Tighten the startup hedge delay only when the primary host has observed slow/degraded
-    /// startup health and the backup candidate is on an independent host.
+    /// Tighten the startup hedge delay when the primary host has observed slow/degraded
+    /// startup health, including against a distinct signed same-host backup URL.
     static func startupHedgeDelayNanoseconds(
         primaryURL: URL,
         backupURL: URL,
@@ -3868,7 +3911,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     ) -> UInt64 {
         let primaryHost = primaryURL.host?.lowercased()
         let backupHost = backupURL.host?.lowercased()
-        guard let primaryHost, let backupHost, primaryHost != backupHost else {
+        guard let primaryHost, backupHost != nil, primaryURL != backupURL else {
             return MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds
         }
         let summary = healthSummary?(primaryHost, scope)

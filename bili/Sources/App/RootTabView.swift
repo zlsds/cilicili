@@ -398,7 +398,10 @@ struct RootTabView: View {
                 guard activeRootNavigationPathIsEmpty else { return }
                 repairSelectedTabIfNeeded(visibleTabs: tabs)
                 hostedRootTabs = tabs
-            }.onChange(of: activeRootNavigationPathCount) { _, count in
+            }.onChange(of: activeRootNavigationPathCount) { oldCount, count in
+                if count == 0 || count < oldCount {
+                    PrecreatedVideoDetailRouteStore.shared.discardUnclaimed()
+                }
                 if homePortraitFeedOpenGate.cancel() || count == 0 {
                     recentPlaybackPreloadGate.cancelAdmission()
                 }
@@ -407,6 +410,7 @@ struct RootTabView: View {
                     hostedRootTabs = visibleRootTabs
                 }
             }.onChange(of: selectedTab) { oldTab, tab in
+                PrecreatedVideoDetailRouteStore.shared.discardUnclaimed()
                 cancelPlaybackLinkResolution()
                 homePortraitFeedOpenGate.cancel()
                 recentPlaybackPreloadGate.cancelAdmission()
@@ -996,6 +1000,7 @@ struct RootTabView: View {
         startPlaybackLinkResolution{api in await AppLinkRouter.destination(for:url,api:api)}
     }
     private func returnToHomeFromDeepLink() {
+        PrecreatedVideoDetailRouteStore.shared.discardUnclaimed()
         cancelPlaybackLinkResolution()
         homePortraitFeedOpenGate.cancel()
         recentPlaybackPreloadGate.cancelAdmission()
@@ -1441,6 +1446,10 @@ struct RootTabView: View {
         if !activeRootNavigationPathIsEmpty, !hasRetainedMiniPlayer {
             ActivePlaybackCoordinator.shared.pauseActivePlaybackForNavigation()
         }
+        PrecreatedVideoDetailRouteStore.shared.discardUnclaimed()
+        if !hasRetainedMiniPlayer {
+            precreateVideoDetailViewModelIfEligible(route: route, measurement: measurement)
+        }
         let opensFromStartup = shouldStartDetail && !didConsumeStartupVideo
         let push = {
             if !didConsumeStartupVideo { didConsumeStartupVideo = true }
@@ -1453,6 +1462,58 @@ struct RootTabView: View {
         } else {
             withAnimation(.smooth(duration: 0.30), push)
         }
+    }
+    private func precreateVideoDetailViewModelIfEligible(
+        route: StartupMeasuredVideoPayload,
+        measurement: StartupRouteMeasurementReceipt
+    ) {
+        let seed: VideoItem
+        let playbackOptions: VideoDetailPlaybackOptions
+        switch route {
+        case .video(let video):
+            seed = video
+            playbackOptions = VideoDetailPlaybackOptions()
+        case .referenceCard(let cardSeed, let pending, _):
+            seed = cardSeed
+            playbackOptions = VideoDetailPlaybackOptions(
+                recordsPlaybackHistory: false,
+                resumesPlaybackHistory: false,
+                usesStartupCaches: false,
+                macReferencePending: pending)
+        case .comment(let commentRoute):
+            seed = commentRoute.video
+            playbackOptions = VideoDetailPlaybackOptions()
+        case .part(let partRoute):
+            seed = partRoute.video
+            playbackOptions = VideoDetailPlaybackOptions(
+                recordsPlaybackHistory: partRoute.macReferenceReceipt == nil,
+                resumesPlaybackHistory: partRoute.macReferenceReceipt == nil,
+                usesStartupCaches: partRoute.macReferenceReceipt == nil,
+                initialSelectedPageCID: partRoute.selectedCID,
+                foregroundLinkReceipt: partRoute.foregroundReceipt,
+                macReferenceReceipt: partRoute.macReferenceReceipt)
+        case .offline(let offlineVideo, let cid):
+            seed = offlineVideo
+            playbackOptions = VideoDetailPlaybackOptions(
+                recordsPlaybackHistory: false,
+                resumesPlaybackHistory: false,
+                usesStartupCaches: false,
+                initialSelectedPageCID: cid,
+                explicitOfflineCID: cid)
+        case .portraitFeed, .portraitDetail, .referencePortraitFeed, .referencePortraitDetail:
+            return
+        }
+        let resolvedSeed = dependencies.libraryStore.enrichedVideoWithLocalPGCIdentity(seed)
+        let vm = VideoDetailViewModel(
+            seedVideo: resolvedSeed,
+            api: dependencies.api,
+            libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore,
+            sponsorBlockService: dependencies.sponsorBlockService,
+            playbackOptions: playbackOptions,
+            startupRouteMeasurement: measurement)
+        PrecreatedVideoDetailRouteStore.shared.store(routeID: measurement.routeID, viewModel: vm)
+        vm.beginInitialLoadIfNeeded()
     }
     func beginSpeculativePlaybackPreload(for video: VideoItem) {
         let store = dependencies.libraryStore, api = dependencies.api

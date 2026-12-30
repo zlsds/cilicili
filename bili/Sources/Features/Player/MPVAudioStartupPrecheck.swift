@@ -8,6 +8,9 @@ import QuartzCore
 nonisolated enum MPVAudioStartupPrecheck {
     static let budgetSeconds: TimeInterval = 0.42
     static let singleOpenRound1BudgetSeconds: TimeInterval = 0.25
+    /// Extended single-open round-1 budget used when paused video `loadfile` overlaps
+    /// the in-flight audio precheck so audio isn't prematurely cut off at 250ms.
+    static let overlapSingleOpenRound1BudgetSeconds: TimeInterval = 0.42
     /// One first-round owner deadline, used both by the parked producer and
     /// the precheck scheduler. Platform adapters supply only the existing
     /// aggressiveness parameter, not different scheduling rules.
@@ -17,9 +20,15 @@ nonisolated enum MPVAudioStartupPrecheck {
         let deadline: ContinuousClock.Instant
 
         init(hasOpenReservation: Bool, isInitialRound: Bool, allowsAggressiveBudget: Bool,
+             overlapsVideoLoad: Bool = false,
              mediaNow: CFTimeInterval = CACurrentMediaTime(), clockNow: ContinuousClock.Instant = .now) {
-            seconds = hasOpenReservation && isInitialRound && allowsAggressiveBudget
-                ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds : MPVAudioStartupPrecheck.budgetSeconds
+            if hasOpenReservation && isInitialRound && allowsAggressiveBudget {
+                seconds = overlapsVideoLoad
+                    ? MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds
+                    : MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds
+            } else {
+                seconds = MPVAudioStartupPrecheck.budgetSeconds
+            }
             deadlineAt = mediaNow + seconds
             deadline = clockNow.advanced(by: .milliseconds(Int((seconds * 1000).rounded())))
         }

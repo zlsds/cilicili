@@ -1521,6 +1521,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
     let audioFiles: [String]
     let fallbackAudio: [String]?
     let deferredInitialPrimary: String?
+    let awaitingOverlappedAudio: Bool
     let mobileLocalAudio: MobileExperimentalAudioAttachment?
     let backupProbeLease: MPVAudioStartupPrecheck.BackupProbeLease?
     let outerAudioBudgetSeconds: TimeInterval
@@ -2089,13 +2090,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.mobileLocalTokenURL = nil
                 self.acceptedMobileLocalAudioOwner = nil
                 self.acceptedMobileLocalAudioSeekEpoch = 0
-                let verifiesExternalAudio = request.fallbackAudio != nil || hasDeferredPrimary
-                self.audioStartup.begin(mediaURL: verifiesExternalAudio ? request.primaryURL : nil,
-                    primary: request.fallbackAudio == nil ? nil : request.audioFiles.first,
-                    deferred: request.deferredInitialPrimary, fallback: request.fallbackAudio ?? [],
-                    outerBudget: request.outerAudioBudgetSeconds,
-                    isPrimary: hasDeferredPrimary || !request.audioFiles.isEmpty,receipt:request.audioAttemptReceipt)
-                self.audioReceiptFence = request.audioAttemptReceipt == nil ? nil : receiptFence
+                let verifiesExternalAudio = request.awaitingOverlappedAudio || request.fallbackAudio != nil || hasDeferredPrimary
+                if request.awaitingOverlappedAudio {
+                    self.audioStartup.beginAwaitingPrecheck(
+                        mediaURL: request.primaryURL,
+                        outerBudget: request.outerAudioBudgetSeconds)
+                    self.audioReceiptFence = receiptFence
+                } else {
+                    self.audioStartup.begin(mediaURL: verifiesExternalAudio ? request.primaryURL : nil,
+                        primary: request.fallbackAudio == nil ? nil : request.audioFiles.first,
+                        deferred: request.deferredInitialPrimary, fallback: request.fallbackAudio ?? [],
+                        outerBudget: request.outerAudioBudgetSeconds,
+                        isPrimary: hasDeferredPrimary || !request.audioFiles.isEmpty,receipt:request.audioAttemptReceipt)
+                    self.audioReceiptFence = request.audioAttemptReceipt == nil ? nil : receiptFence
+                }
                 self.recordedFailureAudioURL = nil
                 self.audioRecoveryScope = verifiesExternalAudio ? request.audioRecoveryScope : nil
                 self.exhaustedAudioRecovery = false
@@ -2125,7 +2133,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "referrer", request.headers.referrer ?? "")
                 Self.setPropertyString(handle, "user-agent", request.headers.userAgent ?? "")
                 let headerFieldsStatus = Self.setStringArray(handle, name: "http-header-fields", values: request.headers.headerFields)
-                let audioFilesStatus = Self.setStringArray(handle, name: "audio-files", values: hasDeferredPrimary ? [] : request.audioFiles)
+                let audioFilesStatus = Self.setStringArray(handle, name: "audio-files", values: (hasDeferredPrimary || request.awaitingOverlappedAudio) ? [] : request.audioFiles)
 
                 let startValue: String
                 if let benchStart = self.autoBenchConfig?.startSeconds {
@@ -2153,7 +2161,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "video-crop", "")
 
                 let loadSubmittedAt = CACurrentMediaTime()
-                if headerFieldsStatus < 0 || (!hasDeferredPrimary && !request.audioFiles.isEmpty && audioFilesStatus < 0) {
+                if headerFieldsStatus < 0 || (!hasDeferredPrimary && !request.awaitingOverlappedAudio && !request.audioFiles.isEmpty && audioFilesStatus < 0) {
                     let status = headerFieldsStatus < 0 ? headerFieldsStatus : audioFilesStatus
                     self.fileLoadedGeneration = nil
                     self.audioStartupTrace = nil
@@ -2178,7 +2186,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     let entryConfirmed = self.playlistLoadEpoch.confirmExpectedEntryID(
                         playlistCount: count,
                         firstEntryID: firstEntryID)
-                    if entryConfirmed, hasDeferredPrimary, audioFilesStatus >= 0, request.isVideoEnabled {
+                    if entryConfirmed, (hasDeferredPrimary || request.awaitingOverlappedAudio), audioFilesStatus >= 0, request.isVideoEnabled {
                         self.directVideoOnlyOpenCandidate = request.directVideoOpenCandidate
                     }
                 } else {
@@ -3567,6 +3575,154 @@ nonisolated private struct MPVLoadRequest: Sendable {
             publishAudioDeadline(deadline,now:now,into:&batch)
         }
 
+        func deliverOverlappedAudioPrecheck(
+            generation: Int,
+            primary: String?,
+            deferredPrimary: String?,
+            fallback: [String],
+            receipt: SharedAudioAttemptReceipt?,
+            mobileLocalAudio: MobileExperimentalAudioAttachment?,
+            backupProbeLease: MPVAudioStartupPrecheck.BackupProbeLease?,
+            referencePermit: SharedReferenceNativeQueuePermit?
+        ) {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, let handle = self.mpv,
+                      self.currentGeneration == generation,
+                      self.audioStartup.active, self.audioStartup.awaitingPrecheck,
+                      referencePermit?.permitsIssued(generation: generation) ?? true
+                else {
+                    mobileLocalAudio?.discard()
+                    backupProbeLease?.dispose()
+                    return
+                }
+                let submittedURLs = [primary, deferredPrimary].compactMap { $0 } + fallback
+                guard submittedURLs.compactMap(URL.init(string:)).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
+                    mobileLocalAudio?.discard()
+                    backupProbeLease?.dispose()
+                    self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
+                    self.exhaustedAudioRecovery = true
+                    _ = Self.runCommand(handle, ["stop"])
+                    return
+                }
+                let currentSeekEpoch = self.positionCacheLock.withLock { $0.seekGeneration }
+                let effectiveLocalAudio: MobileExperimentalAudioAttachment?
+                if let mobileLocalAudio, mobileLocalAudio.owner.seekEpoch == currentSeekEpoch {
+                    effectiveLocalAudio = mobileLocalAudio
+                } else {
+                    mobileLocalAudio?.discard()
+                    effectiveLocalAudio = nil
+                }
+                self.backupProbeLease?.dispose()
+                self.backupProbeLease = backupProbeLease
+                self.mobileLocalAudio = effectiveLocalAudio
+                self.mobileLocalTokenURL = nil
+                if receipt != nil {
+                    self.audioReceiptFence = .init(generation: generation, seekEpoch: currentSeekEpoch)
+                }
+                let now = DispatchTime.now()
+                let delivery = self.audioStartup.deliverAudioPrecheckOutcome(
+                    primary: primary,
+                    deferred: deferredPrimary,
+                    fallback: fallback,
+                    receipt: receipt,
+                    exhausted: false,
+                    now: now)
+                var batch: [MPVRuntimeEvent] = []
+                switch delivery {
+                case .ignore:
+                    effectiveLocalAudio?.discard()
+                    self.mobileLocalAudio = nil
+                    backupProbeLease?.dispose()
+                    if self.backupProbeLease === backupProbeLease { self.backupProbeLease = nil }
+                case .storedForFileLoaded:
+                    break
+                case .attachNow(let chosenPrimary, _):
+                    _ = self.attachDeferredAudioOnQueue(
+                        handle,
+                        deferredPrimary: chosenPrimary,
+                        drainHandleIncarnation: self.handleIncarnation,
+                        drainHandleAddress: UInt(bitPattern: handle),
+                        into: &batch)
+                case .attachBackupQueueNow:
+                    self.checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                    if self.audioStartup.active { self.scheduleAudioRecoveryDeadlineCheck(epoch: self.audioRecoveryEpoch) }
+                case .recoverOrExhausted:
+                    self.finishAudioRecovery(handle, status: .exhausted, audioURL: nil, reason: "precheckExhausted", into: &batch)
+                }
+                if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
+            }
+        }
+
+        func cancelOverlappedAudioPrecheck(generation: Int) {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, let handle = self.mpv,
+                      self.currentGeneration == generation else { return }
+                _ = self.audioStartup.deliverAudioPrecheckOutcome(
+                    primary: nil, deferred: nil, fallback: [], receipt: nil, exhausted: true, now: .now())
+                self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
+                self.exhaustedAudioRecovery = true
+                _ = Self.runCommand(handle, ["stop"])
+            }
+        }
+
+        @discardableResult
+        private func attachDeferredAudioOnQueue(
+            _ handle: OpaquePointer,
+            deferredPrimary: String,
+            drainHandleIncarnation: UInt64,
+            drainHandleAddress: UInt,
+            into batch: inout [MPVRuntimeEvent]
+        ) -> Bool {
+            if let local=mobileLocalAudio,local.raw.absoluteString==deferredPrimary,local.authorization.permitsLocalStartup() {
+                let (tokenURL,disposition)=local.relay.takeReadyExperimentalAudioResult(for:local.owner)
+                logAudioStartup("experimentalLateTake",fields:"disposition=\(disposition.rawValue) taken=\(tokenURL != nil ? 1:0) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary))",into:&batch)
+                if disposition == .ready,let tokenURL,
+                   case .submitLocal(let admittedToken,let id)=audioStartup.beginExperimentalRelay(owner:local.owner,
+                    current:local.owner,token:tokenURL,now:.now(),enabled:true,
+                    authorizesAudioToken:{url,owner in local.relay.authorizesExperimentalAudioURL(url,for:owner)}) {
+                    mobileLocalTokenURL=admittedToken
+                    let rc=MPVSharedCommands.runCommand(handle,["audio-add",admittedToken.absoluteString,"select"],asyncID:id)
+                    if let trace=activeAudioStartupTrace() {
+                        audioStartupTrace?.submit(id:id,at:CACurrentMediaTime())
+                        if rc>=0 {
+                            audioPendingEventTiming = .init(key:.init(attempt:.mobile(currentGeneration),seekEpoch:trace.seekEpoch,commandID:id),submittedAt:.now())
+                        }
+                        logAudioStartup("attachSubmitted",fields:"cmd=\(id) rc=\(rc) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary)) initialPrimary=1 localToken=1",into:&batch)
+                    }
+                    let localEffect=audioStartup.reduceExperimentalRelay(.submit(status:rc),id:id,now:.now(),
+                        current:local.owner,mediaMatches:Self.stringProperty(handle,"path")==audioStartup.mediaURL)
+                    applyMobileLocalAudioEffect(localEffect,handle:handle,local:local,into:&batch)
+                    guard self.handleIncarnationState.matches(
+                        incarnation: drainHandleIncarnation,
+                        address: drainHandleAddress),
+                        self.mpv == handle
+                    else { return false }
+                    if rc>=0 {
+                        let epoch=audioRecoveryEpoch,gen=currentGeneration
+                        queue.asyncAfter(deadline:.now() + .milliseconds(450)){[weak self] in
+                            guard let self,!self.isShutDown,self.audioRecoveryEpoch==epoch,self.currentGeneration==gen,
+                                  self.audioStartup.experimentalRelayCommandID==id,self.audioStartup.pendingCommand==id,
+                                  let handle=self.mpv,let currentLocal=self.mobileLocalAudio else{return}
+                            var abortBatch:[MPVRuntimeEvent]=[]
+                            let next=self.audioStartup.reduceExperimentalRelay(.timeout,id:id,now:.now(),
+                                current:currentLocal.owner,mediaMatches:Self.stringProperty(handle,"path")==self.audioStartup.mediaURL)
+                            self.applyMobileLocalAudioEffect(next,handle:handle,local:currentLocal,into:&abortBatch)
+                            if !abortBatch.isEmpty{self.eventHandler(self.currentGeneration,abortBatch)}
+                        }
+                    }
+                    return true
+                } else {
+                    local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
+                }
+            } else if let local=mobileLocalAudio,local.raw.absoluteString==deferredPrimary {
+                // Startup admission may have expired independently of the signed
+                // media owner. Discard the unused local token; keep raw fallback.
+                local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
+            }
+            submitMobileDeferredRaw(handle,raw:deferredPrimary,id:audioStartup.nextCommand(),into:&batch)
+            return true
+        }
+
         private func scheduleAudioRecoveryDeadlineCheck(epoch: UInt64) {
             audioRecoveryTimer?.cancel()
             audioRecoveryTimer = nil
@@ -3705,53 +3861,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && Self.stringProperty(handle,"current-tracks/audio/selected")=="yes",now:now))
                     switch effect {
                     case .attachDeferred(let deferredPrimary):
-                        if let local=mobileLocalAudio,local.raw.absoluteString==deferredPrimary,local.authorization.permitsLocalStartup() {
-                            let (tokenURL,disposition)=local.relay.takeReadyExperimentalAudioResult(for:local.owner)
-                            logAudioStartup("experimentalLateTake",fields:"disposition=\(disposition.rawValue) taken=\(tokenURL != nil ? 1:0) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary))",into:&batch)
-                            if disposition == .ready,let tokenURL,
-                               case .submitLocal(let admittedToken,let id)=audioStartup.beginExperimentalRelay(owner:local.owner,
-                                current:local.owner,token:tokenURL,now:.now(),enabled:true,
-                                authorizesAudioToken:{url,owner in local.relay.authorizesExperimentalAudioURL(url,for:owner)}) {
-                                mobileLocalTokenURL=admittedToken
-                                let rc=MPVSharedCommands.runCommand(handle,["audio-add",admittedToken.absoluteString,"select"],asyncID:id)
-                                if let trace=activeAudioStartupTrace() {
-                                    audioStartupTrace?.submit(id:id,at:CACurrentMediaTime())
-                                    if rc>=0 {
-                                        audioPendingEventTiming = .init(key:.init(attempt:.mobile(currentGeneration),seekEpoch:trace.seekEpoch,commandID:id),submittedAt:.now())
-                                    }
-                                    logAudioStartup("attachSubmitted",fields:"cmd=\(id) rc=\(rc) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary)) initialPrimary=1 localToken=1",into:&batch)
-                                }
-                                let localEffect=audioStartup.reduceExperimentalRelay(.submit(status:rc),id:id,now:.now(),
-                                    current:local.owner,mediaMatches:Self.stringProperty(handle,"path")==audioStartup.mediaURL)
-                                applyMobileLocalAudioEffect(localEffect,handle:handle,local:local,into:&batch)
-                                guard self.handleIncarnationState.matches(
-                                    incarnation: drainHandleIncarnation,
-                                    address: drainHandleAddress),
-                                    self.mpv == handle
-                                else { break }
-                                if rc>=0 {
-                                    let epoch=audioRecoveryEpoch,gen=currentGeneration
-                                    queue.asyncAfter(deadline:.now() + .milliseconds(450)){[weak self] in
-                                        guard let self,!self.isShutDown,self.audioRecoveryEpoch==epoch,self.currentGeneration==gen,
-                                              self.audioStartup.experimentalRelayCommandID==id,self.audioStartup.pendingCommand==id,
-                                              let handle=self.mpv,let currentLocal=self.mobileLocalAudio else{return}
-                                        var abortBatch:[MPVRuntimeEvent]=[]
-                                        let next=self.audioStartup.reduceExperimentalRelay(.timeout,id:id,now:.now(),
-                                            current:currentLocal.owner,mediaMatches:Self.stringProperty(handle,"path")==self.audioStartup.mediaURL)
-                                        self.applyMobileLocalAudioEffect(next,handle:handle,local:currentLocal,into:&abortBatch)
-                                        if !abortBatch.isEmpty{self.eventHandler(self.currentGeneration,abortBatch)}
-                                    }
-                                }
-                                continue
-                            } else {
-                                local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
-                            }
-                        } else if let local=mobileLocalAudio,local.raw.absoluteString==deferredPrimary {
-                            // Startup admission may have expired independently of the signed
-                            // media owner. Discard the unused local token; keep raw fallback.
-                            local.discard();mobileLocalAudio=nil;mobileLocalTokenURL=nil
-                        }
-                        submitMobileDeferredRaw(handle,raw:deferredPrimary,id:audioStartup.nextCommand(),into:&batch)
+                        guard attachDeferredAudioOnQueue(
+                            handle,
+                            deferredPrimary: deferredPrimary,
+                            drainHandleIncarnation: drainHandleIncarnation,
+                            drainHandleAddress: drainHandleAddress,
+                            into: &batch)
+                        else { break }
                     case .armDeadline(let deadline):
                         publishAudioDeadline(deadline,now:now,into:&batch)
                         checkExternalAudioRecoveryIfNeeded(handle,into:&batch)
@@ -4331,6 +4447,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var referenceDASHPlan:MacDeclaredPlaybackPlan?
     private var referenceDASHCurrent:(()->Bool)?
     private var queuedReferenceNativePermit:SharedReferenceNativeQueuePermit?
+    private var overlappedAudioDeliveryTask: Task<Void, Never>?
     private var referencePlaybackContext:ReferencePlaybackContext?
     private var referenceBackendRequired=false
     private(set) var referenceRetainedAudioToken:UUID?
@@ -5061,6 +5178,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     // MARK: - Media Preparation
 
     func prepare(source: PlayerStreamSource) async throws {
+        overlappedAudioDeliveryTask?.cancel(); overlappedAudioDeliveryTask = nil
         let context=referencePlaybackContext
         let earlyReservation=context?.receipt.earlyDASHReservation
         defer{earlyReservation?.retireBeforeNativeTransfer()}
@@ -5400,6 +5518,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             var referenceAudioResult:MacAudioPrecheckResult?
             var referenceSelection:SharedRelayStartupExecution.PreparedSelection?
             var referencePrepared:SharedReferenceDASHPreparation.PreparedRound?
+            var referenceVideoReady:SharedReferenceDASHPreparation.VideoReadyRound?
             var referenceEffectiveSource=source
             var openAudioReservation: MPVStableVideoRangeRelay.OpenAudioReservation?
             var openAudioOwnerAuth: SharedForegroundAudioAuthorization?
@@ -5407,12 +5526,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             var precheckLease: MPVAudioStartupPrecheck.BackupProbeLease?
             var leaseCommitted = false
             var relayCommitted = false
+            var overlapDeliveryCommitted = false
             defer {
                 if !leaseCommitted {
                     precheckLease?.dispose()
                     precheckLease = nil
                 }
-                if !relayCommitted {
+                if !relayCommitted && !overlapDeliveryCommitted {
                     referenceRound?.retire()
                     referenceAudioResult?.openAudioProof?.discard()
                     relayStartTask?.cancel()
@@ -5738,7 +5858,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     }
                 }
                 if let referenceRound {
-                    referenceAudioTask=referenceRound.beginAudio(openAudio:openAudioPair)
+                    referenceAudioTask=referenceRound.beginAudio(openAudio:openAudioPair,overlapsVideoLoad:true)
                     guard referenceAudioTask != nil else{try failRetiredPreparationOwner()}
                 }else{
                 let roundBudget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:openAudioPair != nil,
@@ -5929,7 +6049,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     return true
                 }
                 do{
-                    let prepared=try await initial.execute(recovery:context.recoveryOwner,
+                    let executionOutcome=try await initial.executeAllowingAudioOverlap(recovery:context.recoveryOwner,
                         initialDirectURL:startedRelay==nil ? constructorDeclaredDirectFallback:nil,
                         initialExcludedVideo:confirmedFailedDirectVideoURLs,relaySessionID:earlyClaim?.relaySessionID ?? "\(source.metricsID)-\(generation)",metricsID:source.metricsID,
                         deadline:earlyClaim?.deadline ?? (tapPrepareStartedAt+Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds)/1_000_000_000),
@@ -5956,15 +6076,27 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         },onVideoFailures:{failed in
                             self.confirmedFailedDirectVideoURLs.formUnion(failed)
                         })
-                    guard ownerCurrent(prepared.owner.plan),!Task.isCancelled else{prepared.owner.retire();return}
-                    referencePrepared=prepared;referenceRound=prepared.owner
-                    referenceAudioTask=prepared.owner.audioTask;referenceAudioResult=prepared.audio
-                    referenceSelection=prepared.selection
-                    startedRelay=prepared.relay;self.videoRangeRelay=prepared.relay
-                    if let anchor=prepared.anchor{admittedLocalVideo=(prepared.selection.video,anchor);attemptedDirectVideoURL=nil}
-                    else{admittedLocalVideo=nil;attemptedDirectVideoURL=prepared.selection.video}
-                    resolvedPrimaryURLString=prepared.selection.video.absoluteString
-                    prepareRelayPreflightMs=prepared.videoElapsedMs
+                    switch executionOutcome {
+                    case .prepared(let prepared):
+                        guard ownerCurrent(prepared.owner.plan),!Task.isCancelled else{prepared.owner.retire();return}
+                        referencePrepared=prepared;referenceRound=prepared.owner
+                        referenceAudioTask=prepared.owner.audioTask;referenceAudioResult=prepared.audio
+                        referenceSelection=prepared.selection
+                        startedRelay=prepared.relay;self.videoRangeRelay=prepared.relay
+                        if let anchor=prepared.anchor{admittedLocalVideo=(prepared.selection.video,anchor);attemptedDirectVideoURL=nil}
+                        else{admittedLocalVideo=nil;attemptedDirectVideoURL=prepared.selection.video}
+                        resolvedPrimaryURLString=prepared.selection.video.absoluteString
+                        prepareRelayPreflightMs=prepared.videoElapsedMs
+                    case .videoReadyAwaitingAudio(let videoReady):
+                        guard ownerCurrent(videoReady.owner.plan),!Task.isCancelled else{videoReady.owner.retire();return}
+                        referenceVideoReady=videoReady;referenceRound=videoReady.owner
+                        referenceAudioTask=videoReady.audioTask
+                        startedRelay=videoReady.relay;self.videoRangeRelay=videoReady.relay
+                        if let anchor=videoReady.anchor{admittedLocalVideo=(videoReady.video,anchor);attemptedDirectVideoURL=nil}
+                        else{admittedLocalVideo=nil;attemptedDirectVideoURL=videoReady.video}
+                        resolvedPrimaryURLString=videoReady.video.absoluteString
+                        prepareRelayPreflightMs=videoReady.videoElapsedMs
+                    }
                 }catch let failure as SharedReferenceDASHPreparation.Failure {
                     guard isCurrentGeneration(generation),!Task.isCancelled else{return}
                     switch failure {
@@ -6233,6 +6365,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 guard preparationOwnerDisposition() == .current,let selected=referenceSelection else{try failRetiredPreparationOwner()}
                 resolvedPrimaryURLString=selected.video.absoluteString
                 resolvedAudioFiles=[];fallbackAudioURLStrings=nil;deferredInitialPrimary=nil
+            }else if let videoReady=referenceVideoReady {
+                guard preparationOwnerDisposition() == .current else{try failRetiredPreparationOwner()}
+                resolvedPrimaryURLString=videoReady.video.absoluteString
+                resolvedAudioFiles=[];fallbackAudioURLStrings=nil;deferredInitialPrimary=nil
             }else if let prepared=referencePrepared {
                 let selected=prepared.selection
                 let outcome=prepared.audio.outcome
@@ -6244,7 +6380,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 if let reservation=prepared.audio.openAudioReservation,let proof=prepared.audio.openAudioProof,
                    let winner=selected.deferredInitialPrimary,let relay=prepared.relay,self.videoRangeRelay===relay,
                    let auth=openAudioOwnerAuth,!prepared.receipt.exactFailedURLs.contains(winner),
-                   MacReadyAudioHandoffPolicy.permitsPinnedVideo(relay.pinnedDeclaredVideoURL(for:selected.video),in:prepared.owner.plan.videoCandidates),
+                   MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL:selected.video,relay:relay,in:prepared.owner.plan.videoCandidates),
                    confirmReferenceAudioPresentation(generation:generation,context:context,plan:prepared.owner.plan,
                        readyTransportAuthorized:permitsReadyTransport(prepared.owner.plan)),
                    auth.permitsLocalStartup(),relay.publishOpenAudioInitialization(reservation,proof:proof,winner:winner,receipt:prepared.receipt) {
@@ -6252,6 +6388,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }else {
                     prepared.audio.openAudioProof?.discard()
                     retireReferenceAudioAdmission()
+                    if prepared.anchor == nil, let relay=prepared.relay, self.videoRangeRelay === relay {
+                        relay.stop(); self.videoRangeRelay = nil; startedRelay = nil
+                    }
                 }
                 openAudioReservation=nil
                 PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
@@ -6400,11 +6539,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 throw PlayerEngineError.unsupportedMedia
             }
             // Exact 1-to-1 invariant with EngineRuntime.loadMedia (`audioRecoveryURL = (request.fallbackAudio == nil && deferred == nil) ? nil : ...`).
-            let hasExternalAudioToVerify = (fallbackAudioURLStrings != nil || deferredInitialPrimary != nil)
+            let awaitingOverlappedAudio = (referenceVideoReady != nil)
+            let hasExternalAudioToVerify = awaitingOverlappedAudio || (fallbackAudioURLStrings != nil || deferredInitialPrimary != nil)
             isWaitingForExternalAudio = hasExternalAudioToVerify
-            isWaitingForInitialExternalAudioOpen = (deferredInitialPrimary != nil)
-            audioReceiptContext = audioAttemptReceipt == nil ? nil : (generation,audioRecoveryScope,capturedAudioProbeContextToken,
-                .init(generation:generation,seekEpoch:currentSeekFenceGeneration))
+            isWaitingForInitialExternalAudioOpen = awaitingOverlappedAudio || (deferredInitialPrimary != nil)
+            audioReceiptContext = (audioAttemptReceipt != nil || awaitingOverlappedAudio) ? (generation,audioRecoveryScope,capturedAudioProbeContextToken,
+                .init(generation:generation,seekEpoch:currentSeekFenceGeneration)) : nil
             let actualReferenceResumeTime = viewModel?.validatedReferenceHistoryResumeTime(source.resumeTime) ?? source.resumeTime
             if actualReferenceResumeTime != source.resumeTime {
                 self.source = source.withResumeTime(actualReferenceResumeTime, preservingInitialDiagnostic: true)
@@ -6421,6 +6561,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 audioFiles: resolvedAudioFiles,
                 fallbackAudio: fallbackAudioURLStrings,
                 deferredInitialPrimary: deferredInitialPrimary,
+                awaitingOverlappedAudio: awaitingOverlappedAudio,
                 mobileLocalAudio: mobileLocalAudio,
                 backupProbeLease: precheckLease,
                 outerAudioBudgetSeconds: source.dynamicRange.isHDR ? 17.0 : 6.7,
@@ -6498,7 +6639,28 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 try validateAdmittedVideoSource(declared)
             }
             var nativeReferencePermit:SharedReferenceNativeQueuePermit?
-            if let referenceRound {
+            if let videoReady=referenceVideoReady {
+                guard let context,let owner=viewModel?.referencePlaybackOwnerID,
+                      let selectedURL=URL(string:resolvedPrimaryURLString),videoReady.video==selectedURL,
+                      let expiry=videoReady.owner.plan.manualManifest?.expiresAt else{try failRetiredPreparationOwner("referenceNativeGrantMissing")}
+                let plan=videoReady.owner.plan,security=context.securityOwner
+                let local=admittedLocalVideo
+                let relay=startedRelay
+                guard let permit=context.issueNativeQueuePermit(ownerID:owner,generation:generation,plan:plan,validate:{
+                    guard security(),plan.scope.isCurrent(),plan.networkSelection == .current(),
+                          PlayURLMediaExpiration.isReusable(expirationDate:expiry) else{return false}
+                    if let local,selectedURL==local.url {
+                        return relay?.pinnedDeclaredVideoURL(for:selectedURL)==local.anchor
+                    }
+                    return plan.videoCandidates.contains(selectedURL) && plan.networkSelection.permitsDeclaredMediaURL(selectedURL)
+                }) else{try failRetiredPreparationOwner("referenceNativeGrantRetired")}
+                guard videoReady.owner.takeVideoOnlyForAudioOverlap(video:selectedURL,ownerCurrent:preparationOwnerDisposition() == .current &&
+                    MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,videoReady.owner.plan,compatibility:videoReady.owner.plan.usesAudioCompatibilityFallback),
+                    actualRelay:self.videoRangeRelay) else{
+                    permit.retire();try failRetiredPreparationOwner("referenceNativeGrantRetired")
+                }
+                nativeReferencePermit=permit;queuedReferenceNativePermit=permit
+            }else if let referenceRound {
                 guard let selection=referenceSelection else{try failRetiredPreparationOwner("referenceNativeGrantMissing")}
                 if referenceAudioResult?.openAudioReservation != nil {
                     let submitted=selection.audioFiles+(selection.fallbackAudio ?? [])+[selection.deferredInitialPrimary].compactMap{$0}
@@ -6584,9 +6746,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             }
             syncImmediateUnpauseAllowed()
             if let referenceRound,referenceAudioAdmission != nil {
-                let pinned=startedRelay.flatMap{relay in URL(string:resolvedPrimaryURLString).flatMap{relay.pinnedDeclaredVideoURL(for:$0)}}
-                if actualReferenceResumeTime > 0.25 ||
-                    !MacReadyAudioHandoffPolicy.permitsPinnedVideo(pinned,in:referenceRound.plan.videoCandidates) ||
+                let videoURL = URL(string:resolvedPrimaryURLString)
+                let videoAllowed: Bool = {
+                    guard let relay = startedRelay, let videoURL else { return false }
+                    return MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(
+                        videoURL: videoURL, relay: relay, in: referenceRound.plan.videoCandidates)
+                }()
+                if actualReferenceResumeTime > 0.25 || !videoAllowed ||
                     !confirmReferenceAudioPresentation(generation:generation,context:context,plan:referenceRound.plan,
                         readyTransportAuthorized:authorizedReadyTransport) {retireReferenceAudioAdmission()}
             }
@@ -6594,6 +6760,143 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)
             }
             bridge.loadMedia(request,startupTapSignal:startupTapSignal,referencePermit:nativeReferencePermit)
+            if let videoReady = referenceVideoReady {
+                overlapDeliveryCommitted = true
+                let capturedOpenAudioAuth = openAudioOwnerAuth
+                let capturedPermit = nativeReferencePermit
+                let capturedSource = referenceEffectiveSource
+                let capturedContext = context
+                let capturedReadyTransport = authorizedReadyTransport
+                let capturedResumeTime = actualReferenceResumeTime
+                openAudioReservation = nil
+                overlappedAudioDeliveryTask = Task { @MainActor [weak self, weak capturedContext] in
+                    guard let self else {
+                        videoReady.owner.retire()
+                        return
+                    }
+                    let isOwnerStillCurrent: () -> Bool = {
+                        guard !Task.isCancelled, self.isCurrentGeneration(generation),
+                              let ctx = capturedContext, self.referencePlaybackContext === ctx,
+                              ctx.isCurrentScope(),
+                              MacEarlyAudioRefreshOwnership.matchesPlanIdentity(
+                                  ctx.currentPlan, videoReady.owner.plan,
+                                  compatibility: videoReady.owner.plan.usesAudioCompatibilityFallback)
+                        else { return false }
+                        return true
+                    }
+                    guard let checked = await videoReady.owner.awaitOwnedAudio(ownerCurrent: isOwnerStillCurrent) else {
+                        videoReady.owner.retire()
+                        if videoReady.anchor == nil, let relay = videoReady.relay, self.videoRangeRelay === relay {
+                            relay.stop(); self.videoRangeRelay = nil
+                        }
+                        return
+                    }
+                    guard isOwnerStillCurrent() else {
+                        checked.outcome.backupProbeLease?.dispose()
+                        checked.openAudioProof?.discard()
+                        videoReady.owner.retire()
+                        if videoReady.anchor == nil, let relay = videoReady.relay, self.videoRangeRelay === relay {
+                            relay.stop(); self.videoRangeRelay = nil
+                        }
+                        return
+                    }
+                    let plan = videoReady.owner.plan
+                    let receipt = SharedReferenceDASHPreparation.audioReceipt(plan, checked)
+                    if plan.scope.isCurrent(), !plan.scope.isUnknown,
+                       NetworkPathSnapshot.shared.networkUnavailable != true {
+                        for (host, why) in checked.transportFailures {
+                            MPVExternalAudioHostAvoidance.shared.markAvoided(host: host, scope: plan.scope, reason: why, isConfirmedTransportFailure: true)
+                        }
+                        for redirected in receipt.confirmedRedirectFailures {
+                            MPVExternalAudioHostAvoidance.shared.markAvoided(host: redirected.host, scope: plan.scope, reason: "redirectDenied302", isConfirmedTransportFailure: false, ttl: 180)
+                        }
+                    }
+                    let admission = videoReady.owner.prepare(video: videoReady.video, receipt: receipt, ownerCurrent: true)
+                    switch admission {
+                    case .submit(let selected):
+                        let submitted = selected.audioFiles + (selected.fallbackAudio ?? []) + [selected.deferredInitialPrimary].compactMap { $0 }
+                        if checked.openAudioReservation != nil {
+                            guard let expiry = plan.manualManifest?.expiresAt,
+                                  MacReadyAudioHandoffPolicy.permitsOpenRawCandidates(
+                                      submitted: submitted, receipt: receipt, stream: plan.variant.audioStream,
+                                      selection: plan.networkSelection, manifestExpiry: expiry)
+                            else {
+                                checked.outcome.backupProbeLease?.dispose()
+                                checked.openAudioProof?.discard()
+                                videoReady.owner.retire()
+                                bridge.cancelOverlappedAudioPrecheck(generation: generation)
+                                return
+                            }
+                        }
+                        guard videoReady.owner.take(selection: selected, ownerCurrent: isOwnerStillCurrent(), actualRelay: self.videoRangeRelay) else {
+                            checked.outcome.backupProbeLease?.dispose()
+                            checked.openAudioProof?.discard()
+                            videoReady.owner.retire()
+                            return
+                        }
+                        var deliveredLocalAudio: MobileExperimentalAudioAttachment?
+                        if let reservation = checked.openAudioReservation, let proof = checked.openAudioProof,
+                           let winner = selected.deferredInitialPrimary, let relay = videoReady.relay, self.videoRangeRelay === relay,
+                           let auth = capturedOpenAudioAuth, !receipt.exactFailedURLs.contains(winner),
+                           capturedResumeTime <= 0.25,
+                           MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL: videoReady.video, relay: relay, in: plan.videoCandidates),
+                           self.confirmReferenceAudioPresentation(generation: generation, context: capturedContext, plan: plan, readyTransportAuthorized: capturedReadyTransport),
+                           auth.permitsLocalStartup(),
+                           relay.publishOpenAudioInitialization(reservation, proof: proof, winner: winner, receipt: receipt)
+                        {
+                            deliveredLocalAudio = MobileExperimentalAudioAttachment(relay: relay, owner: proof.owner, raw: winner, authorization: auth)
+                        } else {
+                            checked.openAudioProof?.discard()
+                            self.retireReferenceAudioAdmission()
+                            if videoReady.anchor == nil, let relay = videoReady.relay, self.videoRangeRelay === relay {
+                                relay.stop(); self.videoRangeRelay = nil
+                            }
+                        }
+                        self.activeBackupProbeLease = checked.outcome.backupProbeLease
+                        PlayerMetricsLog.record(.manifestStage, metricsID: capturedSource.metricsID, title: capturedSource.title,
+                            message: "referencePreparationAdmission=overlapSubmit gen=\(generation) audioRound=\(videoReady.owner.roundNumber) localAudio=\(deliveredLocalAudio != nil ? 1 : 0)")
+                        bridge.deliverOverlappedAudioPrecheck(
+                            generation: generation,
+                            primary: selected.audioFiles.first?.absoluteString,
+                            deferredPrimary: selected.deferredInitialPrimary?.absoluteString,
+                            fallback: selected.fallbackAudio?.map(\.absoluteString) ?? [],
+                            receipt: receipt,
+                            mobileLocalAudio: deliveredLocalAudio,
+                            backupProbeLease: checked.outcome.backupProbeLease,
+                            referencePermit: capturedPermit)
+                    case .recoverAudio(let reason):
+                        checked.outcome.backupProbeLease?.dispose()
+                        checked.openAudioProof?.discard()
+                        videoReady.owner.retire()
+                        if videoReady.anchor == nil, let relay = videoReady.relay, self.videoRangeRelay === relay {
+                            relay.stop(); self.videoRangeRelay = nil
+                        }
+                        bridge.cancelOverlappedAudioPrecheck(generation: generation)
+                        self.isWaitingForExternalAudio = false
+                        self.isWaitingForInitialExternalAudioOpen = false
+                        self.externalAudioWaitDeadline = nil
+                        self.hasFailedCurrentMedia = true
+                        self.isMPVPaused = true
+                        self.wantsPlayback = false
+                        self.lastErrorMessage = DASHAudioRecovery.exhausted
+                        self.lastPlaybackFailureReason = HLSBridgeFailureReason(
+                            layer: .local,
+                            category: .externalAudioExhausted,
+                            statusCode: checked.outcome.lastFailedStatusCode,
+                            urlHost: checked.outcome.lastFailedAudioHost,
+                            rangeDescription: nil,
+                            underlyingDescription: reason == .transientUnavailable ? "externalAudioPrecheckTransientUnavailable"
+                                : (reason == .confirmedExhausted ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioPrecheckNoAdmissibleCandidate"),
+                            audioAttemptReceipt: receipt)
+                        self.publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
+                        self.onPlaybackIntentChange?(false)
+                    case .stale:
+                        checked.outcome.backupProbeLease?.dispose()
+                        checked.openAudioProof?.discard()
+                        videoReady.owner.retire()
+                    }
+                }
+            }
             readyNativeEnqueued=true
             onLoadingProgressChange?(0.55)
 
@@ -6765,6 +7068,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     func stop(synchronousVideoSuspend: Bool) {
+        overlappedAudioDeliveryTask?.cancel(); overlappedAudioDeliveryTask = nil
         queuedReferenceNativePermit?.retire();queuedReferenceNativePermit=nil
         retireReferenceRetainedAudio();referenceSubmittedVideoPath=nil
         retireForegroundStartupGrant()

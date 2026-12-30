@@ -1514,7 +1514,7 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
         let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
             isCurrent:{true},isSecurityOwnerCurrent:{true})
-        let rejected=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:.weakETag)
+        let rejected=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:.gzipEncoding)
         let spent=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
             requiredBytes:1024,headers:[:],base:rejected,authorization:auth,deadlineAt:CACurrentMediaTime()+0.42)
         XCTAssertEqual(spent?.disposition,.unconfirmed)
@@ -1591,7 +1591,7 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
         let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
             isCurrent:{true},isSecurityOwnerCurrent:{true})
-        for failure in [VideoHandoffFixture.Failure.foreignURL,.weakETag,.partialRange,.empty,.oversized,.audioCapExceeded,.shortEOF,.negativeStatus] {
+        for failure in [VideoHandoffFixture.Failure.foreignURL,.gzipEncoding,.partialRange,.empty,.oversized,.audioCapExceeded,.shortEOF,.negativeStatus] {
             let fixture=VideoHandoffFixture(payload:Data(repeating:65,count:8192),failure:failure)
             let slot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
             let result=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(slot:slot,videoScope:videoScope,
@@ -1943,7 +1943,7 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
             isCurrent:{true},isSecurityOwnerCurrent:{true})
         let expectations:[(VideoHandoffFixture.Failure,String)]=[
             (.foreignURL,"foreignResponderURL"),
-            (.weakETag,"invalidIdentityOrETag"),
+            (.gzipEncoding,"invalidIdentityOrETag"),
             (.partialRange,"invalidContentRange"),
             (.audioCapExceeded,"parkedLimitExceeded"),
             (.shortEOF,"shortBody"),
@@ -2010,20 +2010,219 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         }
         XCTAssertEqual(absentFixture.ranges,["bytes=0-"],"Absent-ETag audio route must never open a second upstream range leg")
 
-        // Present weak ETag is STILL strictly rejected as invalidIdentityOrETag.
-        let weakFixture=VideoHandoffFixture(payload:payload,failure:.weakETag)
-        let weakObserved=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:.init(owner:owner,source:url),videoScope:videoScope,
-            requiredBytes:1024,headers:[:],base:weakFixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
-        XCTAssertEqual(weakObserved?.disposition,.unconfirmed)
-        XCTAssertEqual(weakObserved?.phase,"spentUnconfirmed:invalidIdentityOrETag")
+        // Present weak ETag and unquoted ETag are ALSO accepted on single-open audio leg 1 with empty strongETag,
+        // while post-leg1 resume remains blocked and video relays (initialOnly == false) still strictly reject them.
+        for audioETagFailure in [VideoHandoffFixture.Failure.weakETag, .unquotedETag] {
+            let etagFixture=VideoHandoffFixture(payload:payload,failure:audioETagFailure)
+            let etagSlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+            let etagObserved=await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:etagSlot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:etagFixture,authorization:auth,deadlineAt:CACurrentMediaTime()+1)
+            XCTAssertEqual(etagObserved?.disposition,.playable,"expected playable for \(audioETagFailure)")
+            XCTAssertEqual(etagObserved?.phase,"verifiedInitializer")
+            let etagProof=try XCTUnwrap(etagSlot.freeze(deferredWinner:url.absoluteString))
+            let etagLease=try XCTUnwrap(etagProof.take(currentOwner:owner,deferredWinner:url,receipt:.init(admitted:[url])))
+            XCTAssertEqual(etagLease.descriptor.strongETag,"")
+            let etagConsumed=OSAllocatedUnfairLock(initialState:false)
+            let etagTransport=MPVOpenAudioRequestTransport(lease:etagLease,base:etagFixture,initial:true,
+                ownsRequest:{true},permitsNewRequest:{true},
+                usesInitialLease:{etagConsumed.withLock{v in guard !v else{return false};v=true;return true}})
+            let leg1Req=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:0,endInclusive:8191),
+                headers:[:],ifRangeStrongETag:nil,forceIdentityEncoding:true,
+                requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+            let leg1Resp=try await etagTransport.start(request:leg1Req).response() as? HTTPURLResponse
+            XCTAssertEqual(leg1Resp?.statusCode,206)
+            let leg2Req=HLSRemoteRangeStreamer.makeRangeRequest(url:url,range:.init(start:4096,endInclusive:8191),
+                headers:[:],ifRangeStrongETag:nil,forceIdentityEncoding:true,
+                requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds)
+            do {
+                _ = try await etagTransport.start(request:leg2Req).response()
+                XCTFail("Post-leg1 range resume without strong ETag must be rejected for \(audioETagFailure)")
+            } catch is CancellationError {}
+            XCTAssertEqual(etagFixture.ranges,["bytes=0-"])
+        }
 
-        // Video open-range handoff (initialOnly == false) STILL requires a strong ETag.
-        let videoReject=OSAllocatedUnfairLock<String?>(initialState:nil)
-        let videoLease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:VideoHandoffFixture(payload:payload,failure:.absentETag),
-            authorization:auth,deadlineAt:CACurrentMediaTime()+1,initialOnly:false,
-            onRejection:{reason in videoReject.withLock{if $0==nil{$0=reason}}})
-        XCTAssertNil(videoLease)
-        XCTAssertEqual(videoReject.withLock{$0},"invalidIdentityOrETag")
+        // Video open-range handoff (initialOnly == false) STILL strictly requires a strong quoted ETag.
+        for videoETagFailure in [VideoHandoffFixture.Failure.absentETag, .weakETag, .unquotedETag] {
+            let videoReject=OSAllocatedUnfairLock<String?>(initialState:nil)
+            let videoLease=await MPVVideoOpenRangeHandoff.prepare(url:url,headers:[:],base:VideoHandoffFixture(payload:payload,failure:videoETagFailure),
+                authorization:auth,deadlineAt:CACurrentMediaTime()+1,initialOnly:false,
+                onRejection:{reason in videoReject.withLock{if $0==nil{$0=reason}}})
+            XCTAssertNil(videoLease,"video relay must reject \(videoETagFailure)")
+            XCTAssertEqual(videoReject.withLock{$0},"invalidIdentityOrETag")
+        }
+    }
+
+    func testVideoDirectFallbackPreservesAudioOnlyLoopbackRelayAndFreezesLosingTasks() async throws {
+        let videoURL=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video.m4s?deadline=4100000000")!
+        let audioWin=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio-win.m4s?deadline=4100000000")!
+        let audioLose=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/audio-lose.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let payload=Data(repeating:77,count:8192)
+        let audioStream=try JSONDecoder().decode(DASHStream.self,from:JSONSerialization.data(withJSONObject:[
+            "id":30280,"baseUrl":audioWin.absoluteString,"backupUrl":[audioLose.absoluteString],"codecs":"mp4a.40.2","bandwidth":128_000,
+            "SegmentBase":["Initialization":"0-511","indexRange":"512-1023"]]))
+        let videoScope=MPVStableVideoRangeRelayScope(sessionID:"BV1p02test-1",accountScope:"100|1",
+            representationID:"80|avc1",approvedURLs:[videoURL],isAutomaticSelection:true)
+        let ownerWin=MPVAudioRelayBindingExperiment.Owner(attempt:.mobile(1),seekEpoch:0,mediaBVID:"BV1p02test",cid:42,
+            sourceScope:.init(accountScope:"100|1",networkGeneration:generation),
+            relayScope:.init(sessionID:videoScope.sessionID,accountScope:videoScope.accountScope,
+                representationID:MPVStableVideoRangeRelay.experimentalAudioRepresentationID(audioStream),
+                approvedURLs:[audioWin],isAutomaticSelection:true),
+            selectedAudio:audioStream,reusableUntil:expiry)
+        let ownerLose=MPVAudioRelayBindingExperiment.Owner(attempt:.mobile(1),seekEpoch:0,mediaBVID:"BV1p02test",cid:42,
+            sourceScope:.init(accountScope:"100|1",networkGeneration:generation),
+            relayScope:.init(sessionID:videoScope.sessionID,accountScope:videoScope.accountScope,
+                representationID:MPVStableVideoRangeRelay.experimentalAudioRepresentationID(audioStream),
+                approvedURLs:[audioLose],isAutomaticSelection:true),
+            selectedAudio:audioStream,reusableUntil:expiry)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+
+        // 1. AudioInitializationSlot.freeze immediately cancels losing in-flight bytes=0- HTTP tasks.
+        let started=AsyncStream<Void>.makeStream()
+        let stalledFixture=VideoHandoffFixture(payload:payload,failure:.stallHeader,beforeResponse:{started.continuation.finish()})
+        let loseSlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:ownerLose,source:audioLose)
+        let loseTask=Task.detached {
+            await MPVVideoOpenRangeHandoff.runAudioCandidate(slot:loseSlot,videoScope:videoScope,
+                requiredBytes:1024,headers:[:],base:stalledFixture,authorization:auth,deadlineAt:CACurrentMediaTime()+5)
+        }
+        var waitStarted=started.stream.makeAsyncIterator()
+        _=await waitStarted.next()
+        XCTAssertEqual(stalledFixture.cancels,0)
+        XCTAssertNil(loseSlot.freeze(deferredWinner:audioWin.absoluteString))
+        XCTAssertEqual(stalledFixture.cancels,1,"freeze must cancel losing in-flight audio candidate immediately")
+        _ = await loseTask.value
+
+        // 2. When video probeAnchor fails (weak ETag -> direct fallback) with an active audioReservation,
+        //    the relay keeps its loopback NWListener alive so audio-only single-open still publishes & serves.
+        struct SplitVideoAudioTransport: HLSRemoteRangeTransport {
+            let video: VideoHandoffFixture
+            let audio: VideoHandoffFixture
+            let videoURL: URL
+            func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+                request.url == videoURL ? video.start(request: request) : audio.start(request: request)
+            }
+            func startParked(request: URLRequest, maximumBytes: Int) -> (any HLSRemoteRangeTransportStream)? {
+                request.url == videoURL
+                    ? video.startParked(request: request, maximumBytes: maximumBytes)
+                    : audio.startParked(request: request, maximumBytes: maximumBytes)
+            }
+        }
+        let split=SplitVideoAudioTransport(
+            video:VideoHandoffFixture(payload:payload,failure:.weakETag),
+            audio:VideoHandoffFixture(payload:payload,failure:.weakETag),
+            videoURL:videoURL)
+        let relay=try MPVStableVideoRangeRelay(scope:videoScope,httpHeaders:[:],transport:split)
+        defer { relay.stop() }
+        let reservation=try XCTUnwrap(relay.reserveOpenAudioInitializations(
+            owners:[ownerWin],isCurrentOwner:{true},isCurrentAdmission:{true},enabled:true))
+        do {
+            _ = try await relay.start()
+            XCTFail("Expected video anchor probe with weak ETag to throw unsupportedMedia")
+        } catch {
+            // Expected video fallback to .direct
+        }
+        XCTAssertTrue(relay.isAliveForAudioOnly,"Relay listener must remain alive for audio-only serving after video direct fallback")
+        XCTAssertNil(relay.pinnedDeclaredVideoURL(for:videoURL))
+        XCTAssertTrue(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL:videoURL,relay:relay,in:[videoURL]))
+        XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL:URL(fileURLWithPath:"/tmp/local.mp4"),relay:relay,in:[videoURL]))
+        let obs=await relay.runOpenAudioCandidate(reservation,source:audioWin,requiredBytes:1024,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertEqual(obs?.disposition,.playable)
+        let proof=try XCTUnwrap(reservation.freeze(deferredWinner:audioWin.absoluteString))
+        let receipt=SharedAudioAttemptReceipt(admitted:[audioWin,audioLose])
+        XCTAssertTrue(relay.publishOpenAudioInitialization(reservation,proof:proof,winner:audioWin,receipt:receipt))
+        // Wait briefly for loopback listener port if still settling.
+        var taken:(url:URL?,disposition:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition)=(nil,.listenerUnavailable)
+        for _ in 0..<20 {
+            if relay.experimentalAudioReservationDisposition(for:ownerWin) == .ready {
+                taken=relay.takeReadyExperimentalAudioResult(for:ownerWin)
+                if taken.disposition == .ready { break }
+            }
+            try? await Task.sleep(nanoseconds:10_000_000)
+        }
+        XCTAssertEqual(taken.disposition,.ready)
+        XCTAssertTrue(taken.url?.path.hasPrefix("/mpv-audio/") == true)
+        // Because audio used a weak ETag (strongETag == ""), post-acceptance seek on local relay must stay blocked.
+        XCTAssertFalse(relay.advanceExperimentalAudioSeek(for:ownerWin,to:1))
+        relay.stop()
+        XCTAssertFalse(relay.isAliveForAudioOnly,"Relay stop must cleanly tear down audio-only loopback listener")
+    }
+
+    func testOverlappedAudioPrecheckStateBeforeAndAfterFileLoadedAndBudget() throws {
+        // Verify 420ms overlap budget while preserving 250ms legacy singleOpenRound1BudgetSeconds.
+        XCTAssertEqual(MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds,0.25,accuracy:1e-9)
+        XCTAssertEqual(MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds,0.42,accuracy:1e-9)
+        let overlapBudget=MPVAudioStartupPrecheck.InitialRoundBudget(
+            hasOpenReservation:true,isInitialRound:true,allowsAggressiveBudget:true,overlapsVideoLoad:true)
+        XCTAssertEqual(overlapBudget.seconds,0.42,accuracy:1e-9)
+        let legacyBudget=MPVAudioStartupPrecheck.InitialRoundBudget(
+            hasOpenReservation:true,isInitialRound:true,allowsAggressiveBudget:true,overlapsVideoLoad:false)
+        XCTAssertEqual(legacyBudget.seconds,0.25,accuracy:1e-9)
+
+        let audio1=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/a1.m4s?deadline=4100000000")!
+        let audio2=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/a2.m4s?deadline=4100000000")!
+        let receipt=SharedAudioAttemptReceipt(admitted:[audio1,audio2])
+        let audioStream=DASHStream(id:30280,url:audio1,backupURLs:[audio2],bandwidth:128_000,codecs:"mp4a.40.2")
+        let owner=MPVAudioRelayBindingExperiment.Owner(attempt:.mobile(7),seekEpoch:0,mediaBVID:"BV1overlap01",cid:99,
+            sourceScope:.init(accountScope:"100|1",networkGeneration:1),
+            relayScope:.init(sessionID:"BV1overlap01-7",accountScope:"100|1",
+                representationID:MPVStableVideoRangeRelay.experimentalAudioRepresentationID(audioStream),
+                approvedURLs:[audio1],isAutomaticSelection:true),
+            selectedAudio:audioStream,reusableUntil:Date(timeIntervalSince1970:4100000000))
+        let tokenURL=URL(string:"http://127.0.0.1:54321/mpv-audio/tok.m4s")!
+        let t0=DispatchTime(uptimeNanoseconds:100_000_000_000)
+
+        // (a) Precheck finishes BEFORE FILE_LOADED -> .storedForFileLoaded -> FILE_LOADED returns .attachDeferred + localAudio=1.
+        var beforeState=SharedAudioStartupState()
+        beforeState.beginAwaitingPrecheck(mediaURL:"http://127.0.0.1:54321/mpv-video/v.m4s",outerBudget:6.7)
+        beforeState.loadStart=t0
+        XCTAssertTrue(beforeState.active)
+        XCTAssertTrue(beforeState.awaitingPrecheck)
+        XCTAssertEqual(beforeState.deliverAudioPrecheckOutcome(
+            primary:nil,deferred:audio1.absoluteString,fallback:[audio2.absoluteString],
+            receipt:receipt,exhausted:false,now:t0+0.05),.storedForFileLoaded)
+        XCTAssertFalse(beforeState.awaitingPrecheck)
+        XCTAssertEqual(beforeState.reduce(.fileLoaded(selected:false,now:t0+0.08)),.attachDeferred(audio1.absoluteString))
+        let localBefore=beforeState.beginExperimentalRelay(owner:owner,current:owner,token:tokenURL,now:t0+0.08,enabled:true,
+            authorizesAudioToken:{_,_ in true})
+        if case .submitLocal(let admitted,_) = localBefore {
+            XCTAssertEqual(admitted,tokenURL)
+        } else {
+            XCTFail("Expected .submitLocal for pre-FILE_LOADED delivery, got \(localBefore)")
+        }
+
+        // (b) Precheck finishes AFTER FILE_LOADED -> FILE_LOADED arms deadline and stays paused until delivery -> .attachNow + localAudio=1.
+        var afterState=SharedAudioStartupState()
+        afterState.beginAwaitingPrecheck(mediaURL:"http://127.0.0.1:54321/mpv-video/v.m4s",outerBudget:6.7)
+        afterState.loadStart=t0
+        let flEffect=afterState.reduce(.fileLoaded(selected:false,now:t0+0.05))
+        if case .armDeadline(let dl) = flEffect {
+            XCTAssertNotNil(dl)
+        } else {
+            XCTFail("Expected .armDeadline while awaitingPrecheck, got \(flEffect)")
+        }
+        XCTAssertFalse(afterState.canInspect,"Must not inspect or unpause while awaitingPrecheck")
+        XCTAssertEqual(afterState.reduce(.check(now:t0+0.10,mediaMatches:true,exactReady:false,selected:false)),.wait)
+        XCTAssertEqual(afterState.deliverAudioPrecheckOutcome(
+            primary:nil,deferred:audio1.absoluteString,fallback:[audio2.absoluteString],
+            receipt:receipt,exhausted:false,now:t0+0.12),.attachNow(primary:audio1.absoluteString,isDeferredPrimary:true))
+        let localAfter=afterState.beginExperimentalRelay(owner:owner,current:owner,token:tokenURL,now:t0+0.12,enabled:true,
+            authorizesAudioToken:{_,_ in true})
+        if case .submitLocal(let admitted,_) = localAfter {
+            XCTAssertEqual(admitted,tokenURL)
+        } else {
+            XCTFail("Expected .submitLocal for post-FILE_LOADED delivery, got \(localAfter)")
+        }
+
+        // (c) Exhausted precheck or reset/stale state discards cleanly without unpausing.
+        var exhaustedState=SharedAudioStartupState()
+        exhaustedState.beginAwaitingPrecheck(mediaURL:"http://127.0.0.1:54321/mpv-video/v.m4s",outerBudget:6.7)
+        exhaustedState.loadStart=t0
+        XCTAssertEqual(exhaustedState.deliverAudioPrecheckOutcome(
+            primary:nil,deferred:nil,fallback:[],receipt:receipt,exhausted:true,now:t0+0.1),.recoverOrExhausted)
+        XCTAssertFalse(exhaustedState.active)
+        XCTAssertEqual(exhaustedState.deliverAudioPrecheckOutcome(
+            primary:nil,deferred:audio1.absoluteString,fallback:[],receipt:receipt,exhausted:false,now:t0+0.2),.ignore)
     }
 
     func testVideoRelayPrefersDistinctHostBackupTightensSlowPrimaryHedgeAndDemotesSlowMirrors() {
@@ -2089,6 +2288,10 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL:estgoss1,backupURL:estgoss2,scope:scope,healthSummary:lookup),
+            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
+                primaryURL:estgoss1,backupURL:estgoss1,scope:scope,healthSummary:lookup),
             MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds)
 
         // Route planner demotes degraded 450ms host below both trusted fast host (tier 0) and unproven mirror (tier 1).
@@ -3899,7 +4102,7 @@ private final class StartupLegRecorder: @unchecked Sendable {
 }
 
 private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Sendable {
-    enum Failure:Sendable,Equatable {case foreignURL,weakETag,absentETag,partialRange,empty,oversized,negativeStatus,forbidden,unavailable,shortEOF,transportError,stallHeader,partialBodyAfterInitializer,audioCapExceeded}
+    enum Failure:Sendable,Equatable {case foreignURL,weakETag,absentETag,unquotedETag,gzipEncoding,partialRange,empty,oversized,negativeStatus,forbidden,unavailable,shortEOF,transportError,stallHeader,partialBodyAfterInitializer,audioCapExceeded}
     let payload:Data
     let failure:Failure?
     let observedNoRedirects:Bool?
@@ -3948,8 +4151,15 @@ private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Senda
             "Content-Range":"bytes 0-\(failure == .partialRange ? payload.count-2:payload.count-1)/\(payload.count)",
             "Content-Length":"\(failure == .partialRange ? payload.count-1:payload.count)",
             "Location":"https://unapproved.invalid/fixture"]
+        if failure == .gzipEncoding {
+            headerFields["Content-Encoding"] = "gzip"
+        }
         if failure != .absentETag {
-            headerFields["ETag"] = failure == .weakETag ? "W/\"video-proof\"":"\"video-proof\""
+            switch failure {
+            case .weakETag: headerFields["ETag"] = "W/\"video-proof\""
+            case .unquotedETag: headerFields["ETag"] = "unquoted-video-proof"
+            default: headerFields["ETag"] = "\"video-proof\""
+            }
         }
         let response=HTTPURLResponse(url:responseURL,
             statusCode:failure == .negativeStatus ? 302:(failure == .forbidden ? 403:(failure == .unavailable ? 503:206)),httpVersion:"HTTP/1.1",headerFields:headerFields)!
