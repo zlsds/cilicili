@@ -5190,6 +5190,9 @@ nonisolated struct MacRelatedReturnStack {
             nextBVID:movie.bvid,previousWantsPlayback:!playbackPaused,autoplay:VideoPlaybackPreferenceStorage.autoplayEnabled(),
             playbackIntentOverride:playbackIntentOverride)
         let entryIntent=decision.entry,readsHistory=decision.readsHistory,nextWantsPlayback=decision.wantsPlayback
+        if nextWantsPlayback {
+            MPVRelaySharedSessionPool.preconnectObservedHealthyOrigins(scope: .current())
+        }
         let nextRate=rateOverride ?? (decision.retainsRate ? speed:CiliPlaybackPreferenceStorage.readDefaultRate())
         let overlapClose=MacPlaybackOpenOrdering.permitsOverlap(entry:entryIntent,previousBVID:current?.bvid,nextBVID:movie.bvid,
             selectedCID:preferredCID,isPGC:movie.isPGC,explicitPlaybackIntent:playbackIntentOverride != nil)

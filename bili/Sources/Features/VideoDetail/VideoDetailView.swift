@@ -448,29 +448,21 @@ struct VideoDetailLoadedDetailContentPage: View {
                 }
             }
         }
-        if showsRecommendations {
-            if mountsSecondaryContent {
-                if !detail.usesPGCPlaceholderPresentation {
-                    VideoDetailRelatedSection(
-                        store: viewModel.relatedRenderStore, layoutWidth: layoutWidth, runtimeSettings: runtimeSettings,
-                        retryRelated: { [weak viewModel] in await viewModel?.retryRelated() },
-                        loadMoreRelated: { [weak viewModel] in viewModel?.loadMoreRelatedIfNeeded() }
-                    )
-                    .onAppear {
-                        viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: standardHorizontalInset)
-                    }
-                    .onChange(of: layoutWidth) { _, newWidth in
-                        viewModel.updateRelatedArtworkLayout(width: newWidth, horizontalInset: standardHorizontalInset)
-                    }
-                    .onChange(of: standardHorizontalInset) { _, newInset in
-                        viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: newInset)
-                    }
-                }
-            } else if !detail.usesPGCPlaceholderPresentation {
-                InitialRelatedSection(layoutWidth: layoutWidth)
-                    .onAppear {
-                        viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: standardHorizontalInset)
-                    }
+        if showsRecommendations, !detail.usesPGCPlaceholderPresentation {
+            VideoDetailRelatedSection(
+                store: viewModel.relatedRenderStore, layoutWidth: layoutWidth, runtimeSettings: runtimeSettings,
+                suppressesPreload: !mountsSecondaryContent,
+                retryRelated: { [weak viewModel] in await viewModel?.retryRelated() },
+                loadMoreRelated: { [weak viewModel] in viewModel?.loadMoreRelatedIfNeeded() }
+            )
+            .onAppear {
+                viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: standardHorizontalInset)
+            }
+            .onChange(of: layoutWidth) { _, newWidth in
+                viewModel.updateRelatedArtworkLayout(width: newWidth, horizontalInset: standardHorizontalInset)
+            }
+            .onChange(of: standardHorizontalInset) { _, newInset in
+                viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: newInset)
             }
         }
     }

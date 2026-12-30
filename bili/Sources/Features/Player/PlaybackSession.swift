@@ -540,6 +540,15 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
         clearActivePermit()
         PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=\(reason.rawValue) coalesced=0 epoch=\(activationEpoch) externalEpoch=\(externalInvalidationEpoch)")
     }
+    nonisolated static func shouldPrewarmForForegroundVideoOpen(
+        wantsPlayback: Bool,
+        isAppActive: Bool,
+        isRunningUnitTests: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+        hasOtherActivePlayback: Bool = false
+    ) -> Bool {
+        wantsPlayback && isAppActive && !isRunningUnitTests && !hasOtherActivePlayback
+    }
+
     func prewarmIfNeeded(when isCurrent: @escaping @MainActor () -> Bool = { true }) {
         guard asyncActivateOperation != nil, !isSessionActive, !isDeactivating, pendingActivation == nil else { return }
         guard isCurrent() else { return }

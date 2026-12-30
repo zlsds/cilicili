@@ -539,6 +539,7 @@ struct VideoDetailRelatedSection: View {
     @ObservedObject var store: VideoDetailRelatedRenderStore
     let layoutWidth: CGFloat
     let runtimeSettings: VideoDetailRuntimeSettingsSnapshot
+    var suppressesPreload: Bool = false
     let retryRelated: () async -> Void
     var loadMoreRelated: (() -> Void)? = nil
     @State private var preloadedRelatedVideos = Set<String>()
@@ -576,7 +577,8 @@ struct VideoDetailRelatedSection: View {
                             }
                             .buttonStyle(.plain)
                             .modifier(VideoDetailRelatedRowContextMenu(video: item.video))
-                            .task(id: item.id) {
+                            .task(id: "\(item.id)-\(suppressesPreload)") {
+                                guard !suppressesPreload else { return }
                                 await VideoDetailRelatedPreloadActions(
                                     preloadedVideoIDs: $preloadedRelatedVideos, api: dependencies.api,
                                     runtimeSettings:runtimeSettings,referenceOriginMediaID:referenceOrigin?.id,
@@ -595,7 +597,8 @@ struct VideoDetailRelatedSection: View {
                                 }
                                 .buttonStyle(.plain)
                                 .modifier(VideoDetailRelatedRowContextMenu(video: item.video))
-                                .task(id: item.id) {
+                                .task(id: "\(item.id)-\(suppressesPreload)") {
+                                    guard !suppressesPreload else { return }
                                     await VideoDetailRelatedPreloadActions(
                                         preloadedVideoIDs: $preloadedRelatedVideos, api: dependencies.api,
                                         runtimeSettings:runtimeSettings,referenceOriginMediaID:referenceOrigin?.id,
@@ -655,6 +658,7 @@ struct VideoDetailRelatedSection: View {
             }
         }.frame(width: layoutWidth, alignment: .leading).padding(.top, VideoDetailRelatedStyle.sectionTopPadding)
             .padding(.bottom, VideoDetailRelatedStyle.sectionBottomPadding)
+            .allowsHitTesting(!(items.isEmpty && suppressesPreload))
             .onChange(of: store.sourceBVID) { _, _ in
                 preloadedRelatedVideos.removeAll()
             }
@@ -818,6 +822,22 @@ extension VideoDetailViewModel {
                 maximumConcurrentLoads: prefersConservativePlayback ? 2 : 4)
         }
     }
+    func mergeBackgroundRefreshedRelatedVideos(_ videos: [VideoItem]) {
+        if related.isEmpty {
+            applyLoadedRelatedVideos(videos)
+            return
+        }
+        let candidates = filteredRelatedCandidatePool(from: videos)
+        guard !candidates.isEmpty else { return }
+        let added = relatedPaginationEngine.mergeIntoBufferedPool(
+            candidates,
+            currentBVID: detail.bvid,
+            visibleDisplayed: related)
+        if added > 0 {
+            syncRelatedRenderStore()
+        }
+    }
+
     func refreshRelatedInBackgroundIfNeeded() async {
         guard relatedRefreshTask == nil, !isPlaybackInvalidatedForNavigation,
             !PlaybackEnvironment.current.shouldPreferConservativePlayback
@@ -837,7 +857,7 @@ extension VideoDetailViewModel {
                 guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.detail.bvid == bvid,
                     self.relatedRefreshGeneration == refreshGeneration
                 else { return }
-                if !videos.isEmpty { self.applyLoadedRelatedVideos(videos) }
+                if !videos.isEmpty { self.mergeBackgroundRefreshedRelatedVideos(videos) }
             } catch {
                 guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.detail.bvid == bvid,
                     self.relatedRefreshGeneration == refreshGeneration
@@ -854,15 +874,23 @@ extension VideoDetailViewModel {
         case appliedShortNeedsRefresh
     }
 
+    nonisolated static let desiredCachedRelatedPoolCount = relatedRecommendationsLimit * 2
+
     @discardableResult func applyCachedRelatedVideosIfAvailable(bvid: String) async -> CachedRelatedApplyResult {
         guard let cached = await VideoPreloadCenter.shared.cachedRelatedVideos(for: bvid, api: api, limit: nil) else {
             return .miss
         }
         guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, detail.bvid == bvid else { return .miss }
         let candidates = filteredRelatedCandidatePool(from: cached)
-        guard !candidates.isEmpty else { return .miss }
+        // Avoid rendering a short (< 6) cached list only to flip back to `.loading` and overwrite it;
+        // treat < 6 filtered items as a cache miss so the network fetch renders once cleanly.
+        guard candidates.count >= Self.relatedRecommendationsLimit else { return .miss }
         relatedPaginationEngine.applyInitialPool(candidates, currentBVID: bvid)
         let displayed = relatedPaginationEngine.displayed
+        guard displayed.count >= Self.relatedRecommendationsLimit else {
+            relatedPaginationEngine.reset()
+            return .miss
+        }
         related = displayed
         relatedState = .loaded
         relatedElapsedMilliseconds = 0
@@ -870,16 +898,11 @@ extension VideoDetailViewModel {
         syncRelatedRenderStore()
         prefetchRelatedArtwork(displayed)
         scheduleRelatedPlaybackPreloadIfAppropriate(for: displayed)
-        guard displayed.count < Self.minimumExpandedRelatedCount else {
-            let isFresh = await VideoPreloadCenter.shared.hasFreshCachedRelatedVideos(for: bvid, api: api)
-            if !isFresh {
-                await refreshRelatedInBackgroundIfNeeded()
-            }
-            return .appliedSufficient
+        let isFresh = await VideoPreloadCenter.shared.hasFreshCachedRelatedVideos(for: bvid, api: api)
+        if !isFresh || candidates.count < Self.desiredCachedRelatedPoolCount {
+            await refreshRelatedInBackgroundIfNeeded()
         }
-        relatedState = .loading
-        syncRelatedRenderStore()
-        return .appliedShortNeedsRefresh
+        return .appliedSufficient
     }
     func handleRelatedLoadTimeout(bvid: String) async {
         guard !Task.isCancelled, detail.bvid == bvid else { return }

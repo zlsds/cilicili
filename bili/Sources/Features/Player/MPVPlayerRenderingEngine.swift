@@ -1206,7 +1206,7 @@ nonisolated struct MPVStartupTapPositionSignal: Sendable {
     private var lastSignaledAt: CFTimeInterval?
     private var pending = false
 
-    static let minimumSignalInterval: CFTimeInterval = 1.0 / 30.0
+    static let minimumSignalInterval: CFTimeInterval = 0
 
     static func allowsTapMeasurement(resumeTime: TimeInterval, isAudioOnly: Bool, isLive: Bool, isFile: Bool) -> Bool {
         // Existing 1101 cohort: exclude resumed seeks, listening, live and local playback.
@@ -1237,6 +1237,117 @@ nonisolated struct MPVStartupTapPositionSignal: Sendable {
         guard self.attempt == attempt, pending else { return false }
         pending = false
         return true
+    }
+}
+
+/// Native-queue startup tap context carrying the lock-protected presentation gate so
+/// `MPVRuntimeBridge` can arm `tapPresentationGate` immediately on the MPV native queue
+/// the moment real `time-pos` progression is observed (without a MainActor hop).
+nonisolated struct MPVNativeStartupTapContext: Sendable {
+    let intent: StartupTapIntent
+    let attempt: UUID
+    let generation: Int
+    let seek: UInt64
+    let expiresAt: CFTimeInterval
+    let gate: MPVStartupTapPresentationGate
+}
+
+/// Pure native-queue startup video progression qualifier (mirrors Mac's native recheck
+/// schedule `[8, 8, 8, 12, 14] ms`). Uses the exact monotonic `CACurrentMediaTime()`
+/// when `videoAdvance` is actually observed and never modifies `StartupDrawableQualification.acceptsDrawable`.
+nonisolated struct MPVNativeStartupTapQualifier: Sendable {
+    static let recheckDelaysMs: [Int] = [8, 8, 8, 12, 14]
+
+    private(set) var context: MPVNativeStartupTapContext?
+    private(set) var qualification = StartupDrawableQualification()
+    var videoReconfigured = false
+    var videoWidth: Int = 0
+    var videoHeight: Int = 0
+    var sawPlaybackRestart = false
+    var isPaused = true
+    var isCoreIdle = true
+    var isPausedForCache = false
+    private(set) var lastObservedAt: CFTimeInterval?
+    private(set) var armedContext: MPVStartupTapPresentationGate.ArmedContext?
+
+    var isActive: Bool {
+        guard let context, armedContext == nil else { return false }
+        return !context.gate.isInvalidated && !context.gate.isClaimed
+    }
+
+    var isVideoReadyForQualification: Bool {
+        videoReconfigured && videoWidth > 1 && videoHeight > 1
+            && sawPlaybackRestart && !isPaused && !isCoreIdle && !isPausedForCache
+    }
+
+    mutating func begin(_ context: MPVNativeStartupTapContext?) {
+        self.context = context
+        qualification = StartupDrawableQualification()
+        videoReconfigured = false
+        videoWidth = 0
+        videoHeight = 0
+        sawPlaybackRestart = false
+        isPaused = true
+        isCoreIdle = true
+        isPausedForCache = false
+        lastObservedAt = nil
+        armedContext = nil
+    }
+
+    mutating func clear(attempt: UUID? = nil) {
+        if let attempt, context?.attempt != attempt { return }
+        context = nil
+        qualification = StartupDrawableQualification()
+        lastObservedAt = nil
+        armedContext = nil
+    }
+
+    mutating func observe(
+        position: Double,
+        generation: Int,
+        fileLoaded: Bool,
+        audioReady: Bool,
+        seekPending: Bool,
+        seekEpoch: UInt64,
+        at nativeAt: CFTimeInterval,
+        source: String
+    ) -> MPVStartupTapPresentationGate.ArmedContext? {
+        guard let context, armedContext == nil,
+              !context.gate.isInvalidated, !context.gate.isClaimed,
+              generation == context.generation,
+              seekEpoch == 0, !seekPending,
+              fileLoaded, audioReady,
+              isVideoReadyForQualification,
+              position.isFinite, position >= 0,
+              nativeAt.isFinite, nativeAt >= context.intent.at, nativeAt < context.expiresAt
+        else { return nil }
+        guard lastObservedAt.map({ nativeAt > $0 }) ?? true else { return nil }
+        lastObservedAt = nativeAt
+        guard qualification.observe(position: position, videoReady: true, at: nativeAt) else {
+            return nil
+        }
+        guard context.gate.arm(
+            intent: context.intent,
+            armedAt: nativeAt,
+            generation: context.generation,
+            seek: context.seek,
+            runtimeSeekEpoch: seekEpoch,
+            nativeAt: nativeAt,
+            observationSource: source)
+        else {
+            return nil
+        }
+        let armed = MPVStartupTapPresentationGate.ArmedContext(
+            intent: context.intent,
+            attempt: context.attempt,
+            armedAt: nativeAt,
+            generation: context.generation,
+            seek: context.seek,
+            runtimeSeekEpoch: seekEpoch,
+            nativeAt: nativeAt,
+            observationSource: source)
+        armedContext = armed
+        return armed
     }
 }
 
@@ -1495,6 +1606,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case timePos(Double, UInt64)
     // No media-time payload: the receiver takes a current-generation native cache snapshot.
     case startupTapPositionAvailable(UUID)
+    case startupTapNativeArmed(MPVStartupTapPresentationGate.ArmedContext)
     case duration(Double)
     case pause(Bool)
     case pausedForCache(Bool)
@@ -1680,6 +1792,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var speedGeneration = MPVSpeedGenerationState()
         private var lastRequestedSpeed: Double = 1.0
         private var lastSpeedStatus: Int32 = 0
+        private var hasAppliedScaletempoFilter = false
+        private var nativeStartupTap = MPVNativeStartupTapQualifier()
+        private var startupTapPollWorkItem: DispatchWorkItem?
+        private var startupTapPollEpoch: UInt64 = 0
         private var lastVolumePercent: Double = 100
         private var lastMuted: Bool = false
         private var lastAspect: MPVVideoAspectConfiguration?
@@ -1737,6 +1853,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
             positionCacheLock.withLock { state in
                 guard state.generation == generation else { return }
                 state.clearStartupTapPositionSignal(attempt)
+            }
+            queue.async { [weak self] in
+                guard let self, self.currentGeneration == generation else { return }
+                if self.nativeStartupTap.context?.attempt == attempt {
+                    self.cancelStartupTapRecheckLocked()
+                    self.nativeStartupTap.clear(attempt: attempt)
+                }
             }
         }
 
@@ -1834,9 +1957,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
             Self.setOptionString(handle, "ytdl", "no")
             Self.setOptionString(handle, "load-scripts", "no")
 
-            // Smooth rate changes up to 4.0x with scaletempo2 (keeps 3.0x pitch-preserved).
+            // Keep pitch preservation enabled; mount scaletempo2 lazily only when playback rate != 1.0x
+            // to avoid extra audio-filter startup buffering on default 1.0x opens.
+            // Explicitly trim ao_audiounit buffer to 80ms (down from libmpv default 200ms).
             Self.setOptionString(handle, "audio-pitch-correction", "yes")
-            Self.setOptionString(handle, "af", MPVPlayerRenderingEngine.audioFilterOption)
+            Self.setOptionString(handle, "audio-buffer", MPVPlayerRenderingEngine.audioBufferOption)
+            self.hasAppliedScaletempoFilter = false
 
             // Buffering & responsive high-resolution seeking
             let demuxerBuffer = MPVDemuxerBufferPolicy.configuration(
@@ -1890,6 +2016,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         private func destroyHandleForRetirementLocked(_ handle: OpaquePointer) {
+            cancelStartupTapRecheckLocked()
+            nativeStartupTap.clear()
+            hasAppliedScaletempoFilter = false
             if pacing != nil { pacingBoundary(.stop, handle) }
             Self.setFlagProperty(handle, "pause", true)
             Self.setPropertyString(handle, "vid", "no")
@@ -2018,6 +2147,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         func loadMedia(_ request: MPVLoadRequest, startupTapSignal: MPVStartupTapPositionSignal? = nil,
+                       nativeTapContext: MPVNativeStartupTapContext? = nil,
                        referencePermit:SharedReferenceNativeQueuePermit?=nil) {
             let receiptFence=positionCacheLock.withLock { state -> SharedAudioReceiptEpochFence in
                 state = MPVPositionCacheState(generation: request.generation, startupTapSignal: startupTapSignal)
@@ -2025,6 +2155,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                self.cancelStartupTapRecheckLocked()
+                self.nativeStartupTap.begin(nativeTapContext)
                 func rejectRetiredReference(_ permit:SharedReferenceNativeQueuePermit,configured:Bool) {
                     request.backupProbeLease?.dispose();request.mobileLocalAudio?.discard()
                     if configured,self.currentGeneration==request.generation {
@@ -2149,6 +2281,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
                 // A new load gates any older speed command without touching
                 // the audio route; the generation lives on this mpv handle.
+                if !MPVPlayerRenderingEngine.requiresAudioTimeStretchFilter(for: request.playbackRate),
+                   self.hasAppliedScaletempoFilter
+                {
+                    Self.setPropertyString(handle, "af", "")
+                    self.hasAppliedScaletempoFilter = false
+                }
                 self.gateSpeedLocked(handle)
                 _ = self.applySpeedLocked(handle, rate: request.playbackRate)
                 self.lastVolumePercent = request.volumePercent
@@ -2293,6 +2431,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 if paused {
+                    self.cancelStartupTapRecheckLocked()
+                    self.nativeStartupTap.clear()
                     Self.setFlagProperty(handle, "pause", true)
                     self.audioOutputPauseFence &+= 1
                     self.audioStartupTrace = nil
@@ -2306,6 +2446,25 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard self.unpauseAuthorization.isCurrent(ticket) else { return }
                 let status = Self.setFlagProperty(handle, "pause", false)
                 self.captureAudioOutputAfterUnpause(handle, unpauseStatus: status)
+                if status >= 0, self.nativeStartupTap.isActive {
+                    self.nativeStartupTap.isPaused = false
+                    if let coreIdle = Self.flagProperty(handle, "core-idle") {
+                        self.nativeStartupTap.isCoreIdle = coreIdle
+                    }
+                    if let pausedForCache = Self.flagProperty(handle, "paused-for-cache") {
+                        self.nativeStartupTap.isPausedForCache = pausedForCache
+                    }
+                    if let pos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name), pos.isFinite, pos >= 0 {
+                        var immediateBatch: [MPVRuntimeEvent] = []
+                        self.evaluateNativeStartupTapLocked(position: pos, source: "nativeUnpause", into: &immediateBatch)
+                        if !immediateBatch.isEmpty {
+                            self.eventHandler(self.currentGeneration, immediateBatch)
+                        }
+                    }
+                    if self.nativeStartupTap.isActive {
+                        self.scheduleStartupVideoAdvanceRecheckLocked(for: self.currentGeneration)
+                    }
+                }
                 if let trace=self.activeAudioStartupTrace(),trace.readyAt != nil {
                     self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic("phase=unpauseCommand rc=\(status) \(trace.fields(at:CACurrentMediaTime()))",trace.seekEpoch)])
                     self.audioStartupTrace=nil
@@ -2347,6 +2506,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         @discardableResult
         private func applySpeedLocked(_ handle: OpaquePointer, rate: Double) -> Int32 {
+            if MPVPlayerRenderingEngine.requiresAudioTimeStretchFilter(for: rate), !self.hasAppliedScaletempoFilter {
+                if Self.setPropertyString(handle, "af", MPVPlayerRenderingEngine.audioFilterOption) >= 0 {
+                    self.hasAppliedScaletempoFilter = true
+                }
+            }
             let status = MPVNativeSpeedABI.setSpeed(handle, rate: rate, generation: &self.speedGeneration).status
             self.lastRequestedSpeed = rate
             self.lastSpeedStatus = status
@@ -2441,6 +2605,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 defer { completion() }
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 if pausePlayback {
+                    self.cancelStartupTapRecheckLocked()
+                    self.nativeStartupTap.clear()
                     self.audioStartupTrace = nil
                     Self.setFlagProperty(handle, "pause", true)
                 }
@@ -2572,6 +2738,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     return
                 }
                 self.isShutDown = true
+                self.cancelStartupTapRecheckLocked()
+                self.nativeStartupTap.clear()
                 self.activeLoadRequest = nil
                 self.pendingLocalAudioSeek = nil
                 self.fileLoadedGeneration = nil
@@ -2837,20 +3005,126 @@ nonisolated private struct MPVLoadRequest: Sendable {
         /// Proactively seed core state on `MPV_EVENT_FILE_LOADED` in case mpv coalesced
         /// property-change notifications across consecutive identically-dimensioned videos.
         /// Emitted before `.fileLoaded` so resumed `time-pos` never triggers first-frame early.
+        private func cancelStartupTapRecheckLocked() {
+            startupTapPollEpoch &+= 1
+            startupTapPollWorkItem?.cancel()
+            startupTapPollWorkItem = nil
+        }
+
+        private func refreshNativeStartupTapVideoSizeLocked(_ handle: OpaquePointer) {
+            if nativeStartupTap.videoWidth <= 1 {
+                if let width = Self.int64Property(handle, MPVObservedProperty.videoWidth.name).flatMap({ $0 > 0 ? Int($0) : nil })
+                    ?? Self.int64Property(handle, "dwidth").flatMap({ $0 > 0 ? Int($0) : nil })
+                {
+                    nativeStartupTap.videoWidth = width
+                }
+            }
+            if nativeStartupTap.videoHeight <= 1 {
+                if let height = Self.int64Property(handle, MPVObservedProperty.videoHeight.name).flatMap({ $0 > 0 ? Int($0) : nil })
+                    ?? Self.int64Property(handle, "dheight").flatMap({ $0 > 0 ? Int($0) : nil })
+                {
+                    nativeStartupTap.videoHeight = height
+                }
+            }
+        }
+
+        private func evaluateNativeStartupTapLocked(
+            position: Double,
+            source: String,
+            into batch: inout [MPVRuntimeEvent]
+        ) {
+            guard nativeStartupTap.isActive else { return }
+            let generation = currentGeneration
+            let audioReady = !audioStartup.active && !exhaustedAudioRecovery
+            let cacheMeta = positionCacheLock.withLock {
+                ($0.generation == generation && $0.isFileLoaded, $0.requestedSeekTarget != nil, $0.seekGeneration)
+            }
+            let fileLoaded = fileLoadedGeneration == generation && cacheMeta.0
+            let nativeAt = CACurrentMediaTime()
+            guard let armed = nativeStartupTap.observe(
+                position: position,
+                generation: generation,
+                fileLoaded: fileLoaded,
+                audioReady: audioReady,
+                seekPending: cacheMeta.1,
+                seekEpoch: cacheMeta.2,
+                at: nativeAt,
+                source: source)
+            else { return }
+            cancelStartupTapRecheckLocked()
+            positionCacheLock.withLock { state in
+                guard state.generation == generation else { return }
+                state.clearStartupTapPositionSignal(armed.attempt)
+            }
+            batch.append(.startupTapNativeArmed(armed))
+        }
+
+        private func scheduleStartupVideoAdvanceRecheckLocked(for generation: Int, step: Int = 0) {
+            let delaysMs = MPVNativeStartupTapQualifier.recheckDelaysMs
+            guard !isShutDown, currentGeneration == generation, nativeStartupTap.isActive,
+                  step < delaysMs.count else { return }
+            if step == 0 {
+                cancelStartupTapRecheckLocked()
+            }
+            let pollEpoch = startupTapPollEpoch
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isShutDown,
+                      self.startupTapPollEpoch == pollEpoch,
+                      self.currentGeneration == generation,
+                      self.nativeStartupTap.isActive,
+                      let handle = self.mpv
+                else { return }
+                if let paused = Self.flagProperty(handle, "pause") {
+                    self.nativeStartupTap.isPaused = paused
+                }
+                if let coreIdle = Self.flagProperty(handle, "core-idle") {
+                    self.nativeStartupTap.isCoreIdle = coreIdle
+                }
+                if let pausedForCache = Self.flagProperty(handle, "paused-for-cache") {
+                    self.nativeStartupTap.isPausedForCache = pausedForCache
+                }
+                self.refreshNativeStartupTapVideoSizeLocked(handle)
+                if Self.flagProperty(handle, "seeking") != true,
+                   let pos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name),
+                   pos.isFinite, pos >= 0
+                {
+                    let now = CACurrentMediaTime()
+                    self.positionCacheLock.withLock { state in
+                        guard state.generation == generation, state.requestedSeekTarget == nil else { return }
+                        _ = state.observe(pos, generation: generation, at: now)
+                    }
+                    var batch: [MPVRuntimeEvent] = []
+                    self.evaluateNativeStartupTapLocked(position: pos, source: "nativePoll", into: &batch)
+                    if !batch.isEmpty {
+                        self.eventHandler(generation, batch)
+                    }
+                }
+                if self.nativeStartupTap.isActive, self.startupTapPollEpoch == pollEpoch {
+                    self.scheduleStartupVideoAdvanceRecheckLocked(for: generation, step: step + 1)
+                }
+            }
+            startupTapPollWorkItem = work
+            queue.asyncAfter(deadline: .now() + .milliseconds(delaysMs[step]), execute: work)
+        }
+
         private func recordObservedPosition(_ position: Double, into batch: inout [MPVRuntimeEvent]) {
             let generation = currentGeneration
             if referenceRetainedEligible,fileLoadedGeneration==generation,referenceRetainedSawRestart,
                let request=activeLoadRequest,position.isFinite,position > request.resumeTime+0.05 {
                 referenceRetainedObservedAdvance=true
             }
+            let now = CACurrentMediaTime()
             let (legacyEpoch, tapSignal) = positionCacheLock.withLock { state -> (UInt64?, UUID?) in
                 guard state.generation == generation, state.requestedSeekTarget == nil,
                       position.isFinite, position >= 0 else { return (nil, nil) }
-                let epoch = state.observe(position, generation: generation)
-                return (epoch, state.claimStartupTapPositionSignal(now: CACurrentMediaTime()))
+                let epoch = state.observe(position, generation: generation, at: now)
+                return (epoch, state.claimStartupTapPositionSignal(now: now))
             }
             if let legacyEpoch { batch.append(.timePos(position, legacyEpoch)) }
-            if let tapSignal { batch.append(.startupTapPositionAvailable(tapSignal)) }
+            evaluateNativeStartupTapLocked(position: position, source: "nativeTimePos", into: &batch)
+            if nativeStartupTap.armedContext == nil, let tapSignal {
+                batch.append(.startupTapPositionAvailable(tapSignal))
+            }
         }
 
         private func seedCoreProperties(from handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
@@ -2859,17 +3133,17 @@ nonisolated private struct MPVLoadRequest: Sendable {
             {
                 batch.append(.duration(duration))
             }
-            if let timePos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name),
-               timePos.isFinite, timePos >= 0
-            {
-                recordObservedPosition(timePos, into: &batch)
-            }
-            scheduleDemuxerCacheObservation(force: true)
             if let paused = Self.flagProperty(handle, MPVObservedProperty.pause.name) {
+                nativeStartupTap.isPaused = paused
                 batch.append(.pause(paused))
             }
             if let pausedForCache = Self.flagProperty(handle, MPVObservedProperty.pausedForCache.name) {
+                nativeStartupTap.isPausedForCache = pausedForCache
                 batch.append(.pausedForCache(pausedForCache))
+            }
+            if let coreIdle = Self.flagProperty(handle, MPVObservedProperty.coreIdle.name) {
+                nativeStartupTap.isCoreIdle = coreIdle
+                batch.append(.coreIdle(coreIdle))
             }
             let width = Self.int64Property(handle, MPVObservedProperty.videoWidth.name)
                 .flatMap { $0 > 0 ? Int($0) : nil }
@@ -2877,8 +3151,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let height = Self.int64Property(handle, MPVObservedProperty.videoHeight.name)
                 .flatMap { $0 > 0 ? Int($0) : nil }
                 ?? Self.int64Property(handle, "dheight").flatMap { $0 > 0 ? Int($0) : nil }
-            if let width { batch.append(.videoWidth(width)) }
-            if let height { batch.append(.videoHeight(height)) }
+            if let width {
+                nativeStartupTap.videoWidth = width
+                batch.append(.videoWidth(width))
+            }
+            if let height {
+                nativeStartupTap.videoHeight = height
+                batch.append(.videoHeight(height))
+            }
+            if let timePos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name),
+               timePos.isFinite, timePos >= 0
+            {
+                recordObservedPosition(timePos, into: &batch)
+            }
+            scheduleDemuxerCacheObservation(force: true)
         }
 
         // mpv publishes FILE_LOADED after opening the external demuxer, not after
@@ -3037,6 +3323,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if reason != "headerErr" && reason != "localAudioInconclusive" {
                     recordAudioHostFailure(targetURL, reason: reason ?? "timeout")
                 }
+                cancelStartupTapRecheckLocked()
+                nativeStartupTap.clear()
                 exhaustedAudioRecovery = true
                 Self.setFlagProperty(handle, "pause", true)
             }
@@ -3058,6 +3346,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     }
                     captureAudioOutputAfterUnpause(handle,unpauseStatus:unpauseStatus)
                     didUnpauseImmediately=(unpauseStatus >= 0)
+                    if didUnpauseImmediately, nativeStartupTap.isActive {
+                        nativeStartupTap.isPaused = false
+                        scheduleStartupVideoAdvanceRecheckLocked(for: currentGeneration)
+                    }
                 }
             }
             if trace != nil {
@@ -3930,8 +4222,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         if audioStartup.active{scheduleAudioRecoveryDeadlineCheck(epoch:audioRecoveryEpoch)}
                     }
                 case MPV_EVENT_VIDEO_RECONFIG:
+                    nativeStartupTap.videoReconfigured = true
+                    refreshNativeStartupTapVideoSizeLocked(handle)
                     batch.append(.videoReconfig)
                 case MPV_EVENT_SEEK:
+                    cancelStartupTapRecheckLocked()
+                    nativeStartupTap.clear()
                     audioPendingEventTiming=nil
                     _ = positionCacheLock.withLock { state -> UInt64 in
                         guard state.generation == currentGeneration else { return state.seekGeneration }
@@ -3965,15 +4261,37 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     // An older restart can already be queued while a newer seek is still running.
                     guard Self.flagProperty(handle, "seeking") != true else { continue }
                     let position = Self.doubleProperty(handle, MPVObservedProperty.timePos.name)
+                    let restartAt = CACurrentMediaTime()
                     guard let epoch = positionCacheLock.withLock({ state -> UInt64? in
                         guard state.generation == currentGeneration, state.restart() else { return nil }
-                        if let position { _ = state.observe(position, generation: currentGeneration) }
+                        if let position { _ = state.observe(position, generation: currentGeneration, at: restartAt) }
                         return state.seekGeneration
                     }) else { continue }
                     if referenceRetainedEligible,fileLoadedGeneration==currentGeneration,epoch==0 {
                         referenceRetainedSawRestart=true
                         if let position,let request=activeLoadRequest,position > request.resumeTime+0.05 {
                             referenceRetainedObservedAdvance=true
+                        }
+                    }
+                    if epoch == 0 {
+                        nativeStartupTap.sawPlaybackRestart = true
+                        if nativeStartupTap.isActive {
+                            if let paused = Self.flagProperty(handle, "pause") {
+                                nativeStartupTap.isPaused = paused
+                            }
+                            if let coreIdle = Self.flagProperty(handle, "core-idle") {
+                                nativeStartupTap.isCoreIdle = coreIdle
+                            }
+                            if let pausedForCache = Self.flagProperty(handle, "paused-for-cache") {
+                                nativeStartupTap.isPausedForCache = pausedForCache
+                            }
+                            refreshNativeStartupTapVideoSizeLocked(handle)
+                            if let position, position.isFinite, position >= 0 {
+                                evaluateNativeStartupTapLocked(position: position, source: "nativeRestart", into: &batch)
+                            }
+                            if nativeStartupTap.isActive, !audioStartup.active, !exhaustedAudioRecovery, !nativeStartupTap.isPaused {
+                                scheduleStartupVideoAdvanceRecheckLocked(for: currentGeneration)
+                            }
                         }
                     }
                     scheduleDemuxerCacheObservation(force: true)
@@ -3996,6 +4314,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     // Cache ownership is stricter than terminal delivery. The current open may
                     // fail before START_FILE or without a readable single-entry playlist.
                     if playlistLoadEpoch.handleEndFile(playlistEntryID: entryID) {
+                        cancelStartupTapRecheckLocked()
+                        nativeStartupTap.clear()
                         referenceRetainedOffer=nil;referenceRetainedEligible=false
                         fileLoadedGeneration = nil
                         audioStartupTrace = nil
@@ -4053,6 +4373,19 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             if state.generation == currentGeneration { state.markCacheChanged() }
                         }
                     } else if let mapped = Self.decodePropertyEvent(event) {
+                        switch mapped {
+                        case .pause(let paused):
+                            nativeStartupTap.isPaused = paused
+                        case .pausedForCache(let buffering):
+                            nativeStartupTap.isPausedForCache = buffering
+                        case .coreIdle(let idle):
+                            nativeStartupTap.isCoreIdle = idle
+                        case .videoWidth(let width):
+                            if width > 0 { nativeStartupTap.videoWidth = width }
+                        case .videoHeight(let height):
+                            if height > 0 { nativeStartupTap.videoHeight = height }
+                        default: break
+                        }
                         if pacing != nil {
                             switch mapped {
                             case .pause(let paused):
@@ -4362,8 +4695,17 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 @MainActor final class MPVPlayerRenderingEngine: PlayerRenderingEngine {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
+    nonisolated static let audioBufferOption = "0.08"
     nonisolated static let initialTargetColorspaceHintOption = "yes"
     nonisolated static let networkTimeoutOption = MPVSharedHTTPPolicy.networkTimeoutOption
+
+    nonisolated static func requiresAudioTimeStretchFilter(for rate: Double) -> Bool {
+        rate.isFinite && abs(rate - 1.0) >= 0.001
+    }
+
+    nonisolated static func audioFilterValue(for rate: Double) -> String {
+        requiresAudioTimeStretchFilter(for: rate) ? audioFilterOption : ""
+    }
 
     nonisolated static func weakNetworkStreamLavfOptionPairs() -> [(String, String)] {
         MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs()
@@ -6711,10 +7053,26 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             activeBackupProbeLease = precheckLease
             recordTapStage("loadSubmittedMs")
             let startupTapSignal: MPVStartupTapPositionSignal?
+            let nativeTapContext: MPVNativeStartupTapContext?
             if let intent=source.startupTapIntent, let attempt=tapAttempt,
                StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) {
-                startupTapSignal = MPVStartupTapPositionSignal(attempt:attempt,expiresAt:intent.at+30)
-            } else { startupTapSignal=nil }
+                let expiresAt = intent.at + 30
+                startupTapSignal = MPVStartupTapPositionSignal(attempt:attempt,expiresAt:expiresAt)
+                if let gate = tapPresentationGate, gate.attempt == attempt, !gate.isInvalidated {
+                    nativeTapContext = MPVNativeStartupTapContext(
+                        intent: intent,
+                        attempt: attempt,
+                        generation: generation,
+                        seek: currentSeekFenceGeneration,
+                        expiresAt: expiresAt,
+                        gate: gate)
+                } else {
+                    nativeTapContext = nil
+                }
+            } else {
+                startupTapSignal = nil
+                nativeTapContext = nil
+            }
             let directStartupAllowed = admittedVideoSeed?.foregroundGrant?.permits(bvid:source.metricsID,cid:admittedVideoSeed?.cid ?? 0) == true
                 && viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) && !$0.isStandbyPrewarm } == true
             let authorizedTapSignal = startupTapSignal != nil && source.startupTapIntent?.measurementOnly == false
@@ -6771,7 +7129,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             if referenceRound != nil {
                 referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)
             }
-            bridge.loadMedia(request,startupTapSignal:startupTapSignal,referencePermit:nativeReferencePermit)
+            bridge.loadMedia(request,startupTapSignal:startupTapSignal,nativeTapContext:nativeTapContext,referencePermit:nativeReferencePermit)
             if let videoReady = referenceVideoReady {
                 overlapDeliveryCommitted = true
                 let capturedOpenAudioAuth = openAudioOwnerAuth
@@ -7950,6 +8308,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             case let .startupTapPositionAvailable(attempt):
                 // Process after all state transitions in this batch, never from stale position payload.
                 startupTapSignal = attempt
+            case let .startupTapNativeArmed(context):
+                if isCurrentGeneration(generation), tapAttempt == context.attempt, !tapDrawableArmed {
+                    tapLastGate = "awaitingPresentedDrawable"
+                    recordTapStage("videoAdvanceMs", at: context.armedAt)
+                    tapDrawableArmed = true
+                }
             case let .timePos(seconds, epoch):
                 guard acceptsPositionEvent(epoch), seconds.isFinite, seconds >= 0 else { continue }
                 // Startup qualification still uses native cache snapshots, not queued time-pos events.
@@ -8355,7 +8719,16 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         owner: ObjectIdentifier
     ) {
         let context = claim.context
-        guard let layer, tapAttempt == context.attempt, tapDrawableArmed else { return }
+        let isNativeArmedClaim = context.observationSource.hasPrefix("native")
+            && tapPresentationGate?.attempt == context.attempt
+            && tapPresentationGate?.isClaimed == true
+            && tapPresentationGate?.isInvalidated != true
+        guard let layer, tapAttempt == context.attempt, tapDrawableArmed || isNativeArmedClaim else { return }
+        if !tapDrawableArmed {
+            tapLastGate = "awaitingPresentedDrawable"
+            recordTapStage("videoAdvanceMs", at: context.armedAt)
+            tapDrawableArmed = true
+        }
         guard hostView.metalLayer === layer else {
             layer.setPresentationHandler(slot: .startupTap, owner: owner, handler: nil)
             invalidateTapMeasurement(reason: "presentationLayerChanged")
@@ -8370,10 +8743,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         guard isTapSurfaceEligible(),
               wantsPlayback,
-              !isMPVPaused,
-              !isWaitingForExternalAudio,
               !isPausedForCache,
-              !hasFailedCurrentMedia
+              !hasFailedCurrentMedia,
+              isNativeArmedClaim || (!isMPVPaused && !isWaitingForExternalAudio)
         else {
             invalidateTapMeasurement(reason: "presentationSurfaceOrPlaybackChanged")
             return

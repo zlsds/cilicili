@@ -1417,6 +1417,21 @@ struct RootTabView: View {
         }
         // Reference mode begins its real shared backend before navigation;
         // retain that confirmed-demand clock, never synthesize a physical tap.
+        if !MacReferencePlaybackMode.isEnabled {
+            let isAppActive = UIApplication.shared.applicationState == .active
+            if PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
+                wantsPlayback: dependencies.libraryStore.videoDetailAutoplayEnabled,
+                isAppActive: isAppActive,
+                hasOtherActivePlayback: ActivePlaybackCoordinator.shared.currentActivePlayer()?.isPictureInPictureActive == true)
+            {
+                PlaybackAudioSession.shared.prewarmIfNeeded {
+                    UIApplication.shared.applicationState == .active
+                }
+            }
+            if isAppActive {
+                MPVRelaySharedSessionPool.preconnectObservedHealthyOrigins(scope: .current())
+            }
+        }
         let confirmedAdmissionAt = confirmedAdmissionOverride ?? CACurrentMediaTime()
         homePortraitFeedOpenGate.cancel()
         AppOrientationLock.restorePortrait()
