@@ -24,6 +24,47 @@ final class Build1154StartupDiagnosticsLedgerTests: XCTestCase {
         XCTAssertFalse(ledger.ownsClaimedPhysicalAction(measurementClaim,ownerID:owner,bvid:"BVReady",requestedCID:nil))
     }
 
+    #if canImport(Libmpv)
+    func testExpiredReadyStartupAdmissionFallsBackToNormalPlaybackWithoutAbortingOwner() throws {
+        let foreground=MacReadyAudioHandoffPolicy.PendingForegroundAdmission(requiresPresentationReady:true,retirementNotification:nil)
+        XCTAssertTrue(foreground.confirmPresentation(eligible:true))
+        let readyLive=SharedReferenceOwnerAuthority(id:UUID())
+        let securityLive=SharedReferenceOwnerAuthority(id:UUID())
+        let localAdmission=try XCTUnwrap(WindowState.makeLateLocalAdmission(foreground:foreground,readyAdmission:{readyLive.isLive}))
+        let securityOwner:@Sendable ()->Bool={securityLive.isLive}
+        let release=MPVAudioStartupPrecheck.readyAudioHandoffPolicy(production:true,debugOptIn:false)
+
+        XCTAssertTrue(localAdmission())
+        XCTAssertEqual(MacExperimentalAudioRecoveryPolicy.lateNativeAdmission(exactOwner:true,
+            authorized:securityOwner(),localAllowed:localAdmission(),enabled:release),.carry)
+
+        // Expiring/retiring the optional READY startup witness must decline
+        // only local optimization and keep ordinary raw playback alive.
+        readyLive.retire()
+        XCTAssertFalse(localAdmission())
+        XCTAssertTrue(securityOwner())
+        XCTAssertEqual(MacExperimentalAudioRecoveryPolicy.lateNativeAdmission(exactOwner:true,
+            authorized:securityOwner(),localAllowed:localAdmission(),enabled:release),.rawLocalUnavailable)
+
+        var discards=0
+        let token=URL(string:"http://127.0.0.1:1234/mpv-audio/ready-expired")!
+        let resolved=MacExperimentalAudioRecoveryPolicy.resolveLateProof(authorized:securityOwner,take:{
+            guard localAdmission() else{return nil}
+            return token
+        },discard:{discards+=1})
+        XCTAssertEqual(resolved,.direct)
+        XCTAssertEqual(discards,1)
+
+        // Revoking the actual playback security owner still aborts cleanly.
+        securityLive.retire()
+        XCTAssertEqual(MacExperimentalAudioRecoveryPolicy.lateNativeAdmission(exactOwner:true,
+            authorized:securityOwner(),localAllowed:localAdmission(),enabled:release),.retiredOwner)
+        XCTAssertEqual(MacExperimentalAudioRecoveryPolicy.resolveLateProof(authorized:securityOwner,take:{token},
+            discard:{discards+=1}),.retire)
+        XCTAssertEqual(discards,2)
+    }
+    #endif
+
 
     @MainActor func testRouteReceiptsNeverClaimAnotherPartOrPhysicalAction() throws {
         var now=500.0
