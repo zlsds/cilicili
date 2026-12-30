@@ -90,6 +90,15 @@ nonisolated enum MacReadyAudioHandoffPolicy {
         else{return false}
         return true
     }
+    /// Permits retiring or rebuilding an accepted/in-flight experimental audio relay binding
+    /// either for a pinned loopback video URL OR an approved direct video URL paired with an
+    /// audio-only loopback relay.
+    static func permitsVideoForAudioRelayRetirement(videoURL:URL,relay:MPVStableVideoRangeRelay,
+        approvedCandidates:[URL]?=nil,now:Date=Date())->Bool {
+        if relay.authorizesLocalPlaybackURL(videoURL) { return true }
+        return permitsVideoForAudioRelay(videoURL:videoURL,relay:relay,
+            in:approvedCandidates ?? relay.scope.approvedURLs,now:now)
+    }
     static func permitsOpenForegroundReservation(surface:MacStartupSurfaceAdmissionState,
         appActive:Bool,keyWindow:Bool,windowVisible:Bool,viewVisible:Bool,retirementObserved:Bool)->Bool {
         surface == .ready && appActive && keyWindow && windowVisible && viewVisible && retirementObserved

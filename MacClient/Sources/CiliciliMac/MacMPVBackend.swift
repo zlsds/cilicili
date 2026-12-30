@@ -1166,7 +1166,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
               accepted.token==experiment.token,let generation,let handler,
               accepted.owner.attempt == .desktop(generation),
               let path=stringProperty(h,"path"),let url=URL(string:path),
-              experiment.relay.authorizesLocalPlaybackURL(url) else{return false}
+              MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:url,relay:experiment.relay) else{return false}
         func number(_ name:String)->Double?{
             var value:Double=0
             return mpv_get_property(h,name,MPV_FORMAT_DOUBLE,&value)>=0 && value.isFinite ? value:nil
