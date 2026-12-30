@@ -1324,6 +1324,7 @@ extension UIApplication {
             defer{isInitialLoadInFlight=false}
             do{
                 let reference=try await pending.resolve()
+                let pendingResolvedAt=CACurrentMediaTime()
                 try Task.checkCancellation()
                 guard !isPlaybackInvalidatedForNavigation,pending.matches(reference),reference.isCurrent() else{
                     reference.retire();return
@@ -1331,7 +1332,7 @@ extension UIApplication {
                 // Never let a seed CID become authority. The actual common
                 // Catalog's /view-verified part is the only plan CID.
                 detail=reference.video;selectedCID=reference.cid
-                loadMacReferenceInitial(reference)
+                loadMacReferenceInitial(reference,pendingResolvedAt:pendingResolvedAt)
                 activeMacReferencePending=nil
             }catch{
                 if !isPlaybackInvalidatedForNavigation,!Task.isCancelled {
@@ -1405,7 +1406,8 @@ extension UIApplication {
         await loadFullDetailAndMetadata(priority: .userInitiated)
     }
     private func loadMacReferenceInitial(_ reference:MobileMacReferencePlaybackReceipt,
-        shouldResumePlayback:Bool?=nil,playbackRate:BiliPlaybackRate?=nil,referenceStandby:PortraitFeedStandbyEntry?=nil) {
+        shouldResumePlayback:Bool?=nil,playbackRate:BiliPlaybackRate?=nil,referenceStandby:PortraitFeedStandbyEntry?=nil,
+        pendingResolvedAt:Double?=nil) {
         var standbyHandled=false
         defer{if !standbyHandled{referenceStandby?.playerViewModel.stop(reason:.replacedByAnotherPlayer)}}
         guard !isPlaybackInvalidatedForNavigation else{return}
@@ -1440,6 +1442,9 @@ extension UIApplication {
                 "referenceDriverEnteredMs":StartupTapMeasurementLedger.formatTraceOffset(reference.driverEnteredAt,since:intent.at),
                 "referenceSearchReturnedMs":StartupTapMeasurementLedger.formatTraceOffset(reference.searchReturnedAt,since:intent.at),
                 "referenceStreamRequestedMs":StartupTapMeasurementLedger.formatTraceOffset(reference.streamRequestedAt,since:intent.at),
+                "offMainPreReturnMs":StartupTapMeasurementLedger.formatTraceOffset(reference.offMainPreReturnAt,since:intent.at),
+                "mainResumedAfterOffMainMs":StartupTapMeasurementLedger.formatTraceOffset(reference.mainResumedAfterOffMainAt,since:intent.at),
+                "pendingResolvedMs":StartupTapMeasurementLedger.formatTraceOffset(pendingResolvedAt,since:intent.at),
                 "referenceProducer":String(reference.trace.producerOrder),"referenceOrigin":reference.trace.origin.rawValue,
                 "requestedQuality":String(reference.trace.requestedQuality),"selectedQuality":String(reference.trace.selectedQuality),
                 "networkEpoch":String(reference.trace.networkEpoch),"referenceJoinBudgetNs":String(reference.trace.joinBudgetNanoseconds),

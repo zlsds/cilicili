@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 import QuartzCore
 import UIKit
 import XCTest
@@ -880,7 +881,297 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
             entryConfig: cfg, requestedConfig: mismatchFPS, createdAt: 100.0, now: 101.0, didFailInit: false))
         XCTAssertFalse(MPVStandbyHandlePolicy.canAdopt(
             entryConfig: cfg, requestedConfig: mismatchMem, createdAt: 100.0, now: 101.0, didFailInit: false))
+
+        let mismatchAll = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: false, displayFPSOverride: "60", prefersConservativePlayback: true)
+        XCTAssertEqual(
+            MPVStandbyHandlePolicy.adoptionFailureReason(
+                entryConfig: cfg, requestedConfig: mismatchAll, createdAt: 100.0, now: 101.0, didFailInit: false),
+            "configMismatch:hwdec+fps+mem")
+        XCTAssertEqual(
+            MPVStandbyHandlePolicy.adoptionFailureReason(
+                entryConfig: cfg, requestedConfig: cfg, createdAt: 100.0, now: 131.0, didFailInit: false),
+            "expired")
+        XCTAssertEqual(
+            MPVStandbyHandlePolicy.adoptionFailureReason(
+                entryConfig: cfg, requestedConfig: cfg, createdAt: 100.0, now: 101.0, didFailInit: true),
+            "initFailed")
     }
+
+    #if canImport(Libmpv)
+    private final class FakeStandbyBridgeHandle: MPVStandbyBridgeHandle, @unchecked Sendable {
+        private struct State {
+            var initState: MPVStandbyHandlePolicy.StandbyBridgeInitState
+            var shutdownCalls = 0
+            var pendingCompletion: (@MainActor @Sendable () -> Void)?
+        }
+        private let lock: OSAllocatedUnfairLock<State>
+
+        init(initState: MPVStandbyHandlePolicy.StandbyBridgeInitState = .ready) {
+            self.lock = OSAllocatedUnfairLock(initialState: State(initState: initState))
+        }
+
+        var standbyInitState: MPVStandbyHandlePolicy.StandbyBridgeInitState {
+            lock.withLock { $0.initState }
+        }
+
+        var didFailStandbyInit: Bool {
+            standbyInitState == .failed
+        }
+
+        var shutdownCallCount: Int {
+            lock.withLock { $0.shutdownCalls }
+        }
+
+        func setInitState(_ newState: MPVStandbyHandlePolicy.StandbyBridgeInitState) {
+            lock.withLock { $0.initState = newState }
+        }
+
+        func shutdownAsync(onMainCleanup: (@MainActor @Sendable () -> Void)?) {
+            lock.withLock { state in
+                state.shutdownCalls += 1
+                state.pendingCompletion = onMainCleanup
+            }
+        }
+
+        @MainActor
+        func completeShutdown() {
+            let completion = lock.withLock { state -> (@MainActor @Sendable () -> Void)? in
+                let cb = state.pendingCompletion
+                state.pendingCompletion = nil
+                return cb
+            }
+            completion?()
+        }
+    }
+
+    @MainActor
+    func testStandbyHandlePoolDeferredRefillAfterDrainAndStandbyShutdown() async throws {
+        let coordinator = MPVRuntimeDrainCoordinator()
+        var isAppActive = true
+        var enginePreference: PlaybackEnginePreference = .mpv
+        var hasActivePlayer = false
+        let cfgA = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: true, displayFPSOverride: "120", prefersConservativePlayback: false)
+        let cfgB = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: false, displayFPSOverride: "120", prefersConservativePlayback: false)
+        var currentConfig = cfgA
+        var currentTime: CFTimeInterval = 100.0
+        var createdBridges: [FakeStandbyBridgeHandle] = []
+
+        let pool = MPVStandbyHandlePool(environment: .init(
+            drainCoordinator: coordinator,
+            isRunningUnitTests: false,
+            isAppActive: { isAppActive },
+            enginePreference: { enginePreference },
+            hasActivePlayer: { hasActivePlayer },
+            currentConfig: { currentConfig },
+            now: { currentTime },
+            makeEntryHandle: { _ in
+                let handle = FakeStandbyBridgeHandle(initState: .ready)
+                createdBridges.append(handle)
+                return (nil, handle)
+            },
+            registerSystemObservers: false))
+
+        // 1) Drain active: warmIfNeeded defers refill rather than dropping it.
+        let drainToken = coordinator.beginDrain()
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        XCTAssertFalse(pool.hasStandbyEntry)
+        XCTAssertEqual(createdBridges.count, 0)
+        XCTAssertTrue(pool.pendingDeferredWarmRefill)
+        XCTAssertEqual(pool.currentLastEmptyReason, "activeDrain")
+
+        // Completing the last drain dispatches back to MainActor and warms cleanly.
+        coordinator.endDrain(drainToken)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(pool.hasStandbyEntry)
+        XCTAssertEqual(createdBridges.count, 1)
+        XCTAssertFalse(pool.pendingDeferredWarmRefill)
+
+        // 2) Config mismatch discard inside warmIfNeeded must serialize teardown on the
+        //    drain barrier and refill only after standby shutdown completes (-> 0).
+        currentConfig = cfgB
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        XCTAssertFalse(pool.hasStandbyEntry)
+        XCTAssertEqual(createdBridges.count, 1, "Must not warm a new handle while discarded standby is tearing down")
+        XCTAssertEqual(createdBridges[0].shutdownCallCount, 1)
+        XCTAssertEqual(pool.currentPendingStandbyShutdownCount, 1)
+        XCTAssertEqual(coordinator.activeDrainCount, 1, "retireUnusedStandbyBridge must register on drain barrier")
+        XCTAssertTrue(pool.pendingDeferredWarmRefill)
+
+        createdBridges[0].completeShutdown()
+        XCTAssertEqual(pool.currentPendingStandbyShutdownCount, 0)
+        XCTAssertEqual(coordinator.activeDrainCount, 0)
+        XCTAssertEqual(createdBridges.count, 2)
+        XCTAssertTrue(pool.hasStandbyEntry)
+        XCTAssertFalse(pool.pendingDeferredWarmRefill)
+
+        // Keep cleanup explicit so background expiration tasks do not linger.
+        isAppActive = false
+        enginePreference = .mpv
+        hasActivePlayer = false
+        currentTime += 1
+        pool.invalidate(reason: "testCleanup")
+        createdBridges.last?.completeShutdown()
+    }
+
+    @MainActor
+    func testStandbyHandlePoolColdTakeoverConsumesDeferredRefillAndSerializesDrainBarrier() async throws {
+        let coordinator = MPVRuntimeDrainCoordinator()
+        let cfgA = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: true, displayFPSOverride: "120", prefersConservativePlayback: false)
+        let cfgMismatchHW = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: false, displayFPSOverride: "120", prefersConservativePlayback: false)
+        var createdBridges: [FakeStandbyBridgeHandle] = []
+
+        let pool = MPVStandbyHandlePool(environment: .init(
+            drainCoordinator: coordinator,
+            isRunningUnitTests: false,
+            isAppActive: { true },
+            enginePreference: { .mpv },
+            hasActivePlayer: { false },
+            currentConfig: { cfgA },
+            now: { 200.0 },
+            makeEntryHandle: { _ in
+                let handle = FakeStandbyBridgeHandle(initState: .ready)
+                createdBridges.append(handle)
+                return (nil, handle)
+            },
+            registerSystemObservers: false))
+
+        // 1) Deferred refill pending during drain -> cold takeover consumes it so drain completion does not warm.
+        let activeDrain = coordinator.beginDrain()
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        XCTAssertTrue(pool.pendingDeferredWarmRefill)
+
+        let missDuringDrain = pool.takeResultForTesting(config: cfgA)
+        XCTAssertNil(missDuringDrain.adoptedHandle)
+        XCTAssertEqual(missDuringDrain.telemetry, .init(takeState: .miss, missReason: "empty:activeDrain"))
+        XCTAssertFalse(pool.pendingDeferredWarmRefill, "Cold takeover must consume pending deferred refill")
+
+        coordinator.endDrain(activeDrain)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(createdBridges.count, 0, "Draining completion after cold takeover must not wastefully warm")
+        XCTAssertFalse(pool.hasStandbyEntry)
+
+        // 2) Take mismatch retires unused standby via MPVRuntimeDrainCoordinator so cold prepare() serializes behind it.
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        XCTAssertEqual(createdBridges.count, 1)
+        let retiringBridge = createdBridges[0]
+
+        let mismatchTake = pool.takeResultForTesting(config: cfgMismatchHW)
+        XCTAssertNil(mismatchTake.adoptedHandle)
+        XCTAssertEqual(mismatchTake.telemetry, .init(takeState: .miss, missReason: "configMismatch:hwdec"))
+        XCTAssertEqual(retiringBridge.shutdownCallCount, 1)
+        XCTAssertEqual(pool.currentPendingStandbyShutdownCount, 1)
+        XCTAssertEqual(coordinator.activeDrainCount, 1)
+
+        var coldPrepareResumed = false
+        let coldPrepareTask = Task { @MainActor in
+            await coordinator.waitForAllDrains()
+            coldPrepareResumed = true
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertFalse(coldPrepareResumed, "Cold prepare() must remain blocked until retiring standby finishes teardown")
+
+        retiringBridge.completeShutdown()
+        await coldPrepareTask.value
+        XCTAssertTrue(coldPrepareResumed)
+        XCTAssertEqual(coordinator.activeDrainCount, 0)
+        XCTAssertEqual(pool.currentPendingStandbyShutdownCount, 0)
+        XCTAssertEqual(createdBridges.count, 1, "Retiring on cold takeover must not trigger a standby refill")
+    }
+
+    @MainActor
+    func testStandbyHandlePoolTelemetryReadyPendingAndMissReasons() {
+        let coordinator = MPVRuntimeDrainCoordinator()
+        let cfg = MPVStandbyHandlePolicy.Config(
+            forceHardwareDecode: true, displayFPSOverride: "120", prefersConservativePlayback: false)
+        var now: CFTimeInterval = 300.0
+        var nextInitState: MPVStandbyHandlePolicy.StandbyBridgeInitState = .ready
+        var createdBridges: [FakeStandbyBridgeHandle] = []
+
+        let pool = MPVStandbyHandlePool(environment: .init(
+            drainCoordinator: coordinator,
+            isRunningUnitTests: false,
+            isAppActive: { true },
+            enginePreference: { .mpv },
+            hasActivePlayer: { false },
+            currentConfig: { cfg },
+            now: { now },
+            makeEntryHandle: { _ in
+                let handle = FakeStandbyBridgeHandle(initState: nextInitState)
+                createdBridges.append(handle)
+                return (nil, handle)
+            },
+            registerSystemObservers: false))
+
+        // Never warmed -> empty:neverWarmed
+        let initialMiss = pool.takeResultForTesting(config: cfg)
+        XCTAssertNil(initialMiss.adoptedHandle)
+        XCTAssertEqual(initialMiss.telemetry, .init(takeState: .miss, missReason: "empty:neverWarmed"))
+
+        // Ready take
+        nextInitState = .ready
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        let readyTake = pool.takeResultForTesting(config: cfg)
+        XCTAssertNotNil(readyTake.adoptedHandle)
+        XCTAssertEqual(readyTake.telemetry, .init(takeState: .ready, missReason: "none"))
+
+        // Immediate second take -> empty:alreadyTaken
+        let takenMiss = pool.takeResultForTesting(config: cfg)
+        XCTAssertNil(takenMiss.adoptedHandle)
+        XCTAssertEqual(takenMiss.telemetry, .init(takeState: .miss, missReason: "empty:alreadyTaken"))
+
+        // Pending take (prewarm still running on bridge queue)
+        nextInitState = .pending
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        let pendingTake = pool.takeResultForTesting(config: cfg)
+        XCTAssertNotNil(pendingTake.adoptedHandle)
+        XCTAssertEqual(pendingTake.telemetry, .init(takeState: .pending, missReason: "none"))
+
+        // Failed prewarm -> miss:initFailed + retired
+        nextInitState = .failed
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        let failedTake = pool.takeResultForTesting(config: cfg)
+        XCTAssertNil(failedTake.adoptedHandle)
+        XCTAssertEqual(failedTake.telemetry, .init(takeState: .miss, missReason: "initFailed"))
+        createdBridges.last?.completeShutdown()
+
+        // Background invalidation -> empty:background
+        nextInitState = .ready
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        pool.invalidate(reason: "background")
+        createdBridges.last?.completeShutdown()
+        let bgMiss = pool.takeResultForTesting(config: cfg)
+        XCTAssertNil(bgMiss.adoptedHandle)
+        XCTAssertEqual(bgMiss.telemetry, .init(takeState: .miss, missReason: "empty:background"))
+
+        // Expired entry -> expired
+        pool.warmIfNeeded(enginePreference: .mpv, hasActivePlayer: false)
+        now += MPVStandbyHandlePolicy.maxIdleLifetimeSeconds + 1.0
+        let expiredTake = pool.takeResultForTesting(config: cfg)
+        XCTAssertNil(expiredTake.adoptedHandle)
+        XCTAssertEqual(expiredTake.telemetry, .init(takeState: .miss, missReason: "expired"))
+        createdBridges.last?.completeShutdown()
+
+        // Disabled unit-test host pool -> disabled
+        let disabledPool = MPVStandbyHandlePool(environment: .init(
+            drainCoordinator: coordinator,
+            isRunningUnitTests: true,
+            isAppActive: { true },
+            enginePreference: { .mpv },
+            hasActivePlayer: { false },
+            currentConfig: { cfg },
+            now: { now },
+            makeEntryHandle: { _ in (nil, FakeStandbyBridgeHandle()) },
+            registerSystemObservers: false))
+        let disabledTake = disabledPool.takeResultForTesting(config: cfg)
+        XCTAssertNil(disabledTake.adoptedHandle)
+        XCTAssertEqual(disabledTake.telemetry, .disabled)
+    }
+    #endif
 
     func testVideoDetailInitialPushOptimizationPolicy() {
         XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(

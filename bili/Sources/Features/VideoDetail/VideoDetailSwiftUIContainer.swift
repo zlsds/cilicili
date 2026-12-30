@@ -1,6 +1,7 @@
 import AVKit
 import Combine
 import CoreGraphics
+import os
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -2287,6 +2288,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }()
     private var isSplitSheetContainerInstalled = false
     private var lastReportedInlineOverlayActive = false
+    private var didTraceFirstLayoutPass = false
     private lazy var splitSheetContainer: VideoDetailSplitColumnSheetContainerController = {
         VideoDetailSplitColumnSheetContainerController(
             overlay: splitColumnOverlay, viewModel: viewModel, dependencies: dependencies, submitReply: submitReply,
@@ -2435,6 +2437,18 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
     }
     override func viewDidLayoutSubviews() {
+        let firstLayoutSignpost: OSSignpostIntervalState?
+        if !didTraceFirstLayoutPass, view.bounds.width > 0, view.bounds.height > 0 {
+            didTraceFirstLayoutPass = true
+            firstLayoutSignpost = PlayerMetricsLog.beginSignpostedInterval("VideoDetailFirstLayoutPass")
+        } else {
+            firstLayoutSignpost = nil
+        }
+        defer {
+            if let firstLayoutSignpost {
+                PlayerMetricsLog.endSignpostedInterval("VideoDetailFirstLayoutPass", firstLayoutSignpost)
+            }
+        }
         super.viewDidLayoutSubviews()
         scheduleRootSafeAreaInsetsSyncIfNeeded()
         seedInitialVideoSheetContextIfNeeded()

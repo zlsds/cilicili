@@ -299,12 +299,28 @@ nonisolated final class MPVRuntimeDrainCoordinator: @unchecked Sendable {
     private struct State {
         var activeTokens = Set<UUID>()
         var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+        var allDrainsCompletedObservers: [UUID: @Sendable () -> Void] = [:]
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     var activeDrainCount: Int {
         lock.withLock { $0.activeTokens.count }
+    }
+
+    @discardableResult
+    func addAllDrainsCompletedObserver(_ observer: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        lock.withLock { state in
+            state.allDrainsCompletedObservers[id] = observer
+        }
+        return id
+    }
+
+    func removeAllDrainsCompletedObserver(_ id: UUID) {
+        lock.withLock { state in
+            state.allDrainsCompletedObservers.removeValue(forKey: id)
+        }
     }
 
     @discardableResult
@@ -317,16 +333,20 @@ nonisolated final class MPVRuntimeDrainCoordinator: @unchecked Sendable {
     }
 
     func endDrain(_ token: UUID) {
-        let waitersToResume: [CheckedContinuation<Void, Never>] = lock.withLock { state in
+        let (waitersToResume, observersToNotify): ([CheckedContinuation<Void, Never>], [@Sendable () -> Void]) = lock.withLock { state in
             guard state.activeTokens.remove(token) != nil, state.activeTokens.isEmpty else {
-                return []
+                return ([], [])
             }
             let waiters = Array(state.waiters.values)
             state.waiters.removeAll(keepingCapacity: false)
-            return waiters
+            let observers = Array(state.allDrainsCompletedObservers.values)
+            return (waiters, observers)
         }
         for waiter in waitersToResume {
             waiter.resume()
+        }
+        for observer in observersToNotify {
+            observer()
         }
     }
 
@@ -1252,6 +1272,12 @@ nonisolated struct MPVNativeStartupTapContext: Sendable {
     let gate: MPVStartupTapPresentationGate
 }
 
+nonisolated protocol MPVStandbyBridgeHandle: AnyObject, Sendable {
+    var standbyInitState: MPVStandbyHandlePolicy.StandbyBridgeInitState { get }
+    var didFailStandbyInit: Bool { get }
+    func shutdownAsync(onMainCleanup: (@MainActor @Sendable () -> Void)?)
+}
+
 /// Pure policy for the 1-slot clean, URL-less / account-less standby `libmpv` handle pool.
 /// Pre-warming `mpv_create` + static options + `mpv_initialize` off `@MainActor` removes
 /// `prepareInitMs` (32–64 ms) from the critical startup path without carrying any URLs,
@@ -1261,6 +1287,34 @@ nonisolated enum MPVStandbyHandlePolicy {
         let forceHardwareDecode: Bool
         let displayFPSOverride: String
         let prefersConservativePlayback: Bool
+
+        func mismatchMask(against other: Config) -> String {
+            var fields: [String] = []
+            if forceHardwareDecode != other.forceHardwareDecode { fields.append("hwdec") }
+            if displayFPSOverride != other.displayFPSOverride { fields.append("fps") }
+            if prefersConservativePlayback != other.prefersConservativePlayback { fields.append("mem") }
+            return fields.isEmpty ? "none" : fields.joined(separator: "+")
+        }
+    }
+
+    enum TakeState: String, Equatable, Sendable {
+        case ready
+        case pending
+        case miss
+    }
+
+    struct TakeTelemetry: Equatable, Sendable {
+        let takeState: TakeState
+        let missReason: String
+
+        static let disabled = TakeTelemetry(takeState: .miss, missReason: "disabled")
+    }
+
+    enum StandbyBridgeInitState: Equatable, Sendable {
+        case none
+        case pending
+        case ready
+        case failed
     }
 
     static let maxIdleLifetimeSeconds: TimeInterval = 30.0
@@ -1280,6 +1334,25 @@ nonisolated enum MPVStandbyHandlePolicy {
         return enginePreference == .mpv
     }
 
+    static func adoptionFailureReason(
+        entryConfig: Config,
+        requestedConfig: Config,
+        createdAt: CFTimeInterval,
+        now: CFTimeInterval,
+        didFailInit: Bool
+    ) -> String? {
+        if didFailInit { return "initFailed" }
+        if entryConfig != requestedConfig {
+            return "configMismatch:\(entryConfig.mismatchMask(against: requestedConfig))"
+        }
+        guard createdAt.isFinite, now.isFinite, now >= createdAt,
+              (now - createdAt) <= maxIdleLifetimeSeconds
+        else {
+            return "expired"
+        }
+        return nil
+    }
+
     static func canAdopt(
         entryConfig: Config,
         requestedConfig: Config,
@@ -1287,9 +1360,12 @@ nonisolated enum MPVStandbyHandlePolicy {
         now: CFTimeInterval,
         didFailInit: Bool
     ) -> Bool {
-        guard !didFailInit, entryConfig == requestedConfig else { return false }
-        guard createdAt.isFinite, now.isFinite, now >= createdAt else { return false }
-        return (now - createdAt) <= maxIdleLifetimeSeconds
+        adoptionFailureReason(
+            entryConfig: entryConfig,
+            requestedConfig: requestedConfig,
+            createdAt: createdAt,
+            now: now,
+            didFailInit: didFailInit) == nil
     }
 }
 
@@ -1790,8 +1866,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
     /// Serializes every libmpv C API call and event drain onto a dedicated queue so
     /// the main actor never blocks on libmpv or MoltenVK teardown.
-    nonisolated fileprivate final class MPVRuntimeBridge: @unchecked Sendable {
+    nonisolated fileprivate final class MPVRuntimeBridge: MPVStandbyBridgeHandle, @unchecked Sendable {
         typealias EventBatchHandler = @Sendable (Int, [MPVRuntimeEvent]) -> Void
+
+        enum InitializeOutcome: Equatable, Sendable {
+            case coldCreated
+            case adoptedStandby
+            case reusedExistingSessionHandle
+            case standbyFallbackSurfaceChanged
+            case standbyFallbackInitFailed
+        }
 
         private static let queueKey = DispatchSpecificKey<UInt8>()
         private static let queueValue: UInt8 = 1
@@ -1802,10 +1886,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private let positionCacheLock = OSAllocatedUnfairLock(initialState: MPVPositionCacheState())
         private let unpauseAuthorization = MPVNativeUnpauseAuthorization()
         private let eventHandlerLock = OSAllocatedUnfairLock<EventBatchHandler?>(initialState: nil)
-        private let standbyInitFailedLock = OSAllocatedUnfairLock(initialState: false)
+        private let standbyInitStateLock = OSAllocatedUnfairLock<MPVStandbyHandlePolicy.StandbyBridgeInitState>(initialState: .none)
+
+        var standbyInitState: MPVStandbyHandlePolicy.StandbyBridgeInitState {
+            standbyInitStateLock.withLock { $0 }
+        }
 
         var didFailStandbyInit: Bool {
-            standbyInitFailedLock.withLock { $0 }
+            standbyInitState == .failed
         }
 
         func bindEventHandler(_ handler: @escaping EventBatchHandler) {
@@ -1824,6 +1912,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let displayFPSOverride: String
         }
         private var mpv: OpaquePointer?
+        private var standbyHandleAvailableForAdoption = false
         private var handleIncarnationState = MPVHandleIncarnationState()
         private var handleIncarnation: UInt64 { handleIncarnationState.incarnation }
         private var wakeupToken: UnsafeMutableRawPointer?
@@ -2124,8 +2213,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
             forceHardwareDecode: Bool,
             displayFPSOverride: String
         ) {
+            standbyInitStateLock.withLock { $0 = .pending }
             queue.async { [weak self] in
-                guard let self, !self.isShutDown, self.mpv == nil else { return }
+                guard let self, !self.isShutDown, self.mpv == nil else {
+                    self?.standbyInitStateLock.withLock {
+                        if $0 == .pending { $0 = .failed }
+                    }
+                    return
+                }
                 let config = HandleConfiguration(
                     widValue: widValue,
                     forceHardwareDecode: forceHardwareDecode,
@@ -2134,9 +2229,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.handleConfig = config
                 switch self.createHandleLocked(config: config) {
                 case .success:
-                    self.standbyInitFailedLock.withLock { $0 = false }
+                    self.standbyHandleAvailableForAdoption = true
+                    self.standbyInitStateLock.withLock { $0 = .ready }
                 case .failure:
-                    self.standbyInitFailedLock.withLock { $0 = true }
+                    self.standbyHandleAvailableForAdoption = false
+                    self.standbyInitStateLock.withLock { $0 = .failed }
                     self.releaseLayerBoxOnMain()
                 }
             }
@@ -2148,18 +2245,23 @@ nonisolated private struct MPVLoadRequest: Sendable {
             forceHardwareDecode: Bool,
             displayFPSOverride: String,
             generation: Int
-        ) async throws {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        ) async throws -> InitializeOutcome {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<InitializeOutcome, Error>) in
                 queue.async { [weak self] in
                     guard let self, !self.isShutDown else {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
                     self.currentGeneration = generation
+                    let standbyStateBeforeInit = self.standbyInitStateLock.withLock { $0 }
+                    let canAdoptStandby = self.standbyHandleAvailableForAdoption
+                    self.standbyHandleAvailableForAdoption = false
+                    var didDestroyForSurfaceChange = false
                     if let existing = self.mpv {
                         if let prior = self.handleConfig {
                             if prior.widValue != widValue {
                                 // Surface pointer changed unexpectedly; fall back to clean recreation.
+                                didDestroyForSurfaceChange = true
                                 self.destroyHandleForRetirementLocked(existing)
                                 self.releaseLayerBoxOnMain()
                             } else {
@@ -2173,11 +2275,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                                     widValue: widValue,
                                     forceHardwareDecode: forceHardwareDecode,
                                     displayFPSOverride: displayFPSOverride)
-                                continuation.resume(returning: ())
+                                continuation.resume(returning: canAdoptStandby ? .adoptedStandby : .reusedExistingSessionHandle)
                                 return
                             }
                         } else {
-                            continuation.resume(returning: ())
+                            continuation.resume(returning: canAdoptStandby ? .adoptedStandby : .reusedExistingSessionHandle)
                             return
                         }
                     }
@@ -2190,7 +2292,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     self.handleConfig = config
                     switch self.createHandleLocked(config: config) {
                     case .success:
-                        continuation.resume(returning: ())
+                        let outcome: InitializeOutcome
+                        if didDestroyForSurfaceChange && canAdoptStandby {
+                            outcome = .standbyFallbackSurfaceChanged
+                        } else if standbyStateBeforeInit == .failed {
+                            outcome = .standbyFallbackInitFailed
+                        } else {
+                            outcome = .coldCreated
+                        }
+                        continuation.resume(returning: outcome)
                     case .failure(let error):
                         self.releaseLayerBoxOnMain()
                         continuation.resume(throwing: error)
@@ -2867,6 +2977,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     return
                 }
                 self.isShutDown = true
+                self.standbyHandleAvailableForAdoption = false
                 self.cancelStartupTapRecheckLocked()
                 self.nativeStartupTap.clear()
                 self.activeLoadRequest = nil
@@ -4695,6 +4806,9 @@ nonisolated struct MPVStartupMilestones {
     var prepareDrainMs: Double?
     var prepareInitMs: Double?
     var prepareRelayPreflightMs: Double?
+    var standbyAdopted: Bool?
+    var standbyTakeState: String?
+    var standbyMissReason: String?
     private var milestones: [Milestone: CFTimeInterval] = [:]
 
     init(
@@ -4705,7 +4819,10 @@ nonisolated struct MPVStartupMilestones {
         expectsExternalAudio: Bool = false,
         prepareDrainMs: Double? = nil,
         prepareInitMs: Double? = nil,
-        prepareRelayPreflightMs: Double? = nil
+        prepareRelayPreflightMs: Double? = nil,
+        standbyAdopted: Bool? = nil,
+        standbyTakeState: String? = nil,
+        standbyMissReason: String? = nil
     ) {
         self.loadSubmittedAt = loadSubmittedAt
         self.attemptID = attemptID
@@ -4715,6 +4832,9 @@ nonisolated struct MPVStartupMilestones {
         self.prepareDrainMs = prepareDrainMs
         self.prepareInitMs = prepareInitMs
         self.prepareRelayPreflightMs = prepareRelayPreflightMs
+        self.standbyAdopted = standbyAdopted
+        self.standbyTakeState = standbyTakeState
+        self.standbyMissReason = standbyMissReason
     }
 
     static func shouldCapture(diagnosticsEnabled: Bool, isAudioOnly: Bool, isLiveStream: Bool) -> Bool {
@@ -4751,6 +4871,15 @@ nonisolated struct MPVStartupMilestones {
         }
         if let prepareRelayPreflightMs, prepareRelayPreflightMs.isFinite {
             fields["relayPreflightMs"] = String(format: "%.1f", max(0, prepareRelayPreflightMs))
+        }
+        if let standbyAdopted {
+            fields["standbyAdopted"] = standbyAdopted ? "1" : "0"
+        }
+        if let standbyTakeState {
+            fields["standbyTakeState"] = standbyTakeState
+        }
+        if let standbyMissReason {
+            fields["standbyMissReason"] = standbyMissReason
         }
         if outcome == .engineMarker {
             fields["loadToEngineMarkerMs"] = milliseconds(endedAt)
@@ -4840,33 +4969,107 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     static let shared = MPVStandbyHandlePool()
 
     #if canImport(Libmpv)
+        struct Environment {
+            let drainCoordinator: MPVRuntimeDrainCoordinator
+            let isRunningUnitTests: Bool
+            let isAppActive: @MainActor () -> Bool
+            let enginePreference: @MainActor () -> PlaybackEnginePreference
+            let hasActivePlayer: @MainActor () -> Bool
+            let currentConfig: @MainActor () -> MPVStandbyHandlePolicy.Config
+            let now: @MainActor () -> CFTimeInterval
+            let makeEntryHandle: @MainActor (MPVStandbyHandlePolicy.Config) -> (hostView: MPVMetalHostView?, bridge: any MPVStandbyBridgeHandle)
+            let registerSystemObservers: Bool
+
+            static func production() -> Environment {
+                Environment(
+                    drainCoordinator: .shared,
+                    isRunningUnitTests: ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+                    isAppActive: { UIApplication.shared.applicationState == .active },
+                    enginePreference: { PlayerSettings.shared.playbackEnginePreference },
+                    hasActivePlayer: { ActivePlaybackCoordinator.shared.currentActivePlayer() != nil },
+                    currentConfig: { MPVStandbyHandlePool.currentConfig() },
+                    now: { CACurrentMediaTime() },
+                    makeEntryHandle: { config in
+                        let hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+                        let bridge = MPVRuntimeBridge()
+                        let layerBox = RetainedMPVLayerBox(hostView.metalLayer)
+                        let widValue = Int64(Int(bitPattern: Unmanaged.passUnretained(hostView.metalLayer).toOpaque()))
+                        bridge.prewarmStandbyHandle(
+                            layerBox: layerBox,
+                            widValue: widValue,
+                            forceHardwareDecode: config.forceHardwareDecode,
+                            displayFPSOverride: config.displayFPSOverride)
+                        return (hostView, bridge)
+                    },
+                    registerSystemObservers: true)
+            }
+        }
+
         private struct Entry {
-            let hostView: MPVMetalHostView
-            let bridge: MPVRuntimeBridge
+            let hostView: MPVMetalHostView?
+            let bridge: any MPVStandbyBridgeHandle
             let config: MPVStandbyHandlePolicy.Config
             let createdAt: CFTimeInterval
             let expirationTask: Task<Void, Never>
         }
 
+        fileprivate struct TakeResult {
+            let standby: (hostView: MPVMetalHostView, bridge: MPVRuntimeBridge)?
+            let telemetry: MPVStandbyHandlePolicy.TakeTelemetry
+        }
+
+        private let environment: Environment
+        private nonisolated let drainCoordinator: MPVRuntimeDrainCoordinator
+        private nonisolated let drainObserverLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
         private var entry: Entry?
         private var postCloseWarmTask: Task<Void, Never>?
         private var pendingStandbyShutdownCount = 0
+        private var needsDeferredWarmRefill = false
+        private var deferredWarmRefillReason: String?
+        private var lastEmptyReason: String = "neverWarmed"
         private var observers: [NSObjectProtocol] = []
 
-        private init() {
-            let center = NotificationCenter.default
-            observers.append(
-                center.addObserver(
-                    forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.invalidate(reason: "memoryWarning") }
-                })
-            observers.append(
-                center.addObserver(
-                    forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.invalidate(reason: "background") }
-                })
+        var hasStandbyEntry: Bool { entry != nil }
+        var pendingDeferredWarmRefill: Bool { needsDeferredWarmRefill }
+        var pendingDeferredWarmRefillReason: String? { deferredWarmRefillReason }
+        var currentPendingStandbyShutdownCount: Int { pendingStandbyShutdownCount }
+        var currentLastEmptyReason: String { lastEmptyReason }
+
+        init(environment: Environment = .production()) {
+            self.environment = environment
+            self.drainCoordinator = environment.drainCoordinator
+            if environment.isRunningUnitTests {
+                self.lastEmptyReason = "disabled"
+            }
+            if environment.registerSystemObservers {
+                let center = NotificationCenter.default
+                observers.append(
+                    center.addObserver(
+                        forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.invalidate(reason: "memoryWarning") }
+                    })
+                observers.append(
+                    center.addObserver(
+                        forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.invalidate(reason: "background") }
+                    })
+            }
+            let observerToken = drainCoordinator.addAllDrainsCompletedObserver { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.handleDrainsOrStandbyShutdownsCompleted(trigger: "drainCompleted")
+                    }
+                }
+            }
+            drainObserverLock.withLock { $0 = observerToken }
+        }
+
+        deinit {
+            if let token = drainObserverLock.withLock({ let value = $0; $0 = nil; return value }) {
+                drainCoordinator.removeAllDrainsCompletedObserver(token)
+            }
         }
 
         static func currentConfig() -> MPVStandbyHandlePolicy.Config {
@@ -4881,46 +5084,90 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
         }
 
+        private func markDeferredRefill(reason: String) {
+            needsDeferredWarmRefill = true
+            deferredWarmRefillReason = reason
+        }
+
+        private func clearDeferredRefill() {
+            needsDeferredWarmRefill = false
+            deferredWarmRefillReason = nil
+        }
+
         func warmIfNeeded(
             enginePreference: PlaybackEnginePreference,
             hasActivePlayer: Bool = false
         ) {
-            postCloseWarmTask?.cancel()
-            postCloseWarmTask = nil
-            let isAppActive = UIApplication.shared.applicationState == .active
+            let isAppActive = environment.isAppActive()
+            let activeDrainCount = drainCoordinator.activeDrainCount
+
+            if environment.isRunningUnitTests {
+                clearDeferredRefill()
+                if entry == nil { lastEmptyReason = "disabled" }
+                return
+            }
+            guard enginePreference == .mpv else {
+                clearDeferredRefill()
+                if entry == nil { lastEmptyReason = "disabled" }
+                return
+            }
+            guard isAppActive else {
+                clearDeferredRefill()
+                if entry == nil { lastEmptyReason = "appInactive" }
+                return
+            }
+            guard !hasActivePlayer else {
+                clearDeferredRefill()
+                if entry == nil { lastEmptyReason = "activePlayer" }
+                return
+            }
+            // Do NOT cancel pending post-close/deferred refill before checking teardown gates;
+            // instead mark deferred refill so drain/shutdown completion retries cleanly.
+            if activeDrainCount > 0 {
+                markDeferredRefill(reason: "activeDrain")
+                if entry == nil { lastEmptyReason = "activeDrain" }
+                return
+            }
+            if pendingStandbyShutdownCount > 0 {
+                markDeferredRefill(reason: "pendingShutdown")
+                if entry == nil { lastEmptyReason = "pendingShutdown" }
+                return
+            }
             guard MPVStandbyHandlePolicy.shouldWarm(
                 isAppActive: isAppActive,
                 enginePreference: enginePreference,
+                isRunningUnitTests: environment.isRunningUnitTests,
                 hasActivePlayer: hasActivePlayer,
-                activeDrainCount: MPVRuntimeDrainCoordinator.shared.activeDrainCount,
+                activeDrainCount: activeDrainCount,
                 pendingStandbyShutdownCount: pendingStandbyShutdownCount)
             else { return }
-            let config = Self.currentConfig()
-            let now = CACurrentMediaTime()
+
+            postCloseWarmTask?.cancel()
+            postCloseWarmTask = nil
+            clearDeferredRefill()
+
+            let config = environment.currentConfig()
+            let now = environment.now()
             if let existing = entry {
-                if MPVStandbyHandlePolicy.canAdopt(
+                let failureReason = MPVStandbyHandlePolicy.adoptionFailureReason(
                     entryConfig: existing.config,
                     requestedConfig: config,
                     createdAt: existing.createdAt,
                     now: now,
                     didFailInit: existing.bridge.didFailStandbyInit)
-                {
+                if failureReason == nil {
                     return
                 }
-                // Discard expired/mismatched/failed standby cleanly and do NOT race a brand-new
-                // MoltenVK `mpv_initialize` while the discarded handle is still tearing down.
+                // Discard expired/mismatched/failed standby cleanly and mark deferred refill
+                // so a fresh handle warms as soon as teardown completes (`pendingStandbyShutdownCount -> 0`).
+                let discardReason = failureReason ?? "discarded"
+                lastEmptyReason = discardReason
+                markDeferredRefill(reason: "discard:\(discardReason)")
                 discardEntry()
                 return
             }
-            let hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
-            let bridge = MPVRuntimeBridge()
-            let layerBox = RetainedMPVLayerBox(hostView.metalLayer)
-            let widValue = Int64(Int(bitPattern: Unmanaged.passUnretained(hostView.metalLayer).toOpaque()))
-            bridge.prewarmStandbyHandle(
-                layerBox: layerBox,
-                widValue: widValue,
-                forceHardwareDecode: config.forceHardwareDecode,
-                displayFPSOverride: config.displayFPSOverride)
+
+            let created = environment.makeEntryHandle(config)
             let createdAt = now
             let expirationTask = Task { @MainActor [weak self] in
                 do {
@@ -4932,47 +5179,94 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 self.invalidate(reason: "idleTimeout")
             }
             entry = Entry(
-                hostView: hostView,
-                bridge: bridge,
+                hostView: created.hostView,
+                bridge: created.bridge,
                 config: config,
                 createdAt: createdAt,
                 expirationTask: expirationTask)
         }
 
-        fileprivate func takeIfMatching(
+        private func takeCore(
             config: MPVStandbyHandlePolicy.Config
-        ) -> (hostView: MPVMetalHostView, bridge: MPVRuntimeBridge)? {
+        ) -> (hostView: MPVMetalHostView?, bridge: (any MPVStandbyBridgeHandle)?, telemetry: MPVStandbyHandlePolicy.TakeTelemetry) {
+            // A new playback is taking either the standby slot or ownership of a cold start;
+            // consume any pending deferred refill so we never warm concurrently with startup.
             postCloseWarmTask?.cancel()
             postCloseWarmTask = nil
-            guard let existing = entry else { return nil }
+            clearDeferredRefill()
+
+            guard let existing = entry else {
+                if environment.isRunningUnitTests || lastEmptyReason == "disabled" {
+                    return (nil, nil, .disabled)
+                }
+                return (nil, nil, .init(takeState: .miss, missReason: "empty:\(lastEmptyReason)"))
+            }
             entry = nil
             existing.expirationTask.cancel()
-            let now = CACurrentMediaTime()
-            guard MPVStandbyHandlePolicy.canAdopt(
+            let now = environment.now()
+            if let failureReason = MPVStandbyHandlePolicy.adoptionFailureReason(
                 entryConfig: existing.config,
                 requestedConfig: config,
                 createdAt: existing.createdAt,
                 now: now,
                 didFailInit: existing.bridge.didFailStandbyInit)
-            else {
-                // Unused standby handle never opened VO/AudioUnit; shut down cleanly while tracking
-                // in-flight standby teardown so no concurrent standby handle starts before it exits.
+            {
+                lastEmptyReason = failureReason
                 retireUnusedStandbyBridge(existing.bridge)
-                return nil
+                return (nil, nil, .init(takeState: .miss, missReason: failureReason))
             }
-            return (existing.hostView, existing.bridge)
+            let bridgeState = existing.bridge.standbyInitState
+            if bridgeState == .failed {
+                lastEmptyReason = "initFailed"
+                retireUnusedStandbyBridge(existing.bridge)
+                return (nil, nil, .init(takeState: .miss, missReason: "initFailed"))
+            }
+            lastEmptyReason = "alreadyTaken"
+            let takeState: MPVStandbyHandlePolicy.TakeState = (bridgeState == .ready) ? .ready : .pending
+            return (existing.hostView, existing.bridge, .init(takeState: takeState, missReason: "none"))
+        }
+
+        fileprivate func takeIfMatching(
+            config: MPVStandbyHandlePolicy.Config
+        ) -> TakeResult {
+            let taken = takeCore(config: config)
+            if let hostView = taken.hostView, let realBridge = taken.bridge as? MPVRuntimeBridge {
+                return TakeResult(standby: (hostView, realBridge), telemetry: taken.telemetry)
+            }
+            if let nonRealBridge = taken.bridge {
+                // Defensive cleanup if an unexpected handle type ever entered production takeIfMatching.
+                retireUnusedStandbyBridge(nonRealBridge)
+                return TakeResult(standby: nil, telemetry: .init(takeState: .miss, missReason: "empty:unexpectedHandle"))
+            }
+            return TakeResult(standby: nil, telemetry: taken.telemetry)
+        }
+
+        func takeResultForTesting(
+            config: MPVStandbyHandlePolicy.Config
+        ) -> (adoptedHandle: (any MPVStandbyBridgeHandle)?, telemetry: MPVStandbyHandlePolicy.TakeTelemetry) {
+            let taken = takeCore(config: config)
+            return (taken.bridge, taken.telemetry)
         }
 
         func schedulePostCloseWarmIfEligible(
             delayNanoseconds: UInt64 = MPVStandbyHandlePolicy.postCloseWarmDelayNanoseconds
         ) {
+            let isAppActive = environment.isAppActive()
+            let enginePreference = environment.enginePreference()
+            guard !environment.isRunningUnitTests, isAppActive, enginePreference == .mpv else {
+                if entry == nil {
+                    lastEmptyReason = (environment.isRunningUnitTests || enginePreference != .mpv) ? "disabled" : "appInactive"
+                }
+                return
+            }
+            if drainCoordinator.activeDrainCount > 0 {
+                markDeferredRefill(reason: "postCloseActiveDrain")
+                if entry == nil { lastEmptyReason = "activeDrain" }
+            } else if pendingStandbyShutdownCount > 0 {
+                markDeferredRefill(reason: "postClosePendingShutdown")
+                if entry == nil { lastEmptyReason = "pendingShutdown" }
+            }
             postCloseWarmTask?.cancel()
-            postCloseWarmTask = nil
-            guard MPVStandbyHandlePolicy.shouldWarm(
-                isAppActive: UIApplication.shared.applicationState == .active,
-                enginePreference: PlayerSettings.shared.playbackEnginePreference,
-                hasActivePlayer: false)
-            else { return }
             postCloseWarmTask = Task { @MainActor [weak self] in
                 do {
                     try await Task.sleep(nanoseconds: delayNanoseconds)
@@ -4982,14 +5276,16 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 guard let self, !Task.isCancelled else { return }
                 self.postCloseWarmTask = nil
                 self.warmIfNeeded(
-                    enginePreference: PlayerSettings.shared.playbackEnginePreference,
-                    hasActivePlayer: ActivePlaybackCoordinator.shared.currentActivePlayer() != nil)
+                    enginePreference: self.environment.enginePreference(),
+                    hasActivePlayer: self.environment.hasActivePlayer())
             }
         }
 
-        func invalidate(reason _: String = "explicit") {
+        func invalidate(reason: String = "explicit") {
             postCloseWarmTask?.cancel()
             postCloseWarmTask = nil
+            clearDeferredRefill()
+            lastEmptyReason = reason
             discardEntry()
         }
 
@@ -5000,12 +5296,49 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             retireUnusedStandbyBridge(existing.bridge)
         }
 
-        private func retireUnusedStandbyBridge(_ bridge: MPVRuntimeBridge) {
+        private func retireUnusedStandbyBridge(_ bridge: any MPVStandbyBridgeHandle) {
             pendingStandbyShutdownCount += 1
+            let drainBarrierToken = drainCoordinator.beginDrain()
+            let coordinator = drainCoordinator
             bridge.shutdownAsync { [weak self] in
+                if let self {
+                    self.pendingStandbyShutdownCount = max(0, self.pendingStandbyShutdownCount - 1)
+                }
+                coordinator.endDrain(drainBarrierToken)
                 guard let self else { return }
-                self.pendingStandbyShutdownCount = max(0, self.pendingStandbyShutdownCount - 1)
+                if self.pendingStandbyShutdownCount == 0 && coordinator.activeDrainCount == 0 {
+                    self.handleDrainsOrStandbyShutdownsCompleted(trigger: "standbyShutdownCompleted")
+                }
             }
+        }
+
+        private func handleDrainsOrStandbyShutdownsCompleted(trigger _: String) {
+            guard needsDeferredWarmRefill else { return }
+            guard drainCoordinator.activeDrainCount == 0, pendingStandbyShutdownCount == 0 else { return }
+            let enginePreference = environment.enginePreference()
+            let hasActivePlayer = environment.hasActivePlayer()
+            let isAppActive = environment.isAppActive()
+            guard MPVStandbyHandlePolicy.shouldWarm(
+                isAppActive: isAppActive,
+                enginePreference: enginePreference,
+                isRunningUnitTests: environment.isRunningUnitTests,
+                hasActivePlayer: hasActivePlayer,
+                activeDrainCount: 0,
+                pendingStandbyShutdownCount: 0)
+            else {
+                clearDeferredRefill()
+                if entry == nil {
+                    if environment.isRunningUnitTests || enginePreference != .mpv {
+                        lastEmptyReason = "disabled"
+                    } else if !isAppActive {
+                        lastEmptyReason = "appInactive"
+                    } else if hasActivePlayer {
+                        lastEmptyReason = "activePlayer"
+                    }
+                }
+                return
+            }
+            warmIfNeeded(enginePreference: enginePreference, hasActivePlayer: hasActivePlayer)
         }
     #else
         private init() {}
@@ -5074,6 +5407,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var tapVideoReconfigured=false
     private var tapDrawableArmed=false
     private var startupMilestones: MPVStartupMilestones?
+    private var pendingStandbyTakeTelemetry: MPVStandbyHandlePolicy.TakeTelemetry = .disabled
+    private var firstReferenceAudioSurfaceReadyAt: CFTimeInterval?
     private var observedRouteGeneration: Int?
     private var observedVideoURLHost: String?
     private var observedAudioURLHost: String?
@@ -5209,11 +5544,23 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         guard let window=hostView.window,let surface=surfaceView,hostView.superview===surface else{return false}
         var visible=true,node:UIView?=hostView
         while let view=node {if view.isHidden || view.alpha<=0.01{visible=false;break};node=view.superview}
-        return MacReadyAudioHandoffPolicy.permitsOpenForegroundReservation(
+        let ready = MacReadyAudioHandoffPolicy.permitsOpenForegroundReservation(
             surface:MPVSurfaceResizePolicy.isValidDrawableSize(hostView.currentDrawablePixelSize) ? .ready:.invalidGeometry,
             appActive:UIApplication.shared.applicationState == .active,keyWindow:window.isKeyWindow,
             windowVisible:!window.isHidden && window.alpha>0.01 && window.windowScene?.activationState == .foregroundActive,
             viewVisible:visible,retirementObserved:referenceAudioAdmission != nil)
+        if ready, firstReferenceAudioSurfaceReadyAt == nil {
+            let readyAt = CACurrentMediaTime()
+            firstReferenceAudioSurfaceReadyAt = readyAt
+            if let intent = source?.startupTapIntent, let attempt = tapAttempt,
+               StartupTapMeasurementLedger.shared.active(intent, attempt: attempt)
+            {
+                StartupTapMeasurementLedger.shared.evidence(intent, values: [
+                    "surfaceReadyMs": StartupTapMeasurementLedger.formatTraceOffset(readyAt, since: intent.at),
+                ])
+            }
+        }
+        return ready
     }
     private func confirmReferenceAudioPresentation(generation:Int,context:ReferencePlaybackContext?,plan:MacDeclaredPlaybackPlan,
         readyTransportAuthorized:Bool=false)->Bool {
@@ -5529,7 +5876,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         self.audioSession = audioSession
         self.declaredAutoVideoPlan = declaredAutoVideoPlan
         #if canImport(Libmpv)
-            if let standby = MPVStandbyHandlePool.shared.takeIfMatching(config: MPVStandbyHandlePool.currentConfig()) {
+            let standbyTake = MPVStandbyHandlePool.shared.takeIfMatching(config: MPVStandbyHandlePool.currentConfig())
+            self.pendingStandbyTakeTelemetry = standbyTake.telemetry
+            if let standby = standbyTake.standby {
                 self.hostView = standby.hostView
                 self.runtime = standby.bridge
                 self.hostView.onDrawableSizeChanged = { [weak self] size in
@@ -5998,6 +6347,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         finishAndEmitPresentationWindow(at: CACurrentMediaTime())
         clearTapDrawableMeasurement()
         referenceRetainedAudioToken=nil;referenceSubmittedVideoPath=nil
+        firstReferenceAudioSurfaceReadyAt = nil
         retireReferenceReadyTransportAuthority()
         retireReferenceAudioAdmission()
         playbackGeneration &+= 1
@@ -6679,11 +7029,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let layerBox = RetainedMPVLayerBox(metalLayer)
             let widValue = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
 
+            let initialStandbyTelemetry = pendingStandbyTakeTelemetry
+            pendingStandbyTakeTelemetry = .init(takeState: .miss, missReason: "sameEngineReload")
             let initStart = CACurrentMediaTime()
             let prepareInitMs: Double
+            let initOutcome: MPVRuntimeBridge.InitializeOutcome
             do {
                 let screen = hostView.window?.windowScene?.screen ?? UIScreen.main
-                try await bridge.initializeIfNeeded(
+                initOutcome = try await bridge.initializeIfNeeded(
                     layerBox: layerBox,
                     widValue: widValue,
                     forceHardwareDecode: forceHardwareDecode,
@@ -6707,6 +7060,23 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             }
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+
+            let standbyAdopted = (initOutcome == .adoptedStandby)
+            let standbyTakeState = initialStandbyTelemetry.takeState
+            let standbyMissReason: String = {
+                switch initOutcome {
+                case .adoptedStandby:
+                    return "none"
+                case .standbyFallbackSurfaceChanged:
+                    return "surfaceChanged"
+                case .standbyFallbackInitFailed:
+                    return "initFailed"
+                case .reusedExistingSessionHandle:
+                    return initialStandbyTelemetry.missReason == "none" ? "sameEngineReload" : initialStandbyTelemetry.missReason
+                case .coldCreated:
+                    return initialStandbyTelemetry.missReason
+                }
+            }()
 
             var resolvedPrimaryURLString = (constructorDeclaredDirectFallback ?? primaryURL).absoluteString
             var prepareRelayPreflightMs: Double?
@@ -7320,7 +7690,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     expectsExternalAudio: hasExternalAudioToVerify,
                     prepareDrainMs: prepareDrainMs,
                     prepareInitMs: prepareInitMs,
-                    prepareRelayPreflightMs: prepareRelayPreflightMs)
+                    prepareRelayPreflightMs: prepareRelayPreflightMs,
+                    standbyAdopted: standbyAdopted,
+                    standbyTakeState: standbyTakeState.rawValue,
+                    standbyMissReason: standbyMissReason)
             }
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
                         if startedRelay != nil || constructorDeclaredDirectFallback != nil || audioPrecheckTask != nil || referenceRound != nil {
@@ -7677,11 +8050,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
             if let intent=source.startupTapIntent,let attempt=tapAttempt,
                 StartupTapMeasurementLedger.shared.active(intent,attempt:attempt){
-                StartupTapMeasurementLedger.shared.evidence(intent,values:[
+                var prepareEvidence: [String: String] = [
                     "relayPreflightMs":prepareRelayPreflightMs.map{String(format:"%.1f",$0)} ?? "unknown",
                     "prepareInitMs":String(format:"%.1f",prepareInitMs),
                     "prepareWorkMs":String(format:"%.1f",(CACurrentMediaTime()-tapPrepareStartedAt)*1000),
-                    "prepareDrainMs":prepareDrainMs.map{String(format:"%.1f",$0)} ?? "unknown"])
+                    "prepareDrainMs":prepareDrainMs.map{String(format:"%.1f",$0)} ?? "unknown",
+                    "standbyAdopted":standbyAdopted ? "1" : "0",
+                    "standbyTakeState":standbyTakeState.rawValue,
+                    "standbyMissReason":standbyMissReason,
+                ]
+                if let surfaceReadyAt = firstReferenceAudioSurfaceReadyAt {
+                    prepareEvidence["surfaceReadyMs"] = StartupTapMeasurementLedger.formatTraceOffset(surfaceReadyAt, since: intent.at)
+                }
+                StartupTapMeasurementLedger.shared.evidence(intent,values:prepareEvidence)
             }
             let relayLabel = prepareRelayPreflightMs.map { String(format: "%.1f", $0) } ?? "none"
             let audioOriginLabel = referenceEffectiveSource.audioURL.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host) } ?? "none"
@@ -7701,6 +8082,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     + " hwdec=\(forceHardwareDecode ? "videotoolbox" : "auto")"
                     + " drainMs=\(drainLabel)"
                     + " initMs=\(String(format: "%.1f", prepareInitMs))"
+                    + " standbyAdopted=\(standbyAdopted ? "1" : "0")"
+                    + " standbyTakeState=\(standbyTakeState.rawValue)"
+                    + " standbyMissReason=\(standbyMissReason)"
                     + " relayPreflightMs=\(relayLabel)"
                     + (relayDirectSkipLabel.map { " relayDirectSkip=\($0)" } ?? ""))
         #else
@@ -7890,6 +8274,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         invalidateAudioSessionActivation()
 
         source = nil
+        firstReferenceAudioSurfaceReadyAt = nil
+        pendingStandbyTakeTelemetry = .init(takeState: .miss, missReason: "engineReusedAfterStop")
         cachedCurrentTime = nil
         cachedRenderedVideoTime = nil
         cachedDuration = nil

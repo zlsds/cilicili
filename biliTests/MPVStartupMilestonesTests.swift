@@ -88,6 +88,40 @@ final class MPVStartupMilestonesTests: XCTestCase {
         XCTAssertTrue(freshOwner.consumeAudioCompatibility(for: freshToken.key, scope: scope, variant: v30280, replacement: v30232, receipt: receipt))
     }
 
+    func testStandbyTelemetryFieldsSerializedInStartupMilestones() {
+        let adoptedTrace = MPVStartupMilestones(
+            loadSubmittedAt: 10.0,
+            attemptID: "mpv-1",
+            logicalSessionID: "BV1TEST",
+            generation: 1,
+            expectsExternalAudio: true,
+            prepareDrainMs: 0.0,
+            prepareInitMs: 1.4,
+            standbyAdopted: true,
+            standbyTakeState: "ready",
+            standbyMissReason: "none")
+        let adoptedFields = adoptedTrace.fields(endedAt: 10.2, sawPlaybackRestart: true)
+        XCTAssertEqual(adoptedFields["standbyAdopted"], "1")
+        XCTAssertEqual(adoptedFields["standbyTakeState"], "ready")
+        XCTAssertEqual(adoptedFields["standbyMissReason"], "none")
+
+        let missedTrace = MPVStartupMilestones(
+            loadSubmittedAt: 10.0,
+            attemptID: "mpv-2",
+            logicalSessionID: "BV1TEST",
+            generation: 2,
+            expectsExternalAudio: true,
+            prepareDrainMs: 12.5,
+            prepareInitMs: 41.2,
+            standbyAdopted: false,
+            standbyTakeState: "miss",
+            standbyMissReason: "empty:activeDrain")
+        let missedFields = missedTrace.fields(endedAt: 10.3, sawPlaybackRestart: false)
+        XCTAssertEqual(missedFields["standbyAdopted"], "0")
+        XCTAssertEqual(missedFields["standbyTakeState"], "miss")
+        XCTAssertEqual(missedFields["standbyMissReason"], "empty:activeDrain")
+    }
+
     #if false // Pre-1118 stale test: MPVStartupMilestones.fields signature changed to endedAt/attemptID.
     func testTimingsUseLoadSubmissionAndFirstOccurrenceOfEachMilestone() {
         var trace = MPVStartupMilestones(loadSubmittedAt: 10)

@@ -1649,6 +1649,73 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(truncated.ranges,["bytes=0-"])
     }
 
+    func testAudioOpenRangeHonorsOverlapBudgetPast420msWhileOrdinaryCallerStopsAt420ms() async throws {
+        let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,videoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:url)
+        let auth=MPVVideoOpenRangeHandoff.Authorization(networkGeneration:generation,reusableUntil:expiry,
+            isCurrent:{true},isSecurityOwnerCurrent:{true})
+        let payload=Data((0..<8192).map{UInt8(65+($0%26))})
+
+        // 1) Overlap 0.65 s budget must NOT be truncated at 0.42 s: a 480 ms response succeeds.
+        let overlapFixture=VideoHandoffFixture(payload:payload,responseDelayNanoseconds:480_000_000)
+        let overlapSlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let overlapStart=CACurrentMediaTime()
+        let overlapBudget=MPVAudioStartupPrecheck.InitialRoundBudget(
+            hasOpenReservation:true,isInitialRound:true,allowsAggressiveBudget:true,
+            overlapsVideoLoad:true,mediaNow:overlapStart)
+        XCTAssertEqual(overlapBudget.seconds,MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds,accuracy:0.001)
+        let overlapResult=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(
+            slot:overlapSlot,videoScope:videoScope,requiredBytes:1024,headers:[:],base:overlapFixture,
+            authorization:auth,deadlineAt:overlapBudget.deadlineAt,enabled:true)
+        let overlapElapsed=CACurrentMediaTime()-overlapStart
+        guard case .ready(let proof)=overlapResult else{
+            return XCTFail("Expected overlap 0.65s caller to succeed past 0.42s, got \(overlapResult)")
+        }
+        XCTAssertGreaterThanOrEqual(overlapElapsed,0.44,"Fixture response was delayed past 420ms")
+        XCTAssertGreaterThanOrEqual(proof.receivedInitializationBytes,1024)
+        proof.discard()
+
+        // 2) Ordinary 0.42 s caller must still stop at 0.42 s with deadlineExceeded.
+        let ordinaryFixture=VideoHandoffFixture(payload:payload,responseDelayNanoseconds:560_000_000)
+        let ordinarySlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let ordinaryStart=CACurrentMediaTime()
+        let ordinaryBudget=MPVAudioStartupPrecheck.InitialRoundBudget(
+            hasOpenReservation:true,isInitialRound:true,allowsAggressiveBudget:false,
+            overlapsVideoLoad:false,mediaNow:ordinaryStart)
+        XCTAssertEqual(ordinaryBudget.seconds,MPVAudioStartupPrecheck.budgetSeconds,accuracy:0.001)
+        let ordinaryResult=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(
+            slot:ordinarySlot,videoScope:videoScope,requiredBytes:1024,headers:[:],base:ordinaryFixture,
+            authorization:auth,deadlineAt:ordinaryBudget.deadlineAt,enabled:true)
+        let ordinaryElapsed=CACurrentMediaTime()-ordinaryStart
+        guard case .spentUnconfirmed(let ordinaryReason)=ordinaryResult else{
+            return XCTFail("Expected ordinary 0.42s caller to expire before 560ms response, got \(ordinaryResult)")
+        }
+        XCTAssertEqual(ordinaryReason,"deadlineExceeded")
+        XCTAssertLessThan(ordinaryElapsed,0.53,"Ordinary caller must stop near 0.42s, not wait for 560ms response")
+        XCTAssertEqual(ordinaryFixture.cancels,1)
+
+        // 3) Delayed secondary hedge receives only remaining round-1 absolute deadlineAt.
+        let hedgeFixture=VideoHandoffFixture(payload:payload,responseDelayNanoseconds:500_000_000)
+        let hedgeSlot=MPVVideoOpenRangeHandoff.AudioInitializationSlot(owner:owner,source:url)
+        let roundStart=CACurrentMediaTime()
+        let sharedRoundBudget=MPVAudioStartupPrecheck.InitialRoundBudget(
+            hasOpenReservation:true,isInitialRound:true,allowsAggressiveBudget:true,
+            overlapsVideoLoad:true,mediaNow:roundStart)
+        try await Task.sleep(nanoseconds:300_000_000)
+        let hedgeStart=CACurrentMediaTime()
+        let hedgeResult=await MPVVideoOpenRangeHandoff.prepareAudioInitialization(
+            slot:hedgeSlot,videoScope:videoScope,requiredBytes:1024,headers:[:],base:hedgeFixture,
+            authorization:auth,deadlineAt:sharedRoundBudget.deadlineAt,enabled:true)
+        let hedgeElapsed=CACurrentMediaTime()-hedgeStart
+        guard case .spentUnconfirmed(let hedgeReason)=hedgeResult else{
+            return XCTFail("Expected delayed hedge to inherit remaining round-1 budget, got \(hedgeResult)")
+        }
+        XCTAssertEqual(hedgeReason,"deadlineExceeded")
+        XCTAssertLessThan(hedgeElapsed,0.46,"Delayed hedge must not get a fresh 0.65s window")
+        XCTAssertEqual(hedgeFixture.cancels,1)
+    }
+
     func testAudioOpenRangeLostWinnerOrStaleOwnerRetiresAndRangeMismatchDoesNotOpenAnotherLeg() async throws {
         let url=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?deadline=4100000000")!
         let other=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio.m4s?deadline=4100000000")!
@@ -4383,14 +4450,16 @@ private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Senda
     let beforeResponse:@Sendable ()->Void
     let beforeRelease:@Sendable ()->Void
     let beforeTailRead:(@Sendable ()->Void)?
+    let responseDelayNanoseconds:UInt64
     private let state=OSAllocatedUnfairLock(initialState:(ranges:[String](),cancels:0,parked:[Int]()))
     var ranges:[String]{state.withLock{$0.ranges}}
     var cancels:Int{state.withLock{$0.cancels}}
     var parkedLimits:[Int]{state.withLock{$0.parked}}
     init(payload:Data,failure:Failure?=nil,observedNoRedirects:Bool?=true,customResponderURL:URL?=nil,beforeResponse:@escaping @Sendable ()->Void={},
-         beforeRelease:@escaping @Sendable ()->Void={},beforeTailRead:(@Sendable ()->Void)?=nil){
+         beforeRelease:@escaping @Sendable ()->Void={},beforeTailRead:(@Sendable ()->Void)?=nil,responseDelayNanoseconds:UInt64=0){
         self.payload=payload;self.failure=failure;self.observedNoRedirects=observedNoRedirects;self.customResponderURL=customResponderURL
         self.beforeResponse=beforeResponse;self.beforeRelease=beforeRelease;self.beforeTailRead=beforeTailRead
+        self.responseDelayNanoseconds=responseDelayNanoseconds
     }
     private struct Stream:HLSRemoteRangeTransportStream {
         let header:HTTPURLResponse
@@ -4400,9 +4469,14 @@ private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Senda
         let beforeRelease:@Sendable ()->Void
         let responseError:URLError?
         let headerGate:AsyncStream<Void>?
+        let delayGate:AsyncStream<Bool>?
         let cancellation:@Sendable ()->Void
         func response() async throws -> URLResponse{
             beforeResponse()
+            if let delayGate{
+                var wait=delayGate.makeAsyncIterator()
+                if await wait.next() != true { throw CancellationError() }
+            }
             if let headerGate{var wait=headerGate.makeAsyncIterator();_=await wait.next();throw CancellationError()}
             if let responseError{throw responseError}
             return header
@@ -4464,11 +4538,31 @@ private final class VideoHandoffFixture:HLSRemoteRangeTransport,@unchecked Senda
         }}
         let cancelled=OSAllocatedUnfairLock(initialState:false)
         let headerGate=AsyncStream<Void>.makeStream()
+        let delayGate:(stream:AsyncStream<Bool>,continuation:AsyncStream<Bool>.Continuation)? =
+            responseDelayNanoseconds > 0 ? AsyncStream<Bool>.makeStream() : nil
+        let delayTask:Task<Void,Never>?
+        if let delayGate {
+            let delayNs = responseDelayNanoseconds
+            delayTask = Task.detached {
+                do {
+                    try await Task.sleep(nanoseconds: delayNs)
+                    delayGate.continuation.yield(true)
+                    delayGate.continuation.finish()
+                } catch {}
+            }
+        } else {
+            delayTask = nil
+        }
         return Stream(header:response,observedNoRedirects:observedNoRedirects,chunks:chunks,beforeResponse:beforeResponse,beforeRelease:beforeRelease,
             responseError:failure == .transportError ? URLError(.cannotConnectToHost):nil,
-            headerGate:failure == .stallHeader ? headerGate.stream:nil,cancellation:{[state] in
+            headerGate:failure == .stallHeader ? headerGate.stream:nil,
+            delayGate:delayGate?.stream,cancellation:{[state] in
             if cancelled.withLock({v in guard !v else{return false};v=true;return true}){
-                state.withLock{$0.cancels+=1};headerGate.continuation.finish()
+                state.withLock{$0.cancels+=1}
+                delayTask?.cancel()
+                delayGate?.continuation.yield(false)
+                delayGate?.continuation.finish()
+                headerGate.continuation.finish()
             }
         })
     }
