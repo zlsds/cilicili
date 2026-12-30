@@ -1519,8 +1519,7 @@ struct VideoDetailView: View {
             allowsDuoVerticalBarWhileChromeHidden: isPortraitSwipeFeedBottomBarVisible,
             forcesDarkToolbarAppearance: isPortraitFeedTopToolbarActive || isPortraitFeedDarkChromeActive,
             background: .black,
-            navigationBarBackgroundVisibility: .hidden,
-            hidesBackButton: UIDevice.current.userInterfaceIdiom != .pad || hidesSystemChrome || isPortraitFeedTopToolbarActive,
+            navigationBarBackgroundVisibility: .hidden, hidesBackButton: true,
             statusBarStyle: (usesAdaptiveStatusBarStyle && !hidesSystemChrome) ? .default : .lightContent,
             performanceContext: .video(resolvedSeed),
             lifecycleActions: PlaybackDetailPageLifecycleActions(

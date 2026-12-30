@@ -262,9 +262,9 @@ struct BottomBarBackButton: View {
 }
 
 nonisolated enum NavigationBackButtonPlacementPolicy {
-    /// Decision 1: Secondary navigation pages use the system top navigation bar back button
-    /// and native iOS 26/27 interactive swipe-back rather than hiding it for a bottom-bar back button.
-    static let usesNativeTopNavigationBackButton = true
+    /// Keep the back button in the bottom bar (with native swipe-back preserved) so pushed
+    /// secondary pages and video playback never obscure the top-left video frame.
+    static let usesNativeTopNavigationBackButton = false
 }
 
 private struct BottomBarBackButtonModifier: ViewModifier {
@@ -273,7 +273,23 @@ private struct BottomBarBackButtonModifier: ViewModifier {
     let allowsHistoryMenu: Bool
     let onBack: (() -> Void)?
     func body(content: Content) -> some View {
-        content
+        if isEnabled {
+            content.navigationBarBackButtonHidden(true).toolbar {
+                if showsToolbar {
+                    ToolbarItem(placement: .bottomBar) {
+                        BottomBarBackButton(allowsHistoryMenu: allowsHistoryMenu, onBack: onBack)
+                    }
+                    ToolbarSpacer(.flexible, placement: .bottomBar)
+                }
+            }.toolbarBackground(.automatic, for: .bottomBar).toolbarVisibility(
+                showsToolbar ? .visible : .automatic, for: .bottomBar
+            ).nativeBottomScrollEdgeBlur(isEnabled: showsToolbar).background {
+                VideoDetailSystemBackGestureBridge(onNavigationGestureBegan: {}, allowsSingleControllerNavigation: false)
+                    .frame(width: 0, height: 0).allowsHitTesting(false)
+            }
+        } else {
+            content
+        }
     }
 }
 

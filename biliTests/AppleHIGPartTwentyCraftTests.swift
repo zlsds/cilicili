@@ -8,8 +8,8 @@ import XCTest
 final class AppleHIGPartTwentyCraftTests: XCTestCase {
     @MainActor
     func testPhase1DesignPolishPolicies() {
-        // Decision 1: native top navigation back button & iPad detail bottom clearance
-        XCTAssertTrue(NavigationBackButtonPlacementPolicy.usesNativeTopNavigationBackButton)
+        // Bottom-bar back button restored so playback & secondary pages never obscure the video frame
+        XCTAssertFalse(NavigationBackButtonPlacementPolicy.usesNativeTopNavigationBackButton)
         let padBottomClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(isPad: true)
         let phoneBottomClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(isPad: false)
         XCTAssertGreaterThan(padBottomClearance, phoneBottomClearance)
