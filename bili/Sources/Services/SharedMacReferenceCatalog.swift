@@ -3819,6 +3819,39 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             cid:cid,requestedQuality:quality,origin:actualOrigin)
     }
 
+    /// Authorizes target-position-independent transport optimizations
+    /// (`EarlyDASHReservation`, single-open `localAudio`, and video
+    /// `MPVVideoOpenRangeHandoff`) off `@MainActor` for foreground confirmed-demand
+    /// WBI opens including `.historyContinuation` and `resume > 0`, without
+    /// minting a zero-start `ReferenceColdStartupProof`.
+    nonisolated static func permitsOffMainTransportOptimization(
+        demand:OffMainColdDemandContext,
+        ownerCurrent:Bool,
+        movie:Movie,
+        cid:Int,
+        raw:PlayURLData,
+        completedAt:Double,
+        entryIntent:PlaybackLoadEntryIntent,
+        key:StartupWarmKey,
+        quality:Int,
+        responseOrigin:MacStartupResponseOrigin
+    )->Bool {
+        guard ownerCurrent,demand.wantsPlayback,demand.coldScopeIsCurrent(),!movie.isPGC,
+              let authenticatedScope=demand.scope,demand.startupScope==key.scope,
+              let actualOrigin=raw.audioRecoveryLaneOrigin,
+              cid>0,
+              responseOrigin == .wbi,
+              actualOrigin.requestStartedAt>=demand.issuedAt,
+              authenticatedScope.requestedQuality==quality,
+              authenticatedScope.matches(actualOrigin.scope,bvid:movie.bvid,cid:cid),
+              entryIntent == .newOpen || entryIntent == .historyContinuation || entryIntent == .manualPage,
+              completedAt.isFinite,completedAt>=demand.confirmedAt,completedAt-demand.confirmedAt<=30
+        else{return false}
+        return (demand.bvid==nil || demand.bvid==movie.bvid)
+            && (demand.aid==nil || movie.aid==nil || demand.aid==movie.aid)
+            && (demand.bvid != nil || demand.aid != nil)
+    }
+
     /// Immutable snapshot captured synchronously on `@MainActor` at `t=0` for a
     /// guaranteed startup-cache MISS. Executing the resulting pipeline requires
     /// zero `@MainActor` hops through `/view` decode, WBI `playurl` adoption or

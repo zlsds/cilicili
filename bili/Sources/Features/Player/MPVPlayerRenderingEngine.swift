@@ -1859,15 +1859,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
         init(_ bridge: MPVRuntimeBridge) { self.bridge = bridge }
     }
 
-    nonisolated private final class RetainedMPVLayerBox: @unchecked Sendable {
+    nonisolated final class RetainedMPVLayerBox: @unchecked Sendable {
         let layer: MPVMetalLayer
         init(_ layer: MPVMetalLayer) { self.layer = layer }
     }
 
     /// Serializes every libmpv C API call and event drain onto a dedicated queue so
     /// the main actor never blocks on libmpv or MoltenVK teardown.
-    nonisolated fileprivate final class MPVRuntimeBridge: MPVStandbyBridgeHandle, @unchecked Sendable {
-        typealias EventBatchHandler = @Sendable (Int, [MPVRuntimeEvent]) -> Void
+    nonisolated final class MPVRuntimeBridge: MPVStandbyBridgeHandle, @unchecked Sendable {
+        fileprivate typealias EventBatchHandler = @Sendable (Int, [MPVRuntimeEvent]) -> Void
 
         enum InitializeOutcome: Equatable, Sendable {
             case coldCreated
@@ -1886,17 +1886,22 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private let positionCacheLock = OSAllocatedUnfairLock(initialState: MPVPositionCacheState())
         private let unpauseAuthorization = MPVNativeUnpauseAuthorization()
         private let eventHandlerLock = OSAllocatedUnfairLock<EventBatchHandler?>(initialState: nil)
-        private let standbyInitStateLock = OSAllocatedUnfairLock<MPVStandbyHandlePolicy.StandbyBridgeInitState>(initialState: .none)
+        private struct StandbyBridgeState: Sendable {
+            var initState: MPVStandbyHandlePolicy.StandbyBridgeInitState = .none
+            var readyConfig: HandleConfiguration? = nil
+            var isShutDown: Bool = false
+        }
+        private let standbyInitStateLock = OSAllocatedUnfairLock<StandbyBridgeState>(initialState: StandbyBridgeState())
 
         var standbyInitState: MPVStandbyHandlePolicy.StandbyBridgeInitState {
-            standbyInitStateLock.withLock { $0 }
+            standbyInitStateLock.withLock { $0.initState }
         }
 
         var didFailStandbyInit: Bool {
             standbyInitState == .failed
         }
 
-        func bindEventHandler(_ handler: @escaping EventBatchHandler) {
+        fileprivate func bindEventHandler(_ handler: @escaping EventBatchHandler) {
             eventHandlerLock.withLockUnchecked { $0 = handler }
         }
 
@@ -1906,7 +1911,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         // Accessed exclusively on `queue`.
-        private struct HandleConfiguration {
+        private struct HandleConfiguration: Equatable, Sendable {
             let widValue: Int64
             let forceHardwareDecode: Bool
             let displayFPSOverride: String
@@ -1982,7 +1987,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var autoBenchStarted = false
         private var autoBenchWorkItem: DispatchWorkItem?
 
-        init(eventHandler: EventBatchHandler? = nil) {
+        convenience init() {
+            self.init(eventHandler: nil)
+        }
+
+        fileprivate init(eventHandler: EventBatchHandler?) {
             if let eventHandler {
                 self.eventHandlerLock.withLockUnchecked { $0 = eventHandler }
             }
@@ -2199,6 +2208,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if mpv == handle {
                 mpv = nil
             }
+            standbyInitStateLock.withLock { $0.readyConfig = nil }
             handleIncarnationState.markDestroyed()
             mpv_terminate_destroy(handle)
             if let token = wakeupToken {
@@ -2213,11 +2223,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
             forceHardwareDecode: Bool,
             displayFPSOverride: String
         ) {
-            standbyInitStateLock.withLock { $0 = .pending }
+            standbyInitStateLock.withLock { state in
+                guard !state.isShutDown else { return }
+                state.initState = .pending
+                state.readyConfig = nil
+            }
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, self.mpv == nil else {
-                    self?.standbyInitStateLock.withLock {
-                        if $0 == .pending { $0 = .failed }
+                    self?.standbyInitStateLock.withLock { state in
+                        if state.initState == .pending { state.initState = .failed }
+                        state.readyConfig = nil
                     }
                     return
                 }
@@ -2230,14 +2245,83 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 switch self.createHandleLocked(config: config) {
                 case .success:
                     self.standbyHandleAvailableForAdoption = true
-                    self.standbyInitStateLock.withLock { $0 = .ready }
+                    self.standbyInitStateLock.withLock { state in
+                        guard !state.isShutDown else { return }
+                        state.initState = .ready
+                        state.readyConfig = config
+                    }
                 case .failure:
                     self.standbyHandleAvailableForAdoption = false
-                    self.standbyInitStateLock.withLock { $0 = .failed }
+                    self.standbyInitStateLock.withLock { state in
+                        state.initState = .failed
+                        state.readyConfig = nil
+                    }
                     self.releaseLayerBoxOnMain()
                 }
             }
         }
+
+        /// Zero-suspension fast path when a prewarmed standby handle is already
+        /// `.ready` with an identical configuration (`widValue`, `forceHardwareDecode`,
+        /// `displayFPSOverride`). Atomically consumes the standby readiness snapshot
+        /// under lock and enqueues a lightweight FIFO `queue.async` generation update
+        /// strictly before any subsequent `loadMedia` on the serial `queue`.
+        func tryAdoptReadyStandbySynchronously(
+            widValue: Int64,
+            forceHardwareDecode: Bool,
+            displayFPSOverride: String,
+            generation: Int
+        ) -> InitializeOutcome? {
+            let requested = HandleConfiguration(
+                widValue: widValue,
+                forceHardwareDecode: forceHardwareDecode,
+                displayFPSOverride: displayFPSOverride)
+            let adopted = standbyInitStateLock.withLock { state -> Bool in
+                guard !state.isShutDown,
+                      state.initState == .ready,
+                      state.readyConfig == requested
+                else { return false }
+                state.readyConfig = nil
+                return true
+            }
+            guard adopted else { return nil }
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.currentGeneration = generation
+                self.standbyHandleAvailableForAdoption = false
+            }
+            return .adoptedStandby
+        }
+
+        #if DEBUG
+        func debugSeedStandbyStateForTesting(
+            initState: MPVStandbyHandlePolicy.StandbyBridgeInitState,
+            widValue: Int64?,
+            forceHardwareDecode: Bool = true,
+            displayFPSOverride: String = "120"
+        ) {
+            let config = widValue.map {
+                HandleConfiguration(
+                    widValue: $0,
+                    forceHardwareDecode: forceHardwareDecode,
+                    displayFPSOverride: displayFPSOverride)
+            }
+            standbyInitStateLock.withLock { state in
+                state.initState = initState
+                state.readyConfig = (initState == .ready) ? config : nil
+            }
+            queue.sync {
+                self.handleConfig = config
+                self.standbyHandleAvailableForAdoption = (initState == .ready && config != nil)
+            }
+        }
+
+        func debugQueueStateSnapshot() -> (currentGeneration: Int, standbyHandleAvailableForAdoption: Bool) {
+            queue.sync {
+                (self.currentGeneration, self.standbyHandleAvailableForAdoption)
+            }
+        }
+        #endif
 
         func initializeIfNeeded(
             layerBox: RetainedMPVLayerBox,
@@ -2253,7 +2337,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         return
                     }
                     self.currentGeneration = generation
-                    let standbyStateBeforeInit = self.standbyInitStateLock.withLock { $0 }
+                    let standbyStateBeforeInit = self.standbyInitStateLock.withLock { state -> MPVStandbyHandlePolicy.StandbyBridgeInitState in
+                        state.readyConfig = nil
+                        return state.initState
+                    }
                     let canAdoptStandby = self.standbyHandleAvailableForAdoption
                     self.standbyHandleAvailableForAdoption = false
                     var didDestroyForSurfaceChange = false
@@ -2385,7 +2472,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             pacingTimer?.schedule(deadline: .now() + 1, repeating: .seconds(1))
         }
 
-        func loadMedia(_ request: MPVLoadRequest, startupTapSignal: MPVStartupTapPositionSignal? = nil,
+        fileprivate func loadMedia(_ request: MPVLoadRequest, startupTapSignal: MPVStartupTapPositionSignal? = nil,
                        nativeTapContext: MPVNativeStartupTapContext? = nil,
                        referencePermit:SharedReferenceNativeQueuePermit?=nil) {
             let receiptFence=positionCacheLock.withLock { state -> SharedAudioReceiptEpochFence in
@@ -2966,6 +3053,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         func shutdownAsync(onMainCleanup: (@MainActor @Sendable () -> Void)? = nil) {
+            standbyInitStateLock.withLock { state in
+                state.isShutDown = true
+                state.readyConfig = nil
+            }
             positionCacheLock.withLock { $0 = MPVPositionCacheState() }
             queue.async { [self] in
                 guard !self.isShutDown else {
@@ -4118,7 +4209,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             publishAudioDeadline(deadline,now:now,into:&batch)
         }
 
-        func deliverOverlappedAudioPrecheck(
+        fileprivate func deliverOverlappedAudioPrecheck(
             generation: Int,
             primary: String?,
             deferredPrimary: String?,
@@ -5552,7 +5643,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         if ready, firstReferenceAudioSurfaceReadyAt == nil {
             let readyAt = CACurrentMediaTime()
             firstReferenceAudioSurfaceReadyAt = readyAt
-            if let intent = source?.startupTapIntent, let attempt = tapAttempt,
+            if let observation = resumeFrameObservation, observation.generation == playbackGeneration,
+               StartupTapMeasurementLedger.shared.active(observation.token.tap, attempt: observation.token.attempt)
+            {
+                StartupTapMeasurementLedger.shared.evidence(observation.token.tap, values: [
+                    "surfaceReadyMs": StartupTapMeasurementLedger.formatTraceOffset(readyAt, since: observation.token.tap.at),
+                ])
+            } else if let intent = source?.startupTapIntent, let attempt = tapAttempt,
                StartupTapMeasurementLedger.shared.active(intent, attempt: attempt)
             {
                 StartupTapMeasurementLedger.shared.evidence(intent, values: [
@@ -5566,7 +5663,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         readyTransportAuthorized:Bool=false)->Bool {
         guard let admission=referenceAudioAdmission,admission.generation==generation else{return false}
         let current=context.map{context in
-            context.isCurrentScope() && (context.receipt.referenceColdStartupAuthorized || readyTransportAuthorized) &&
+            context.isCurrentScope() && (context.receipt.referenceTransportOptimizationAuthorized || context.receipt.referenceColdStartupAuthorized || readyTransportAuthorized) &&
                 context.receipt.referenceStartupOwnerID==context.receipt.id && CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
                 context.canAdoptRecoveredPlan(plan) && MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback) &&
                 viewModel.map{context.owns(ownerID:$0.referencePlaybackOwnerID) && ActivePlaybackCoordinator.shared.isActive($0) &&
@@ -6356,6 +6453,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         resumeFrameObservation = nil
         if let token=source.resumeMeasurement, StartupTapMeasurementLedger.shared.claimResumePreparation(token) {
             resumeFrameObservation = (generation, token)
+            _ = StartupTapMeasurementLedger.shared.markResumeStartPositionCohort(
+                token.tap, attempt: token.attempt, targetSeconds: token.target)
             StartupTapMeasurementLedger.shared.stage(token.tap, attempt:token.attempt,name:"prepareMs",at:tapPrepareStartedAt)
         }
         if let intent=source.startupTapIntent, MPVStartupTapPositionSignal.allowsTapMeasurement(
@@ -6378,10 +6477,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                       ownerCurrent:capturedReferenceCurrent?()==true && context.isCurrentScope()) else{
                 earlyReservation.retire();throw CancellationError()
             }
-            // A late exact history target or deliberate pause changes only
-            // the optional startup optimization; the actual signed same-owner
-            // precheck is already running, so do not start another request.
-            if source.resumeTime>0.25 || !ownerPlayer.wantsAutoplay {
+            // A deliberate pause retires optional startup handoffs; resume > 0
+            // keeps the already-running single-open audio & video handoff via
+            // pre-acceptance loopback seek Leg-2 support.
+            if !ownerPlayer.wantsAutoplay {
                 adopted.audioPresentation?.retire();adopted.relay?.discardVideoStartupHandoff()
             }
             earlyClaim=adopted
@@ -6719,8 +6818,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 let videoAuthorization:MPVVideoOpenRangeHandoff.Authorization?
                 if let plan=capturedReferencePlan,let context {
-                    let foregroundProof=source.resumeTime<=0.25 &&
-                        (context.receipt.referenceColdStartupAuthorized || permitsReadyTransport(plan)) &&
+                    let foregroundProof=(context.receipt.referenceTransportOptimizationAuthorized ||
+                            (source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized) ||
+                            permitsReadyTransport(plan)) &&
                         context.receipt.referenceStartupOwnerID==context.receipt.id &&
                         CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
                         viewModel.map{ActivePlaybackCoordinator.shared.isActive($0) && $0.wantsAutoplay &&
@@ -6817,8 +6917,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }()
                 if let referenceRound,let referencePlan=capturedReferencePlan,let context,let relay=startedRelay {
                     let foregroundProof=MacReadyAudioHandoffPolicy.permitsReferenceOpenPreflight(
-                        confirmed:source.resumeTime<=0.25 &&
-                            (context.receipt.referenceColdStartupAuthorized || permitsReadyTransport(referencePlan)) &&
+                        confirmed:(context.receipt.referenceTransportOptimizationAuthorized ||
+                                (source.resumeTime<=0.25 && context.receipt.referenceColdStartupAuthorized) ||
+                                permitsReadyTransport(referencePlan)) &&
                             context.receipt.referenceStartupOwnerID==context.receipt.id && CACurrentMediaTime()-context.receipt.confirmedAt<=30,
                         ownerCurrent:context.isCurrentScope() && viewModel.map{context.owns(ownerID:$0.referencePlaybackOwnerID) &&
                             ActivePlaybackCoordinator.shared.isActive($0) && !$0.isStandbyPrewarm && !$0.isPictureInPictureActive}==true,
@@ -7036,13 +7137,23 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let initOutcome: MPVRuntimeBridge.InitializeOutcome
             do {
                 let screen = hostView.window?.windowScene?.screen ?? UIScreen.main
-                initOutcome = try await bridge.initializeIfNeeded(
-                    layerBox: layerBox,
+                let displayFPSOverride = MPVDisplaySyncPolicy.displayFPSOverride(
+                    maximumFramesPerSecond: screen.maximumFramesPerSecond)
+                if let syncOutcome = bridge.tryAdoptReadyStandbySynchronously(
                     widValue: widValue,
                     forceHardwareDecode: forceHardwareDecode,
-                    displayFPSOverride: MPVDisplaySyncPolicy.displayFPSOverride(
-                        maximumFramesPerSecond: screen.maximumFramesPerSecond),
+                    displayFPSOverride: displayFPSOverride,
                     generation: generation)
+                {
+                    initOutcome = syncOutcome
+                } else {
+                    initOutcome = try await bridge.initializeIfNeeded(
+                        layerBox: layerBox,
+                        widValue: widValue,
+                        forceHardwareDecode: forceHardwareDecode,
+                        displayFPSOverride: displayFPSOverride,
+                        generation: generation)
+                }
                 prepareInitMs = (CACurrentMediaTime() - initStart) * 1_000
             } catch {
                 guard !(error is CancellationError), !Task.isCancelled, isCurrentGeneration(generation) else { return }
@@ -7622,9 +7733,30 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             isWaitingForInitialExternalAudioOpen = awaitingOverlappedAudio || (deferredInitialPrimary != nil)
             audioReceiptContext = (audioAttemptReceipt != nil || awaitingOverlappedAudio) ? (generation,audioRecoveryScope,capturedAudioProbeContextToken,
                 .init(generation:generation,seekEpoch:currentSeekFenceGeneration)) : nil
-            let actualReferenceResumeTime = viewModel?.validatedReferenceHistoryResumeTime(source.resumeTime) ?? source.resumeTime
+            let committedReferenceResume: Double
+            if let context, !context.receipt.initialHistorySourceCommitted {
+                committedReferenceResume = context.receipt.commitInitialResumeTarget()
+            } else {
+                committedReferenceResume = source.resumeTime
+            }
+            let actualReferenceResumeTime = viewModel?.validatedReferenceHistoryResumeTime(committedReferenceResume) ?? committedReferenceResume
             if actualReferenceResumeTime != source.resumeTime {
+                let wasColdPosition = source.resumeTime <= 0.25
                 self.source = source.withResumeTime(actualReferenceResumeTime, preservingInitialDiagnostic: true)
+                viewModel?.syncCommittedReferenceResumeTime(actualReferenceResumeTime)
+                #if !targetEnvironment(simulator)
+                if wasColdPosition, actualReferenceResumeTime > 0.25,
+                   let intent = source.startupTapIntent, let attempt = tapAttempt {
+                    if let token = StartupTapMeasurementLedger.shared.markResumeStartPositionCohort(
+                        intent, attempt: attempt, targetSeconds: actualReferenceResumeTime)
+                    {
+                        resumeFrameObservation = (generation, token)
+                    }
+                    tapAttempt = nil
+                    tapPresentationGate?.invalidate()
+                    tapPresentationGate = nil
+                }
+                #endif
             }
             let request = MPVLoadRequest(
                 primaryURL: resolvedPrimaryURLString,
@@ -7809,7 +7941,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let authorizedReferenceSignal:Bool = {
                 guard let referenceRound,let context,let relay=startedRelay,self.videoRangeRelay===relay,
                       context.isCurrentScope(),context.securityOwner(),
-                      (context.receipt.referenceColdStartupAuthorized || permitsReadyTransport(referenceRound.plan)),
+                      (context.receipt.referenceTransportOptimizationAuthorized ||
+                          context.receipt.referenceColdStartupAuthorized ||
+                          permitsReadyTransport(referenceRound.plan)),
                       context.receipt.referenceStartupOwnerID==context.receipt.id,
                       CACurrentMediaTime()-context.receipt.confirmedAt<=30,
                       context.receipt.canAdoptRecoveredPlan(referenceRound.plan),
@@ -7822,17 +7956,20 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 return true
             }()
             let authorizedReadyTransport=referenceRound.map{permitsReadyTransport($0.plan)}==true && actualReferenceResumeTime==0
+            let authorizedResumeAwareReference=authorizedReferenceSignal && context?.receipt.referenceTransportOptimizationAuthorized==true
             if (!authorizedTapSignal && !directStartupAllowed && !authorizedReferenceSignal)
-                || (readyNativeOwner != nil && !authorizedReadyTransport)
-                || actualReferenceResumeTime > 0.25 || !request.isVideoEnabled ||
+                || (readyNativeOwner != nil && !authorizedReadyTransport && !authorizedResumeAwareReference)
+                || (actualReferenceResumeTime > 0.25 && !authorizedResumeAwareReference) || !request.isVideoEnabled ||
                 viewModel?.wantsAutoplay != true || viewModel?.isPictureInPictureActive != false ||
                 UIApplication.shared.applicationState != .active {
                 activeForegroundStartupGrant?.retire()
                 retireReferenceReadyTransportAuthority()
                 startedRelay?.discardVideoStartupHandoff()
+            } else if readyNativeOwner != nil && !authorizedReadyTransport {
+                retireReferenceReadyTransportAuthority()
             }
-            // Preserve the old cold-only reference health gate; READY does
-            // not become cold evidence merely because it opens local media.
+            // Preserve the old cold-only reference health gate; READY and resume
+            // opens never become cold-start body health evidence.
             let authorizedColdReferenceSignal=authorizedReferenceSignal && context?.receipt.referenceColdStartupAuthorized==true
             if authorizedTapSignal || authorizedColdReferenceSignal,actualReferenceResumeTime<=0.25,request.isVideoEnabled,viewModel?.wantsAutoplay==true,
                UIApplication.shared.applicationState == .active,
@@ -7848,7 +7985,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     return MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(
                         videoURL: videoURL, relay: relay, in: referenceRound.plan.videoCandidates)
                 }()
-                if actualReferenceResumeTime > 0.25 || !videoAllowed ||
+                let allowsResumeAudio = context?.receipt.referenceTransportOptimizationAuthorized == true
+                if (actualReferenceResumeTime > 0.25 && !allowsResumeAudio) || !videoAllowed ||
                     !confirmReferenceAudioPresentation(generation:generation,context:context,plan:referenceRound.plan,
                         readyTransportAuthorized:authorizedReadyTransport) {retireReferenceAudioAdmission()}
             }
@@ -7965,7 +8103,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         if let reservation = checked.openAudioReservation, let proof = checked.openAudioProof,
                            let winner = selected.deferredInitialPrimary, let relay = videoReady.relay, self.videoRangeRelay === relay,
                            let auth = capturedOpenAudioAuth, !receipt.exactFailedURLs.contains(winner),
-                           capturedResumeTime <= 0.25,
+                           (capturedResumeTime <= 0.25 || capturedContext?.receipt.referenceTransportOptimizationAuthorized == true),
                            MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL: videoReady.video, relay: relay, in: plan.videoCandidates),
                            self.confirmReferenceAudioPresentation(generation: generation, context: capturedContext, plan: plan, readyTransportAuthorized: capturedReadyTransport),
                            auth.permitsLocalStartup(),
@@ -8048,8 +8186,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             onLoadingProgressChange?(0.55)
 
             let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
-            if let intent=source.startupTapIntent,let attempt=tapAttempt,
-                StartupTapMeasurementLedger.shared.active(intent,attempt:attempt){
+            let cohortLabel = actualReferenceResumeTime > 0.25 ? "resumeStartPosition" : "coldStartPosition"
+            let activeTelemetryTarget: (intent: StartupTapIntent, attempt: UUID)? = {
+                if let observation = resumeFrameObservation, observation.generation == generation,
+                   StartupTapMeasurementLedger.shared.active(observation.token.tap, attempt: observation.token.attempt) {
+                    return (observation.token.tap, observation.token.attempt)
+                }
+                if let intent = source.startupTapIntent, let attempt = tapAttempt,
+                   StartupTapMeasurementLedger.shared.active(intent, attempt: attempt) {
+                    return (intent, attempt)
+                }
+                return nil
+            }()
+            if let activeTelemetryTarget {
                 var prepareEvidence: [String: String] = [
                     "relayPreflightMs":prepareRelayPreflightMs.map{String(format:"%.1f",$0)} ?? "unknown",
                     "prepareInitMs":String(format:"%.1f",prepareInitMs),
@@ -8060,9 +8209,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     "standbyMissReason":standbyMissReason,
                 ]
                 if let surfaceReadyAt = firstReferenceAudioSurfaceReadyAt {
-                    prepareEvidence["surfaceReadyMs"] = StartupTapMeasurementLedger.formatTraceOffset(surfaceReadyAt, since: intent.at)
+                    prepareEvidence["surfaceReadyMs"] = StartupTapMeasurementLedger.formatTraceOffset(surfaceReadyAt, since: activeTelemetryTarget.intent.at)
                 }
-                StartupTapMeasurementLedger.shared.evidence(intent,values:prepareEvidence)
+                StartupTapMeasurementLedger.shared.evidence(activeTelemetryTarget.intent,values:prepareEvidence)
             }
             let relayLabel = prepareRelayPreflightMs.map { String(format: "%.1f", $0) } ?? "none"
             let audioOriginLabel = referenceEffectiveSource.audioURL.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host) } ?? "none"
@@ -8079,6 +8228,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     + " audioWinner=\(audioWinnerLabel)"
                     + " dash=\(referenceEffectiveSource.audioURL != nil)"
                     + " range=\(source.dynamicRange.rawValue)"
+                    + " cohort=\(cohortLabel)"
                     + " hwdec=\(forceHardwareDecode ? "videotoolbox" : "auto")"
                     + " drainMs=\(drainLabel)"
                     + " initMs=\(String(format: "%.1f", prepareInitMs))"

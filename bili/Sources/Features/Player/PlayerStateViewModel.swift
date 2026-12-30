@@ -1374,6 +1374,18 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if validated != proposed { clearRejectedReferenceResume(proposed: proposed, validated: validated) }
         return validated
     }
+    /// Synchronizes a delayed reference history resume target committed at `loadMedia`
+    /// submission so `PlayerStateViewModel` reflects the exact native `start=` target
+    /// without scheduling a duplicate post-ready deferred seek.
+    func syncCommittedReferenceResumeTime(_ committed: Double) {
+        guard committed.isFinite, committed >= 0 else { return }
+        if committed != resumeTime {
+            resumeTime = committed
+            referenceSourceOverride = streamSource.withResumeTime(committed, preservingInitialDiagnostic: true)
+        }
+        if pendingStartupResume != nil, committed <= 0.25 { pendingStartupResume = nil }
+        didApplyResumeTime = true
+    }
     func takeReferenceNativeInitialAuthorization() -> (@Sendable () -> Bool)? {
         referenceHistoryBinding?.takeNativeInitialAuthorization()
     }

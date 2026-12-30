@@ -2202,6 +2202,29 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         recordPosition(target, for: intent, owner: owner, cid: cid, attempt: attempt)
         return .init(tap: intent, owner: owner, cid: cid, attempt: attempt, target: target)
     }
+    /// Tags an active resume open (`resumeTime > 0.25`) under the independent
+    /// `resumeStartPosition` cohort so resume startup stages (`apiReady`, `prepare`,
+    /// `relay`, `load`, `fileLoaded`, `audioReady`, `u2v`) are tracked without ever
+    /// polluting `coldStartPosition`. Also transitions a tap whose delayed
+    /// `/x/v2/history` resolved before `loadMedia`.
+    @discardableResult
+    func markResumeStartPositionCohort(_ intent: StartupTapIntent, attempt: UUID, targetSeconds: Double) -> StartupResumeMeasurement? {
+        guard targetSeconds.isFinite, targetSeconds > 0.25,
+              var r = records[intent.id], active(intent, attempt: attempt) else { return nil }
+        r.attemptTargetSeconds = targetSeconds
+        r.data["attemptTargetSeconds"] = String(format: "%.3f", targetSeconds)
+        r.data["cohort"] = "resumeStartPosition"
+        r.data["resumeCohort"] = "resumeStartPosition"
+        if r.initialTargetSeconds == nil || (r.initialTargetSeconds ?? 0) <= 0.25 {
+            r.initialTargetSeconds = targetSeconds
+            r.data["initialTargetSeconds"] = String(format: "%.3f", targetSeconds)
+        }
+        r.resumePreparationClaimed = true
+        records[intent.id] = r
+        storeSnapshot(for: r)
+        guard let cid = r.boundCID, cid > 0 else { return nil }
+        return StartupResumeMeasurement(tap: intent, owner: r.owner, cid: cid, attempt: attempt, target: targetSeconds)
+    }
     // A route rebuild or a repeated native prepare using the same source cannot
     // borrow the first prepare's identity, even if its target is identical.
     func claimResumePreparation(_ token: StartupResumeMeasurement) -> Bool {
@@ -2691,7 +2714,13 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         if record.lateHistoryTargetSeconds != nil {
             record.data["cohort"]="lateHistoryResume"
         } else if let first = record.initialTargetSeconds {
-            record.data["cohort"] = first > 0.25 ? "resume" : "coldStartPosition"
+            if first > 0.25 {
+                if record.data["cohort"] != "resumeStartPosition" {
+                    record.data["cohort"] = "resume"
+                }
+            } else {
+                record.data["cohort"] = "coldStartPosition"
+            }
         }
         // Prefer authoritative selected-plan ready time (`apiReadyMs` / `tapToAPIReadyMs`) over raw receive time
         // (`macAPIResultReceivedMs`). Only use `macAPIResultReceivedMs` when authoritative ready time is absent.

@@ -1240,7 +1240,7 @@ nonisolated struct MacRelatedReturnStack {
                   MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(preferred),
                   let accountMID=plan.accountMID,accountMID>0,
                   recoveryAttemptCount==0,
-                  !manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime<=0.25,
+                  !manualSwitchPending,!editingSeek,!nativeResumePaused,
                   let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
                   manifest.bvid==movie.bvid,manifest.cid==cid,
                   let tap=startupTapIntent,!tap.measurementOnly,let measurement=startupTapAttempt,
@@ -3258,9 +3258,9 @@ nonisolated struct MacRelatedReturnStack {
         if let tap=startupTapIntent, let measurement=startupTapAttempt, let cid=currentCID {
             StartupTapMeasurementLedger.shared.recordPosition(nativeResumeTime, for:tap, owner:startupMeasurementOwner, cid:cid, attempt:measurement)
         }
-        // A history/seek intent arriving during preparation cannot claim a
-        // speculative from-zero body. Keep the existing pinned video route.
-        if nativeResumeTime > 0.25 || nativeResumePaused || editingSeek || !NSApp.isActive || view.window?.isKeyWindow != true {
+        // Keep the verified bytes=0- video startup handoff on resume opens so
+        // MPV gets instant moov/sidx framing; discard only on pause/seek/inactive.
+        if nativeResumePaused || editingSeek || !NSApp.isActive || view.window?.isKeyWindow != true {
             relay?.discardVideoStartupHandoff()
         }
         if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled,
