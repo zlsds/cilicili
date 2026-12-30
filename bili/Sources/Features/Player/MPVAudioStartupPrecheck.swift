@@ -1394,6 +1394,7 @@ nonisolated enum MPVAudioStartupPrecheck {
 nonisolated enum MPVAudioRecoveryTiming {
     static let totalFromLoad: TimeInterval = 6.5
     static let primaryVerification: TimeInterval = 0.65
+    static let resumeExperimentalVerification: TimeInterval = 1.8
     static let attachCommandTimeout: TimeInterval = 1.7
     static let backupVerification: TimeInterval = 0.45
     static func minimumPostFileLoadedGrace(hasBackup: Bool) -> TimeInterval { hasBackup ? 2.5 : 0.9 }

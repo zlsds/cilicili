@@ -35,6 +35,108 @@ nonisolated final class MacCloseDrainReceipt:@unchecked Sendable {
     var completedAt:CFTimeInterval?{lock.withLock{stoppedAt}}
 }
 
+/// Separates Mac resume-aware transport optimizations (`openAudio`, compatible
+/// hedge, overlap prewarm, early terminal audio recovery) from strict zero-start
+/// cold-cohort proofs, native body-health samples, and cold-cohort raw drawable
+/// telemetry so resume opens benefit from fast transport without polluting cold
+/// proofs or telemetry.
+nonisolated enum MacDesktopResumeTransportPolicy {
+    static func allowsOpenAudioPreflight(
+        resumePaused: Bool,
+        editingSeek: Bool,
+        manualSwitchPending: Bool
+    ) -> Bool {
+        !resumePaused && !editingSeek && !manualSwitchPending
+    }
+
+    static func allowsExperimentalAudioTransport(
+        resumePaused: Bool,
+        editingSeek: Bool,
+        manualSwitchPending: Bool
+    ) -> Bool {
+        !resumePaused && !editingSeek && !manualSwitchPending
+    }
+
+    static func allowsExperimentalAudioRelayIntent(
+        relayEnabled: Bool,
+        hasLateHistory: Bool,
+        gesturePreviewActive: Bool,
+        ready: Bool,
+        usesCompatibilityFallback: Bool
+    ) -> Bool {
+        relayEnabled && !hasLateHistory && !gesturePreviewActive && !ready && !usesCompatibilityFallback
+    }
+
+    static func allowsHistoryContinuationOpenAudioTransport(
+        entryIntent: PlaybackLoadEntryIntent?,
+        resumeTime: TimeInterval
+    ) -> Bool {
+        entryIntent == .historyContinuation && resumeTime.isFinite && resumeTime >= 0
+    }
+
+    static func allowsCompatibleHedgeTransport(
+        editingSeek: Bool,
+        usesCompatibilityFallback: Bool
+    ) -> Bool {
+        !editingSeek && !usesCompatibilityFallback
+    }
+
+    static func allowsReferenceOverlapForegroundProof(
+        appActive: Bool,
+        resumePaused: Bool
+    ) -> Bool {
+        appActive && !resumePaused
+    }
+
+    static func allowsEarlyTerminalAudioRecovery(
+        editingSeek: Bool,
+        manualSwitchPending: Bool,
+        resumePaused: Bool,
+        ready: Bool = false
+    ) -> Bool {
+        !editingSeek && !manualSwitchPending && !resumePaused && !ready
+    }
+
+    static func allowsAdmittingLateOpenAudioTake(
+        hasConfirmedReadyColdProof: Bool,
+        resumeTime: TimeInterval,
+        resumePaused: Bool,
+        editingSeek: Bool,
+        gesturePreviewActive: Bool,
+        surfaceVisible: Bool,
+        localAdmissionAllowed: Bool
+    ) -> Bool {
+        if hasConfirmedReadyColdProof && resumeTime != 0 { return false }
+        return !resumePaused && !editingSeek && !gesturePreviewActive && surfaceVisible && localAdmissionAllowed
+    }
+
+    // MARK: - Strict Zero-Start Cold-Cohort Proof & Telemetry Gates
+
+    static func allowsConfirmedReadyColdProof(
+        resumeTime: TimeInterval,
+        entryIntent: PlaybackLoadEntryIntent
+    ) -> Bool {
+        resumeTime == 0 && entryIntent == .newOpen
+    }
+
+    static func allowsColdRawDrawableObservation(
+        resumeTime: TimeInterval,
+        resumePaused: Bool,
+        editingSeek: Bool,
+        gesturePreviewActive: Bool
+    ) -> Bool {
+        resumeTime.isFinite && resumeTime <= 0.25 && !resumePaused && !editingSeek && !gesturePreviewActive
+    }
+
+    static func allowsNativeBodyHealthSample(
+        resumeTime: TimeInterval,
+        resumePaused: Bool,
+        editingSeek: Bool
+    ) -> Bool {
+        resumeTime.isFinite && resumeTime <= 0.25 && !resumePaused && !editingSeek
+    }
+}
+
 /// Actual enabled settings at a claimed tap, not requested CLI switches or a
 /// claim that a particular media attempt was eligible for every experiment.
 nonisolated enum MacStartupExperimentFlagSnapshot {
@@ -442,7 +544,9 @@ nonisolated struct MacRelatedReturnStack {
               reference.mediaID==generation,reference.attempt==origin.attempt else{return false}
         return MacReadyAudioHandoffPolicy.permitsReferenceOpenPreflight(confirmed:true,
             ownerCurrent:nativeSession.ownsPreparation(origin.attempt) && catalog.isCurrentSelection(plan),
-            appActive:NSApp.isActive,wantsPlayback:!nativeResumePaused && nativeResumeTime<=0.25 && !editingSeek && !manualSwitchPending)
+            appActive:NSApp.isActive,
+            wantsPlayback:MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+                resumePaused:nativeResumePaused,editingSeek:editingSeek,manualSwitchPending:manualSwitchPending))
     }
     private var pendingNativeURL:URL?
     private var audioPrecheckTask:Task<MacAudioPrecheckResult,Never>?
@@ -699,7 +803,9 @@ nonisolated struct MacRelatedReturnStack {
             record("networkIneligible");return nil
         }
         guard plan.audioProbePrefixBytes>1,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
-              recoveryAttemptCount==0,!manualSwitchPending,!editingSeek,!nativeResumePaused,nativeResumeTime<=0.25 else{
+              recoveryAttemptCount==0,
+              MacDesktopResumeTransportPolicy.allowsExperimentalAudioTransport(
+                resumePaused:nativeResumePaused,editingSeek:editingSeek,manualSwitchPending:manualSwitchPending) else{
             record("audioOrRecoveryIneligible");return nil
         }
         guard let movie=current,!movie.isPGC,let cid=currentCID,let manifest=plan.manualManifest,
@@ -732,12 +838,29 @@ nonisolated struct MacRelatedReturnStack {
             // authorizes a trap retry, cold telemetry, or any replacement
             // worker. Re-check the exact common key/scope at each consumer.
             if !coldCapabilityAllowed,initialAttempt,MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,
-               nativeResumeTime==0,let proof=plan.confirmedReadyStartupProof,proof.entry == .newOpen,
+               let proof=plan.confirmedReadyStartupProof,
+               MacDesktopResumeTransportPolicy.allowsConfirmedReadyColdProof(resumeTime:nativeResumeTime,entryIntent:proof.entry),
                proof.matches(ownerID:mediaID,plan:plan),proof.key==catalog.startupSpeculationIdentity(movie),
                catalog.referenceReadyForegroundScope(for:proof.key) != nil {
                 confirmedReadyProof=proof
             }
-            guard coldCapabilityAllowed || confirmedReadyProof != nil else{
+            let resumeTransportAllowed:Bool = {
+                guard !coldCapabilityAllowed,confirmedReadyProof == nil,
+                      initialAttempt,MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,
+                      MacDesktopResumeTransportPolicy.allowsHistoryContinuationOpenAudioTransport(
+                        entryIntent:playURLLoadCoordinator.activeEntryIntent,resumeTime:nativeResumeTime),
+                      let origin=manifest.data.audioRecoveryLaneOrigin,
+                      auth.isLoggedIn,auth.isPurposeEnabled,let mid=auth.accountMID,mid>0,
+                      plan.accountMID==mid,plan.credentialVersion==auth.version,
+                      let expectedScope=MPVExhaustedAudioLaneRecovery.OriginScope(
+                        bvid:movie.bvid,cid:cid,accountMID:mid,credentialVersion:auth.version,
+                        networkGeneration:plan.scope.networkGeneration,configured:plan.streamSource,
+                        authenticated:true),
+                      origin.scope==expectedScope
+                else{return false}
+                return true
+            }()
+            guard coldCapabilityAllowed || confirmedReadyProof != nil || resumeTransportAllowed else{
                 record("coldCapabilityIneligible");return nil
             }
             guard auth.isLoggedIn,auth.isPurposeEnabled,let mid=auth.accountMID,mid>0,
@@ -748,8 +871,12 @@ nonisolated struct MacRelatedReturnStack {
                   !PlaybackEnvironment.current.isThermallyConstrained,NetworkPathSnapshot.shared.isVerifiedUnmeteredWiFi else{
                 record("foregroundResourceOrMetered");return nil
             }
-            guard MPVStableVideoRangeRelayPolicy.stored(),nativeResumeTime==0,!referenceHistory.hasInitial,!referenceHistory.hasLate,
-                  gesturePreviewSeconds==nil,!ready,!plan.usesAudioCompatibilityFallback else{
+            guard MacDesktopResumeTransportPolicy.allowsExperimentalAudioRelayIntent(
+                    relayEnabled:MPVStableVideoRangeRelayPolicy.stored(),
+                    hasLateHistory:referenceHistory.hasLate,
+                    gesturePreviewActive:gesturePreviewSeconds != nil,
+                    ready:ready,
+                    usesCompatibilityFallback:plan.usesAudioCompatibilityFallback) else{
                 record("relayOrPlaybackIntent");return nil
             }
             guard !plan.videoCandidates.contains(where:{confirmedUnplayableVideoURLs.contains($0)}),
@@ -1076,7 +1203,8 @@ nonisolated struct MacRelatedReturnStack {
         guard MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled,
               generation==mediaID,nativeGeneration==attempt,audioRefreshHadGenuineExhaustion,
               audioRecoveryRefreshAttempts==1,audioRecoveryCompatibilityAttempts==0,!compatibilityPrecheckSpent,
-              !plan.usesAudioCompatibilityFallback,!editingSeek,nativeResumeTime<=0.25,
+              MacDesktopResumeTransportPolicy.allowsCompatibleHedgeTransport(
+                editingSeek:editingSeek,usesCompatibilityFallback:plan.usesAudioCompatibilityFallback),
               plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",!plan.scope.isUnknown,
               !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
               NetworkPathSnapshot.shared.networkUnavailable != true,
@@ -1541,7 +1669,8 @@ nonisolated struct MacRelatedReturnStack {
                     initialExcludedVideo:self.confirmedUnplayableVideoURLs,relaySessionID:attempt.uuidString,metricsID:attempt.uuidString,
                     deadline:deadline,ownerCurrent:ownerCurrent,foregroundProof:{
                         self.startupTapIntent.map{!$0.measurementOnly && $0.matches(bvid:recovery.movie.bvid,cid:recovery.cid,now:CACurrentMediaTime())}==true
-                            && NSApp.isActive && !self.nativeResumePaused && self.nativeResumeTime<=0.25
+                            && MacDesktopResumeTransportPolicy.allowsReferenceOverlapForegroundProof(
+                                appActive:NSApp.isActive,resumePaused:self.nativeResumePaused)
                     },securityOwner:securityOwner,nativeOwner:{relay in
                         self.preNativeAudioRoundOwner(mediaID:mediaID,attempt:attempt,relay:relay)
                     },onPlanCommit:{old,next in
@@ -1656,7 +1785,8 @@ nonisolated struct MacRelatedReturnStack {
               plan.networkSelection.isAutomatic,plan.networkSelection.excludeBiliMCDN,
               plan.scope.networkClass=="wifi",!plan.scope.isUnknown,!NetworkPathSnapshot.shared.usesCellular,
               !NetworkPathSnapshot.shared.isLowDataModeEnabled,NetworkPathSnapshot.shared.networkUnavailable != true,
-              !editingSeek,!manualSwitchPending,!nativeResumePaused,nativeResumeTime<=0.25,
+              MacDesktopResumeTransportPolicy.allowsEarlyTerminalAudioRecovery(
+                editingSeek:editingSeek,manualSwitchPending:manualSwitchPending,resumePaused:nativeResumePaused),
               let movie=current,!movie.isPGC,let cid=currentCID,let tap=startupTapIntent,!tap.measurementOnly,
               tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
               let manifest=plan.manualManifest,manifest.bvid==movie.bvid,manifest.cid==cid,
@@ -1675,8 +1805,11 @@ nonisolated struct MacRelatedReturnStack {
                   self.playURLLoadCoordinator.owns(loadID),self.startupTapIntent==tap,
                   self.current?.bvid==movie.bvid,self.currentCID==cid,
                   self.audioRecoveryRefreshAttempts==0,self.audioRecoveryCompatibilityAttempts==0,self.recoveryAttemptCount==0,
-                  self.audioRecoveryRefreshTask==nil,!self.editingSeek,!self.manualSwitchPending,!self.nativeResumePaused,
-                  self.nativeResumeTime<=0.25,!self.ready,self.activePlan.map({MacEarlyAudioRefreshOwnership.matchesPreparedPlan(plan,$0)})==true,
+                  self.audioRecoveryRefreshTask==nil,
+                  MacDesktopResumeTransportPolicy.allowsEarlyTerminalAudioRecovery(
+                    editingSeek:self.editingSeek,manualSwitchPending:self.manualSwitchPending,
+                    resumePaused:self.nativeResumePaused,ready:self.ready),
+                  self.activePlan.map({MacEarlyAudioRefreshOwnership.matchesPreparedPlan(plan,$0)})==true,
                   self.catalog.isCurrentSelection(plan),plan.scope.isCurrent(),
                   !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
                   NetworkPathSnapshot.shared.networkUnavailable != true,
@@ -3269,11 +3402,18 @@ nonisolated struct MacRelatedReturnStack {
         }
         let admittedLateTake:MacMPVBackend.ExperimentalAudioLateTake? = {
             guard let late=experimentalAudioLateTake else{return nil}
+            let surfaceVisible = NSApp.isActive && view.window?.isKeyWindow == true && view.window?.isVisible == true &&
+                view.window?.occlusionState.contains(.visible) == true && !view.isHiddenOrHasHiddenAncestor &&
+                view.alphaValue > 0.01
             if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled,
-               (nativeResumeTime != 0 || nativeResumePaused || editingSeek || gesturePreviewSeconds != nil ||
-                !NSApp.isActive || view.window?.isKeyWindow != true || view.window?.isVisible != true ||
-                view.window?.occlusionState.contains(.visible) != true || view.isHiddenOrHasHiddenAncestor ||
-                view.alphaValue<=0.01 || late.localAdmission?() == false) {
+               !MacDesktopResumeTransportPolicy.allowsAdmittingLateOpenAudioTake(
+                   hasConfirmedReadyColdProof: launchPlan?.confirmedReadyStartupProof != nil,
+                   resumeTime: nativeResumeTime,
+                   resumePaused: nativeResumePaused,
+                   editingSeek: editingSeek,
+                   gesturePreviewActive: gesturePreviewSeconds != nil,
+                   surfaceVisible: surfaceVisible,
+                   localAdmissionAllowed: late.localAdmission?() != false) {
                 launchPlan?.confirmedReadyStartupProof?.retirePreparation(ownerID:mediaID,attempt:.desktop(attempt))
                 pendingReadyAudioAdmission?.retire();pendingReadyAudioAdmission=nil
                 late.discard();return nil
@@ -3358,7 +3498,9 @@ nonisolated struct MacRelatedReturnStack {
            let measuredPlan=activePlan,let bvid=current?.bvid,let cid=currentCID,
            let rawWindow=view.window,NSApp.isActive,rawWindow.isVisible,
            rawWindow.occlusionState.contains(.visible),!view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
-           !nativeResumePaused,nativeResumeTime<=0.25,!editingSeek,gesturePreviewSeconds==nil,
+           MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+               resumeTime:nativeResumeTime,resumePaused:nativeResumePaused,
+               editingSeek:editingSeek,gesturePreviewActive:gesturePreviewSeconds != nil),
            intent.matches(bvid:bvid,cid:cid,now:CACurrentMediaTime()),catalog.isCurrentSelection(measuredPlan) {
             rawObserver={ [weak self,weak view,weak rawWindow] sample in
                 Task { @MainActor [weak self,weak view,weak rawWindow] in
@@ -3433,7 +3575,8 @@ nonisolated struct MacRelatedReturnStack {
         }()
         if let relay,nativeRelay===relay,let plan=launchPlan,let intent=startupTapIntent,!intent.measurementOnly,let measurementID=startupTapAttempt,
            StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
-           nativeResumeTime<=0.25,!nativeResumePaused,!editingSeek {
+           MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
+               resumeTime:nativeResumeTime,resumePaused:nativeResumePaused,editingSeek:editingSeek) {
             relay.admitNativeBodyHealthSample(sessionID:attempt.uuidString,planScope:plan.scope,playbackURL:url)
         }
         let qualifiedObserver: (@Sendable (UUID, Double, Double, Double) -> Void)?
