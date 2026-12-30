@@ -866,8 +866,13 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             let loadfileAt=CACurrentMediaTime()
             timing?.loadfileCallAt=loadfileAt
-            if let onRawDrawable,let measured=box.layer as? MacMeasuredMetalLayer {
-                measured.armRaw(id:generation,at:loadfileAt,handler:onRawDrawable)
+            if let measured=box.layer as? MacMeasuredMetalLayer {
+                if observesStartupVideo {
+                    measured.prearmQualified(id:generation)
+                }
+                if let onRawDrawable {
+                    measured.armRaw(id:generation,at:loadfileAt,handler:onRawDrawable)
+                }
             }
             let rc=MPVSharedCommands.runCommand(mpv,["loadfile",arg,"replace"],asyncID:1)
             timing?.loadfileReturnAt=CACurrentMediaTime();timing?.loadfileRC=rc
@@ -1880,7 +1885,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         if let generation,let handler{handler(generation,.advancing(readyAt))}
     }
     private func destroy(){
-        if let generation{(surface?.layer as? MacMeasuredMetalLayer)?.cancelRaw(id:generation)}
+        if let generation{
+            let measured = surface?.layer as? MacMeasuredMetalLayer
+            measured?.cancelRaw(id:generation)
+            measured?.cancelPrearmedQualified(id:generation)
+        }
         resizeWork?.cancel()
         resizeWork = nil
         cropRestoreWork?.cancel()

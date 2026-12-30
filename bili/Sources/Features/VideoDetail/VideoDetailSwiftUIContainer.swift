@@ -5,6 +5,34 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+/// Pure route-visibility predicate for returning playback to a VideoDetail route.
+/// Rejects mid-transition interactive pop/push states (`transitionCoordinator != nil`)
+/// so a covered lower route cannot hijack playback before an edge-swipe back commits.
+nonisolated enum VideoDetailRouteVisibilityPolicy {
+    static func isRouteVisibleForPlaybackReturn(
+        isViewActive: Bool,
+        hasWindow: Bool,
+        hasTransitionCoordinator: Bool,
+        hasNavigationTransitionCoordinator: Bool,
+        hasNavigationController: Bool,
+        isTopViewController: Bool?,
+        isMovingFromParent: Bool,
+        isBeingDismissed: Bool,
+        isRemovedOrLeavingNavigationHierarchy: Bool
+    ) -> Bool {
+        guard isViewActive, hasWindow,
+              !hasTransitionCoordinator, !hasNavigationTransitionCoordinator
+        else { return false }
+        if hasNavigationController, let isTopViewController {
+            return isTopViewController
+        }
+        // Modal/standalone hosts need not have a UINavigationController.
+        return !hasNavigationController
+            ? !isMovingFromParent && !isBeingDismissed
+            : !isRemovedOrLeavingNavigationHierarchy
+    }
+}
+
 /// One initial navigation observation per route controller. Independent of the
 /// native first-frame ledger, whose qualified event can precede transition end.
 nonisolated struct VideoDetailStartupTransitionObservation {
@@ -3180,15 +3208,21 @@ struct VideoRotationFrameReportFloatingWindow: View {
             return self.isRemovedOrLeavingNavigationHierarchy
         }
         contentController.viewModel.isRouteVisibleForPlaybackReturn = { [weak self] in
-            guard let self, self.isViewActive, self.viewIfLoaded?.window != nil else { return false }
-            if let navigationController = self.navigationController,
-                let destination = self.resolveDestinationHostingController(in: navigationController) {
-                return navigationController.topViewController === destination
+            guard let self else { return false }
+            let navigationController = self.navigationController
+            let isTopViewController: Bool? = navigationController.flatMap { nav in
+                self.resolveDestinationHostingController(in: nav).map { nav.topViewController === $0 }
             }
-            // Modal/standalone hosts need not have a UINavigationController.
-            return self.navigationController == nil
-                ? !self.isMovingFromParent && !self.isBeingDismissed
-                : !self.isRemovedOrLeavingNavigationHierarchy
+            return VideoDetailRouteVisibilityPolicy.isRouteVisibleForPlaybackReturn(
+                isViewActive: self.isViewActive,
+                hasWindow: self.viewIfLoaded?.window != nil,
+                hasTransitionCoordinator: self.transitionCoordinator != nil,
+                hasNavigationTransitionCoordinator: navigationController?.transitionCoordinator != nil,
+                hasNavigationController: navigationController != nil,
+                isTopViewController: isTopViewController,
+                isMovingFromParent: self.isMovingFromParent,
+                isBeingDismissed: self.isBeingDismissed,
+                isRemovedOrLeavingNavigationHierarchy: self.isRemovedOrLeavingNavigationHierarchy)
         }
         contentController.viewModel.playerWindowFrameProvider = { [weak self] in
             guard let self else { return (nil, nil) }
@@ -3379,10 +3413,12 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if !startupTransitionObservation.isPending { startupTransitionCIDObservation = nil }
         let returningViewModel = contentController.viewModel
         let returnGeneration = returningViewModel.navigationLifecycleGeneration
+        contentController.contentModel.setFullscreenContentFreezeActive(false)
+        contentController.setBackgroundRenderFreezeActive(false)
+        contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
         Task { @MainActor [weak returningViewModel] in
             await returningViewModel?.resumePlaybackAfterCoveredNavigationIfNeeded(expectedGeneration: returnGeneration)
         }
-        contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
         reassertPortraitFeedPresentationIfNeeded()
         rotationCoordinator.activate(
             isLandscape: resolvedLandscapeForRecovery, isPortraitFullscreen: rotationCoordinator.isPortraitFullscreen)
@@ -3414,8 +3450,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             contentController.contentModel.contentState.sheetDriver.refreshBottomEdgeBindings(force: true)
         }
         syncPortraitFeedDarkBarAppearance()
-        contentController.contentModel.setFullscreenContentFreezeActive(false)
-        contentController.setBackgroundRenderFreezeActive(false)
     }
     private func reconcileTransparentNavigationBarSafeAreaIfNeeded() {
         guard !isCoveredByNativePlayerFullscreenPresentation, let navHost = parent,
@@ -3560,11 +3594,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
         let finish = { [weak self] in
             guard let self else { return }
             if attemptHandoff() { return }
-            let viewModel = self.contentController.viewModel
-            _ = Task { @MainActor in
-                await Task.yield()
-                viewModel.finishPlaybackStopAfterNavigationTransition(expectedGeneration: navigationGeneration)
-            }
+            self.contentController.viewModel.finishPlaybackStopAfterNavigationTransition(
+                expectedGeneration: navigationGeneration)
         }
         guard let transitionCoordinator else {
             finish()
