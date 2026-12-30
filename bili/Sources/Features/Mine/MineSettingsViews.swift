@@ -877,6 +877,16 @@ struct MineHomeSettingsSection: View {
                 ) {
                     ForEach(PadGridColumnDensity.allCases) { density in Text(density.title).tag(density) }
                 }.accessibilityIdentifier("settings.display.padGridColumnDensity")
+                MineSettingsMenuPicker(
+                    "iPad 首页刷新按钮",
+                    info: "默认收纳在顶栏右侧，避免遮挡视频卡片；也可按需切回右下角悬浮圆钮。",
+                    get: { libraryStore.padHomeRefreshButtonPlacement },
+                    set: { libraryStore.setPadHomeRefreshButtonPlacement($0) }
+                ) {
+                    ForEach(HomePadRefreshButtonPlacement.allCases) { placement in
+                        Text(placement.title).tag(placement)
+                    }
+                }.accessibilityIdentifier("settings.home.padRefreshButtonPlacement")
             }
             MineSettingsToggle(
                 "显示视频封面时长", get: { libraryStore.showsVideoCoverDurationBadges },

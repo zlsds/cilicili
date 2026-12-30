@@ -1,5 +1,65 @@
 import SwiftUI
 
+nonisolated enum BiliCoinSymbol {
+    static let outline = "BiliCoin"
+    static let filled = "BiliCoinFill"
+
+    static func isCoinSymbol(_ name: String) -> Bool {
+        name == outline || name == filled
+    }
+}
+
+/// Cross-platform Bilibili coin template icon (uses Asset Catalog template SVG on iOS/iPadOS
+/// and matching vector geometry on macOS SwiftPM builds without requiring an xcassets bundle).
+struct BiliCoinIconView: View {
+    let isFilled: Bool
+    var size: CGFloat = 17
+
+    var body: some View {
+        #if os(iOS)
+        Image(isFilled ? BiliCoinSymbol.filled : BiliCoinSymbol.outline)
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+        #else
+        Canvas { context, canvasSize in
+            let side = min(canvasSize.width, canvasSize.height)
+            let scale = side / 24.0
+            let ox = (canvasSize.width - side) * 0.5
+            let oy = (canvasSize.height - side) * 0.5
+            context.translateBy(x: ox, y: oy)
+            context.scaleBy(x: scale, y: scale)
+
+            let innerMark: Path = {
+                var p = Path()
+                p.addRoundedRect(in: CGRect(x: 7.2, y: 7.3, width: 9.6, height: 1.8), cornerSize: CGSize(width: 0.9, height: 0.9))
+                p.addRoundedRect(in: CGRect(x: 11.1, y: 8.2, width: 1.8, height: 9.4), cornerSize: CGSize(width: 0.9, height: 0.9))
+                p.addRoundedRect(in: CGRect(x: 7.3, y: 10.6, width: 9.4, height: 1.8), cornerSize: CGSize(width: 0.9, height: 0.9))
+                p.addRoundedRect(in: CGRect(x: 7.3, y: 10.6, width: 1.8, height: 5.75), cornerSize: CGSize(width: 0.9, height: 0.9))
+                p.addRoundedRect(in: CGRect(x: 14.9, y: 10.6, width: 1.8, height: 5.75), cornerSize: CGSize(width: 0.9, height: 0.9))
+                return p
+            }()
+
+            if isFilled {
+                var outer = Path()
+                outer.addEllipse(in: CGRect(x: 2.0, y: 2.0, width: 20.0, height: 20.0))
+                context.fill(outer, with: .foreground)
+                context.blendMode = .destinationOut
+                context.fill(innerMark, with: .color(.black))
+            } else {
+                var ring = Path()
+                ring.addEllipse(in: CGRect(x: 3.15, y: 3.15, width: 17.7, height: 17.7))
+                context.stroke(ring, with: .foreground, style: StrokeStyle(lineWidth: 1.8))
+                context.fill(innerMark, with: .foreground)
+            }
+        }
+        .compositingGroup()
+        .frame(width: size, height: size)
+        #endif
+    }
+}
+
 // Canonical Mine settings hierarchy. Each host supplies only destinations it can execute.
 enum CiliSettingsGroup: String, CaseIterable, Identifiable {
     case experience = "体验与浏览"

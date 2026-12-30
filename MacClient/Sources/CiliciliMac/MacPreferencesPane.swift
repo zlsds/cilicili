@@ -84,7 +84,7 @@ struct MacPreferencesPane: View {
             minimumLikeRatio > 0, appliesToRelated].filter { $0 }.count.description + " 项过滤"
         case .privacySettings: incognito ? "无痕 · 不记录历史" : "默认"
         case .cacheSettings: "资源占用、缓存上限和分类清理"
-        case .settingsBackup: "设置导入导出尚未迁移"
+        case .settingsBackup: ""
         case .developerDiagnostics: "AV1 硬解 · 播放器内网络诊断"
         }
     }
@@ -96,11 +96,13 @@ struct MacPreferencesPane: View {
                         .tag(MacPreferencesPage.account)
                 }
                 if accountLibrary {
-                    CiliAccountSections(showsMessages: account.isLoggedIn) { entry in
-                        CiliAccountEntryLabel(entry: entry).tag(MacPreferencesPage.library(entry))
+                    CiliAccountSections(showsMessages: false) { entry in
+                        if entry == .history || entry == .favorites || entry == .watchLater {
+                            CiliAccountEntryLabel(entry: entry).tag(MacPreferencesPage.library(entry))
+                        }
                     }
                 }
-                CiliSettingsSections { entry in
+                CiliSettingsSections(includes: { $0 != .settingsBackup }) { entry in
                     CiliSettingsEntryLabel(entry: entry, subtitle: summary(entry))
                         .tag(MacPreferencesPage.shared(entry))
                 }
@@ -129,8 +131,6 @@ struct MacPreferencesPane: View {
                 Section("外观与主题") {
                     CiliAppearancePicker(appearance: $appearance)
                     Toggle("深色模式调暗封面", isOn: $dimsCover)
-                    MacPendingSettingsRows(titles: ["界面材质", "深色模式纯黑背景", "主题颜色"],
-                        reason: "尚未接入共用的材质和主题配置。")
                     LabeledContent("App 图标", value: "由 macOS 管理")
                 }
                 Section("文字与画质") {
@@ -148,12 +148,6 @@ struct MacPreferencesPane: View {
                     }
                     Text("字号仅影响阅读内容；工具栏、导航和侧栏使用 Mac 系统尺寸。评论在下次打开或更新时生效。")
                         .font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["图片清晰度"], reason: "尚未统一图片分辨率与缓存策略。")
-                }
-                Section("导航与刷新") {
-                    MacPendingSettingsRows(titles: ["导航项显示与排序"], reason: "尚未接入共用的导航配置。")
-                    Text("底部 TabBar、强制 120Hz 与 Duo 栏位是移动设备专用选项；Mac 使用原生侧栏与系统显示刷新率。")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
             }.formStyle(.grouped)
         case .shared(.homeAndSearchSettings):
@@ -166,8 +160,6 @@ struct MacPreferencesPane: View {
                     }.accessibilityIdentifier("settings.home.recommendSource")
                     Text(recommendSource.detail + " App 推荐不可用时可回退网页来源，并按实际来源区分缓存。")
                         .font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["首页自定义", "首页布局", "视频流推荐来源", "首页视频播放模式"],
-                        reason: "尚未接入对应的共用导航或视频流模块。")
                     Picker("列密度", selection: $density) {
                         ForEach(densityTitles.indices, id: \.self) { Text(densityTitles[$0]).tag($0) }
                     }
@@ -178,28 +170,15 @@ struct MacPreferencesPane: View {
                     Toggle("封面显示播放量", isOn: $coverStats)
                     Text("适用于使用原生视频卡片的推荐、热门、搜索及相关视频。").font(.caption).foregroundStyle(.secondary)
                 }
-                Section("每日必看") {
-                    MacPendingSettingsRows(titles: ["推荐风格", "每个分区推荐条数"], reason: "每日必看模块尚未迁移。")
-                }
-                Section("动态") {
-                    MacPendingSettingsRows(titles: ["动态页默认样式", "动态页可选样式", "动态页顶部选项"],
-                        reason: "Mac 已有真实关注 UP 筛选，但尚未统一移动端布局与分类设置。")
-                }
-                Section("搜索") {
-                    MacPendingSettingsRows(titles: ["显示热门搜索"], reason: "尚未接入热搜发现模块。")
-                }
             }.formStyle(.grouped)
         case .shared(.detailAndCommentSettings):
             Form {
                 Section("视频详情页") {
-                    MacPendingSettingsRows(titles: ["操作按钮样式"], reason: "尚未接入共用样式选择。")
                     Toggle("显示互动数量", isOn: $actionCounts)
                     Toggle("默认展开视频页简介", isOn: $expandDescription)
                     Picker("进入视频页默认打开", selection: $contentTab) {
                         ForEach(VideoDetailContentTab.allCases) { Text($0.pickerTitle).tag($0) }
                     }
-                    MacPendingSettingsRows(titles: ["左右滑切换简介和评论", "竖屏视频默认 16:9 窗口", "竖屏直播默认 16:9 窗口"],
-                        reason: "窄窗触控板切换、竖屏窗口和直播尚未完成实际适配。")
                 }
                 Section("评论区") {
                     Picker("评论默认排序", selection: $sort) {
@@ -220,8 +199,6 @@ struct MacPreferencesPane: View {
                             Text($0 == 0 ? "不折叠" : "\($0) 行").tag($0)
                         }
                     }
-                    MacPendingSettingsRows(titles: ["长按评论显示操作", "评论弹窗默认查看方式"],
-                        reason: "Mac 使用原生右键和树状回复，其他查看方式尚未迁移。")
                 }
             }.formStyle(.grouped)
         case .shared(.playbackSettings):
@@ -230,14 +207,14 @@ struct MacPreferencesPane: View {
                     Toggle("进入详情自动播放", isOn: $autoplay)
                     Picker("播放顺序", selection: $order) {
                         if order == .autoPlayRelated {
-                            Text("自动连播（尚未接入）").tag(VideoPlaybackOrder.autoPlayRelated).disabled(true)
+                            Text("自动连播（暂不支持）").tag(VideoPlaybackOrder.autoPlayRelated).disabled(true)
                         }
                         ForEach(VideoPlaybackOrder.allCases.filter { $0 != .autoPlayRelated }) { value in
                             Text(value.title).tag(value)
                         }
                     }.accessibilityIdentifier("mine.settings.playback.videoPlaybackOrder")
                     if order == .autoPlayRelated {
-                        Text("自动连播相关推荐尚未接入；请选择已支持的播放顺序。")
+                        Text("当前版本暂不支持自动连播相关推荐，请选择其他播放顺序。")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         Text(order.subtitle).font(.caption).foregroundStyle(.secondary)
@@ -247,11 +224,7 @@ struct MacPreferencesPane: View {
                         set: { historyThreshold = BiliSharedHistoryPolicy.normalizedThreshold($0) })) {
                         ForEach(BiliSharedHistoryPolicy.supportedThresholdSeconds, id: \.self) { Text("\($0) 秒").tag($0) }
                     }
-                    Text("达到门槛后同步实际播放进度至设置中的历史记录账号；本机历史继续单独保存。同一分集支持云端续播；自动跨分集跳转暂未接入。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["自动连播相关推荐", "画中画播放"],
-                        reason: "相关推荐自动连播的倒计时与取消、画中画尚未接通。")
-                    Text("Mac 的窗口全屏、播放器全屏独立，设备旋转自动全屏仅适用于移动设备。")
+                    Text("达到门槛后同步实际播放进度至设置中的历史记录账号；本机历史继续单独保存。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("画质与解码") {
@@ -265,10 +238,6 @@ struct MacPreferencesPane: View {
                     }
                     Toggle("硬解优先", isOn: $hardware)
                     LabeledContent("播放引擎", value: "MPV（主引擎）")
-                    Text("少数兼容情形可使用系统引擎，当前无法手动选择。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["直播默认画质（Wi-Fi）", "直播默认画质（蜂窝）", "播放引擎选择"],
-                        reason: "直播与引擎切换尚未接通。")
                 }
                 MacCodecPreferenceSections(rawValue: $codec)
                 Section("播放线路与 CDN") {
@@ -305,8 +274,6 @@ struct MacPreferencesPane: View {
                     }.accessibilityIdentifier("mine.settings.playback.networkAddressFamily")
                     Text("仅筛选首帧展示后后台 CDN 测速的 DNS 兼容性。不会强制现有媒体连接使用 IPv4 或 IPv6。")
                         .font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["自定义 CDN", "Akamai 线路", "CDN 自动测速时机", "测速间隔", "手动测速", "播放取流来源"],
-                        reason: "自定义线路、测速调度设置与 App/Web 播放取流选择尚未全部接通。")
                 }
                 Section("手势与播放参数") {
                     Toggle("双指缩放全屏", isOn: $pinchFullscreen)
@@ -321,7 +288,6 @@ struct MacPreferencesPane: View {
                         }
                     }.accessibilityIdentifier("mine.settings.playback.subtitlePreference")
                     Text(subtitlePreference.subtitle).font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["视频三分手势"], reason: "尚未接通移动端的三分手势。")
                     Text("画质、编码、线路与默认倍速应用于下次打开视频；双指缩放开关立即生效。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -331,8 +297,6 @@ struct MacPreferencesPane: View {
                             Text(mode.title).tag(mode)
                         }
                     }.accessibilityIdentifier("mine.settings.playback.bottomProgressBarMode")
-                    MacPendingSettingsRows(titles: ["空降助手", "听视频列表排序"],
-                        reason: "相关播放功能或设置适配尚未迁移。")
                 }
             }.formStyle(.grouped)
         case .shared(.contentFilterSettings):
@@ -351,8 +315,6 @@ struct MacPreferencesPane: View {
                         ForEach(CommentFilterStorage.supportedAtLimits, id: \.self) { Text($0 == 0 ? "不过滤" : "\($0) 次").tag($0) }
                     }
                     Text("设置在刷新评论或重新打开后生效。").font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["屏蔽置顶抽奖动态的远程核验", "评论作者黑名单管理"],
-                        reason: "已复用本地过滤规则，远程抽奖链接核验和作者管理入口尚未迁移。")
                 }
                 MacKeywordSections(title: "自定义评论关键词 / 正则", storageKey: CommentFilterStorage.keywords,
                     detail: "与移动端相同；/表达式/ 支持正则匹配，刷新评论后生效。")
@@ -373,31 +335,19 @@ struct MacPreferencesPane: View {
                 }
                 MacKeywordSections(title: "标题关键词", storageKey: VideoRecommendationFilterStorage.keywords,
                     detail: "仅匹配推荐视频标题。")
-                Section("黑名单") {
-                    MacPendingSettingsRows(titles: ["黑名单管理"], reason: "服务端账号黑名单管理尚未迁移。")
-                }
             }.formStyle(.grouped)
         case .shared(.privacySettings):
             Form {
                 Section("浏览与推荐开关") {
                     Toggle("无痕模式", isOn: Binding(get: { incognito }, set: { DesktopCatalog.shared.setHistoryIncognito($0) }))
                     Text("停止保存本机记录及上传播放进度；账号历史仍可主动查看。关闭无痕后重新打开视频才恢复记录。").font(.caption).foregroundStyle(.secondary)
-                    MacPendingSettingsRows(titles: ["游客推荐模式"], reason: "推荐匿名用途的账号隔离尚未接通。")
                 }
             }.formStyle(.grouped)
         case .shared(.cacheSettings): MacResourceCacheSettings()
-        case .shared(.settingsBackup):
-            Form {
-                Section("备份与恢复") {
-                    MacPendingSettingsRows(titles: ["导出设置备份 (JSON)", "复制备份 JSON", "从文件选择恢复", "从剪贴板恢复"],
-                        reason: "三端设置与实际后端统一后再开放安全导入导出；不会导出登录、历史或设备私有数据。")
-                }
-            }.formStyle(.grouped)
+        case .shared(.settingsBackup): ContentUnavailableView("请选择项目", systemImage: "gearshape")
         case .shared(.developerDiagnostics): MacPlaybackHardwareDiagnostics()
         case .account: ScrollView { AccountSettings() }
         case .shortcuts: KeysSettings()
-        case .library(.accountMessages): unavailable("账号消息尚未迁移", "原通知和私信服务尚未接入 Mac。")
-        case .library(.offlineCaches): unavailable("离线缓存尚未迁移", "下载和离线文件管理服务尚未接入 Mac。")
         case .library(let entry):
             if let state {
                 MacAccountLibraryPane(destination: entry, state: state).id("\(entry.rawValue)|\(account.accountConfigurationVersion)")
@@ -408,25 +358,6 @@ struct MacPreferencesPane: View {
     private func normalizedFilter(_ value: Binding<Int>, values: [Int]) -> Binding<Int> {
         Binding(get: { VideoRecommendationFilterStorage.normalized(value.wrappedValue, supported: values) },
             set: { value.wrappedValue = VideoRecommendationFilterStorage.normalized($0, supported: values) })
-    }
-    private func unavailable(_ title: String, _ detail: String) -> some View {
-        ContentUnavailableView(title, systemImage: "info.circle", description: Text(detail))
-    }
-}
-
-/// A status list, not disabled fake controls. Each row corresponds to a known
-/// mobile setting, and states which shared consumer is still absent.
-private struct MacPendingSettingsRows: View {
-    let titles: [String]
-    let reason: String
-    var body: some View {
-        DisclosureGroup("尚未迁移（\(titles.count) 项）") {
-            ForEach(titles, id: \.self) { title in
-                LabeledContent(title, value: "尚未接入")
-                    .foregroundStyle(.secondary)
-            }
-            Text(reason).font(.caption).foregroundStyle(.secondary)
-        }
     }
 }
 
@@ -451,17 +382,6 @@ private struct MacPlaybackHardwareDiagnostics: View {
                 }
                 Text("当前视频的网络诊断仍在播放器内。")
                     .font(.caption).foregroundStyle(.secondary)
-                MacPendingSettingsRows(titles: ["播放性能诊断", "启动链路性能日志", "自动恢复测试报告", "弹幕稳定性巡检报告",
-                    "视频详情导航时延诊断", "播放控件边缘遮罩", "视频详情网络诊断"],
-                    reason: "尚未统一共用的测试入口、指标与日志配置。")
-            }
-            Section("诊断") {
-                MacPendingSettingsRows(titles: ["一键性能验收自测", "显示自动恢复测试入口", "显示播放器调试与巡检入口",
-                    "图片加载诊断", "首页推荐诊断"], reason: "尚未迁移对应实际诊断工具。")
-            }
-            Section("实验开关") {
-                MacPendingSettingsRows(titles: ["动态评论点击区域可视化", "断点续播预热", "可播放降级限时实验"],
-                    reason: "需要同一真实资源和播放生命周期策略。")
             }
             Section("资源加载诊断") {
                 Button("刷新统计", systemImage: "arrow.clockwise") {
@@ -768,10 +688,12 @@ private struct MacResourceCacheSettings: View {
 
 /// Read-only account routes backed by iOS' exact payload decoder and query policy.
 /// Requests start only for the selected route, and their results never cross account epochs.
-private struct MacAccountLibraryPane: View {
+struct MacAccountLibraryPane: View {
     let destination: CiliAccountDestination
     @ObservedObject var state: WindowState
+    var refreshTrigger: Int = 0
     @ObservedObject private var account = DesktopCatalog.shared.account
+    @AppStorage("mac.feed.density.v1") private var density = 1
     @State private var entries: [AccountVideoEntry] = []
     @State private var folders: [FavoriteFolder] = []
     @State private var selectedFolder: FavoriteFolder?
@@ -786,79 +708,111 @@ private struct MacAccountLibraryPane: View {
     private struct LoadIdentity: Hashable {
         let version: Int
         let folder: Int?
+        let refreshTrigger: Int
     }
     private var identity: LoadIdentity {
-        LoadIdentity(version: account.accountConfigurationVersion, folder: selectedFolder?.id)
+        LoadIdentity(version: account.accountConfigurationVersion, folder: selectedFolder?.id, refreshTrigger: refreshTrigger)
+    }
+    private var gridColumns: [GridItem] {
+        let minimum: [CGFloat] = [290, 230, 180]
+        return [GridItem(.adaptive(minimum: minimum[max(0, min(density, 2))]), spacing: 18, alignment: .top)]
     }
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if destination == .history {
-                    Section("本机记录") {
-                        ForEach(state.history) { entry in
-                            Button(entry.movie.title) { state.open(entry.movie, preferredCID: entry.cid, resume: true) }
-                                .buttonStyle(.plain)
-                        }
-                        if state.history.isEmpty { Text("暂无本机记录").foregroundStyle(.secondary) }
-                    }
-                    Divider()
-                    Text("账号记录").font(.headline)
-                }
+            VStack(alignment: .leading, spacing: 18) {
                 if destination == .favorites {
                     if let selectedFolder {
-                        Button { self.selectedFolder = nil } label: { Label("所有收藏夹 · " + (selectedFolder.title ?? ""), systemImage: "chevron.backward") }
-                            .buttonStyle(.borderless)
-                    } else {
-                        ForEach(folders) { folder in
-                            Button { selectedFolder = folder } label: {
-                                HStack { Image(systemName: "folder"); Text(folder.title ?? "未命名收藏夹"); Spacer(); Text((folder.mediaCount ?? 0).description).foregroundStyle(.secondary) }
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                        HStack(spacing: 10) {
+                            Button { self.selectedFolder = nil } label: {
+                                Label("所有收藏夹", systemImage: "chevron.backward")
+                            }
+                            .buttonStyle(.bordered)
+                            Text(selectedFolder.title ?? "未命名收藏夹")
+                                .font(.title3.weight(.semibold))
+                            Spacer()
                         }
-                    }
-                }
-                ForEach(entries) { entry in
-                    let movie = Movie(entry.videoItem)
-                    HStack(alignment: .top, spacing: 12) {
-                        if let cover = entry.pic?.normalizedBiliURL(), let url = URL(string: cover) {
-                            MacPublicMediaImage(url: url, pixelLimit: 320) { phase in
-                                if let image = phase.image { image.resizable().scaledToFit() }
-                                else { Image(systemName: "photo").foregroundStyle(.secondary) }
-                            }.frame(width: 116, height: 65).clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(entry.title).font(.body.weight(.medium))
-                            Text(entry.owner?.name ?? "").font(.caption).foregroundStyle(.secondary)
-                            if let progress = entry.playbackProgress { ProgressView(value: progress).frame(maxWidth: 140) }
-                            if DesktopCatalog.watchPage(movie) == nil {
-                                Text("该媒体类型尚未支持 Mac 播放").font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Button("播放") {
-                                    guard publishedAuth == state.catalog.snapshot(purpose) else { return }
-                                    state.open(movie, preferredCID: entry.cid, accountResume: destination == .history ? entry.resumeTime : nil)
-                                }.buttonStyle(.borderless)
+                    } else if !folders.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], alignment: .leading, spacing: 14) {
+                            ForEach(folders) { folder in
+                                Button { selectedFolder = folder } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "folder.fill")
+                                            .font(.title2)
+                                            .foregroundStyle(Color.accentColor)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(folder.title ?? "未命名收藏夹")
+                                                .font(.body.weight(.semibold))
+                                                .lineLimit(1)
+                                            Text("\(folder.mediaCount ?? 0) 个内容")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .monospacedDigit()
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(14)
+                                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        Spacer(minLength: 0)
                     }
                 }
-                if busy { ProgressView().frame(maxWidth: .infinity) }
+                if !entries.isEmpty {
+                    LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 24) {
+                        ForEach(entries) { entry in
+                            let movie = Movie(entry.videoItem)
+                            let playable = DesktopCatalog.watchPage(movie) != nil
+                            Button {
+                                guard playable, publishedAuth == state.catalog.snapshot(purpose) else { return }
+                                let resumeTime = destination == .history ? entry.resumeTime : nil
+                                state.open(movie, preferredCID: entry.cid, userTap: true, accountResume: resumeTime)
+                            } label: {
+                                DesktopFeedCard(movie: movie, playbackProgress: entry.playbackProgress)
+                                    .opacity(playable ? 1 : 0.6)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!playable)
+                            .macVideoCardContextMenu(movie: movie, state: state, allowsBlockUP: false)
+                            .accessibilityLabel(entry.title + "，" + (entry.owner?.name ?? ""))
+                        }
+                    }
+                }
+                if busy { ProgressView().frame(maxWidth: .infinity).padding(24) }
                 if let issue {
-                    Text(issue).foregroundStyle(.secondary)
-                    Button("重试") { Task { await load(reset: true) } }
+                    ContentUnavailableView {
+                        Label(destination.title, systemImage: destination.symbol)
+                    } description: {
+                        Text(issue)
+                    } actions: {
+                        Button("重试") { Task { await load(reset: true) } }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
                 } else if !busy {
-                    if hasMore { Button("加载更多") { Task { await load(reset: false) } } }
-                    else if entries.isEmpty && (destination != .favorites || folders.isEmpty || selectedFolder != nil) {
-                        Text("暂无记录").foregroundStyle(.secondary)
+                    if hasMore {
+                        Button("加载更多") { Task { await load(reset: false) } }
+                            .modifier(DesktopGlassControls())
+                            .frame(maxWidth: .infinity)
+                    } else if entries.isEmpty && (destination != .favorites || folders.isEmpty || selectedFolder != nil) {
+                        ContentUnavailableView("暂无内容", systemImage: destination.symbol)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
                     }
                 }
-            }.padding(16)
+            }
+            .frame(maxWidth: SharedFeedHeaderLayout.maxWidth, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
         .task(id: identity) {
             state.reloadHistory()
             await load(reset: true)
         }
-
     }
     @MainActor private func load(reset: Bool) async {
         if busy && !reset { return }

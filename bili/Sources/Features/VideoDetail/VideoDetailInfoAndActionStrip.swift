@@ -190,9 +190,12 @@ nonisolated enum VideoDetailActionStripPalette {
     }
 }
 
-nonisolated enum BiliCoinSymbol {
-    static let outline = "c.circle"
-    static let filled = "c.circle.fill"
+nonisolated enum VideoDetailActionStripPresentationPolicy {
+    static let wideCapsuleThreshold: CGFloat = 520
+
+    static func usesWideCapsuleStrip(contentWidth: CGFloat) -> Bool {
+        contentWidth.isFinite && contentWidth >= wideCapsuleThreshold
+    }
 }
 
 extension View {
@@ -242,12 +245,25 @@ extension View {
     }
 }
 
+@ViewBuilder
 private func actionStripIconLabel(systemImage: String, foregroundStyle: AnyShapeStyle) -> some View {
-    Image(systemName: systemImage).font(.system(size: VideoDetailActionStrip.Metrics.iconSize, weight: .semibold))
-        .symbolRenderingMode(.monochrome).frame(
-            width: VideoDetailActionStrip.Metrics.actionLabelSide,
-            height: VideoDetailActionStrip.Metrics.actionLabelSide
-        ).foregroundStyle(foregroundStyle).contentShape(Circle())
+    Group {
+        if BiliCoinSymbol.isCoinSymbol(systemImage) {
+            BiliCoinIconView(
+                isFilled: systemImage == BiliCoinSymbol.filled,
+                size: VideoDetailActionStrip.Metrics.iconSize)
+        } else {
+            Image(systemName: systemImage)
+                .font(.system(size: VideoDetailActionStrip.Metrics.iconSize, weight: .semibold))
+                .symbolRenderingMode(.monochrome)
+        }
+    }
+    .frame(
+        width: VideoDetailActionStrip.Metrics.actionLabelSide,
+        height: VideoDetailActionStrip.Metrics.actionLabelSide
+    )
+    .foregroundStyle(foregroundStyle)
+    .contentShape(Circle())
 }
 
 @MainActor final class WatchLaterRevisionObserver: ObservableObject {
@@ -592,21 +608,210 @@ struct VideoDetailActionStrip: View, Equatable {
     static func == (lhs: VideoDetailActionStrip, rhs: VideoDetailActionStrip) -> Bool { lhs.model == rhs.model }
     var body: some View {
         let usesPlain = actionButtonStyle.usesPlainStyle
-        let layout = VideoDetailActionStripLayout(contentWidth: model.contentWidth)
-        Group {
-            if usesPlain {
-                stripRow(layout: layout, usesPlain: true, showsCounts: showsActionCounts)
-            } else {
-                GlassEffectContainer(spacing: min(layout.actionSpacing, 24)) {
-                    stripRow(layout: layout, usesPlain: false, showsCounts: false)
-                }
-                .overlay {
-                    if showsActionCounts {
-                        stripCountBadgesOverlay(layout: layout, usesPlain: false)
+        let usesWideCapsule = VideoDetailActionStripPresentationPolicy.usesWideCapsuleStrip(
+            contentWidth: model.contentWidth)
+        if usesWideCapsule {
+            wideCapsuleStripRow(usesPlain: usesPlain, showsCounts: showsActionCounts)
+                .frame(width: model.contentWidth, height: Metrics.rowHeight, alignment: .leading)
+                .accessibilityIdentifier("video.detail.actionStrip.wideCapsule")
+        } else {
+            let layout = VideoDetailActionStripLayout(contentWidth: model.contentWidth)
+            Group {
+                if usesPlain {
+                    stripRow(layout: layout, usesPlain: true, showsCounts: showsActionCounts)
+                } else {
+                    GlassEffectContainer(spacing: min(layout.actionSpacing, 24)) {
+                        stripRow(layout: layout, usesPlain: false, showsCounts: false)
+                    }
+                    .overlay {
+                        if showsActionCounts {
+                            stripCountBadgesOverlay(layout: layout, usesPlain: false)
+                        }
                     }
                 }
+            }.frame(width: model.contentWidth, height: layout.rowHeight, alignment: .center)
+        }
+    }
+    private func wideCapsuleStripRow(usesPlain: Bool, showsCounts: Bool) -> some View {
+        let likeBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.likeCount) : nil
+        let coinBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.totalCoinCount) : nil
+        let favBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.favoriteCount) : nil
+        return HStack(spacing: 10) {
+            wideOwnerFollowCapsule(usesPlain: usesPlain)
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                wideCapsuleActionButton(
+                    title: model.isLiked ? "已点赞" : "点赞",
+                    displayText: likeBadge ?? (model.isLiked ? "已点赞" : "点赞"),
+                    icon: model.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup",
+                    isSelected: model.isLiked,
+                    disabled: model.isMutatingLike,
+                    usesPlain: usesPlain,
+                    accessibilityValue: likeBadge ?? "",
+                    action: handleLikeTap
+                )
+                .modifier(VideoDetailTripleLongPressModifier(onTripleAction: onTripleAction) {
+                    suppressNextLikeTap = true
+                })
+                .accessibilityIdentifier("video.detail.like")
+
+                wideCapsuleActionButton(
+                    title: model.isCoined ? "已投币" : "投币",
+                    displayText: coinBadge ?? (model.isCoined ? "已投币" : "投币"),
+                    icon: model.isCoined ? BiliCoinSymbol.filled : BiliCoinSymbol.outline,
+                    isSelected: model.isCoined,
+                    disabled: model.isMutatingCoin,
+                    usesPlain: usesPlain,
+                    accessibilityValue: VideoDetailCoinAccessibilityPolicy.coinAccessibilityValue(
+                        badgeText: coinBadge, userCoinCount: model.coinCount),
+                    action: onCoin
+                )
+                .accessibilityIdentifier("video.detail.coin")
+
+                wideCapsuleActionButton(
+                    title: model.isFavorited ? "已收藏" : "收藏",
+                    displayText: favBadge ?? (model.isFavorited ? "已收藏" : "收藏"),
+                    icon: model.isFavorited ? "star.fill" : "star",
+                    isSelected: model.isFavorited,
+                    disabled: model.isMutatingFavorite || !model.canFavorite,
+                    usesPlain: usesPlain,
+                    accessibilityValue: favBadge ?? "",
+                    action: onFavorite
+                )
+                .accessibilityIdentifier("video.detail.favorite")
+
+                if let shareURL = model.shareURL {
+                    ShareLink(
+                        item: shareURL,
+                        subject: Text(model.shareSubject),
+                        message: Text(model.shareMessage)
+                    ) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: Metrics.capsuleIconSize - 1, weight: .semibold))
+                            Text("分享")
+                                .font(.system(size: Metrics.capsuleCountFontSize, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(iconForegroundStyle(false, usesPlain: usesPlain))
+                        .padding(.horizontal, 13)
+                        .frame(height: Metrics.capsuleVisualHeight)
+                        .actionStripCapsuleChrome(
+                            usesPlain: usesPlain, isSelected: false, colorScheme: colorScheme, appTintColor: appTintColor)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("分享")
+                    .accessibilityIdentifier("video.detail.share")
+                }
+
+                VideoDetailMoreMenu(
+                    api: dependencies.api, aid: model.aid, bvid: model.bvid, shareURL: model.shareURL,
+                    shareSubject: model.shareSubject, shareMessage: model.shareMessage, usesPlainStyle: usesPlain,
+                    usesCapsuleChrome: true, capsuleCircleSide: Metrics.capsuleVisualHeight,
+                    onTripleAction: onTripleAction, onErrorNotice: onNoticeMessage,
+                    waitForInitialWatchLaterLoad: waitForInitialWatchLaterLoad
+                )
+                .frame(width: Metrics.capsuleVisualHeight, height: Metrics.capsuleVisualHeight)
             }
-        }.frame(width: model.contentWidth, height: layout.rowHeight, alignment: .center)
+        }
+    }
+    @ViewBuilder private func wideOwnerFollowCapsule(usesPlain: Bool) -> some View {
+        if let owner = model.owner, owner.mid > 0 {
+            let isFollowing = model.isFollowing
+            HStack(spacing: 8) {
+                VideoOwnerRouteLink(owner: owner) {
+                    HStack(spacing: 8) {
+                        PlaybackDetailOwnerAvatarImage(
+                            urlString: owner.face?.normalizedBiliURL(), side: 30, pixelSize: Metrics.avatarPixelSize,
+                            showsShadow: false, showsBorder: false)
+                        Text(owner.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(owner.name)，进入个人空间")
+                .accessibilityIdentifier("video.detail.ownerMenu")
+
+                Button(action: onFollow) {
+                    HStack(spacing: 3) {
+                        Image(systemName: isFollowing ? "checkmark" : "plus")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text(isFollowing ? "已关注" : "关注")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isFollowing ? Color.secondary : Color.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(
+                        isFollowing ? Color(uiColor: .tertiarySystemFill) : appTintFillColor,
+                        in: Capsule(style: .continuous))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isMutatingFollow)
+                .opacity(model.isMutatingFollow ? 0.55 : 1)
+                .accessibilityLabel(isFollowing ? "已关注 \(owner.name)" : "关注 \(owner.name)")
+                .accessibilityIdentifier("video.detail.ownerMenu.follow")
+            }
+            .padding(.leading, 7)
+            .padding(.trailing, 8)
+            .frame(height: Metrics.capsuleVisualHeight)
+            .actionStripCapsuleChrome(
+                usesPlain: usesPlain, isSelected: false, colorScheme: colorScheme, appTintColor: appTintColor)
+            .layoutPriority(-1)
+        } else {
+            avatarSlot(side: Metrics.avatarImageSide)
+        }
+    }
+    private func wideCapsuleActionButton(
+        title: String,
+        displayText: String,
+        icon: String,
+        isSelected: Bool,
+        disabled: Bool,
+        usesPlain: Bool,
+        accessibilityValue: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Group {
+                    if BiliCoinSymbol.isCoinSymbol(icon) {
+                        BiliCoinIconView(
+                            isFilled: icon == BiliCoinSymbol.filled,
+                            size: Metrics.capsuleIconSize)
+                    } else {
+                        Image(systemName: icon)
+                            .font(.system(size: Metrics.capsuleIconSize, weight: .semibold))
+                            .symbolRenderingMode(.monochrome)
+                            .biliBounceSymbolEffect(value: isSelected, reduceMotion: reduceMotion)
+                    }
+                }
+                Text(displayText)
+                    .font(.system(size: Metrics.capsuleCountFontSize, weight: .semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .foregroundStyle(iconForegroundStyle(isSelected, usesPlain: usesPlain))
+            .padding(.horizontal, 13)
+            .frame(height: Metrics.capsuleVisualHeight)
+            .actionStripCapsuleChrome(
+                usesPlain: usesPlain, isSelected: isSelected, colorScheme: colorScheme, appTintColor: appTintColor)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.52 : 1)
+        .accessibilityLabel(title)
+        .accessibilityValue(accessibilityValue)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
     private func iconForegroundStyle(_ selected: Bool, usesPlain: Bool) -> AnyShapeStyle {
         VideoDetailActionStripPalette.foregroundStyle(
@@ -1381,16 +1586,20 @@ struct VideoDetailResolvedInfoContent: View {
                 .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
                 .transaction { $0.animation = nil }
             if canToggle && !effectiveIsExpanded && presentation.hasDescriptionContent {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(presentation.descriptionText)
                         .font(AppTypography.Role.videoDetailBody.nativeFont())
                         .foregroundStyle(CommentPalette.secondaryMeta)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("展开")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(CommentPalette.secondaryMeta)
-                        .fixedSize()
+                    HStack(spacing: 3) {
+                        Text("展开简介")
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(appTintColor)
+                    .fixedSize()
                 }
                 .accessibilityHidden(true) // The enclosing title button already exposes the expansion action.
             }
@@ -1434,6 +1643,24 @@ struct VideoDetailResolvedInfoContent: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .commentCopyContextMenu(text: presentation.descriptionText, title: "复制简介")
+            }
+            if allowsCollapse && Self.canToggleExpansion(allowsCollapse: allowsCollapse, presentation: presentation) {
+                Button {
+                    Haptics.light()
+                    if reduceMotion {
+                        isExpanded = false
+                    } else {
+                        withAnimation(.snappy(duration: 0.22)) { isExpanded = false }
+                    }
+                } label: {
+                    Label("收起简介", systemImage: "chevron.up")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(appTintColor)
+                        .frame(minHeight: 36, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("ui.videoDetail.info.collapseButton")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

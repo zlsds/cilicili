@@ -156,7 +156,6 @@ struct UploaderSpaceBottomToolbarContent: ToolbarContent {
     }
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .bottomBar) { BottomBarBackButton() }
         if !usesDuoVerticalBar {
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItem(placement: .bottomBar) {
@@ -333,17 +332,13 @@ struct UploaderSpaceContentView: View {
             tabMotion.reset(to: UploaderSpacePagerPolicy.index(of: resolved, in: nextSections))
         }
         .toolbar {
-            if !isPresentedInSheet {
-                ToolbarItem(placement: .bottomBar) { BottomBarBackButton() }
-            }
             ToolbarItem(placement: .topBarTrailing) {
                 ShareLink(item: URL(string: "https://space.bilibili.com/\(owner.mid)")!) {
                     Label("分享个人空间", systemImage: "square.and.arrow.up")
                 }.labelStyle(.iconOnly).tint(.primary).foregroundStyle(.primary).accessibilityLabel("分享个人空间")
             }
         }
-        .toolbarBackground(.automatic, for: .bottomBar)
-        .toolbarVisibility(isPresentedInSheet ? .hidden : .visible, for: .bottomBar)
+        .toolbarVisibility(.hidden, for: .bottomBar)
         .overlay(alignment: .top) {
             if let notice = actionNotice {
                 Button {

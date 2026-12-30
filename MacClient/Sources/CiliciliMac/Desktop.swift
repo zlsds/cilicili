@@ -5,6 +5,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import CoreText
 import QuartzCore
+import UniformTypeIdentifiers
 
 /// Mac teardown and the next distinct-video API request need not be
 /// serial. Only the commit/start follows both; same-video and history,
@@ -107,11 +108,30 @@ nonisolated struct MacRelatedReturnStack {
     let seekUndo = PlayerSeekUndoController()
     private var relatedReturnStack = MacRelatedReturnStack()
     enum Section: String, CaseIterable, Identifiable {
-        case recommend="推荐", popular="热门", dynamic="动态", search="搜索", history="观看历史", profile="我的"
+        case recommend="推荐", popular="热门", dynamic="动态", favorites="收藏", watchLater="稍后再看", history="观看历史", search="搜索"
         var id:Self{self}
-        var icon:String{switch self{case .recommend:"house";case .popular:"flame";case .dynamic:"person.2";case .search:"magnifyingglass";case .history:"clock";case .profile:"person.crop.circle"}}
-        var isFeed:Bool{self != .history && self != .profile}
+        var icon:String{switch self{case .recommend:"house";case .popular:"flame";case .dynamic:"person.2";case .favorites:"star";case .watchLater:"clock.badge.checkmark";case .history:"clock";case .search:"magnifyingglass"}}
+        var isFeed:Bool{self == .recommend || self == .popular || self == .dynamic || self == .search}
+        static let browseSidebarSections: [Section] = [.recommend, .popular, .dynamic]
+        static let librarySidebarSections: [Section] = [.favorites, .watchLater, .history]
     }
+    struct BrowseSectionCacheEntry {
+        var listing: [Movie]
+        var browseRawVideos: [VideoItem]
+        var page: Int
+        var canLoadMore: Bool
+        var recommendIndex: Int
+        var recommendCursor: BiliAppRecommendCursor
+        var recommendationActualSource: HomeRecommendFeedSourcePreference?
+        var recommendSnapshotVideos: [VideoItem]
+        var recommendationSnapshotEligible: Bool
+        var submittedSearch: String
+        var accountScope: BiliAccountCredentialSnapshot
+        var recommendSource: HomeRecommendFeedSourcePreference
+    }
+    private(set) var browseSectionCache: [Section: BrowseSectionCacheEntry] = [:]
+    @Published var focusSearchRequestID = 0
+    @Published var libraryRefreshTrigger = 0
     @Published var section:Section = .recommend
     @Published var listing=[Movie]()
     @Published var history=[MacHistoryEntry]()
@@ -3963,14 +3983,86 @@ nonisolated struct MacRelatedReturnStack {
         dynamicLoadedContext=context
         return true
     }
-    /// SwiftUI remount/navigation is not a refresh command. Only a true new
-    /// dynamic owner without retained data should start a network request here.
+    func requestFocusSearch() {
+        focusSearchRequestID &+= 1
+    }
+    func hasValidBrowseCache(for target: Section) -> Bool {
+        guard let entry = browseSectionCache[target] else { return false }
+        let currentScope = catalog.snapshot(.main)
+        guard entry.accountScope == currentScope else { return false }
+        if target == .recommend {
+            guard entry.recommendSource == activeRecommendSource,
+                  HomeRecommendFeedSourcePreference.stored() == activeRecommendSource else { return false }
+        }
+        if target == .search {
+            guard entry.submittedSearch == submittedSearch, !submittedSearch.isEmpty else { return false }
+        }
+        return !entry.listing.isEmpty || !entry.browseRawVideos.isEmpty
+    }
+    func saveCurrentBrowseCache() {
+        guard section == .recommend || section == .popular || section == .search else { return }
+        guard !listing.isEmpty || !browseRawVideos.isEmpty else { return }
+        browseSectionCache[section] = BrowseSectionCacheEntry(
+            listing: listing,
+            browseRawVideos: browseRawVideos,
+            page: page,
+            canLoadMore: canLoadMore,
+            recommendIndex: recommendIndex,
+            recommendCursor: recommendCursor,
+            recommendationActualSource: recommendationActualSource,
+            recommendSnapshotVideos: recommendSnapshotVideos,
+            recommendationSnapshotEligible: recommendationSnapshotEligible,
+            submittedSearch: submittedSearch,
+            accountScope: catalog.snapshot(.main),
+            recommendSource: activeRecommendSource)
+    }
+    @discardableResult func restoreBrowseCacheIfValid(for target: Section) -> Bool {
+        guard hasValidBrowseCache(for: target), let saved = browseSectionCache[target] else { return false }
+        listing = saved.listing
+        browseRawVideos = saved.browseRawVideos
+        page = saved.page
+        canLoadMore = saved.canLoadMore
+        recommendIndex = saved.recommendIndex
+        recommendCursor = saved.recommendCursor
+        recommendationActualSource = saved.recommendationActualSource
+        recommendSnapshotVideos = saved.recommendSnapshotVideos
+        recommendationSnapshotEligible = saved.recommendationSnapshotEligible
+        listIssue = nil
+        loading = false
+        return true
+    }
+    func invalidateBrowseCache(for sections: [Section]? = nil) {
+        if let sections {
+            for target in sections { browseSectionCache.removeValue(forKey: target) }
+        } else {
+            browseSectionCache.removeAll()
+        }
+    }
+    /// SwiftUI remount/navigation or sidebar switching is not a refresh command.
+    /// Only cold sections without valid retained cache, explicit refresh, or account/source changes hit the network.
     func loadBrowseForCurrentSelection() async{
-        guard section == .dynamic else{await refresh();return}
-        let context=dynamicBrowseContext()
-        if dynamicLoadedContext==context{return}
-        if restoreDynamicFeedIfPresent(context){return}
-        await refresh()
+        updateRecommendationSource(HomeRecommendFeedSourcePreference.stored())
+        switch section {
+        case .dynamic:
+            let context=dynamicBrowseContext()
+            if dynamicLoadedContext==context{return}
+            if restoreDynamicFeedIfPresent(context){return}
+            await refresh()
+        case .favorites, .watchLater:
+            return
+        case .history:
+            reloadHistory()
+            return
+        case .search:
+            guard !submittedSearch.isEmpty else { return }
+            if hasValidBrowseCache(for: .search), (!listing.isEmpty || !browseRawVideos.isEmpty) { return }
+            if restoreBrowseCacheIfValid(for: .search) { return }
+            await refresh()
+        case .recommend, .popular:
+            if hasValidBrowseCache(for: section), (!listing.isEmpty || !browseRawVideos.isEmpty) { return }
+            if restoreBrowseCacheIfValid(for: section) { return }
+            await refresh()
+        }
     }
     private func filteredDynamicPage(_ feed: DynamicFeedData) -> [DynamicFeedItem] {
         DynamicFeedSharedPolicy.filtered((feed.items ?? []).filter(DynamicFeedSharedPolicy.isDisplayable),
@@ -3984,6 +4076,7 @@ nonisolated struct MacRelatedReturnStack {
         activeRecommendSource=source
         recommendIndex=0;recommendCursor=BiliAppRecommendCursor()
         recommendationActualSource=nil;recommendSnapshotVideos=[];recommendationSnapshotEligible=true
+        invalidateBrowseCache(for: [.recommend])
         if section == .recommend{
             clearCardStartup();listGeneration=UUID();browseRawVideos=[];listing=[];loading=false;canLoadMore=false
         }
@@ -4028,6 +4121,7 @@ nonisolated struct MacRelatedReturnStack {
         }
         if !append{
             clearCardStartup()
+            invalidateBrowseCache(for: [section])
             listGeneration=UUID();page=1;dynamicOffset=nil;canLoadMore=false
             if section == .recommend {
                 // Explicit refresh/return starts a new server recommendation chain.
@@ -4044,7 +4138,7 @@ nonisolated struct MacRelatedReturnStack {
         var restoredRecommendation=false
         defer{if listGeneration==id{loading=false}}
         do{
-            if section == .profile{_ = try await catalog.profile();return}
+            if section == .favorites || section == .watchLater { libraryRefreshTrigger &+= 1; return }
             if section == .history{reloadHistory();return}
             if section == .search && query.isEmpty {listing=[];browseRawVideos=[];return}
             let result:[Movie];var nextOffset:String?;var more=true
@@ -4204,6 +4298,7 @@ nonisolated struct MacRelatedReturnStack {
                     }
                     recommendIndex=nextRecommendIndex
                     canLoadMore=more
+                    saveCurrentBrowseCache()
                     return
                 }
                 // No later app page can make an earlier mixed-source chain safe to persist.
@@ -4234,6 +4329,7 @@ nonisolated struct MacRelatedReturnStack {
             }
             page=nextPageIndex;dynamicOffset=nextOffset
             if section == .recommend{recommendIndex=nextRecommendIndex}
+            saveCurrentBrowseCache()
         }catch{
             if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,
                dynamicContext.map({dynamicBrowseContext()==$0}) ?? true{
@@ -4639,11 +4735,11 @@ nonisolated struct MacRelatedReturnStack {
         if interactionChanged { detailInteractionEpoch &+= 1 }
         let activeBrowsePurpose:BiliAccountPurpose?=switch section{
         case .dynamic:.dynamicFeed
-        case .history:nil
-        case .recommend,.popular,.search,.profile:.main
+        case .history, .favorites, .watchLater:nil
+        case .recommend,.popular,.search:.main
         }
         let browseChanged=activeBrowsePurpose.map{previous[$0] != current[$0]} ?? false
-        if mainChanged{recommendIndex=0;recommendCursor=BiliAppRecommendCursor();recommendationActualSource=nil;recommendSnapshotVideos=[];recommendationSnapshotEligible=true;browseRawVideos=[]}
+        if mainChanged{invalidateBrowseCache();recommendIndex=0;recommendCursor=BiliAppRecommendCursor();recommendationActualSource=nil;recommendSnapshotVideos=[];recommendationSnapshotEligible=true;browseRawVideos=[]}
         if previous[.dynamicFeed] != current[.dynamicFeed]{
             followingDirectory.reset();retainedDynamicFeeds.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
             clearDynamicFeedLane()
@@ -4796,10 +4892,22 @@ nonisolated struct MacRelatedReturnStack {
     func browse(_ s:Section) {
         cancelSearchResolution()
         if s==section{if current != nil || fileTitle != nil{close()};return}
-        clearCardStartup();close();listGeneration=UUID();listing=[];browseRawVideos=[]
-        clearDynamicFeedLane();listIssue=nil;loading=false;recommendSnapshotVideos=[];recommendationSnapshotEligible=true;recommendationActualSource=nil;canLoadMore=false;section=s
-        if s == .dynamic{_ = restoreDynamicFeedIfPresent(dynamicBrowseContext())}
-        if s == .history{reloadHistory()}
+        saveCurrentBrowseCache()
+        clearCardStartup();close();listGeneration=UUID()
+        clearDynamicFeedLane();listIssue=nil;loading=false;canLoadMore=false
+        section=s
+        if s == .dynamic {
+            listing=[];browseRawVideos=[]
+            _ = restoreDynamicFeedIfPresent(dynamicBrowseContext())
+        } else if s == .history {
+            listing=[];browseRawVideos=[]
+            reloadHistory()
+        } else if s == .favorites || s == .watchLater {
+            listing=[];browseRawVideos=[]
+        } else if !restoreBrowseCacheIfValid(for: s) {
+            listing=[];browseRawVideos=[]
+            recommendSnapshotVideos=[];recommendationSnapshotEligible=true;recommendationActualSource=nil
+        }
     }
     func retryPlayback() {
 #if canImport(Libmpv)
@@ -5050,15 +5158,34 @@ nonisolated struct MacRelatedReturnStack {
             current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
         }
     }
-    func openFile() {
+    nonisolated static let supportedLocalVideoExtensions: Set<String> = [
+        "mp4", "mov", "m4v", "mkv", "avi", "webm", "ts", "flv", "wmv", "mpg", "mpeg"
+    ]
+    nonisolated static func isSupportedLocalVideoFile(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let ext = url.pathExtension.lowercased()
+        if supportedLocalVideoExtensions.contains(ext) { return true }
+        if let type = UTType(filenameExtension: ext) {
+            return type.conforms(to: .movie) || type.conforms(to: .video)
+        }
+        return false
+    }
+    @discardableResult func openLocalFile(url: URL) -> Bool {
+        guard Self.isSupportedLocalVideoFile(url) else { return false }
         clearCardStartup()
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.movie,.mpeg4Movie,.quickTimeMovie]; panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let u = panel.url else { return }
         close(); speed = CiliPlaybackPreferenceStorage.readDefaultRate()
 #if canImport(Libmpv)
         manualRestoreControls = (rate: speed, volume: volume)
 #endif
-        fileTitle = u.lastPathComponent; loadingPlayback = true;mediaOpenClock=CACurrentMediaTime(); play(u,generation:generation)
+        fileTitle = url.lastPathComponent; loadingPlayback = true; mediaOpenClock = CACurrentMediaTime()
+        play(url, generation: generation)
+        return true
+    }
+    func openFile() {
+        clearCardStartup()
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.movie,.mpeg4Movie,.quickTimeMovie]; panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        _ = openLocalFile(url: u)
     }
     private func play(_ u: URL, generation id: UUID) {
         // Once the successor starts, no deferred final snapshot may initiate or
@@ -5474,10 +5601,15 @@ nonisolated struct MacRelatedReturnStack {
 #endif
     }
     func perform(_ c:DesktopCommand){switch c{
-        case .popular:browse(.popular);case .history:browse(.history);case .recommend:browse(.recommend);case .dynamic:browse(.dynamic);case .search:browse(.search);case .profile:browse(.profile);case .openFile:openFile()
+        case .recommend:browse(.recommend);case .popular:browse(.popular);case .dynamic:browse(.dynamic);case .favorites:browse(.favorites);case .watchLater:browse(.watchLater);case .history:browse(.history);case .refresh:
+            if section == .favorites || section == .watchLater { libraryRefreshTrigger &+= 1 }
+            else if section == .history { reloadHistory() }
+            else { Task { await refresh() } }
+        case .navigateBack:popOrClose()
+        case .openFile:openFile()
         case .togglePlayback:togglePlayback();case .backwards:seek(-10);case .forwards:seek(10);case .slower:setSpeed(max(0.5,speed-0.25));case .faster:setSpeed(min(3,speed+0.25));case .comments:setPanel(shelfPanel == .comments ? nil:.comments);case .playerFullscreen:togglePlayerFullscreen()
     }}
-    func available(_ c:DesktopCommand)->Bool{switch c{case .togglePlayback,.backwards,.forwards,.slower,.faster:ready;case .comments:currentDetail?.aid != nil || current?.aid != nil;case .playerFullscreen:canTogglePlayerFullscreen;default:true}}
+    func available(_ c:DesktopCommand)->Bool{switch c{case .togglePlayback,.backwards,.forwards,.slower,.faster:ready;case .comments:currentDetail?.aid != nil || current?.aid != nil;case .playerFullscreen:canTogglePlayerFullscreen;case .navigateBack:current != nil || fileTitle != nil;default:true}}
 
 }
 struct CommandTarget { let model:WindowState; let canSeek:Bool; let isPlayerFullscreen:Bool }
@@ -5487,7 +5619,7 @@ extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowConte
     @StateObject var shortcuts = Shortcuts()
     @AppStorage(AppAppearanceMode.storageKey) private var appearance = AppAppearanceMode.system
     var body:some Scene {
-        WindowGroup("") { BrowserWindow().environmentObject(shortcuts).preferredColorScheme(appearance.preferredColorScheme)
+        WindowGroup("Cilicili") { BrowserWindow().environmentObject(shortcuts).preferredColorScheme(appearance.preferredColorScheme)
             .task {
                 BiliFirstPartyZoneLookup.shared.enableAutomaticRuntimeIfNormalUI()
                 MacResourceCacheCenter.scheduleInitialLimitCheck()
@@ -5511,7 +5643,17 @@ struct DesktopCommands: Commands {
     }
     var body:some Commands {
         CommandGroup(after:.newItem) { item(.openFile) }
-        CommandMenu("前往") { item(.recommend);item(.popular);item(.dynamic);item(.search);Divider();item(.history);item(.profile) }
+        CommandMenu("前往") {
+            item(.recommend);item(.popular);item(.dynamic)
+            Divider()
+            item(.favorites);item(.watchLater);item(.history)
+            Divider()
+            Button("搜索") { current?.model.requestFocusSearch() }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(current == nil)
+            item(.refresh)
+            item(.navigateBack)
+        }
         CommandMenu("播放") { item(.togglePlayback);Divider();item(.backwards);item(.forwards);Divider();item(.slower);item(.faster);Divider();item(.comments);Divider();item(.playerFullscreen)
             // Escape is offered only in player-immersive mode; native window fullscreen
             // retains the OS menu command and its Ctrl-Command-F shortcut.
@@ -5546,6 +5688,9 @@ struct BrowserWindow: View {
     }
     @State private var didConsumeStartBVID=false
     @State private var dynamicScrollAnchor:String?
+    @State private var browseScrollAnchors: [WindowState.Section: String] = [:]
+    @State private var isSearchPresented = false
+    @State private var isDropTargeted = false
     @State private var dynamicCommentSubject: MacDynamicCommentSubject?
     @State private var detailTab: MacPlayerDetailTab = .overview
     @State private var isDescriptionExpanded = false
@@ -5568,21 +5713,59 @@ struct BrowserWindow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.colorScheme) private var windowColorScheme
+    private var isShowingDetail: Bool { state.current != nil || state.fileTitle != nil }
+    private var resolvedWindowTitle: String {
+        if isShowingDetail {
+            return state.currentDetail?.title?.trimmedNil ?? state.current?.title ?? state.fileTitle ?? "Cilicili"
+        }
+        return state.section.rawValue
+    }
     var body:some View{
         NavigationSplitView(columnVisibility:state.playerColumnVisibility){
             List(selection:Binding(get:{Optional(state.section)},set:{if let value=$0{state.browse(value)}})){
-                Section("浏览") {ForEach([WindowState.Section.recommend,.popular,.dynamic]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
-                Section("资料库") {ForEach([WindowState.Section.history,.profile]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
-            }.listStyle(.sidebar).navigationTitle("")
-                .navigationSplitViewColumnWidth(min:160,ideal:205,max:260)
+                Section("浏览") {ForEach(WindowState.Section.browseSidebarSections){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
+                Section("资料库") {ForEach(WindowState.Section.librarySidebarSections){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
+            }.listStyle(.sidebar).navigationTitle("Cilicili")
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    MacSidebarAccountFooter()
+                }
+                .navigationSplitViewColumnWidth(min:168,ideal:210,max:260)
         } detail:{
-            if state.current != nil || state.fileTitle != nil {detail}
-            else if state.section == .profile {profile.navigationTitle(state.section.rawValue)}
-            else {browse.navigationTitle(state.section.rawValue)}
+            ZStack {
+                browseRoot
+                    .opacity(isShowingDetail ? 0 : 1)
+                    .allowsHitTesting(!isShowingDetail)
+                    .accessibilityHidden(isShowingDetail)
+                if isShowingDetail {
+                    detail
+                        .background(Color(nsColor: .windowBackgroundColor))
+                }
+            }
+            .navigationTitle(isShowingDetail ? "" : resolvedWindowTitle)
         }
         .frame(minWidth:740,minHeight:490)
-        .searchable(text:$state.searchText,placement:.toolbar,prompt:"搜索视频")
+        .searchable(text:$state.searchText,isPresented:$isSearchPresented,placement:.toolbar,prompt:"搜索视频")
         .onSubmit(of:.search){state.submitSearch()}
+        .onChange(of: state.focusSearchRequestID) { _, _ in
+            isSearchPresented = true
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedVideoProviders(providers)
+        }
+        .overlay {
+            if isDropTargeted {
+                ZStack {
+                    Color.accentColor.opacity(0.08)
+                    Label("松开以播放本地视频", systemImage: "film.stack")
+                        .font(.title3.weight(.semibold))
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay { Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1.5) }
+                }
+                .allowsHitTesting(false)
+            }
+        }
         .environment(\.openURL,OpenURLAction{url in state.openPlaybackURL(url) ? .handled:.systemAction})
         .alert("无法打开视频", isPresented: Binding(get: { state.searchResolveIssue != nil },
             set: { if !$0 { state.searchResolveIssue = nil } })) {
@@ -5624,18 +5807,64 @@ struct BrowserWindow: View {
             }
         }.onDisappear{state.close()}
     }
-    private var profile: some View {
-        MacPreferencesPane(accountLibrary: true, state: state)
+    private func handleDroppedVideoProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let resolvedURL: URL? = {
+                if let data = item as? Data {
+                    return URL(dataRepresentation: data, relativeTo: nil)
+                }
+                if let url = item as? URL { return url }
+                if let text = item as? String { return URL(string: text) }
+                return nil
+            }()
+            guard let url = resolvedURL else { return }
+            Task { @MainActor in
+                _ = state.openLocalFile(url: url)
+            }
+        }
+        return true
+    }
+    @ViewBuilder private var browseRoot: some View {
+        if state.section == .favorites {
+            MacAccountLibraryPane(destination: .favorites, state: state, refreshTrigger: state.libraryRefreshTrigger)
+                .toolbar {
+                    if !isShowingDetail {
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            MacFeedDensityMenu(density: $density)
+                            MacRefreshButton(isRefreshing: false) { state.libraryRefreshTrigger &+= 1 }
+                        }
+                    }
+                }
+        } else if state.section == .watchLater {
+            MacAccountLibraryPane(destination: .watchLater, state: state, refreshTrigger: state.libraryRefreshTrigger)
+                .toolbar {
+                    if !isShowingDetail {
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            MacFeedDensityMenu(density: $density)
+                            MacRefreshButton(isRefreshing: false) { state.libraryRefreshTrigger &+= 1 }
+                        }
+                    }
+                }
+        } else {
+            browse
+        }
     }
     var browse:some View {
         let preloadGeneration=state.visibleFeedGeneration
         return VStack(spacing:0) {
-        if state.section == .recommend {
-            MacFeedHeader(page:.recommend,typography:.system,density:$density,isRefreshing:state.loading){Task{await state.refresh()}}
-        } else if state.section == .popular {
-            MacFeedHeader(page:.popular,typography:.system,density:$density,isRefreshing:state.loading){Task{await state.refresh()}}
-        } else if state.section == .dynamic {
-            MacFeedHeader(page:.dynamic,typography:.system,isRefreshing:state.loading){Task{await state.refresh()}}
+        if !isShowingDetail {
+            if state.section == .recommend {
+                MacFeedHeader(page:.recommend,typography:.system,density:$density,isRefreshing:state.loading){Task{await state.refresh()}}
+            } else if state.section == .popular {
+                MacFeedHeader(page:.popular,typography:.system,density:$density,isRefreshing:state.loading){Task{await state.refresh()}}
+            } else if state.section == .dynamic {
+                MacFeedHeader(page:.dynamic,typography:.system,isRefreshing:state.loading){Task{await state.refresh()}}
+            }
+        }
+        if state.section == .dynamic {
             MacDynamicCreatorRail(directory:state.followingDirectory,selected:state.dynamicHostMID,
                 accountEpoch:state.browseAccountEpoch,catalog:state.catalog) { mid in
                 guard mid != state.dynamicHostMID else { return }
@@ -5653,7 +5882,7 @@ struct BrowserWindow: View {
                         if let error=state.listIssue {VStack(alignment:.leading,spacing:8){Text(error).font(.callout).foregroundStyle(.secondary);Button("重试"){Task{await state.refresh()}}.modifier(DesktopGlassControls())}}
                         LazyVGrid(columns:dynamicColumns,alignment:.leading,spacing:MacDynamicFeedLayoutPolicy.columnSpacing){
                             ForEach(state.dynamicItems){item in
-                                MacDynamicFeedCard(item:item,onOpenVideo:{movie in
+                                MacDynamicFeedCard(item:item,state:state,onOpenVideo:{movie in
                                     #if DEBUG
                                     if MacDynamicRailFixture.enabled { return }
                                     #endif
@@ -5725,36 +5954,25 @@ struct BrowserWindow: View {
                 if let error=state.listIssue {VStack(alignment:.leading,spacing:8){Text(error).font(.callout).foregroundStyle(.secondary);Button("重试"){Task{await state.refresh()}}.modifier(DesktopGlassControls())}}
                 let minimum:[CGFloat]=[290,230,180]
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:minimum[max(0,min(density,2))]),spacing:18,alignment:.top)],alignment:.leading,spacing:24){
-                    ForEach(state.section == .history ? state.history.map(\.movie):state.listing){m in
-                        Button{
-                            state.open(m,resume:state.section == .history,userTap:state.section != .history)
-                        }label:{DesktopFeedCard(movie:m)}
-                            .buttonStyle(MacStartupIntentButtonStyle {
-                                if state.visibleFeedGeneration==preloadGeneration,state.section != .history { state.prepareCardStartup(m,intent:.pressedCandidate) }
-                            })
-                            .onHover { hovering in
-                                if state.visibleFeedGeneration==preloadGeneration,state.section != .history {
-                                    if hovering { state.prepareCardStartup(m,intent:.visibleCandidate) }
-                                    else { state.endCardStartupHover(m) }
-                                }
-                            }
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("mac.feed.viewport")) } action: { _, frame in
-                                if state.section == .recommend || state.section == .popular {
-                                    state.updateVisibleFeedCard(m,frame:frame,viewportHeight:feedProxy.size.height,generation:preloadGeneration)
-                                }
-                            }
-                            .onDisappear {
-                                if state.section == .recommend || state.section == .popular {
-                                    state.removeVisibleFeedCard(bvid:m.bvid,generation:preloadGeneration)
-                                }
-                            }.accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
+                    if state.section == .history {
+                        ForEach(state.history){entry in
+                            historyCardButton(for: entry)
+                        }
+                    } else {
+                        ForEach(state.listing){m in
+                            feedCardButton(for: m, preloadGeneration: preloadGeneration, viewportHeight: feedProxy.size.height)
+                        }
                     }
-                }
+                }.scrollTargetLayout(isEnabled: true)
                 if state.canLoadMore && state.section.isFeed{
                     Button{Task{await state.refresh(append:true)}}label:{if state.loading{ProgressView().controlSize(.small)}else{Text("加载更多")}}.modifier(DesktopGlassControls()).disabled(state.loading).frame(maxWidth:.infinity)
                 }
             }.frame(maxWidth:SharedFeedHeaderLayout.maxWidth,alignment:.leading).padding(24).frame(maxWidth:.infinity,alignment:.center)
         }
+        .scrollPosition(id: Binding(
+            get: { browseScrollAnchors[state.section] },
+            set: { browseScrollAnchors[state.section] = $0 }
+        ))
         .coordinateSpace(name: "mac.feed.viewport")
         .onScrollGeometryChange(for: Double.self) { $0.contentOffset.y } action: { _, nextY in
             if state.section == .recommend || state.section == .popular {
@@ -5763,7 +5981,59 @@ struct BrowserWindow: View {
         }
         }
         }
-        }.toolbar{if state.section == .search || state.section == .history{ToolbarItem{MacFeedDensityMenu(density: $density)}}}
+        }.toolbar{
+            if !isShowingDetail, (state.section == .search || state.section == .history) {
+                ToolbarItem { MacFeedDensityMenu(density: $density) }
+            }
+        }
+    }
+    private func historyCardButton(for entry: MacHistoryEntry) -> some View {
+        let m = entry.movie
+        let totalDuration = entry.duration ?? m.duration.map(Double.init)
+        let progress: Double? = {
+            guard let total = totalDuration, total > 0, let elapsed = entry.elapsed, elapsed > 0 else { return nil }
+            return min(max(elapsed / total, 0), 1)
+        }()
+        return Button {
+            state.open(m, preferredCID: entry.cid, resume: true, userTap: false)
+        } label: {
+            DesktopFeedCard(movie: m, playbackProgress: progress)
+        }
+        .buttonStyle(.plain)
+        .macVideoCardContextMenu(movie: m, state: state, allowsBlockUP: false)
+        .accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
+        .id(m.id)
+    }
+    private func feedCardButton(for m: Movie, preloadGeneration: UUID, viewportHeight: CGFloat) -> some View {
+        Button {
+            state.open(m, resume: false, userTap: true)
+        } label: {
+            DesktopFeedCard(movie: m)
+        }
+        .buttonStyle(MacStartupIntentButtonStyle {
+            if state.visibleFeedGeneration == preloadGeneration {
+                state.prepareCardStartup(m, intent: .pressedCandidate)
+            }
+        })
+        .macVideoCardContextMenu(movie: m, state: state, allowsBlockUP: state.section == .recommend)
+        .onHover { hovering in
+            if state.visibleFeedGeneration == preloadGeneration {
+                if hovering { state.prepareCardStartup(m, intent: .visibleCandidate) }
+                else { state.endCardStartupHover(m) }
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("mac.feed.viewport")) } action: { _, frame in
+            if state.section == .recommend || state.section == .popular {
+                state.updateVisibleFeedCard(m, frame: frame, viewportHeight: viewportHeight, generation: preloadGeneration)
+            }
+        }
+        .onDisappear {
+            if state.section == .recommend || state.section == .popular {
+                state.removeVisibleFeedCard(bvid: m.bvid, generation: preloadGeneration)
+            }
+        }
+        .accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
+        .id(m.id)
     }
     private var playerShelfAvailability: [VideoDetailFullscreenShelfSection] {
 #if canImport(Libmpv)
@@ -6481,6 +6751,7 @@ struct BrowserWindow: View {
                     Button { state.openRelated(movie,userTap:true) } label: {
                         DesktopFeedCard(movie: movie)
                     }.buttonStyle(MacStartupIntentButtonStyle { state.prepareCardStartup(movie,intent:.pressedCandidate) })
+                        .macVideoCardContextMenu(movie: movie, state: state, allowsBlockUP: true)
                         .onHover { hovering in
                             if hovering { state.prepareCardStartup(movie,intent:.visibleCandidate) }
                             else { state.endCardStartupHover(movie) }
@@ -6650,31 +6921,149 @@ private struct MacStartupIntentButtonStyle:ButtonStyle{
         configuration.label.onChange(of:configuration.isPressed){_,pressed in if pressed{onPress()}}
     }
 }
+struct MacSidebarAccountFooter: View {
+    @ObservedObject private var account = DesktopCatalog.shared.account
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
+                MacDetailAvatar(rawURL: account.user?.face, size: 28, pixelLimit: 96)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(account.user?.uname ?? (account.isLoggedIn ? "已登录" : "未登录"))
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                    Text(account.isLoggedIn ? "Bilibili 账号" : "在设置中登录")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                SettingsLink {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("设置 (⌘,)")
+                .accessibilityLabel("打开设置")
+                .accessibilityIdentifier("ui.mac.sidebar.settings")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+        }
+        .background(.bar)
+    }
+}
+
+struct MacVideoCardContextMenuModifier: ViewModifier {
+    let movie: Movie
+    let state: WindowState
+    let allowsBlockUP: Bool
+
+    func body(content: Content) -> some View {
+        let watchURL = DesktopCatalog.watchPage(movie)
+        content.contextMenu {
+            Button("播放", systemImage: "play.fill") {
+                state.open(movie, userTap: true)
+            }
+            if state.catalog.snapshot(.interaction).isLoggedIn, (movie.aid ?? 0) > 0 || !movie.bvid.isEmpty {
+                Button("添加到稍后再看", systemImage: "clock.badge.checkmark") {
+                    let auth = state.catalog.snapshot(.interaction)
+                    Task {
+                        try? await state.catalog.addToWatchLater(aid: movie.aid, bvid: movie.bvid, expectedAuth: auth)
+                    }
+                }
+            }
+            Divider()
+            if let watchURL {
+                Button("复制链接", systemImage: "link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(watchURL.absoluteString, forType: .string)
+                }
+            }
+            if !movie.bvid.isEmpty {
+                Button("复制 BV 号", systemImage: "number") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(movie.bvid, forType: .string)
+                }
+            }
+            if let watchURL {
+                Button("在浏览器中打开", systemImage: "safari") {
+                    NSWorkspace.shared.open(watchURL)
+                }
+                ShareLink(item: watchURL, subject: Text(movie.title)) {
+                    Label("分享", systemImage: "square.and.arrow.up")
+                }
+            }
+            if allowsBlockUP, let mid = movie.owner?.mid, mid > 0 {
+                Divider()
+                Button("屏蔽 UP 主「\(movie.owner?.name ?? "该作者")」", systemImage: "hand.raised", role: .destructive) {
+                    VideoRecommendationFilterStorage.addBlockedMID(Int64(mid), name: movie.owner?.name)
+                    state.reapplyContentFilters()
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    func macVideoCardContextMenu(movie: Movie, state: WindowState, allowsBlockUP: Bool = true) -> some View {
+        modifier(MacVideoCardContextMenuModifier(movie: movie, state: state, allowsBlockUP: allowsBlockUP))
+    }
+}
+
 struct DesktopFeedCard:View{
     let movie:Movie
+    var playbackProgress: Double? = nil
     @AppStorage(VideoCoverDurationBadgeSettings.storageKey) private var showsDuration = VideoCoverDurationBadgeSettings.defaultIsEnabled
     @AppStorage(VideoCoverStatsSettings.storageKey) private var showsCoverStats = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
     private var typography = MacReadingTypography()
     static func count(_ value:Int)->String{value>=10000 ? String(format:"%.1f万",Double(value)/10000):String(value)}
     var body:some View{VStack(alignment:.leading,spacing:6){
-        MovieCover(urlString:movie.pic).overlay(alignment:.bottomTrailing){
-            if showsDuration, let duration=movie.duration,duration>0{Text(BrowserWindow.clock(Double(duration))).font(.caption2.monospacedDigit()).padding(.horizontal,5).padding(.vertical,3).background(.black.opacity(0.7),in:RoundedRectangle(cornerRadius:4)).foregroundStyle(.white).padding(6)}
+        MovieCover(urlString:movie.pic, isHovered: isHovered).overlay(alignment:.bottomTrailing){
+            if showsDuration, let duration=movie.duration,duration>0{Text(BrowserWindow.clock(Double(duration))).font(.caption2.monospacedDigit()).padding(.horizontal,5).padding(.vertical,3).background(.black.opacity(0.72),in:RoundedRectangle(cornerRadius:4)).foregroundStyle(.white).padding(6)}
         }
         .overlay(alignment: .bottomLeading) {
             if showsCoverStats, let count = movie.viewCount {
                 Label(Self.count(count), systemImage: "play.rectangle").font(.caption2.monospacedDigit())
                     .padding(.horizontal, 5).padding(.vertical, 3)
-                    .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
+                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
                     .foregroundStyle(.white).padding(6).accessibilityLabel("\(count) 次播放")
             }
         }
+        .overlay(alignment: .bottom) {
+            if let playbackProgress, playbackProgress > 0.01 {
+                GeometryReader { barProxy in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color.black.opacity(0.38))
+                        Rectangle()
+                            .fill(Color.accentColor)
+                            .frame(width: barProxy.size.width * min(max(playbackProgress, 0), 1))
+                    }
+                }
+                .frame(height: 3)
+                .clipShape(RoundedRectangle(cornerRadius: 1.5))
+                .padding(.horizontal, 1)
+            }
+        }
         Text(movie.title).font(typography.font(.homeCardTitle, weight: .semibold)).lineLimit(2,reservesSpace:true).frame(maxWidth:.infinity,alignment:.leading)
+            .foregroundStyle(isHovered ? Color.accentColor : .primary)
         Text([movie.owner?.name,movie.viewCount.map{Self.count($0)+" 播放"},BiliFormatters.relativeTime(movie.pubdate).trimmedNil].compactMap{$0}.joined(separator:" · ")).font(typography.font(.homeCardMeta)).foregroundStyle(.secondary).lineLimit(1)
         if let reason=movie.reason,!reason.isEmpty{Text(reason).font(.caption2).foregroundStyle(.secondary).lineLimit(1)}
-    }.contentShape(Rectangle())}
+    }
+    .contentShape(Rectangle())
+    .onHover { hovering in
+        if reduceMotion { isHovered = hovering }
+        else { withAnimation(.easeOut(duration: 0.14)) { isHovered = hovering } }
+    }}
 }
 private struct MovieCover:View {
     let urlString:String?
+    var isHovered: Bool = false
     @AppStorage(VideoCoverAspectRatio.storageKey) private var ratio = VideoCoverAspectRatio.defaultValue
     @AppStorage(CiliDisplayPreferenceStorage.darkCoverDimming) private var dimsCover = false
     @Environment(\.colorScheme) private var colorScheme
@@ -6683,12 +7072,25 @@ private struct MovieCover:View {
         return u
     }
     var body:some View{
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         Color.secondary.opacity(0.1).aspectRatio(ratio.ratio,contentMode:.fit).overlay {
             if let url {MacPublicMediaImage(url:url,pixelLimit:1920){phase in
-                if let image=phase.image {image.resizable().scaledToFill()} else {Color.clear}
+                if let image=phase.image {
+                    image.resizable().scaledToFill()
+                        .scaleEffect(isHovered ? 1.02 : 1.0)
+                } else {Color.clear}
             }}
         }.overlay { if dimsCover && colorScheme == .dark { Color.black.opacity(0.16).allowsHitTesting(false) } }
-            .clipped().clipShape(RoundedRectangle(cornerRadius:8))
+            .clipped()
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    isHovered ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08),
+                    lineWidth: isHovered ? 1.2 : 0.6
+                )
+                .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(isHovered ? 0.14 : 0), radius: isHovered ? 8 : 0, y: isHovered ? 3 : 0)
     }
 }
 
@@ -6861,9 +7263,12 @@ private struct MacCollapsibleDescription: View {
         return result
     }
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         let preview = alwaysExpanded ? (text: text, isTruncated: false) : collapsedSnippet
-        Group {
+        let accentColor = Color.macDetailAccent(for: colorScheme)
+        VStack(alignment: .leading, spacing: 6) {
             if alwaysExpanded || !preview.isTruncated {
                 Text(text)
                     .font(typography.font(.videoDetailBody))
@@ -6871,25 +7276,37 @@ private struct MacCollapsibleDescription: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else if isExpanded {
-                Text(inlineText(body: text, toggleLabel: " 收起"))
-                    .tint(.secondary)
+                Text(text)
+                    .font(typography.font(.videoDetailBody))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAction(named: "收起简介") { isExpanded = false }
+                Button {
+                    isExpanded = false
+                } label: {
+                    Label("收起简介", systemImage: "chevron.up")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("ui.mac.player.detail.description.collapse")
             } else {
-                Text(inlineText(body: preview.text + "… ", toggleLabel: "展开"))
-                    .tint(.secondary)
+                Text(preview.text + "…")
+                    .font(typography.font(.videoDetailBody))
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAction(named: "展开简介") { isExpanded = true }
+                Button {
+                    isExpanded = true
+                } label: {
+                    Label("展开简介", systemImage: "chevron.down")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("ui.mac.player.detail.description.expand")
             }
         }
-        .environment(\.openURL, OpenURLAction { url in
-            guard url == Self.toggleURL else { return .systemAction }
-            isExpanded.toggle()
-            return .handled
-        })
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, width in
             if abs(containerWidth - width) > 1 { containerWidth = width }
         }
@@ -6898,6 +7315,7 @@ private struct MacCollapsibleDescription: View {
 
 private struct MacDynamicFeedCard: View {
     let item: DynamicFeedItem
+    let state: WindowState
     let onOpenVideo: (Movie) -> Void
     let onOpenComments: (MacCommentTarget) -> Void
     var onPressVideo: ((Movie) -> Void)? = nil
@@ -6943,6 +7361,7 @@ private struct MacDynamicFeedCard: View {
                     DesktopFeedCard(movie: movie)
                 }
                 .buttonStyle(MacStartupIntentButtonStyle { onPressVideo?(movie) })
+                .macVideoCardContextMenu(movie: movie, state: state, allowsBlockUP: true)
                 .accessibilityLabel(video.title)
             }
             if let original = item.original, original.visible != false {
@@ -6967,6 +7386,7 @@ private struct MacDynamicFeedCard: View {
                             DesktopFeedCard(movie: origMovie)
                         }
                         .buttonStyle(MacStartupIntentButtonStyle { onPressVideo?(origMovie) })
+                        .macVideoCardContextMenu(movie: origMovie, state: state, allowsBlockUP: true)
                         .accessibilityLabel(origVideo.title)
                     }
                 }

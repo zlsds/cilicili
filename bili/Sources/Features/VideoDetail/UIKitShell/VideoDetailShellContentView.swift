@@ -1857,7 +1857,7 @@ struct VideoDetailSplitDetailPane: View {
             }
             .frame(width: layoutWidth, alignment: .leading)
             .padding(.top, PlaybackDetailContentMetrics.topPadding)
-            .padding(.bottom, max(bottomInset, 20) + 12)
+            .padding(.bottom, max(bottomInset, 24) + 28)
             .environmentObject(dependencies)
             .environmentObject(dependencies.libraryStore)
             .environmentObject(dependencies.sessionStore)
@@ -2067,19 +2067,21 @@ struct VideoDetailSplitColumnBottomToolbar: View {
     var body: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
-                if let navigationHistory {
-                    VideoDetailHistoryBackMenu(
-                        history: navigationHistory, onBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
-                        circularControlSize: 44
-                    ).biliGlassEffect(interactive: true, in: Circle())
-                } else {
-                    Button(action: onNavigateBack) {
-                        Image(systemName: "chevron.backward").font(.system(size: 17, weight: .medium)).frame(
-                            width: 44, height: 44
-                        ).contentShape(Circle())
-                    }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("返回")
-                        .accessibilityIdentifier("video.detail.history-back").biliGlassEffect(
-                            interactive: true, in: Circle())
+                if UIDevice.current.userInterfaceIdiom != .pad {
+                    if let navigationHistory {
+                        VideoDetailHistoryBackMenu(
+                            history: navigationHistory, onBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
+                            circularControlSize: 44
+                        ).biliGlassEffect(interactive: true, in: Circle())
+                    } else {
+                        Button(action: onNavigateBack) {
+                            Image(systemName: "chevron.backward").font(.system(size: 17, weight: .medium)).frame(
+                                width: 44, height: 44
+                            ).contentShape(Circle())
+                        }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("返回")
+                            .accessibilityIdentifier("video.detail.history-back").biliGlassEffect(
+                                interactive: true, in: Circle())
+                    }
                 }
                 if let onOpenCommentComposer {
                     let isInputDisabled = commentsStore.inputDisable

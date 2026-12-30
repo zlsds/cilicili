@@ -878,7 +878,7 @@ struct DynamicLoginEmptyState: View {
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
     var body: some View {
         ContentUnavailableView {
-            Label("登录后查看动态", systemImage: "sparkles")
+            Label("登录后查看动态", systemImage: "person.2.wave.2")
         } description: {
             Text("登录账号后，你关注的 UP 主新动态会显示在这里。")
         } actions: {
@@ -900,6 +900,6 @@ struct DynamicFeedEmptyState: View {
             case .up: ("该 UP 暂无动态", "可更换 UP 主或下拉刷新。")
             default: isVideoFeed ? ("暂无投稿视频", "关注用户的投稿视频会显示在这里。") : ("暂无动态", "关注 UP 主的新动态会显示在这里，下拉可刷新。")
             }
-        EmptyStateView(title: title, systemImage: "sparkles", message: message)
+        EmptyStateView(title: title, systemImage: "rectangle.stack.badge.person.crop", message: message)
     }
 }

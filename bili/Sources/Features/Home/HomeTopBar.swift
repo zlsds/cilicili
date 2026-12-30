@@ -112,6 +112,10 @@ nonisolated enum HomeTopBarUnreadPolicy {
         return "消息（\(badge)）"
     }
 
+    static func avatarAccessibilityLabel(isLoggedIn: Bool) -> String {
+        isLoggedIn ? "个人账号" : "未登录"
+    }
+
     static func avatarAccessibilityValue(isLoggedIn: Bool, unreadBadgeText: String?) -> String {
         guard isLoggedIn else { return "未登录" }
         if let badge = unreadBadgeText?.trimmingCharacters(in: .whitespacesAndNewlines), !badge.isEmpty {
@@ -127,7 +131,8 @@ nonisolated enum HomeTopBarAvatarLayoutPolicy {
     static let avatarPixelSize: Int = 108
     static let usesSystemLiquidGlassPlatter = true
     static let usesNativeBarButtonItemBadge = true
-    static let opensMessagesDirectly = true
+    static let opensMessagesDirectly = false
+    static let opensProfileDirectly = true
 
     static func normalizedUnreadBadgeText(_ rawText: String?, isLoggedIn: Bool) -> String? {
         guard isLoggedIn, let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
@@ -179,6 +184,10 @@ struct HomeTopBar: ToolbarContent {
     let liveViewModel: LiveViewModel?
     var dailyPicksViewModel: DailyPicksViewModel? = nil
     var usesDuoVerticalBar = false
+    var showsFeedRefreshButton = false
+    var isRefreshingFeed = false
+    var feedRefreshAccessibilityLabel = "刷新推荐"
+    var onRefreshFeed: (() -> Void)? = nil
     let onRefreshLive: () -> Void
     let onSelect: (HomePageSelection) -> Void
     var onOpenPortraitStream: (() -> Void)? = nil
@@ -205,6 +214,25 @@ struct HomeTopBar: ToolbarContent {
         } else if let dailyPicksViewModel {
             DailyPicksToolbar(viewModel: dailyPicksViewModel)
             ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        } else if showsFeedRefreshButton, let onRefreshFeed {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Haptics.light()
+                    onRefreshFeed()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .tint(.primary)
+                .foregroundStyle(.primary)
+                .disabled(isRefreshingFeed)
+                .accessibilityLabel(feedRefreshAccessibilityLabel)
+                .accessibilityIdentifier("home.feed.topBarRefreshButton")
+            }
+        }
+        if let vm = actions.accountMessageViewModel {
+            ToolbarItem(placement: .topBarTrailing) {
+                HomeTopBarMessagesButtonWithUnread(viewModel: vm, onOpenMessages: actions.onOpenMessages)
+            }
         }
         ToolbarItem(placement: .topBarTrailing) {
             if let vm = actions.accountMessageViewModel {
@@ -741,6 +769,41 @@ extension View {
     }
 }
 
+struct HomeTopBarMessagesButtonWithUnread: View {
+    @ObservedObject var viewModel: AccountMessageCenterViewModel
+    let onOpenMessages: () -> Void
+    var body: some View {
+        HomeTopBarMessagesButtonContent(
+            unreadBadgeText: viewModel.hasUnreadMessages ? (viewModel.totalUnreadBadgeText ?? "1") : nil,
+            onOpenMessages: onOpenMessages)
+    }
+}
+
+struct HomeTopBarMessagesButtonContent: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    let unreadBadgeText: String?
+    let onOpenMessages: () -> Void
+    var body: some View {
+        let activeBadgeText = HomeTopBarAvatarLayoutPolicy.normalizedUnreadBadgeText(
+            unreadBadgeText, isLoggedIn: sessionStore.isLoggedIn)
+        Button {
+            Haptics.light()
+            onOpenMessages()
+        } label: {
+            Image(systemName: "bell")
+        }
+        .tint(.primary)
+        .foregroundStyle(.primary)
+        .badge(activeBadgeText.map(Text.init))
+        .accessibilityLabel("消息")
+        .accessibilityValue(
+            HomeTopBarUnreadPolicy.avatarAccessibilityValue(
+                isLoggedIn: sessionStore.isLoggedIn, unreadBadgeText: activeBadgeText)
+        )
+        .accessibilityIdentifier("home.account.messages")
+    }
+}
+
 struct HomeTopBarProfileButtonWithUnread: View {
     @ObservedObject var viewModel: AccountMessageCenterViewModel
     var usesVerticalBar = false
@@ -764,8 +827,6 @@ struct HomeTopBarProfileButtonContent: View {
     let action: () -> Void
     let onOpenMessages: () -> Void
     var body: some View {
-        let activeBadgeText = HomeTopBarAvatarLayoutPolicy.normalizedUnreadBadgeText(
-            unreadBadgeText, isLoggedIn: sessionStore.isLoggedIn)
         let increasedContrast = colorSchemeContrast == .increased
         let avatarSide = HomeTopBarAvatarLayoutPolicy.avatarDiameter
         let borderColor: Color = isDarkOverlaySurface ? .white : .primary
@@ -773,7 +834,7 @@ struct HomeTopBarProfileButtonContent: View {
         let buttonTint: Color = isDarkOverlaySurface ? .white : .primary
         Button {
             Haptics.light()
-            onOpenMessages()
+            action()
         } label: {
             AvatarRemoteImage(
                 urlString: sessionStore.isLoggedIn ? sessionStore.user?.face : nil,
@@ -798,12 +859,8 @@ struct HomeTopBarProfileButtonContent: View {
             .accessibilityHidden(true)
         }
         .tint(buttonTint)
-        .badge(activeBadgeText.map(Text.init))
-        .accessibilityLabel("消息")
-        .accessibilityValue(
-            HomeTopBarUnreadPolicy.avatarAccessibilityValue(
-                isLoggedIn: sessionStore.isLoggedIn, unreadBadgeText: activeBadgeText)
-        )
+        .accessibilityLabel(HomeTopBarUnreadPolicy.avatarAccessibilityLabel(isLoggedIn: sessionStore.isLoggedIn))
+        .accessibilityValue(sessionStore.isLoggedIn ? (sessionStore.user?.uname ?? "已登录") : "前往登录")
         .accessibilityIdentifier("home.account.avatar")
     }
 }

@@ -351,16 +351,11 @@ final class UploaderSpaceOverviewTests: XCTestCase {
                 $0.window != nil && !$0.isHidden && $0.alpha > 0.01 && $0.bounds.width >= 20 && $0.bounds.height >= 20
             }
             XCTAssertEqual(
-                visibleCustomViews.count, 2,
-                "Expected both Back button and Segmented picker to remain mounted directly in bottom bar without collapsing into '...' (\(label))")
-            guard visibleCustomViews.count == 2 else { continue }
+                visibleCustomViews.count, 1,
+                "Expected Segmented picker to remain mounted directly in bottom bar without collapsing into '...' (back button now lives in top nav bar) (\(label))")
+            guard visibleCustomViews.count == 1 else { continue }
 
-            let sortedViews = visibleCustomViews.sorted {
-                $0.convert($0.bounds, to: host.view).minX < $1.convert($1.bounds, to: host.view).minX
-            }
-            let backView = sortedViews[0]
-            let pickerHostView = sortedViews[1]
-            let backFrame = backView.convert(backView.bounds, to: host.view)
+            let pickerHostView = visibleCustomViews[0]
             let pickerFrame = pickerHostView.convert(pickerHostView.bounds, to: host.view)
 
             let mountedSegmentedControls = findSegmentedControls(in: pickerHostView).filter {
@@ -375,10 +370,7 @@ final class UploaderSpaceOverviewTests: XCTestCase {
             let expectedWidth = UploaderSpaceLayoutPolicy.bottomToolbarSegmentedLayout(
                 containerWidth: testCase.reportedWidth, sectionCount: testCase.sections.count
             ).pickerWidth
-            XCTAssertGreaterThanOrEqual(backFrame.minX, 0, "Back button clipped on leading edge (\(label))")
-            XCTAssertLessThan(
-                backFrame.maxX + 10, pickerFrame.minX,
-                "Back button (\(backFrame)) must stay clearly separated from segmented picker (\(pickerFrame)) (\(label))")
+            XCTAssertGreaterThanOrEqual(pickerFrame.minX, 12, "Segmented picker clipped on leading edge (\(label))")
             XCTAssertEqual(
                 pickerFrame.width, expectedWidth, accuracy: 12,
                 "Segmented picker width (\(pickerFrame.width)) should match budget (\(expectedWidth)) (\(label))")

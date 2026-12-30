@@ -1098,49 +1098,46 @@ struct AccountLibraryVideoManagementModifier: ViewModifier {
                 }
             }
         } else {
-            content.environment(\.editMode, $editMode).nativeBottomScrollEdgeBlur().nativeBottomScrollEdgeBlurVisibility(
-                isHidden: false
-            ).bottomBarBackButton(showsToolbar: false).toolbar {
-                ToolbarItem(placement: .bottomBar) { BottomBarBackButton() }
-                if enabled && editMode.isEditing {
-                    ToolbarSpacer(.fixed, placement: .bottomBar)
-                } else {
-                    ToolbarSpacer(.flexible, placement: .bottomBar)
-                }
-                if enabled {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        if controller.isBusy {
-                            ProgressView()
-                        } else {
-                            Button(editMode.isEditing ? "完成" : "选择") {
-                                editMode = editMode.isEditing ? .inactive : .active
-                            }.tint(.primary).foregroundStyle(.primary).disabled(entries.isEmpty)
-                                .accessibilityIdentifier("library.manage.select")
-                        }
-                    }
-                    if editMode.isEditing {
-                        ToolbarItemGroup(placement: .bottomBar) {
-                            Button(selection.count == selectableIDs.count ? "取消全选" : "全选") {
-                                selection = selection.count == selectableIDs.count ? [] : selectableIDs
-                            }.tint(.primary).foregroundStyle(.primary).accessibilityIdentifier("library.manage.selectAll")
-                            Spacer()
-                            if source != nil {
-                                Button("复制", systemImage: "doc.on.doc") { transferAction = .copy(0) }
-                                    .tint(.primary).foregroundStyle(.primary).disabled(
-                                        selection.isEmpty
-                                    ).accessibilityIdentifier("library.manage.copy")
-                                Button("移动", systemImage: "folder") { transferAction = .move(0) }
-                                    .tint(.primary).foregroundStyle(.primary).disabled(
-                                        selection.isEmpty
-                                    ).accessibilityIdentifier("library.manage.move")
+            content.environment(\.editMode, $editMode)
+                .nativeBottomScrollEdgeBlur(isEnabled: enabled && editMode.isEditing)
+                .nativeBottomScrollEdgeBlurVisibility(isHidden: !(enabled && editMode.isEditing))
+                .toolbar {
+                    if enabled {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            if controller.isBusy {
+                                ProgressView()
+                            } else {
+                                Button(editMode.isEditing ? "完成" : "选择") {
+                                    editMode = editMode.isEditing ? .inactive : .active
+                                }.tint(.primary).foregroundStyle(.primary).disabled(entries.isEmpty)
+                                    .accessibilityIdentifier("library.manage.select")
                             }
-                            Button("移除", systemImage: "trash", role: .destructive) { confirmsRemoval = true }.disabled(
-                                selection.isEmpty
-                            ).accessibilityIdentifier("library.manage.remove")
+                        }
+                        if editMode.isEditing {
+                            ToolbarItemGroup(placement: .bottomBar) {
+                                Button(selection.count == selectableIDs.count ? "取消全选" : "全选") {
+                                    selection = selection.count == selectableIDs.count ? [] : selectableIDs
+                                }.tint(.primary).foregroundStyle(.primary).accessibilityIdentifier("library.manage.selectAll")
+                                Spacer()
+                                if source != nil {
+                                    Button("复制", systemImage: "doc.on.doc") { transferAction = .copy(0) }
+                                        .tint(.primary).foregroundStyle(.primary).disabled(
+                                            selection.isEmpty
+                                        ).accessibilityIdentifier("library.manage.copy")
+                                    Button("移动", systemImage: "folder") { transferAction = .move(0) }
+                                        .tint(.primary).foregroundStyle(.primary).disabled(
+                                            selection.isEmpty
+                                        ).accessibilityIdentifier("library.manage.move")
+                                }
+                                Button("移除", systemImage: "trash", role: .destructive) { confirmsRemoval = true }.disabled(
+                                    selection.isEmpty
+                                ).accessibilityIdentifier("library.manage.remove")
+                            }
                         }
                     }
                 }
-            }.toolbarBackground(.automatic, for: .bottomBar).toolbarVisibility(.visible, for: .bottomBar)
+                .toolbarBackground(.automatic, for: .bottomBar)
+                .toolbarVisibility((enabled && editMode.isEditing) ? .visible : .hidden, for: .bottomBar)
         }
     }
     private var selectableIDs: Set<String> { Set(entries.filter { ($0.aid ?? 0) > 0 }.map(\.id)) }

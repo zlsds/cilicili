@@ -1,12 +1,12 @@
 import Foundation
 enum DesktopCommand: String, CaseIterable, Identifiable, Codable {
-    case popular, history, openFile, togglePlayback, backwards, forwards, recommend, dynamic, search, profile, slower, faster, comments, playerFullscreen
+    case recommend, popular, dynamic, favorites, watchLater, history, refresh, navigateBack, openFile, togglePlayback, backwards, forwards, slower, faster, comments, playerFullscreen
     var id:Self{self}
     var title:String{switch self{
-        case .popular:"热门";case .history:"观看历史";case .openFile:"打开视频文件…";case .togglePlayback:"播放／暂停";case .backwards:"后退 10 秒";case .forwards:"前进 10 秒";case .recommend:"推荐";case .dynamic:"动态";case .search:"搜索";case .profile:"我的";case .slower:"降低倍速";case .faster:"提高倍速";case .comments:"评论区";case .playerFullscreen:"播放器全屏"
+        case .recommend:"推荐";case .popular:"热门";case .dynamic:"动态";case .favorites:"收藏";case .watchLater:"稍后再看";case .history:"观看历史";case .refresh:"刷新";case .navigateBack:"返回";case .openFile:"打开视频文件…";case .togglePlayback:"播放／暂停";case .backwards:"后退 10 秒";case .forwards:"前进 10 秒";case .slower:"降低倍速";case .faster:"提高倍速";case .comments:"评论区";case .playerFullscreen:"播放器全屏"
     }}
     var initial:BindingKey{switch self{
-        case .popular:BindingKey("1");case .history:BindingKey("2");case .openFile:BindingKey("o");case .togglePlayback:BindingKey("k");case .backwards:BindingKey("[",option:true);case .forwards:BindingKey("]",option:true);case .recommend:BindingKey("3");case .dynamic:BindingKey("4");case .search:BindingKey("5");case .profile:BindingKey("6");case .slower:BindingKey("[",shift:true);case .faster:BindingKey("]",shift:true);case .comments:BindingKey("b",shift:true);case .playerFullscreen:BindingKey("u")
+        case .recommend:BindingKey("1");case .popular:BindingKey("2");case .dynamic:BindingKey("3");case .favorites:BindingKey("4");case .watchLater:BindingKey("5");case .history:BindingKey("6");case .refresh:BindingKey("r");case .navigateBack:BindingKey("[");case .openFile:BindingKey("o");case .togglePlayback:BindingKey("k");case .backwards:BindingKey("[",option:true);case .forwards:BindingKey("]",option:true);case .slower:BindingKey("[",shift:true);case .faster:BindingKey("]",shift:true);case .comments:BindingKey("b",shift:true);case .playerFullscreen:BindingKey("u")
     }}
 
 }

@@ -1156,6 +1156,12 @@ nonisolated enum VideoDetailTabSwipeNavigationPolicy {
     ) -> Bool { true }
 }
 
+nonisolated enum VideoDetailBottomBarClearancePolicy {
+    static func extraBottomInset(isPad: Bool, segmentedPickerHeight: CGFloat = 40) -> CGFloat {
+        segmentedPickerHeight + (isPad ? 48 : 24)
+    }
+}
+
 struct VideoDetailNativeContentTabView<Content: View>: View {
     private let segmentedPickerHeight: CGFloat = 40
     @Environment(\.appThemeTintColor) private var appTintColor
@@ -1231,12 +1237,14 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
     @ViewBuilder private func page(for tab: VideoDetailContentTab) -> some View {
         let mountsPageContent = mountsSecondaryContent || (tab == .comments && selection == .comments)
         let pageContent = { content(tab, mountsPageContent) }
+        let toolbarClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(
+            isPad: UIDevice.current.userInterfaceIdiom == .pad, segmentedPickerHeight: segmentedPickerHeight)
         if placesTopInsetInScrollContent, tab == .comments, let commentsPage {
             if mountsPageContent {
                 commentsPage(
                     VideoDetailCommentsPageContext(
                         tab: tab, topInset: sheetDriver != nil ? 0 : topInset,
-                        bottomInset: bottomInset + segmentedPickerHeight + 16,
+                        bottomInset: bottomInset + toolbarClearance,
                         minimumPlayerHeight: interactiveMinimumPlayerHeight,
                         standardHorizontalInset: standardHorizontalInset,
                         trailingHorizontalInset: commentsTrailingInset ?? standardHorizontalInset,
@@ -1259,14 +1267,14 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
                     isActiveContent: selection == tab, tabSwipeDriver: tab == .detail ? tabSwipeDriver : nil,
                     contentTapGuard: tab == .detail ? contentTapGuard : nil, sheetDriver: sheetDriver,
                     contentRevision: contentRevision, contentMountsSecondaryContent: mountsPageContent,
-                    bottomInset: bottomInset + segmentedPickerHeight + 16,
+                    bottomInset: bottomInset + toolbarClearance,
                     standardHorizontalInset: standardHorizontalInset, content: pageContent)
             }
         } else {
             VideoDetailScrollingTabPage(
                 tab: tab, scrollAdjustment: scrollAdjustment, onScrollOffsetChange: onScrollOffsetChange,
                 onScrollPhaseChange: onScrollPhaseChange, summary: tab == .detail ? summary : nil, topInset: 0,
-                minimumPlayerHeight: 0, bottomInset: bottomInset + segmentedPickerHeight + 16,
+                minimumPlayerHeight: 0, bottomInset: bottomInset + toolbarClearance,
                 standardHorizontalInset: standardHorizontalInset,
                 commentsTrailingInset: commentsTrailingInset ?? standardHorizontalInset,
                 content: { _ in pageContent() })
@@ -1858,26 +1866,30 @@ struct VideoDetailBottomToolbarModifier: ViewModifier {
                     }
                 }
                 if !effectiveBottomBarHidden {
+                    let showsBottomBackButton =
+                        UIDevice.current.userInterfaceIdiom != .pad || returnToPortraitSwipeFeedAction != nil
                     let backSymbol =
                         returnToPortraitSwipeFeedAction != nil
                         ? HomePageOption.portraitStream.systemImage : "chevron.backward"
                     let backLabel = returnToPortraitSwipeFeedAction != nil ? "返回视频流" : "返回"
-                    if let navigationHistory {
-                        ToolbarItem(placement: .bottomBar) {
-                            VideoDetailHistoryBackMenu(
-                                history: navigationHistory,
-                                onBack: returnToPortraitSwipeFeedAction,
-                                onReturnToOrigin: navigationHistoryReturnToOriginAction,
-                                systemImage: backSymbol,
-                                accessibilityLabel: backLabel)
-                        }
-                    } else if let backAction = returnToPortraitSwipeFeedAction ?? navigationHistoryBackAction {
-                        ToolbarItem(placement: .bottomBar) {
-                            Button(action: backAction) {
-                                Image(systemName: backSymbol).frame(width: 38, height: 38).contentShape(
-                                    Circle())
-                            }.tint(.primary).foregroundStyle(.primary).accessibilityLabel(backLabel)
-                                .accessibilityIdentifier("video.detail.history-back")
+                    if showsBottomBackButton {
+                        if let navigationHistory {
+                            ToolbarItem(placement: .bottomBar) {
+                                VideoDetailHistoryBackMenu(
+                                    history: navigationHistory,
+                                    onBack: returnToPortraitSwipeFeedAction,
+                                    onReturnToOrigin: navigationHistoryReturnToOriginAction,
+                                    systemImage: backSymbol,
+                                    accessibilityLabel: backLabel)
+                            }
+                        } else if let backAction = returnToPortraitSwipeFeedAction ?? navigationHistoryBackAction {
+                            ToolbarItem(placement: .bottomBar) {
+                                Button(action: backAction) {
+                                    Image(systemName: backSymbol).frame(width: 38, height: 38).contentShape(
+                                        Circle())
+                                }.tint(.primary).foregroundStyle(.primary).accessibilityLabel(backLabel)
+                                    .accessibilityIdentifier("video.detail.history-back")
+                            }
                         }
                     }
                     let showsDanmakuAction = Self.showsToolbarDanmakuButton(

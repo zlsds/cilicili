@@ -953,9 +953,15 @@ struct PortraitFeedSwipeBottomActionPill: View {
         let iconSize = count == nil
             ? PortraitFeedSwipeBottomActionPillLayout.iconOnlySize
             : PortraitFeedSwipeBottomActionPillLayout.stackedIconSize
-        let icon = Image(systemName: systemName)
-            .font(.system(size: iconSize, weight: .semibold))
-            .foregroundStyle(isActive ? appTintColor : Color.white)
+        let icon = Group {
+            if BiliCoinSymbol.isCoinSymbol(systemName) {
+                BiliCoinIconView(isFilled: systemName == BiliCoinSymbol.filled, size: iconSize)
+            } else {
+                Image(systemName: systemName)
+                    .font(.system(size: iconSize, weight: .semibold))
+            }
+        }
+        .foregroundStyle(isActive ? appTintColor : Color.white)
         let inactiveOpacity = colorSchemeContrast == .increased
             ? PortraitFeedSwipeBottomActionPillLayout.increasedContrastCountOpacity
             : PortraitFeedSwipeBottomActionPillLayout.inactiveCountOpacity
@@ -1059,8 +1065,23 @@ struct PortraitFeedSwipeBottomActionPill: View {
         let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
         let rendered = renderer.image { _ in
             let symbolConfig = UIImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .semibold)
-            let symbolImage = UIImage(systemName: symbolName, withConfiguration: symbolConfig)?
-                .withTintColor(iconUIColor, renderingMode: .alwaysOriginal)
+            let symbolImage: UIImage? = {
+                if BiliCoinSymbol.isCoinSymbol(symbolName),
+                   let asset = UIImage(named: symbolName)?.withRenderingMode(.alwaysTemplate)
+                {
+                    let targetSide = symbolBoxHeight
+                    let coinFormat = UIGraphicsImageRendererFormat()
+                    coinFormat.scale = safeScale
+                    coinFormat.opaque = false
+                    return UIGraphicsImageRenderer(size: CGSize(width: targetSide, height: targetSide), format: coinFormat).image { _ in
+                        iconUIColor.setFill()
+                        asset.withTintColor(iconUIColor, renderingMode: .alwaysOriginal)
+                            .draw(in: CGRect(x: 0, y: 0, width: targetSide, height: targetSide))
+                    }
+                }
+                return UIImage(systemName: symbolName, withConfiguration: symbolConfig)?
+                    .withTintColor(iconUIColor, renderingMode: .alwaysOriginal)
+            }()
 
             var activeFontSize = clampedBaseSize
             var textFont = roundedMonospacedFont(size: activeFontSize, weight: countWeight)
@@ -1192,9 +1213,17 @@ private struct PortraitFeedVerticalRailActionButton: View {
                 Image(uiImage: rendered)
                     .renderingMode(.original)
             } else {
-                let icon = Image(systemName: spec.symbol)
-                    .font(.system(size: PortraitFeedSwipeBottomActionPillLayout.iconOnlySize, weight: .semibold))
-                    .foregroundStyle(spec.isActive ? appTintColor : Color.white)
+                let icon = Group {
+                    if BiliCoinSymbol.isCoinSymbol(spec.symbol) {
+                        BiliCoinIconView(
+                            isFilled: spec.symbol == BiliCoinSymbol.filled,
+                            size: PortraitFeedSwipeBottomActionPillLayout.iconOnlySize)
+                    } else {
+                        Image(systemName: spec.symbol)
+                            .font(.system(size: PortraitFeedSwipeBottomActionPillLayout.iconOnlySize, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(spec.isActive ? appTintColor : Color.white)
                 if reduceMotion {
                     icon
                 } else {
@@ -1747,8 +1776,14 @@ struct PortraitFeedBottomToolbarButton: View {
         }
     }
     @ViewBuilder private func styledIcon(size: CGFloat) -> some View {
-        let icon = Image(systemName: systemName)
-            .font(.system(size: size, weight: .semibold))
+        let icon = Group {
+            if BiliCoinSymbol.isCoinSymbol(systemName) {
+                BiliCoinIconView(isFilled: systemName == BiliCoinSymbol.filled, size: size)
+            } else {
+                Image(systemName: systemName)
+                    .font(.system(size: size, weight: .semibold))
+            }
+        }
         if isActive {
             if reduceMotion {
                 icon.foregroundStyle(appTintColor)

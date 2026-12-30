@@ -264,7 +264,7 @@ struct DynamicContentRoot: View {
                     pageTitle: activeFeedKind.pageTitle,
                     hasSelectedUP: selectedUP != nil,
                     layoutMode: layoutMode,
-                    visibleLayoutModes: visibleLayoutModes,
+                    visibleLayoutModes: sessionStore.isLoggedIn ? visibleLayoutModes : [],
                     showsUPSearch: sessionStore.isLoggedIn && !sidebarSearchVisible,
                     onSelectLayoutMode: { libraryStore.setDynamicFeedLayoutMode($0) },
                     onSetLayoutModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) },
@@ -280,7 +280,7 @@ struct DynamicContentRoot: View {
             isEnabled: usesRootNavigationToolbar
         )
         .toolbar {
-            if usesRootNavigationToolbar && visibleLayoutModes.count > 1 {
+            if usesRootNavigationToolbar && sessionStore.isLoggedIn && visibleLayoutModes.count > 1 {
                 ToolbarItem(placement: .topBarTrailing) {
                     DynamicLayoutModeMenu(
                         layoutMode: layoutMode, visibleModes: visibleLayoutModes,
