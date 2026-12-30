@@ -2152,8 +2152,20 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let foreignVideo=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/other.m4s?deadline=4100000000")!
         XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:foreignVideo,relay:relay))
         XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:URL(fileURLWithPath:"/tmp/local.mp4"),relay:relay))
+        // After discardExperimentalAudioRoute (as in MacMPVBackend.destroy() / late.discard() before raw fallback/rebuild),
+        // audioReservation is nil so new proof publication is blocked, while retirement & raw-fallback authorization
+        // stay permitted until relay.stop() closes the relay.
+        relay.discardExperimentalAudioRoute(for:ownerWin)
+        XCTAssertFalse(relay.isAliveForAudioOnly)
+        XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL:videoURL,relay:relay,in:[videoURL]))
+        XCTAssertTrue(relay.isAliveForAudioOnlyRetirement)
+        XCTAssertTrue(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:videoURL,relay:relay))
+        XCTAssertTrue(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:videoURL,relay:relay,approvedCandidates:[videoURL]))
+        XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:foreignVideo,relay:relay))
+        XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:URL(fileURLWithPath:"/tmp/local.mp4"),relay:relay))
         relay.stop()
         XCTAssertFalse(relay.isAliveForAudioOnly,"Relay stop must cleanly tear down audio-only loopback listener")
+        XCTAssertFalse(relay.isAliveForAudioOnlyRetirement)
         XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:videoURL,relay:relay))
     }
 

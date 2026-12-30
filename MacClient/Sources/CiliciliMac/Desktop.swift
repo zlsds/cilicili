@@ -904,8 +904,8 @@ nonisolated struct MacRelatedReturnStack {
             lateStrict:MPVAudioStartupPrecheck.readyAudioHandoffEnabled)
         return {
             ownerAllowed() && PlayURLMediaExpiration.isReusable(expirationDate:origin.reusableUntil) &&
-                (relay.authorizesLocalPlaybackURL(videoURL) ||
-                 MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL:videoURL,relay:relay,in:approvedVideoCandidates))
+                MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(
+                    videoURL:videoURL,relay:relay,approvedCandidates:approvedVideoCandidates)
         }
     }
 
