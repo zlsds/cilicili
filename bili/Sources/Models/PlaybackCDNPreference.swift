@@ -1581,7 +1581,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         // parallel probe/native retry queue. Ordering alone cannot enforce this.
         var seen = Set<URL>()
         var tier0Common: [URL] = []
-        var tier1TrustedClean: [(index: Int, url: URL, score: Double)] = []
+        var tier1TrustedClean: [(index: Int, url: URL, score: Double, health: PlaybackCDNRouteHealthSummary)] = []
         var tier2UnprovenClean: [URL] = []
         var tier3DemotedClean: [URL] = []
         var tier4UnprovenMCDN: [URL] = []
@@ -1614,7 +1614,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
             } else if !prefersBackupAudioURL, let normalizedVideoHost, host == normalizedVideoHost {
                 tier0Common.append(url)
             } else if summary.isTrustedCandidate {
-                tier1TrustedClean.append((index, url, summary.score.isFinite ? summary.score : .infinity))
+                tier1TrustedClean.append((index, url, summary.score.isFinite ? summary.score : .infinity, summary))
             } else {
                 tier2UnprovenClean.append(url)
             }
@@ -1624,22 +1624,43 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         // trusted tier. Only automatic ordering may re-rank that tier.
         if !prefersBackupAudioURL, tier1TrustedClean.count > 1 {
             // Pairwise epsilon equality is not transitive. Anchor each tie
-            // group to its lowest exact score, then preserve baseline order.
+            // group to its lowest exact score, then apply secondary keys.
             let byScore = tier1TrustedClean.sorted { lhs, rhs in
                 lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
             }
+            let prefersRegion = !regionalPreference.isAutomatic &&
+                tier1TrustedClean.contains {
+                    regionalPreference.rank($0.url) != Int.max &&
+                        PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health)
+                }
             var ordered: [URL] = []
             ordered.reserveCapacity(byScore.count)
             var first = 0
             while first < byScore.count {
                 let anchor = byScore[first].score
+                let anchorClean = prefersRegion &&
+                    PlaybackCDNRegionalPreference.canPreferCleanHealth(byScore[first].health)
                 var end = first + 1
                 while end < byScore.count {
-                    let score = byScore[end].score
-                    guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= 0.01) else { break }
+                    let next = byScore[end], score = next.score
+                    let band = anchorClean && PlaybackCDNRegionalPreference.canPreferCleanHealth(next.health)
+                        ? PlaybackCDNRegionalPreference.cleanTrustedScoreBand : 0.01
+                    guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= band) else { break }
                     end += 1
                 }
-                ordered += byScore[first..<end].sorted { $0.index < $1.index }.map(\.url)
+                let group = byScore[first..<end]
+                // Preserve exact health ordering across a wider regional band;
+                // only eligible clean routes can trade <=6 score points for geography.
+                let narrowGroup = group.last.map { $0.score == anchor || $0.score - anchor <= 0.01 } ?? true
+                let base = group.sorted { lhs, rhs in
+                    narrowGroup || lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
+                }.map(\.url)
+                if prefersRegion {
+                    let clean = Set(group.filter { PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health) }.map(\.url))
+                    ordered += regionalPreference.preferredCleanOrder(base) { clean.contains($0) }
+                } else {
+                    ordered += base
+                }
                 first = end
             }
             orderedTrustedClean = ordered

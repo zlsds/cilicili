@@ -818,8 +818,12 @@ nonisolated enum MacReferencePlaybackMode {
                     let key=catalog.startupSpeculationIdentity(movie)
                     searchReceipt=DesktopCatalog.ResolvedSearchDetailReceipt(details:details,key:key,account:auth,
                         requestedCID:selected,expiresAt:Date().addingTimeInterval(20),
-                        preflightReservation:nil,viewNetworkWindow:fb.viewNetworkWindow)
-                }else{searchReceipt=nil}
+                        preflightReservation:nil,completedOffMainWBI:fb.completedWBI,
+                        viewNetworkWindow:fb.viewNetworkWindow)
+                }else{
+                    fb.completedWBI?.cancel()
+                    searchReceipt=nil
+                }
             }else if let pgcRoute {
                 let resolved=try await catalog.resolveSearchPGC(route:pgcRoute,expectedAuth:auth)
                 guard cid==nil || cid==resolved.1 else{throw CatalogError.rejected}
