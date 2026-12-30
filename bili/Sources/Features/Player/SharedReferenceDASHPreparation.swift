@@ -302,6 +302,23 @@ nonisolated enum MacAudioPrecheckAdapter{
                     elapsedMs:observation.elapsedMs,status:observation.status,bytes:observation.bytes,phase:observation.phase,
                     headerMs:observation.headerValidatedMs,initializerMs:observation.initializerVerifiedMs)
                 evidence.finish(url,observation.disposition,detail:detail)
+                var row:[String:Any]=[
+                    "event":"audioOpenCandidateV1",
+                    "bvid":plan.manualManifest?.bvid ?? "local",
+                    "mediaGeneration":mediaID.uuidString,
+                    "nativeAttemptID":attempt.uuidString,
+                    "audioRound":audioRound,
+                    "candidateIndex":index,
+                    "phase":observation.phase,
+                    "elapsedMs":Int(observation.elapsedMs.rounded()),
+                    "disposition":MacAudioCandidateDiagnostics.state(observation.disposition).rawValue
+                ]
+                if let status=observation.status{row["status"]=status}
+                if let bytes=observation.bytes{row["bytes"]=bytes}
+                if let headerMs=observation.headerValidatedMs{row["headerMs"]=headerMs}
+                if let initializerMs=observation.initializerVerifiedMs{row["initializerMs"]=initializerMs}
+                for (key,value) in diagnosticProbePlan.fields(for:url){row[key]=value}
+                MacPlaybackDiagLogger.write(row)
                 return observation.disposition
             }
             let trace=SharedAudioProbeTransportTrace(requested:url,rawDeclared:rawDeclared){[traceBVID=plan.manualManifest?.bvid ?? "local"] fields in
@@ -423,6 +440,7 @@ nonisolated enum MacPlaybackDiagLogger{
     private(set) var relay:MPVStableVideoRangeRelay?
     private var prepared: (selection:Selection, anchor:URL?)?
     private var completedAudio:MacAudioPrecheckResult?
+    private var didLogAudioWorkerReady=false
     private var spent=false
     private var retired=false
     private var retainedReceipt:SharedAudioRecoveryVideoRetention.Receipt?
@@ -553,6 +571,12 @@ nonisolated enum MacPlaybackDiagLogger{
         log("videoProducerStarted",round:roundNumber)
         return task
     }
+    private func logAudioWorkerReadyIfNeeded(_ result:MacAudioPrecheckResult) {
+        guard !didLogAudioWorkerReady else{return}
+        didLogAudioWorkerReady=true
+        log("audioWorkerReady",round:roundNumber,extra:["observedProbeCount":result.outcome.probedCount,
+            "exactDenied302Count":result.exactDenied302URLs.count])
+    }
     func collect(observeEarlyAudio:Bool,ownerCurrent:()->Bool,
                  onEarlyAudio:@MainActor (MacAudioPrecheckResult)->SharedRelayStartupExecution.EarlyAudioAction) async
         ->SharedRelayStartupExecution.Joined<MacAudioPrecheckResult> {
@@ -568,19 +592,24 @@ nonisolated enum MacPlaybackDiagLogger{
         case .earlyAudio(let audio):completedAudio=audio
         case .cancelled:break
         }
+        if let audio=completedAudio {
+            logAudioWorkerReadyIfNeeded(audio)
+        }
         log("videoJoin",round:roundNumber)
         return result
     }
     func awaitOwnedAudio(ownerCurrent:()->Bool) async ->MacAudioPrecheckResult? {
         guard !retired,!spent,ownerCurrent(),let audioTask else{return nil}
-        if let completedAudio{return completedAudio}
+        if let completedAudio{
+            logAudioWorkerReadyIfNeeded(completedAudio)
+            return completedAudio
+        }
         let result=await withTaskCancellationHandler{await audioTask.value}onCancel:{audioTask.cancel()}
         guard !retired,!spent,!Task.isCancelled,ownerCurrent() else{
             result.outcome.backupProbeLease?.dispose();result.openAudioProof?.discard();return nil
         }
         completedAudio=result
-        log("audioWorkerReady",round:roundNumber,extra:["observedProbeCount":result.outcome.probedCount,
-            "exactDenied302Count":result.exactDenied302URLs.count])
+        logAudioWorkerReadyIfNeeded(result)
         return result
     }
     func resolveVideo(local:URL?,excluded:Set<URL>,ownerCurrent:Bool,
@@ -977,7 +1006,7 @@ nonisolated enum MacPlaybackDiagLogger{
     let mediaID:UUID
     let nativeGeneration:Int
     private let securityOwner:@Sendable ()->Bool
-    var needsInitialAdmission:Bool {state != .transferred}
+    var needsInitialAdmission:Bool {state == .pending || state == .claimed}
     private init(claim:Claim,mediaID:UUID,generation:Int,securityOwner:@escaping @Sendable()->Bool){
         self.claim=claim;self.ownedRound=claim.round;self.mediaID=mediaID;nativeGeneration=generation;self.securityOwner=securityOwner
     }
@@ -1049,7 +1078,7 @@ nonisolated enum MacPlaybackDiagLogger{
         if let foregroundRetirement {
             reservationOwner.foregroundObservation=ForegroundObservation(name:foregroundRetirement){[weak reservationOwner] in
                 MainActor.assumeIsolated {
-                    if reservationOwner?.retireBeforeNativeTransfer()==true {onForegroundRetired?()}
+                    if reservationOwner?.retireForForegroundInactive()==true {onForegroundRetired?()}
                 }
             }
         }
@@ -1075,6 +1104,20 @@ nonisolated enum MacPlaybackDiagLogger{
         guard state == .claimed,ownedRound===round,securityOwner() else{return false}
         state = .transferred;foregroundObservation=nil;claim=nil;ownedRound=nil
         return true
+    }
+    @discardableResult func retireForForegroundInactive()->Bool {
+        switch state {
+        case .pending:
+            return retireBeforeNativeTransfer()
+        case .claimed:
+            foregroundObservation=nil
+            claim?.audioPresentation?.retire()
+            _=claim?.openAudioReservation?.freeze(deferredWinner:nil)
+            claim?.relay?.discardVideoStartupHandoff()
+            return false
+        case .transferred,.retired:
+            return false
+        }
     }
     @discardableResult func retireBeforeNativeTransfer()->Bool {
         guard state == .pending || state == .claimed else{return false}

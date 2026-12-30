@@ -593,6 +593,7 @@ struct PlayerQualityControlItem: Identifiable {
     func seek(toProgress progress: Double, duration: TimeInterval?) -> TimeInterval?
     func seek(by interval: TimeInterval, from currentTime: TimeInterval, duration: TimeInterval?) -> TimeInterval?
     func scrubLivePreview(toProgress progress: Double, duration: TimeInterval?)
+    func cancelLiveScrubPreview()
     func seekAfterUserScrub(toProgress progress: Double, duration: TimeInterval?) async -> TimeInterval?
     func isTimeBuffered(_ time: TimeInterval) -> Bool
     func snapshot(durationHint: TimeInterval?) -> PlayerPlaybackSnapshot
@@ -633,6 +634,7 @@ extension PlayerRenderingEngine {
     func pauseForUserScrub() { pause() }
     func recoverSurfaceForSeekResume() { recoverSurface() }
     func scrubLivePreview(toProgress _: Double, duration _: TimeInterval?) {}
+    func cancelLiveScrubPreview() {}
     func isTimeBuffered(_: TimeInterval) -> Bool { false }
     func pauseForAppBackground() { pause() }
     func setStandbyPrewarmMode(_ enabled: Bool) {}

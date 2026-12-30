@@ -731,7 +731,10 @@ struct RootTabView: View {
                 actionStore: homeActionStore,
                 launchConfiguration: HomeFeedLaunchConfiguration(
                     autoOpenDetail: shouldAutoOpenDetail, startVideo: startBVID.map(Self.seedVideo),
-                    onVideoSelect: openVideo, onFeedVideoSelect: openHomeFeedVideo,
+                    onVideoSelect: openVideo,
+                    onFeedVideoSelectWithViewModel: { video, mode, sourceViewModel in
+                        openHomeFeedVideo(video, mode: mode, sourceViewModel: sourceViewModel)
+                    },
                     onOpenPortraitStream: { openPortraitSwipeFeed() })
             ).onAppear {
                 if homeViewModelHolder.viewModel == nil {
@@ -997,13 +1000,14 @@ struct RootTabView: View {
         homePortraitFeedOpenGate.cancel()
         recentPlaybackPreloadGate.cancelAdmission()
         AppOrientationLock.restorePortrait()
-        ActivePlaybackCoordinator.shared.stopActivePlayback()
         if InAppMiniPlayerCoordinator.shared.activeSession != nil {
             InAppMiniPlayerCoordinator.shared.close(flushHistory: true)
         }
         if SystemMiniPlayerCoordinator.shared.activeSession != nil {
-            SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
+            SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer(flushHistory: true)
         }
+        ActivePlaybackCoordinator.shared.flushActivePlaybackHistory()
+        ActivePlaybackCoordinator.shared.stopActivePlayback()
         let poppedCount = activeRootNavigationPathCount
         var transaction = Transaction()
         transaction.disablesAnimations = true
@@ -1140,12 +1144,18 @@ struct RootTabView: View {
     }
     /// Taps in the home feed (Issue #78). Only "推荐" honors the home video playback mode; every other entry
     /// point, including "热门", deep links, startup restore and picture-in-picture restore, keeps `openVideo`.
-    func openHomeFeedVideo(_ video: VideoItem, mode: HomeFeedMode) {
+    func openHomeFeedVideo(_ video: VideoItem, mode: HomeFeedMode, sourceViewModel: HomeViewModel? = nil) {
         let playbackMode = dependencies.libraryStore.homeVideoPlaybackMode
+        let resolvedHomeViewModel: HomeViewModel? =
+            sourceViewModel
+            ?? (homeViewModelHolder.viewModel?.mode == mode
+                ? homeViewModelHolder.viewModel
+                : (homeViewModelHolder.viewModel != nil ? dependencies.resolveHomeViewModel(for: mode) : nil))
         guard mode == .recommend, playbackMode != .classic, HomePortraitPlaybackPolicy.isEligible(video),
             HomePortraitPlaybackPolicy.isEligibleEnvironment(
                 window: UIApplication.shared.playbackDetailForegroundKeyWindow),
-            let homeViewModel = homeViewModelHolder.viewModel
+            let homeViewModel = resolvedHomeViewModel,
+            homeViewModel.mode == .recommend
         else {
             openVideo(video)
             return
@@ -1176,7 +1186,7 @@ struct RootTabView: View {
             let ratio = await HomePortraitPlaybackPolicy.resolvedAspectRatio(
                 for: video, preferredQuality: preferredQuality)
             guard gate.consume(token), selectedTab == .home, homeNavigationPath.isEmpty,
-                homePageSelection == .feed(.recommend), homeViewModelHolder.viewModel === homeViewModel,
+                homePageSelection == .feed(.recommend),
                 homeViewModel.mode == .recommend, dependencies.libraryStore.homeVideoPlaybackMode == .automatic
             else { return }
             if HomePortraitPlaybackPolicy.opensPortraitFeed(mode: .automatic, aspectRatio: ratio),

@@ -1628,10 +1628,14 @@ nonisolated enum LivePlaybackWindowDiagnosticPolicy {
             }
         }
     }
-    private func cancelLiveScrubPreview() {
+    func cancelLiveScrubPreview() {
+        let hadLiveScrub = isLiveScrubSeekInFlight || pendingLiveScrubSeekDisplayTime != nil
         liveScrubSeekGeneration &+= 1
         isLiveScrubSeekInFlight = false
         pendingLiveScrubSeekDisplayTime = nil
+        if hadLiveScrub, !isStopped {
+            player.currentItem?.cancelPendingSeeks()
+        }
     }
     func seekAfterUserScrub(toProgress progress: Double, duration: TimeInterval?) async -> TimeInterval? {
         guard !isStopped, player.currentItem != nil else { return nil }

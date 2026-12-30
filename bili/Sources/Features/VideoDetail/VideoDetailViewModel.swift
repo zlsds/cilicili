@@ -436,7 +436,7 @@ extension UIApplication {
     @Published var selectedVideoListenAudioPreferenceKey: String?
     var automaticVideoListenAudioVariantID: String?
     var failedVideoListenAudioVariantIDs = Set<String>()
-    var pendingVideoListenPlaybackIntent, pendingAutomaticPlaybackIntent: Bool?
+    var pendingVideoListenPlaybackIntent, pendingAutomaticPlaybackIntent, pendingPageSwitchPlaybackIntent: Bool?
     var autoPlayRelatedVisitedKeys = Set<String>()
     var playbackCompletionTask: Task<Void, Never>?
     var playbackCompletionTaskToken: UUID?
@@ -491,9 +491,18 @@ extension UIApplication {
     var stablePlayerEndedResetCancellables: Set<AnyCancellable> = []
     @Published var stablePlayerViewModel: PlayerStateViewModel? {
         didSet {
+            if let oldValue, oldValue !== stablePlayerViewModel {
+                ActivePlaybackCoordinator.shared.unregisterHistoryFlushHandler(for: oldValue)
+            }
             playbackSession.replaceActivePlayer(with: stablePlayerViewModel)
             stablePlayerEndedResetCancellables.removeAll()
             if let player = stablePlayerViewModel {
+                ActivePlaybackCoordinator.shared.registerHistoryFlushHandler(for: player) { [weak self, weak player] in
+                    guard let self, let player, self.stablePlayerViewModel === player,
+                        !self.isPlaybackInvalidatedForNavigation
+                    else { return }
+                    self.saveCurrentPlaybackProgressBeforeContentSwitch()
+                }
                 player.isPlayingPublisher
                     .removeDuplicates()
                     .filter { $0 }
@@ -1472,8 +1481,11 @@ extension UIApplication {
             if wantsPlayback {
                 // Native first-frame/failure is the platform's presentation
                 // release; share Mac's bounded starvation deadline.
-                _=await self.waitForPlaybackStartupReleaseBounded(acceptsFailure:true,
+                let release=await self.waitForPlaybackStartupReleaseBounded(acceptsFailure:true,
                     timeoutNanoseconds:MacStartupSidecarGate.deadlineNanoseconds)
+                if release == .firstFrame {
+                    try? await Task.sleep(nanoseconds:150_000_000)
+                }
             }
             guard !Task.isCancelled,!self.isPlaybackInvalidatedForNavigation,
                   self.macReferenceReceipt===reference,reference.isCurrentScope(),
@@ -1490,10 +1502,25 @@ extension UIApplication {
         guard isMacReferenceRoute,!isPlaybackInvalidatedForNavigation,!isPlaybackTerminatedForNavigation else{
             referenceStandby?.playerViewModel.stop(reason:.replacedByAnotherPlayer);return
         }
+        let inFlightReferencePending = activeMacReferencePending
+            ?? (!supersededInitialReferenceReceipt ? playbackOptions.macReferencePending : nil)
+        let previousWantsPlayback: Bool
+        if pendingAutomaticPlaybackIntent != nil || pendingVideoListenPlaybackIntent != nil
+            || stablePlayerViewModel != nil
+        {
+            previousWantsPlayback = currentPlaybackIntent()
+        } else if let inheritedWantsPlayback = inFlightReferencePending?.initialWantsPlayback
+            ?? failedMacReferencePending?.initialWantsPlayback
+            ?? macReferenceReceipt?.initialWantsPlayback
+        {
+            previousWantsPlayback = inheritedWantsPlayback
+        } else {
+            previousWantsPlayback = currentPlaybackIntent()
+        }
         let decision=SharedPlaybackEntryDecision.resolve(
             requestedEntry:target.isPGCEpisode || target.prefersPGCPlaceholder ? .manualPage:nil,
             explicitResume:false,preferredCID:preferredCID,previousBVID:detail.bvid,nextBVID:target.bvid,
-            previousWantsPlayback:currentPlaybackIntent(),autoplay:libraryStore.videoDetailAutoplayEnabled,
+            previousWantsPlayback:previousWantsPlayback,autoplay:libraryStore.videoDetailAutoplayEnabled,
             playbackIntentOverride:pendingAutomaticPlaybackIntent)
         let defaultRate=BiliPlaybackRate(rawValue:libraryStore.defaultPlaybackRate) ?? .x10
         let rate=decision.retainsRate ? (stablePlayerViewModel?.playbackRate ?? defaultRate):defaultRate
@@ -1511,6 +1538,8 @@ extension UIApplication {
         referenceContentSwitchTask?.cancel()
         activeMacReferencePending?.retire()
         activeMacReferencePending=pending
+        failedMacReferencePending=nil;referenceFailureRequiresReopen=false
+        pendingPageSwitchPlaybackIntent=nil
         pendingReferencePortraitStandby=referenceStandby
         pendingReferencePortraitStandbyOwnerID=referenceStandby == nil ? nil:pending.id
         didEnterMacReferenceRoute=true;supersededInitialReferenceReceipt=true

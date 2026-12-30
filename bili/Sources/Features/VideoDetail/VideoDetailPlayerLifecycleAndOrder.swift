@@ -472,6 +472,7 @@ extension VideoDetailViewModel {
         stablePlayerViewModel = playerViewModel
         pendingAutomaticPlaybackIntent = nil
         pendingVideoListenPlaybackIntent = nil
+        pendingPageSwitchPlaybackIntent = nil
         persistVideoListenPlaybackSession(wantsPlayback: shouldAutoplay)
         syncPlayerIdentityRenderStore()
         updateResumeDiagnostics(
@@ -1945,6 +1946,7 @@ extension VideoDetailViewModel {
     }
     private func resetPlaybackRecoveryStateForNavigation() {
         pendingVideoListenPlaybackIntent = nil
+        pendingPageSwitchPlaybackIntent = nil
         cancelVideoListenSleepTimer()
         playbackFallbackMessage = nil
         clearManualPlayVariantSelection()

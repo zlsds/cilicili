@@ -47,6 +47,7 @@ import os
     static let shared = ActivePlaybackCoordinator()
     private weak var activePlayer: PlayerStateViewModel?
     private var registeredPlayers: [ObjectIdentifier: WeakPlayerReference] = [:]
+    private var historyFlushHandlers: [ObjectIdentifier: WeakHistoryFlushHandler] = [:]
     private var activeGeneration = UUID()
     private var displayWakeLifecycleCancellables = Set<AnyCancellable>()
     private var isApplicationActiveForDisplayWake = UIApplication.shared.applicationState == .active
@@ -87,13 +88,39 @@ import os
         registeredPlayers[ObjectIdentifier(player)] = WeakPlayerReference(player)
     }
     func unregister(_ player: PlayerStateViewModel) {
-        registeredPlayers[ObjectIdentifier(player)] = nil
+        let playerID = ObjectIdentifier(player)
+        registeredPlayers[playerID] = nil
+        historyFlushHandlers[playerID] = nil
         if activePlayer === player {
             activePlayer = nil
             activeGeneration = UUID()
             refreshDisplayWake()
         }
         cleanupRegisteredPlayers()
+    }
+    func registerHistoryFlushHandler(for player: PlayerStateViewModel, handler: @escaping @MainActor () -> Void) {
+        cleanupRegisteredPlayers()
+        historyFlushHandlers[ObjectIdentifier(player)] = WeakHistoryFlushHandler(player: player, handler: handler)
+    }
+    func unregisterHistoryFlushHandler(for player: PlayerStateViewModel) {
+        historyFlushHandlers[ObjectIdentifier(player)] = nil
+    }
+    func flushActivePlaybackHistory() {
+        cleanupRegisteredPlayers()
+        guard let player = activePlayer, !player.isTerminated else { return }
+        if let entryID = player.explicitOfflineProgressEntryID {
+            if player.hasPresentedPlayback {
+                OfflineVideoCacheStore.shared.saveExplicitLocalProgress(
+                    entryID: entryID, bvid: player.metricsID,
+                    videoURL: player.videoStreamURL, audioURL: player.audioStreamURL,
+                    time: player.currentTime)
+            }
+            return
+        }
+        if player.saveReferenceHistoryProgress(player.currentTime, duration: player.duration, closing: true) {
+            return
+        }
+        historyFlushHandlers[ObjectIdentifier(player)]?.handler()
     }
     @discardableResult func activate(_ player: PlayerStateViewModel) -> UUID {
         register(player)
@@ -138,12 +165,20 @@ import os
         if let activePlayer, !players.contains(where: { $0 === activePlayer }) { players.append(activePlayer) }
         return players
     }
-    private func cleanupRegisteredPlayers() { registeredPlayers = registeredPlayers.filter { $0.value.player != nil } }
+    private func cleanupRegisteredPlayers() {
+        registeredPlayers = registeredPlayers.filter { $0.value.player != nil }
+        historyFlushHandlers = historyFlushHandlers.filter { $0.value.player != nil }
+    }
 }
 
 private struct WeakPlayerReference {
     weak var player: PlayerStateViewModel?
     init(_ player: PlayerStateViewModel) { self.player = player }
+}
+
+private struct WeakHistoryFlushHandler {
+    weak var player: PlayerStateViewModel?
+    let handler: @MainActor () -> Void
 }
 
 enum PlayerStopReason { case navigation, replacedByAnotherPlayer, deallocated }
