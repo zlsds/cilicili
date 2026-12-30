@@ -2,6 +2,28 @@ import XCTest
 @testable import CiliciliMac
 
 final class Build1154StartupDiagnosticsLedgerTests: XCTestCase {
+    @MainActor func testConfirmedReadyOwnerSurvivesAuthoritativeUnknownCIDBindingOnlyForExactClaimedAction() throws {
+        let now=500.0,owner=UUID(),foreign=UUID()
+        let ledger=StartupTapMeasurementLedger(clock:{now},eventSink:{_ in},notificationCenter:nil)
+        let tap=try XCTUnwrap(ledger.begin(bvid:"BVReady",cid:nil,source:"macCard",at:now,ownerID:owner))
+        XCTAssertFalse(ledger.ownsClaimedPhysicalAction(tap,ownerID:owner,bvid:"BVReady",requestedCID:nil))
+        let claimed=try XCTUnwrap(ledger.claim(bvid:"BVReady",cid:nil,at:now,ownerID:owner))
+        XCTAssertEqual(claimed,tap)
+        XCTAssertTrue(ledger.ownsClaimedPhysicalAction(claimed,ownerID:owner,bvid:"BVReady",requestedCID:nil))
+        XCTAssertTrue(ledger.bind(claimed,bvid:"BVReady",cid:111))
+        XCTAssertTrue(ledger.ownsClaimedPhysicalAction(claimed,ownerID:owner,bvid:"BVReady",requestedCID:nil))
+        XCTAssertTrue(ledger.ownsClaimedPhysicalAction(claimed,ownerID:owner,bvid:"BVReady",requestedCID:111))
+        XCTAssertFalse(ledger.ownsClaimedPhysicalAction(claimed,ownerID:owner,bvid:"BVReady",requestedCID:222))
+        XCTAssertFalse(ledger.ownsClaimedPhysicalAction(claimed,ownerID:foreign,bvid:"BVReady",requestedCID:nil))
+        XCTAssertFalse(ledger.ownsClaimedPhysicalAction(claimed,ownerID:owner,bvid:"BVForeign",requestedCID:nil))
+        ledger.invalidate(claimed,reason:"navigation")
+        XCTAssertFalse(ledger.ownsClaimedPhysicalAction(claimed,ownerID:owner,bvid:"BVReady",requestedCID:nil))
+        let measurement=try XCTUnwrap(ledger.beginConfirmedAdmissionOnly(bvid:"BVReady",cid:nil,at:now,ownerID:owner))
+        let measurementClaim=try XCTUnwrap(ledger.claim(bvid:"BVReady",cid:nil,at:now,ownerID:owner))
+        XCTAssertEqual(measurementClaim,measurement)
+        XCTAssertFalse(ledger.ownsClaimedPhysicalAction(measurementClaim,ownerID:owner,bvid:"BVReady",requestedCID:nil))
+    }
+
 
     @MainActor func testRouteReceiptsNeverClaimAnotherPartOrPhysicalAction() throws {
         var now=500.0
