@@ -266,6 +266,7 @@ nonisolated struct MacRelatedReturnStack {
     @Published var current: Movie?
     @Published var currentDetail:DesktopCatalog.Details?
     @Published var currentCID:Int?
+    let videoShotPreview = MacVideoShotPreviewStore()
     @Published var shelfPanel:ShelfPanel?
     enum ShelfPanel:String {case info, episodes, continued, comments, related}
     @Published var fileTitle: String?
@@ -292,9 +293,13 @@ nonisolated struct MacRelatedReturnStack {
     func updateGesturePreview(_ seconds:Double?){
         guard let seconds,seconds.isFinite,ready,duration>0 else{
             if gesturePreviewSeconds != nil{gesturePreviewSeconds=nil}
+            videoShotPreview.endScrub()
             return
         }
-        gesturePreviewSeconds=max(0,min(seconds,duration))
+        let clamped = max(0,min(seconds,duration))
+        gesturePreviewSeconds = clamped
+        videoShotPreview.updateScrub(
+            bvid: current?.bvid, cid: currentCID, progress: clamped / duration, duration: duration, catalog: catalog)
     }
     @Published var ready = false
     @Published var loadingPlayback = false {
@@ -4959,6 +4964,7 @@ nonisolated struct MacRelatedReturnStack {
         }
     }
     private func resetDetailContent(){
+        videoShotPreview.reset()
         resetSupplemental()
         resetComments()
         resetRelated()
@@ -5933,8 +5939,8 @@ struct BrowserWindow: View {
     @State private var dynamicCommentSubject: MacDynamicCommentSubject?
     @State private var detailTab: MacPlayerDetailTab = .overview
     @State private var isDescriptionExpanded = false
-    @State private var collectionPopover = false
-    @State private var episodesPopover = false
+    @State private var rightInspector = MacRightInspectorStateMachine()
+    @State private var isDiagnosticsSheetPresented = false
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
     @AppStorage(PlayerBottomProgressBarMode.storageKey) private var bottomProgressBarMode=PlayerBottomProgressBarMode.readStored()
     @State private var idleBottomDragging=false
@@ -6407,6 +6413,26 @@ struct BrowserWindow: View {
                 } else if idleBottomDragging || showsIdleBottom {
                     idleBottomProgressBar(fullscreen:fullscreen)
                 }
+                if !blockingError && state.ready {
+                    let showingTransport = activeControlsVisible && !idleBottomDragging
+                    let trackInset = showingTransport ? min(metrics.horizontalEdgeInset, fullscreen ? 32 : 20) : 0
+                    let previewBottom: CGFloat = {
+                        if showingTransport {
+                            if presentedPlayerShelf != nil { return fullscreen ? 196 : 178 }
+                            return fullscreen ? 94 : 80
+                        }
+                        return fullscreen ? 34 : 24
+                    }()
+                    MacSeekPreviewOverlay(
+                        store: state.videoShotPreview,
+                        chapterTimeline: state.chapterTimeline,
+                        isFullscreen: fullscreen,
+                        containerWidth: proxy.size.width,
+                        trackHorizontalInset: trackInset,
+                        bottomClearance: previewBottom
+                    )
+                    .zIndex(6)
+                }
 #else
                 MacPlayerGlassIcon(symbol: state.isPlayerFullscreen ? "arrow.down.right.and.arrow.up.left" :
                     "arrow.up.left.and.arrow.down.right", title: state.isPlayerFullscreen ? "退出播放器全屏" : "播放器全屏") {
@@ -6435,6 +6461,8 @@ struct BrowserWindow: View {
             .onAppear { playerChrome.activity(); playerChrome.setPinned(pinsPlayerChrome) }
             .onDisappear {
                 playerControlsHovered = false; playerTopControlsHovered = false; playerMorePopover = false; manualMenu=false; choices=[]; speedPopover = false; volumePopover = false; playerShelf = nil
+                state.videoShotPreview.endHover()
+                state.videoShotPreview.endScrub()
                 playerChrome.reset()
             }
         }
@@ -6480,10 +6508,17 @@ struct BrowserWindow: View {
                 state.seekUndo.begin(time:state.position,scope:scope)
                 state.editingSeek=true
                 state.sliderValue=progress*state.duration
+                state.videoShotPreview.beginScrub(
+                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                    duration: state.duration, catalog: state.catalog)
             },onScrubChanged:{progress in
                 guard owns(),state.editingSeek,let scope=idleBottomScope,scope==state.seekUndoScope else{return}
                 state.sliderValue=progress*state.duration
+                state.videoShotPreview.updateScrub(
+                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                    duration: state.duration, catalog: state.catalog)
             },onScrubEnded:{progress in
+                state.videoShotPreview.endScrub()
                 guard owns(),state.editingSeek else{idleBottomScope=nil;return}
                 state.editingSeek=false
                 guard let scope=idleBottomScope,scope==state.seekUndoScope else{
@@ -6494,6 +6529,7 @@ struct BrowserWindow: View {
                 state.seekAbsolute(progress*state.duration)
                 playerChrome.activity()
             },onScrubCancelled:{
+                state.videoShotPreview.endScrub()
                 guard state.generation==mediaID else{return}
                 idleBottomScope=nil
                 state.editingSeek=false
@@ -6501,6 +6537,15 @@ struct BrowserWindow: View {
             },onDraggingChanged:{dragging in
                 guard state.generation==mediaID else{return}
                 idleBottomDragging=dragging
+            },onHoverProgressChanged:{progress in
+                guard owns() else { state.videoShotPreview.endHover(); return }
+                if let progress {
+                    state.videoShotPreview.updateHover(
+                        bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                        duration: state.duration, catalog: state.catalog)
+                } else {
+                    state.videoShotPreview.endHover()
+                }
             })
             .environment(\.playerProtectsLandscapeBottomProgress,true)
             .environment(\.colorScheme,.dark)
@@ -6519,6 +6564,19 @@ struct BrowserWindow: View {
                     chapterTitle: state.chapterTimeline?.current(at:state.position)?.title,
                     showsCards: presentedPlayerShelf != nil, onSelect: { selection in
                         speedPopover = false; volumePopover = false; playerMorePopover = false
+                        if !state.isPlayerFullscreen && (selection == .chapters || selection == .episodes) {
+                            playerShelf = nil
+                            let targetPanel: MacRightInspectorPanel = selection == .chapters ? .chapters : .episodes
+                            let hasChapters = state.chapterTimeline?.chapters.isEmpty == false
+                            let hasEpisodes = hasMacEpisodesForInspector
+                            let update = {
+                                rightInspector.toggle(targetPanel, hasChapters: hasChapters, hasEpisodes: hasEpisodes)
+                                if rightInspector.activePanel != .comments { detailTab = .comments }
+                            }
+                            if reduceMotion { update() } else { withAnimation(.easeInOut(duration: 0.18), update) }
+                            playerChrome.activity()
+                            return
+                        }
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                             playerShelf = playerShelf == selection ? nil : selection
                         }; playerChrome.activity()
@@ -6589,15 +6647,32 @@ struct BrowserWindow: View {
                 guard isCurrent() else { return }
                 state.gesturePreviewSeconds = nil; state.sliderValue = progress * state.duration
                 state.editingSeek = true; playerChrome.activity()
+                state.videoShotPreview.beginScrub(
+                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                    duration: state.duration, catalog: state.catalog)
             }, onScrubChanged: { progress in
                 guard isCurrent(), state.editingSeek else { return }
                 state.sliderValue = progress * state.duration
+                state.videoShotPreview.updateScrub(
+                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                    duration: state.duration, catalog: state.catalog)
             }, onScrubEnded: { progress in
+                state.videoShotPreview.endScrub()
                 guard isCurrent(), state.editingSeek else { return }
                 state.editingSeek = false; state.seekAbsolute(progress * state.duration); playerChrome.activity()
             }, onScrubCancelled: {
+                state.videoShotPreview.endScrub()
                 guard state.generation == attempt else { return }
                 state.editingSeek = false; playerChrome.activity()
+            }, onHoverProgressChanged: { progress in
+                guard isCurrent() else { state.videoShotPreview.endHover(); return }
+                if let progress {
+                    state.videoShotPreview.updateHover(
+                        bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                        duration: state.duration, catalog: state.catalog)
+                } else {
+                    state.videoShotPreview.endHover()
+                }
             }, onTogglePlayback: { if isCurrent() { state.togglePlayback(); playerChrome.activity() } },
             onToggleDanmaku: {}, onToggleFullscreen: { state.togglePlayerFullscreen(); playerChrome.activity() },
             seekUndoScope: { isCurrent() ? state.seekUndoScope : nil }, onUndoSeek: { progress in
@@ -6662,7 +6737,7 @@ struct BrowserWindow: View {
                         ForEach(timeline.chapters){ chapter in
                             PlayerNativeShelfChapterCard(chapter:chapter,
                                 isCurrent:timeline.current(at:state.position)?.id==chapter.id,
-                                height:94,showsThumbnail:false,action:{
+                                height:94,showsThumbnail:true,action:{
                                     guard state.generation==mediaID,state.ready,let current=state.chapterTimeline,
                                           current.cid==timeline.cid,let progress=current.progress(for:chapter),
                                           let scope=state.seekUndoScope else{return}
@@ -6670,7 +6745,15 @@ struct BrowserWindow: View {
                                     state.seekUndo.commit(progress:progress,duration:current.duration,scope:scope)
                                     state.seekAbsolute(progress*current.duration)
                                     playerShelf=nil;playerChrome.activity()
-                                },thumbnail:{EmptyView()})
+                                },thumbnail:{
+                                    MacChapterThumbnailView(
+                                        chapter: chapter,
+                                        bvid: movie.bvid,
+                                        cid: timeline.cid,
+                                        catalog: state.catalog,
+                                        store: state.videoShotPreview
+                                    )
+                                })
                         }
                     }
                 }, artwork: { raw, avatar in
@@ -6719,7 +6802,7 @@ struct BrowserWindow: View {
             allowsBackSwipe: (state.current != nil || state.fileTitle != nil) && !state.isPlayerFullscreen
                 && !state.editingSeek && state.gesturePreviewSeconds == nil && state.speedBoostPhase != .boosting
                 && !manualMenu && !speedPopover && !volumePopover && !playerMorePopover
-                && !collectionPopover && !episodesPopover && presentedPlayerShelf == nil,
+                && !isDiagnosticsSheetPresented && presentedPlayerShelf == nil,
             onBackSwipe: {
                 // A native swipe animation can complete just before SwiftUI
                 // rebinds the monitor. Revalidate the actual route owner here.
@@ -6756,13 +6839,16 @@ struct BrowserWindow: View {
             .onChange(of: state.currentCID) { _, _ in
                 playerShelf = nil; manualMenu=false; choices=[]
                 speedPopover = false; volumePopover = false
-                collectionPopover = false; episodesPopover = false
+                isDiagnosticsSheetPresented = false
+                state.videoShotPreview.reset()
                 playerChrome.activity()
             }
             .task(id: state.current?.id) {
                 playerShelf = nil; manualMenu=false; choices=[]
                 speedPopover = false; volumePopover = false
-                collectionPopover = false; episodesPopover = false
+                isDiagnosticsSheetPresented = false
+                rightInspector.resetForNewVideo()
+                state.videoShotPreview.reset()
                 isDescriptionExpanded = UserDefaults.standard.bool(forKey: CiliDetailPreferenceStorage.expandDescription)
                 playerChrome.activity()
                 detailTab = .overview
@@ -6773,6 +6859,37 @@ struct BrowserWindow: View {
                     state.setPanel(.comments)
                 }
             }
+            .sheet(isPresented: $isDiagnosticsSheetPresented) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("播放器网络诊断").font(.headline)
+                        Spacer()
+                        Button("关闭") { isDiagnosticsSheetPresented = false }
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    ScrollView { diagnosticsPane }
+                }
+                .padding(16)
+                .frame(width: 400, height: 360)
+                .environment(\.colorScheme, windowColorScheme)
+            }
+    }
+
+    private var hasMacEpisodesForInspector: Bool {
+        guard let detail = state.currentDetail else { return false }
+        return detail.pgcEpisodes.count > 1
+            || !MacEpisodeListSelection.multiPageItems(from: detail.pages).isEmpty
+            || (detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).count } ?? 0) > 1
+    }
+
+    private func openMacRightInspector(_ panel: MacRightInspectorPanel) {
+        let hasChapters = state.chapterTimeline?.chapters.isEmpty == false
+        let hasEpisodes = hasMacEpisodesForInspector
+        let update = {
+            rightInspector.select(panel, hasChapters: hasChapters, hasEpisodes: hasEpisodes)
+            if rightInspector.activePanel != .comments { detailTab = .comments }
+        }
+        if reduceMotion { update() } else { withAnimation(.easeInOut(duration: 0.18), update) }
     }
 
     private var detailTabs: some View {
@@ -6797,7 +6914,8 @@ struct BrowserWindow: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if let movie = state.current, let url = DesktopCatalog.watchPage(movie) {
                         MacVideoActions(url: url, movie: movie, catalog: state.catalog,
-                            context: state.detailInteractionContext, stat: state.currentDetail?.stat)
+                            context: state.detailInteractionContext, stat: state.currentDetail?.stat,
+                            onOpenDiagnostics: { isDiagnosticsSheetPresented = true })
                             .id(MacDetailInteractionIdentity(bvid: movie.bvid, aid: state.detailAID,
                                 accountEpoch: state.detailInteractionEpoch))
                     }
@@ -6812,7 +6930,6 @@ struct BrowserWindow: View {
                     } else if state.ready {
                         playbackError
                     }
-                    DisclosureGroup("播放器网络诊断") { diagnosticsPane }.font(.callout)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 16)
             }
         }
@@ -6824,67 +6941,13 @@ struct BrowserWindow: View {
             if entries.count > 1 {
                 VStack(alignment: .leading, spacing: 6) {
                     Button {
-                        episodesPopover = false
-                        collectionPopover.toggle()
+                        openMacRightInspector(.episodes)
                     } label: {
                         SharedVideoSelectionHeaderLabel(title: MacEpisodeListSelection.collectionHeaderTitle(for: season))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("打开合集完整列表")
+                    .accessibilityLabel("在右侧面板打开合集完整列表")
                     .accessibilityIdentifier("ui.mac.player.collection.header")
-                    .popover(isPresented: $collectionPopover, arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(MacEpisodeListSelection.collectionHeaderTitle(for: season))
-                                .font(.headline)
-                                .lineLimit(1)
-                                .padding(.horizontal, 4)
-                            ScrollViewReader { proxy in
-                                ScrollView {
-                                    LazyVStack(alignment: .leading, spacing: 2) {
-                                        ForEach(entries, id: \.item.bvid) { entry in
-                                            let selected = MacEpisodeListSelection.isCollectionSelected(
-                                                episodeBVID: entry.item.bvid, currentBVID: currentMovie.bvid)
-                                            Button {
-                                                collectionPopover = false
-                                                if !selected { state.open(Movie(entry.item), userTap: true) }
-                                            } label: {
-                                                HStack(spacing: 8) {
-                                                    Text(entry.title)
-                                                        .font(.callout.weight(selected ? .semibold : .regular))
-                                                        .lineLimit(2)
-                                                        .multilineTextAlignment(.leading)
-                                                    Spacer(minLength: 8)
-                                                    if selected {
-                                                        Image(systemName: "checkmark")
-                                                            .font(.caption.weight(.semibold))
-                                                            .foregroundStyle(.secondary)
-                                                    }
-                                                }
-                                                .padding(.horizontal, 8)
-                                                .padding(.vertical, 6)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .background(
-                                                    selected ? Color.secondary.opacity(0.14) : Color.clear,
-                                                    in: RoundedRectangle(cornerRadius: 6))
-                                                .contentShape(Rectangle())
-                                            }
-                                            .buttonStyle(.plain)
-                                            .accessibilityAddTraits(selected ? .isSelected : [])
-                                            .id(entry.item.bvid)
-                                        }
-                                    }
-                                }
-                                .frame(maxHeight: 340)
-                                .onAppear {
-                                    proxy.scrollTo(currentMovie.bvid, anchor: .center)
-                                }
-                            }
-                        }
-                        .padding(12)
-                        .frame(width: 320)
-                        .environment(\.colorScheme, windowColorScheme)
-                        .accessibilityIdentifier("ui.mac.player.collection.list")
-                    }
                     SharedVideoSelectionRail(items: entries.map { entry in
                         SharedVideoSelectionRailItem(id: entry.item.bvid,title: entry.title,
                             isSelected: MacEpisodeListSelection.isCollectionSelected(
@@ -6903,66 +6966,13 @@ struct BrowserWindow: View {
         if !pages.isEmpty, let movie = state.current {
             VStack(alignment: .leading, spacing: 6) {
                 Button {
-                    collectionPopover = false
-                    episodesPopover.toggle()
+                    openMacRightInspector(.episodes)
                 } label: {
                     SharedVideoSelectionHeaderLabel(title: "分P")
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("打开分P完整列表")
+                .accessibilityLabel("在右侧面板打开分P完整列表")
                 .accessibilityIdentifier("ui.mac.player.episodes.header")
-                .popover(isPresented: $episodesPopover, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("分P")
-                            .font(.headline)
-                            .padding(.horizontal, 4)
-                        ScrollViewReader { proxy in
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(pages) { page in
-                                        let selected = MacEpisodeListSelection.isPageSelected(
-                                            pageCID: page.cid, currentCID: state.currentCID)
-                                        Button {
-                                            episodesPopover = false
-                                            if !selected { state.open(movie, preferredCID: page.cid) }
-                                        } label: {
-                                            HStack(spacing: 8) {
-                                                Text(MacEpisodeListSelection.pageTitle(page))
-                                                    .font(.callout.weight(selected ? .semibold : .regular))
-                                                    .lineLimit(2)
-                                                    .multilineTextAlignment(.leading)
-                                                Spacer(minLength: 8)
-                                                if selected {
-                                                    Image(systemName: "checkmark")
-                                                        .font(.caption.weight(.semibold))
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 6)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .background(
-                                                selected ? Color.secondary.opacity(0.14) : Color.clear,
-                                                in: RoundedRectangle(cornerRadius: 6))
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityAddTraits(selected ? .isSelected : [])
-                                        .id(page.cid)
-                                    }
-                                }
-                            }
-                            .frame(maxHeight: 340)
-                            .onAppear {
-                                if let cid = state.currentCID { proxy.scrollTo(cid, anchor: .center) }
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .frame(width: 300)
-                    .environment(\.colorScheme, windowColorScheme)
-                    .accessibilityIdentifier("ui.mac.player.episodes.list")
-                }
                 SharedVideoSelectionRail(items: pages.map { page in
                     SharedVideoSelectionRailItem(id: page.cid,title: MacEpisodeListSelection.pageTitle(page),
                         isSelected: MacEpisodeListSelection.isPageSelected(pageCID: page.cid,currentCID: state.currentCID))
@@ -7009,9 +7019,11 @@ struct BrowserWindow: View {
     private func commentsPane(split: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !split, state.current != nil { detailTabs }
-            MacVideoComments(state: state, context: state.detailInteractionContext)
-                .id(MacDetailInteractionIdentity(bvid: state.current?.bvid, aid: state.detailAID,
-                    accountEpoch: state.detailInteractionEpoch))
+            MacRightInspectorView(state: state, inspectorState: $rightInspector, split: split) {
+                MacVideoComments(state: state, context: state.detailInteractionContext)
+                    .id(MacDetailInteractionIdentity(bvid: state.current?.bvid, aid: state.detailAID,
+                        accountEpoch: state.detailInteractionEpoch))
+            }
         }.accessibilityIdentifier("ui.mac.player.comments")
     }
 

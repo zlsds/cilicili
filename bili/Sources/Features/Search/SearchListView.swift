@@ -318,9 +318,10 @@ struct SearchListView: View {
                                             .accessibilityHidden(true)
                                     }
                                     Text(item.showName ?? item.keyword).font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
+                                        .foregroundStyle(.primary).lineLimit(2).truncationMode(.tail)
+                                        .multilineTextAlignment(.leading)
                                     Spacer(minLength: 0)
-                                }.padding(.horizontal, 12).frame(
+                                }.padding(.horizontal, 12).padding(.vertical, 8).frame(
                                     maxWidth: .infinity, minHeight: SearchPresentationPolicy.minimumChipHeight,
                                     alignment: .leading
                                 ).background(Color(.secondarySystemGroupedBackground)).clipShape(

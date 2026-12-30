@@ -416,6 +416,79 @@ final class MacVideoDetailTests: XCTestCase {
         XCTAssertFalse(gate.release(a))
     }
 
+    @MainActor func testMacVideoShotRequestAndModelFieldDecoding() async throws {
+        let catalog = try makeCatalog(responses: [
+            "/x/player/videoshot":
+                #"{"code":0,"data":{"img_x_len":10,"img_y_len":10,"img_x_size":160,"img_y_size":90,"image":["//i0.hdslb.com/bfs/videoshot/mac1.jpg"],"index":[0,10,20,30]}}"#
+        ])
+        let auth = catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)
+        let metadata = try await catalog.fetchVideoShot(
+            bvid: bvid, cid: 555, auth: auth, scope: PlaybackCDNRouteHealthScope.current())
+        XCTAssertTrue(metadata.isUsable)
+        let tile = try XCTUnwrap(metadata.tile(for: 20))
+        XCTAssertEqual(tile.sourceURL.absoluteString, "https://i0.hdslb.com/bfs/videoshot/mac1.jpg")
+        XCTAssertEqual(tile.frameIndex, 1)
+        XCTAssertEqual(
+            SharedVideoShotSpriteCropper.cropRect(imageWidth: 1600, imageHeight: 900, tile: tile),
+            CGRect(x: 160, y: 0, width: 160, height: 90))
+        XCTAssertEqual(InteractionURLProtocol.requests.first?.query["bvid"], bvid)
+        XCTAssertEqual(InteractionURLProtocol.requests.first?.query["cid"], "555")
+        XCTAssertEqual(InteractionURLProtocol.requests.first?.query["index"], "1")
+
+        let page = try JSONDecoder.bili.decode(
+            VideoPage.self,
+            from: Data(#"{"cid":555,"page":1,"part":"P1","first_frame":"//i0.hdslb.com/bfs/ff/p1.jpg"}"#.utf8))
+        XCTAssertEqual(page.normalizedFirstFrameURL, "https://i0.hdslb.com/bfs/ff/p1.jpg")
+
+        let vp = try JSONDecoder.bili.decode(
+            VideoViewPoint.self,
+            from: Data(#"{"type":2,"from":12,"to":40,"content":"高亮","imgUrl":"//i0.hdslb.com/bfs/vp/1.jpg"}"#.utf8))
+        XCTAssertEqual(vp.imgURL, "https://i0.hdslb.com/bfs/vp/1.jpg")
+        let chapter = VideoChapterTimeline.Chapter(start: vp.from, end: vp.to, title: vp.content, imgURL: vp.imgURL)
+        XCTAssertEqual(
+            PlayerChapterThumbnailResolution.resolve(chapter: chapter, hasVideoShotContext: true),
+            .officialURL(URL(string: "https://i0.hdslb.com/bfs/vp/1.jpg")!))
+    }
+
+    func testMacRightInspectorStateTransitionsAndFallback() {
+        var machine = MacRightInspectorStateMachine()
+        XCTAssertEqual(machine.activePanel, .comments)
+        XCTAssertEqual(
+            MacRightInspectorStateMachine.availablePanels(hasChapters: true, hasEpisodes: true),
+            [.comments, .chapters, .episodes])
+        XCTAssertEqual(
+            MacRightInspectorStateMachine.availablePanels(hasChapters: false, hasEpisodes: false),
+            [.comments])
+
+        machine.select(.chapters, hasChapters: true, hasEpisodes: true)
+        XCTAssertEqual(machine.activePanel, .chapters)
+        machine.toggle(.chapters, hasChapters: true, hasEpisodes: true)
+        XCTAssertEqual(machine.activePanel, .comments)
+
+        machine.select(.episodes, hasChapters: false, hasEpisodes: true)
+        XCTAssertEqual(machine.activePanel, .episodes)
+        machine.reconcile(hasChapters: false, hasEpisodes: false)
+        XCTAssertEqual(machine.activePanel, .comments)
+
+        machine.select(.chapters, hasChapters: true, hasEpisodes: true)
+        machine.resetForNewVideo()
+        XCTAssertEqual(machine.activePanel, .comments)
+    }
+
+    func testMacSeekPreviewClampingAndChapterTitleResolution() {
+        let nonFullscreen = PlayerSeekPreviewLayoutGeometry.resolve(
+            containerWidth: 640, progress: 0.0, isFullscreen: false, aspectRatio: 16.0 / 9.0,
+            trackLeadingInset: 20, trackTrailingInset: 20, bottomClearance: 80, edgePadding: 10)
+        XCTAssertEqual(nonFullscreen.previewSize, CGSize(width: 128, height: 72))
+        XCTAssertGreaterThanOrEqual(nonFullscreen.centerX - nonFullscreen.cardWidth / 2, 10)
+
+        let rightEdge = PlayerSeekPreviewLayoutGeometry.resolve(
+            containerWidth: 640, progress: 1.0, isFullscreen: true, aspectRatio: 16.0 / 9.0,
+            trackLeadingInset: 32, trackTrailingInset: 32, bottomClearance: 94, edgePadding: 18)
+        XCTAssertEqual(rightEdge.previewSize, CGSize(width: 160, height: 90))
+        XCTAssertLessThanOrEqual(rightEdge.centerX + rightEdge.cardWidth / 2, 640 - 18 + 0.01)
+    }
+
     private enum Login { case guest, missingCSRF, full }
 
     @MainActor private func makeCatalog(responses: [String: String], login: Login = .full) throws -> DesktopCatalog {

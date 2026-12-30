@@ -3135,6 +3135,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     chromeState, context: renderContext, renderState: renderState),
                 speedBoostModel: renderContext.speedBoostModel,
                 seekPreviewModel: renderContext.seekPreviewModel, onUnlockSpeedBoost: speedActions.unlock,
+                chapterTimeline: render.timeline,
                 chapterSnapshotFrame: layout.offeredSplit == nil ? nil : layout.pictureFrame,
                 chapterSnapshotCanvasSize: layout.offeredSplit?.canvasSize,
                 chapterSnapshotAnimation: layout.chapterTiming?.swiftUIAnimation
@@ -3711,20 +3712,39 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 }
             }.videoDetailBelowPlayerSheetDetents(fallback: [.medium, .large]).presentationDragIndicator(.visible)
                 .appSynchronizedSheetAppearance(colorScheme: resolvedLocalSheetColorScheme)
-        }.sheet(item: $presentedChapterSheet, onDismiss: {
-            if presentedChapterPicker != nil {
+        }.appFullWidthVideoSheet(
+            item: $presentedChapterSheet,
+            context: resolvedChapterVideoSheetContext,
+            kind: .mediumOrLarge,
+            anchorsToSplitCommentsColumn: true,
+            splitCommentsAnchorView: state.chapterInlineHost?.splitCommentsAnchorView
+        ) { request in
+            unifiedChapterEpisodeSheet(request)
+        }
+        .onChange(of: presentedChapterSheet?.id) { _, nextID in
+            if nextID == nil, presentedChapterPicker != nil {
                 presentedChapterPicker = nil
                 landscapeChapterMotion.resetImmediate()
             }
-        }) { request in
-            chapterList(request.timeline, commit: request.commit)
-                .padding(.top, 4)
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(24)
-                .presentationContentInteraction(.scrolls)
-                .modifier(VideoChapterSheetDetentsModifier(isLandscape: request.identity.isLandscape))
-                .appSynchronizedSheetAppearance(colorScheme: resolvedLocalSheetColorScheme)
         }
+    }
+    private var resolvedChapterVideoSheetContext: AppVideoSheetContext {
+        if let context = state.chapterInlineHost?.videoSheetContext {
+            return context
+        }
+        let size = UIApplication.shared.playbackDetailForegroundKeyWindow?.bounds.size
+            ?? CGSize(width: 393, height: 852)
+        return AppVideoSheetContext(
+            adaptiveMode: .compactStacked,
+            horizontalSizeClassIsRegular: horizontalSizeClass == .regular,
+            usesDuoFoldedHorizontalBounds: false,
+            usesFullscreenLayout: isLandscape || isPortraitFullscreen,
+            containerWidth: size.width,
+            containerHeight: size.height,
+            playerBottomY: 0,
+            playerCenterX: size.width / 2,
+            videoAspectRatio: videoAspectRatio
+        )
     }
     private var resolvedLocalSheetColorScheme: ColorScheme {
         AppSheetAppearancePolicy.resolvedColorScheme(
@@ -3853,6 +3873,86 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 identity: picker, timeline: timeline, commit: commit)
         })
     }
+    private func unifiedChapterEpisodeSheet(_ request: VideoChapterSheetRequest) -> some View {
+        let video = overlaySnapshot.historyVideo
+        let previewContext = PlayerSeekPreviewContext(bvid: video.bvid, cid: request.timeline.cid)
+        let episodeData = resolvedUnifiedSheetEpisodes(for: video)
+        return VideoDetailUnifiedChapterEpisodeSheet(
+            clock: viewModel.playbackClock,
+            timeline: request.timeline,
+            previewContext: previewContext,
+            loadChapterFrame: { context, time in
+                await seekPreviewModel.chapterFrame(
+                    api: dependencies.api,
+                    context: context,
+                    time: time,
+                    player: viewModel
+                ) {
+                    presentedChapterSheet != nil
+                        && !isUserProgressScrubbing
+                        && !surfaceState.isUserSeeking
+                        && detailViewModel.detail.bvid == context.bvid
+                        && detailViewModel.selectedCID == context.cid
+                }
+            },
+            episodeSectionTitle: episodeData.title,
+            episodeItems: episodeData.items,
+            episodeSections: episodeData.sections,
+            onSelectChapter: { chapter in
+                selectChapter(from: request.timeline, chapter, commit: request.commit)
+            },
+            onSelectEpisode: { item in
+                closeChapterPicker(animated: true)
+                if let selectVideo = item.selectVideo {
+                    if selectVideo.isPGCEpisode {
+                        detailViewModel.selectPgcEpisode(selectVideo)
+                    } else if selectVideo.bvid != detailViewModel.detail.bvid {
+                        detailViewModel.selectUgcSeasonEpisode(selectVideo)
+                    }
+                } else if let page = (video.pages ?? []).first(where: { $0.cid == item.id }),
+                          page.cid != detailViewModel.selectedCID {
+                    detailViewModel.selectPage(page)
+                }
+            },
+            onClose: { closeChapterPicker(animated: true) }
+        )
+    }
+
+    private func resolvedUnifiedSheetEpisodes(
+        for video: VideoItem
+    ) -> (title: String, items: [VideoDetailCompactSelectionItem], sections: [VideoDetailSelectionSection]) {
+        if fullscreenPgcItems.count > 1 {
+            let items = fullscreenPgcItems.enumerated().map { index, ep in
+                VideoDetailCompactSelectionItem(
+                    id: ep.pgcEpisodeID ?? (index + 1),
+                    displayTitle: ep.title,
+                    numberLabel: "第\(index + 1)集",
+                    durationText: ep.duration.map(BiliFormatters.duration),
+                    badgeText: nil,
+                    coverURLString: ep.pic?.normalizedBiliURL(),
+                    isSelected: ep.pgcEpisodeID != nil && ep.pgcEpisodeID == video.pgcEpisodeID,
+                    isSelectable: true,
+                    selectVideo: ep)
+            }
+            return ("分集", items, [])
+        }
+        if let season = video.ugcSeason, season.episodes.count > 1 {
+            let built = VideoDetailUgcSeasonSection.buildSelectionData(season: season, detail: video)
+            return ("合集", built.items, built.sections)
+        }
+        let pages = video.pages ?? []
+        if pages.count > 1 {
+            let items = pages.map { page in
+                VideoDetailCompactSelectionItem(
+                    page: page,
+                    isSelected: page.cid == overlaySnapshot.selectedCID,
+                    fallbackCoverURL: video.pic?.normalizedBiliURL())
+            }
+            return ("分P", items, [])
+        }
+        return ("选集", [], [])
+    }
+
     private func chapterList(_ timeline: VideoChapterTimeline, commit: @escaping (Double) -> Void) -> some View {
         VideoChapterList(clock: viewModel.playbackClock, timeline: timeline, select: {
             selectChapter(from: timeline, $0, commit: commit)
@@ -6028,41 +6128,11 @@ private struct VideoDetailFullscreenShelf: View {
     private func chapterCard(_ chapter: VideoChapterTimeline.Chapter, isCurrent: Bool) -> some View {
         PlayerNativeShelfChapterCard(chapter:chapter,isCurrent:isCurrent,height:height,
             showsThumbnail:true,action:{onChapter(chapter)}) {
-            VideoDetailChapterShelfThumbnail(context:previewContext,time:chapter.start,load:loadChapterFrame)
+            VideoChapterThumbnailView(chapter: chapter, previewContext: previewContext,
+                loadVideoShotFrame: loadChapterFrame)
         }
     }
 
-}
-
-private struct VideoDetailChapterShelfThumbnail: View {
-    private struct Request: Hashable {
-        let context: PlayerSeekPreviewContext
-        let time: TimeInterval
-    }
-    let context: PlayerSeekPreviewContext?
-    let time: TimeInterval
-    let load: @MainActor (PlayerSeekPreviewContext, TimeInterval) async -> UIImage?
-    @State private var loadedRequest: Request? = nil
-    @State private var image: UIImage? = nil
-    private var request: Request? { context.map { Request(context: $0, time: time) } }
-
-    var body: some View {
-        ZStack {
-            BiliMediaPlaceholder(style: .video)
-            if let image, loadedRequest == request, request != nil {
-                Image(uiImage: image).resizable().scaledToFill()
-            }
-        }.task(id: request) {
-            image = nil
-            loadedRequest = nil
-            guard let request, let frame = await load(request.context, request.time), !Task.isCancelled else { return }
-            image = frame
-            loadedRequest = request
-        }.onDisappear {
-            image = nil
-            loadedRequest = nil
-        }.accessibilityHidden(true)
-    }
 }
 
 private struct VideoChapterSheetRequest: Identifiable {
@@ -6070,15 +6140,4 @@ private struct VideoChapterSheetRequest: Identifiable {
     let timeline: VideoChapterTimeline
     let commit: (Double) -> Void
     var id: String { identity.id }
-}
-
-private struct VideoChapterSheetDetentsModifier: ViewModifier {
-    let isLandscape: Bool
-    @ViewBuilder func body(content: Content) -> some View {
-        if isLandscape {
-            content.presentationDetents([.fraction(0.62), .large])
-        } else {
-            content.videoDetailBelowPlayerSheetDetents(fallback: [.medium, .large])
-        }
-    }
 }

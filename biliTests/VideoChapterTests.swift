@@ -314,4 +314,59 @@ final class VideoChapterTests: XCTestCase {
         XCTAssertEqual(motion.phase, .hidden)
         XCTAssertEqual(motion.generation, hiddenGeneration)
     }
+
+    @MainActor func testViewPointDecodesCamelAndSnakeImgURLAndPropagatesToChapterTimeline() throws {
+        let payload = try JSONDecoder().decode(VideoPlayerSubtitlePayload.self, from: Data(#"""
+            {"view_points":[
+                {"type":2,"from":0,"to":60,"content":"第一章","imgUrl":"//i0.hdslb.com/bfs/vp/ch1.jpg"},
+                {"type":2,"from":60,"to":120,"content":"第二章","img_url":"http://i1.hdslb.com/bfs/vp/ch2.jpg"},
+                {"type":2,"from":120,"to":180,"content":"第三章"}
+            ]}
+            """#.utf8))
+        let points = try XCTUnwrap(payload.viewPoints)
+        XCTAssertEqual(points[0].imgURL, "https://i0.hdslb.com/bfs/vp/ch1.jpg")
+        XCTAssertEqual(points[1].imgURL, "https://i1.hdslb.com/bfs/vp/ch2.jpg")
+        XCTAssertNil(points[2].imgURL)
+
+        let store = VideoChapterStore()
+        store.replace(with: points, forCID: 77)
+        let timeline = try XCTUnwrap(store.timeline(forCID: 77, duration: 180))
+        XCTAssertEqual(timeline.chapters[0].imgURL, "https://i0.hdslb.com/bfs/vp/ch1.jpg")
+        XCTAssertEqual(timeline.chapters[1].imgURL, "https://i1.hdslb.com/bfs/vp/ch2.jpg")
+        XCTAssertNil(timeline.chapters[2].imgURL)
+    }
+
+    func testUnifiedChapterEpisodeSheetPlacementNeverCoversPlayerAndAdaptsToIPadWideGrid() {
+        // iPhone / iPad portrait single-column always anchors below the 16:9 player.
+        XCTAssertEqual(
+            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
+                isTwoColumnSplit: false, isFullscreenLayout: false, trigger: .chapterControl),
+            .belowPlayer)
+        XCTAssertEqual(
+            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
+                isTwoColumnSplit: false, isFullscreenLayout: false, trigger: .episodeRail),
+            .belowPlayer)
+
+        // iPad landscape split-column anchors chapter control to right comments column,
+        // and left episode rail to left below-player area (never covering the 16:9 player).
+        XCTAssertEqual(
+            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
+                isTwoColumnSplit: true, isFullscreenLayout: false, trigger: .chapterControl),
+            .splitCommentsColumn)
+        XCTAssertEqual(
+            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
+                isTwoColumnSplit: true, isFullscreenLayout: false, trigger: .episodeRail),
+            .splitPlayerColumn)
+
+        // Wide iPad portrait adopts 2-column thumbnail grid; iPhone stays 1-column; AX stays 1-column.
+        XCTAssertTrue(PlayerChapterEpisodeSheetPlacementPolicy.usesTwoColumnGrid(
+            sheetWidth: 760, isSplitPlayerSelectionSheet: false,
+            isSplitPlayerTwoColumnGridEnabled: false, isAccessibilitySize: false, itemCount: 4))
+        XCTAssertFalse(PlayerChapterEpisodeSheetPlacementPolicy.usesTwoColumnGrid(
+            sheetWidth: 393, isSplitPlayerSelectionSheet: false,
+            isSplitPlayerTwoColumnGridEnabled: false, isAccessibilitySize: false, itemCount: 4))
+        XCTAssertFalse(PlayerChapterEpisodeSheetPlacementPolicy.usesTwoColumnGrid(
+            sheetWidth: 760, isSplitPlayerSelectionSheet: false,
+            isSplitPlayerTwoColumnGridEnabled: false, isAccessibilitySize: true, itemCount: 4))
+    }
 }

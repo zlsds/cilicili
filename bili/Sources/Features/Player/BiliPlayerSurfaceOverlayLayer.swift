@@ -436,6 +436,7 @@ struct BiliPlayerSurfaceOverlayLayer: View {
     let speedBoostModel: PlayerSpeedBoostModel
     let seekPreviewModel: PlayerSeekPreviewModel
     var onUnlockSpeedBoost: (() -> Void)? = nil
+    var chapterTimeline: VideoChapterTimeline? = nil
     var chapterSnapshotFrame: CGRect? = nil
     var chapterSnapshotCanvasSize: CGSize? = nil
     var chapterSnapshotAnimation: Animation? = nil
@@ -474,7 +475,11 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                         .transition(overlayTransition).zIndex(6)
                 }
                 PlayerSeekPreviewOverlayHost(
-                    seekPreviewModel: seekPreviewModel, transition: overlayTransition
+                    seekPreviewModel: seekPreviewModel,
+                    isFullscreen: state.isFullscreenActive || state.presentation == .fullScreen,
+                    bottomClearance: max(0, state.contentInsets.bottom) + state.controlsBottomLift + 42,
+                    chapterTimeline: chapterTimeline,
+                    transition: overlayTransition
                 ).zIndex(6)
                 if let levelIndicator = state.activeLevelIndicator {
                     PlayerDialHUDOverlay(
@@ -660,12 +665,48 @@ private struct PlayerSpeedBoostOverlayHost: View {
 
 private struct PlayerSeekPreviewOverlayHost: View {
     @ObservedObject var seekPreviewModel: PlayerSeekPreviewModel
+    let isFullscreen: Bool
+    let bottomClearance: CGFloat
+    let chapterTimeline: VideoChapterTimeline?
     let transition: AnyTransition
+
     var body: some View {
         if let presentation = seekPreviewModel.presentation {
-            PlayerSeekPreviewOverlay(presentation: presentation)
+            let chapterTitle = PlayerSeekPreviewLayoutGeometry.activeChapterTitle(
+                at: presentation.currentTime, timeline: chapterTimeline)
+            if isFullscreen {
+                PlayerSeekPreviewOverlay(
+                    presentation: presentation,
+                    isCompactNonFullscreen: false,
+                    chapterTitle: chapterTitle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .transition(transition)
+            } else if presentation.isCancelPending {
+                PlayerSeekPreviewOverlay(
+                    presentation: presentation,
+                    isCompactNonFullscreen: true,
+                    chapterTitle: nil)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .transition(transition)
+            } else {
+                GeometryReader { proxy in
+                    let placement = PlayerSeekPreviewLayoutGeometry.resolve(
+                        containerWidth: proxy.size.width,
+                        progress: presentation.progress,
+                        isFullscreen: false,
+                        aspectRatio: presentation.imageAspectRatio,
+                        bottomClearance: bottomClearance)
+                    let leadingInset = max(0, placement.centerX - placement.cardWidth / 2)
+                    PlayerSeekPreviewOverlay(
+                        presentation: presentation,
+                        isCompactNonFullscreen: true,
+                        chapterTitle: chapterTitle)
+                    .padding(.leading, leadingInset)
+                    .padding(.bottom, placement.bottomOffset)
+                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottomLeading)
+                }
+                .transition(transition)
+            }
         }
     }
 }

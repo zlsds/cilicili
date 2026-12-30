@@ -192,7 +192,8 @@ extension VideoDetailCompactSelectionItem {
         let part = page.part?.trimmedNonEmpty ?? ""
         self.init(
             id: page.cid, displayTitle: part.isEmpty ? number : part, numberLabel: number,
-            durationText: page.duration.map(BiliFormatters.duration), badgeText: nil, coverURLString: fallbackCoverURL,
+            durationText: page.duration.map(BiliFormatters.duration), badgeText: nil,
+            coverURLString: page.normalizedFirstFrameURL ?? fallbackCoverURL,
             isSelected: isSelected, isSelectable: true, selectVideo: nil,
             sectionID: sectionID, watchedProgress: watchedProgress)
     }
@@ -457,10 +458,12 @@ struct VideoDetailCompactSelectionSheet: View {
             isReverseOrder: isReverseOrder)
     }
     private var usesTwoColumnGrid: Bool {
-        isSplitPlayerSelectionSheet
-            && isSplitPlayerTwoColumnGridEnabled
-            && !dynamicTypeSize.isAccessibilitySize
-            && displayedItems.count >= 2
+        PlayerChapterEpisodeSheetPlacementPolicy.usesTwoColumnGrid(
+            sheetWidth: sheetWidth,
+            isSplitPlayerSelectionSheet: isSplitPlayerSelectionSheet,
+            isSplitPlayerTwoColumnGridEnabled: isSplitPlayerTwoColumnGridEnabled,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+            itemCount: displayedItems.count)
     }
     private var showsTopBarSearch: Bool {
         VideoDetailSelectionPresentationPolicy.showsInlineSearch(itemCount: items.count)
