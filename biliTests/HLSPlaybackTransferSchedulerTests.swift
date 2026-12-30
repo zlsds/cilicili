@@ -2363,6 +2363,122 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(audioPlan.runnableURLs,[dupA1,audioB,audioC,dupA2])
     }
 
+    func testSF20ProbeAnchorSkipsAlreadyHedgedTimedOutBackupAndPreservesHedgeTelemetry() async throws {
+        // Policy thresholds tightened for 1177.
+        XCTAssertEqual(MPVStableVideoRangeRelayPolicy.videoOpenRangeTrialMaxBudgetSeconds, 0.65)
+        XCTAssertEqual(MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds, 250)
+        XCTAssertEqual(MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeThresholdMilliseconds, 250)
+
+        let primary = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/v.m4s?deadline=4100000000")!
+        let backup1 = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/v.m4s?deadline=4100000000")!
+        let backup2 = URL(string: "https://upos-sz-mirrorhwo1.bilivideo.com/v.m4s?deadline=4100000000")!
+        let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 77)
+        let now = Date()
+
+        // Cold primary with distinct-host backup tightens hedge delay to 100ms; slow-known (>=250ms) also 100ms; fast stays 150ms.
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
+                primaryURL: primary, backupURL: backup1, scope: scope,
+                healthSummary: { host, _ in .empty(host: host) }),
+            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+        var model = PlaybackCDNRouteHealthModel()
+        for i in 0..<3 {
+            model.record(
+                PlaybackCDNRouteHealthSample(
+                    host: primary.host!, networkClass: "wifi", recordedAt: now.addingTimeInterval(-Double(i + 1) * 10),
+                    succeeded: true, isStartup: true, slowStartup: true, buffered: false, startupMilliseconds: 260),
+                scope: scope, now: now)
+            model.record(
+                PlaybackCDNRouteHealthSample(
+                    host: backup1.host!, networkClass: "wifi", recordedAt: now.addingTimeInterval(-Double(i + 1) * 10),
+                    succeeded: true, isStartup: true, slowStartup: false, buffered: false, startupMilliseconds: 130),
+                scope: scope, now: now)
+        }
+        let lookup: (String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary = { h, s in
+            model.summary(host: h, scope: s, now: now)
+        }
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
+                primaryURL: primary, backupURL: backup1, scope: scope, healthSummary: lookup),
+            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+        XCTAssertEqual(
+            MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
+                primaryURL: backup1, backupURL: backup2, scope: scope, healthSummary: lookup),
+            MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds)
+
+        // nextSequentialBackupURL skips already-attempted hedged backup URL and prefers unattempted distinct host.
+        XCTAssertNil(MPVStableVideoRangeRelay.nextSequentialBackupURL(
+            primaryURL: primary, approvedURLs: [primary, backup1],
+            attemptedURLs: [primary, backup1], isAutomaticSelection: true))
+        XCTAssertEqual(MPVStableVideoRangeRelay.nextSequentialBackupURL(
+            primaryURL: primary, approvedURLs: [primary, backup1, backup2],
+            attemptedURLs: [primary, backup1], isAutomaticSelection: true), backup2)
+        XCTAssertEqual(MPVStableVideoRangeRelay.nextSequentialBackupURL(
+            primaryURL: primary, approvedURLs: [primary, backup1],
+            attemptedURLs: [primary], isAutomaticSelection: true), backup1)
+
+        // Preconnect guard skips unit tests, offline, low-data, and conservative mode.
+        XCTAssertTrue(MPVRelaySharedSessionPool.shouldPreconnectObservedOrigins(
+            isRunningUnitTests: false, networkUnavailable: false, isLowDataModeEnabled: false, prefersConservativePlayback: false))
+        XCTAssertFalse(MPVRelaySharedSessionPool.shouldPreconnectObservedOrigins(
+            isRunningUnitTests: true, networkUnavailable: false, isLowDataModeEnabled: false, prefersConservativePlayback: false))
+        XCTAssertFalse(MPVRelaySharedSessionPool.shouldPreconnectObservedOrigins(
+            isRunningUnitTests: false, networkUnavailable: true, isLowDataModeEnabled: false, prefersConservativePlayback: false))
+        XCTAssertFalse(MPVRelaySharedSessionPool.shouldPreconnectObservedOrigins(
+            isRunningUnitTests: false, networkUnavailable: false, isLowDataModeEnabled: true, prefersConservativePlayback: false))
+        XCTAssertFalse(MPVRelaySharedSessionPool.shouldPreconnectObservedOrigins(
+            isRunningUnitTests: false, networkUnavailable: false, isLowDataModeEnabled: false, prefersConservativePlayback: true))
+
+        // Live SF-20 regression: when [primary, backup1] both hang past the 0.65s open-range trial,
+        // probeAnchor MUST NOT serially re-probe backup1 again and MUST preserve hedgeDelay telemetry.
+        let generation = await settledNetworkGeneration()
+        let expiry = Date(timeIntervalSince1970: 4_100_000_000)
+        let relayScope = MPVStableVideoRangeRelayScope(
+            sessionID: "sf20-regression-\(UUID().uuidString)",
+            accountScope: "test-account",
+            representationID: "id=80;codecs=avc1;bw=2000000",
+            approvedURLs: [primary, backup1],
+            isAutomaticSelection: true)
+        let requestCounts = OSAllocatedUnfairLock(initialState: [URL: Int]())
+        struct CountingStallTransport: HLSRemoteRangeTransport {
+            let counts: OSAllocatedUnfairLock<[URL: Int]>
+            let fixture: VideoHandoffFixture
+            func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+                if let url = request.url { counts.withLock { $0[url, default: 0] += 1 } }
+                return fixture.start(request: request)
+            }
+            func startParked(request: URLRequest, maximumBytes: Int) -> (any HLSRemoteRangeTransportStream)? {
+                if let url = request.url { counts.withLock { $0[url, default: 0] += 1 } }
+                return fixture.startParked(request: request, maximumBytes: maximumBytes)
+            }
+        }
+        let stallFixture = VideoHandoffFixture(payload: Data(repeating: 1, count: 4096), failure: .stallHeader)
+        let auth = MPVVideoOpenRangeHandoff.Authorization(
+            networkGeneration: generation, reusableUntil: expiry,
+            isCurrent: { true }, isSecurityOwnerCurrent: { true })
+        let relay = try MPVStableVideoRangeRelay(
+            scope: relayScope,
+            httpHeaders: [:],
+            transport: CountingStallTransport(counts: requestCounts, fixture: stallFixture),
+            experimentalVideoAuthorization: auth)
+        defer { relay.stop() }
+        do {
+            _ = try await relay.start()
+            XCTFail("Expected stalled [primary, backup1] open-range trial to fail without serial re-probe")
+        } catch {
+            // Expected timeout failure.
+        }
+        let observedCounts = requestCounts.withLock { $0 }
+        XCTAssertEqual(observedCounts[primary], 1, "Primary must not be re-probed after open-range trial timeout")
+        XCTAssertEqual(observedCounts[backup1], 1, "SF-20: already-hedged timed-out backup must NEVER be serially re-probed")
+        let snap = relay.telemetrySnapshot
+        XCTAssertTrue(
+            snap.hedgeTelemetry.backupTriggerReason.hasPrefix("hedgeDelay"),
+            "SF-20: hedgeTelemetry must preserve real hedgeDelay trigger, got \(snap.hedgeTelemetry.backupTriggerReason)")
+        XCTAssertNotEqual(snap.hedgeTelemetry.backupTriggerReason, "sequentialAfterPrimaryFailure")
+        XCTAssertEqual(snap.hedgeTelemetry.backupCancelReason, "budgetExpired")
+    }
+
     func testSingleOpenAudioAdmitsPermittedPartnerRedirectAndResumesPostAcceptance() async throws {
         let url=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio.m4s?deadline=4100000000")!
         let partnerURL=URL(string:"https://edge-01.yirujs.com/audio.m4s?deadline=4100000000")!

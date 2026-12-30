@@ -148,4 +148,83 @@ final class VideoDetailRelatedPaginationTests: XCTestCase {
         XCTAssertTrue(engine.hasMore)
         XCTAssertFalse(engine.isExhausted)
     }
+
+    func testMergeIntoBufferedPoolPreservesVisibleRowsAndEnrichesPagination() {
+        var engine = VideoDetailRelatedPaginationEngine()
+        engine.applyInitialPool((1...6).map { makeVideo("BV1vis\($0)") }, currentBVID: "BV1cur")
+        XCTAssertEqual(engine.displayed.map(\.bvid), (1...6).map { "BV1vis\($0)" })
+        XCTAssertFalse(engine.hasMore)
+
+        // Background refresh brings overlapping + unseen items: visible top 6 stay untouched, unseen go into bufferedPool.
+        let added = engine.mergeIntoBufferedPool(
+            [makeVideo("BV1vis2"), makeVideo("BV1fresh1"), makeVideo("BV1vis5"), makeVideo("BV1fresh2")],
+            currentBVID: "BV1cur")
+        XCTAssertEqual(added, 2)
+        XCTAssertEqual(engine.displayed.map(\.bvid), (1...6).map { "BV1vis\($0)" })
+        XCTAssertEqual(engine.bufferedPool.map(\.bvid), ["BV1fresh1", "BV1fresh2"])
+        XCTAssertTrue(engine.hasMore)
+
+        // Even when engine was reset (e.g. fallback list visibly shown), mergeIntoBufferedPool preserves visible rows.
+        var fallbackEngine = VideoDetailRelatedPaginationEngine()
+        let visibleFallback = (1...4).map { makeVideo("BV1fb\($0)") }
+        let addedAfterFallback = fallbackEngine.mergeIntoBufferedPool(
+            [makeVideo("BV1fb1"), makeVideo("BV1newA"), makeVideo("BV1newB")],
+            currentBVID: "BV1cur",
+            visibleDisplayed: visibleFallback)
+        XCTAssertEqual(addedAfterFallback, 2)
+        XCTAssertEqual(fallbackEngine.displayed.map(\.bvid), visibleFallback.map(\.bvid))
+        XCTAssertEqual(fallbackEngine.bufferedPool.map(\.bvid), ["BV1newA", "BV1newB"])
+    }
+
+    @MainActor
+    func testApplyCachedRelatedShortCacheReturnsMissAndBackgroundRefreshDoesNotReplaceVisibleRows() async {
+        let dependencies = AppDependencies()
+        let seedShort = makeVideo("BV1shortCacheTest1177")
+        let shortVM = VideoDetailViewModel(
+            seedVideo: seedShort, api: dependencies.api, libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+
+        // < 6 filtered cached items must return .miss without rendering a short list or flipping .loaded -> .loading.
+        let shortCached = (1...4).map { makeVideo("BV1sc\($0)") }
+        await VideoPreloadCenter.shared.storeRelatedVideos(shortCached, for: seedShort.bvid, api: dependencies.api)
+        let shortResult = await shortVM.applyCachedRelatedVideosIfAvailable(bvid: seedShort.bvid)
+        XCTAssertEqual(shortResult, .miss)
+        XCTAssertTrue(shortVM.related.isEmpty)
+        XCTAssertEqual(shortVM.relatedState, .idle)
+
+        // >= 6 filtered cached items render once as .loaded and NEVER flip back to .loading.
+        let seedFull = makeVideo("BV1fullCacheTest1177")
+        let fullVM = VideoDetailViewModel(
+            seedVideo: seedFull, api: dependencies.api, libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        let fullCached = (1...6).map { makeVideo("BV1fc\($0)") }
+        await VideoPreloadCenter.shared.storeRelatedVideos(fullCached, for: seedFull.bvid, api: dependencies.api)
+        let fullResult = await fullVM.applyCachedRelatedVideosIfAvailable(bvid: seedFull.bvid)
+        fullVM.cancelRelatedRefreshTask()
+        XCTAssertEqual(fullResult, .appliedSufficient)
+        XCTAssertEqual(fullVM.relatedState, .loaded)
+        XCTAssertEqual(fullVM.related.map(\.bvid), (1...6).map { "BV1fc\($0)" })
+        XCTAssertFalse(fullVM.relatedRenderStore.hasMore)
+
+        // Background refresh merges unseen items into pagination pool without replacing visible top 6 rows.
+        fullVM.mergeBackgroundRefreshedRelatedVideos(
+            [makeVideo("BV1fc1"), makeVideo("BV1bgNew1"), makeVideo("BV1bgNew2")])
+        XCTAssertEqual(fullVM.related.map(\.bvid), (1...6).map { "BV1fc\($0)" })
+        XCTAssertEqual(fullVM.relatedState, .loaded)
+        XCTAssertTrue(fullVM.relatedRenderStore.hasMore)
+
+        // "查看更多" reveals the newly merged background items smoothly.
+        fullVM.loadMoreRelatedIfNeeded()
+        XCTAssertEqual(
+            fullVM.related.map(\.bvid),
+            ["BV1fc1", "BV1fc2", "BV1fc3", "BV1fc4", "BV1fc5", "BV1fc6", "BV1bgNew1", "BV1bgNew2"])
+
+        // When related is empty, mergeBackgroundRefreshedRelatedVideos populates it normally.
+        let emptyVM = VideoDetailViewModel(
+            seedVideo: makeVideo("BV1emptyBgTest1177"), api: dependencies.api, libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        emptyVM.mergeBackgroundRefreshedRelatedVideos((1...7).map { makeVideo("BV1eb\($0)") })
+        XCTAssertEqual(emptyVM.related.map(\.bvid), (1...6).map { "BV1eb\($0)" })
+        XCTAssertEqual(emptyVM.relatedState, .loaded)
+    }
 }

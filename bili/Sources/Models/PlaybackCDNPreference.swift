@@ -944,8 +944,13 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             let entries = slice.enumerated().map { idx, url -> (index: Int, url: URL, tier: Int, score: Double, health:PlaybackCDNRouteHealthSummary) in
                 let host = (url.host ?? "").lowercased()
                 let summary = lookupHealth(url)
+                let isObservedSlow = summary.averageStartupMilliseconds.map {
+                    $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+                } ?? false
                 let tier: Int
-                if normalizedFailedHosts.contains(host) || redirectDemotedHosts.contains(host) || summary.isDegraded {
+                if normalizedFailedHosts.contains(host) || redirectDemotedHosts.contains(host)
+                    || summary.isDegraded || isObservedSlow
+                {
                     tier = 2
                 } else if summary.isTrustedCandidate {
                     tier = 0
@@ -1023,9 +1028,14 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 preferredHostMissing = matchedAll.isEmpty
                 let isHealthy: (URL) -> Bool = { url in
                     let host = (url.host ?? "").lowercased()
+                    let summary = lookupHealth(url)
+                    let isObservedSlow = summary.averageStartupMilliseconds.map {
+                        $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+                    } ?? false
                     return !normalizedFailedHosts.contains(host)
                         && !redirectDemotedHosts.contains(host)
-                        && !lookupHealth(url).isDegraded
+                        && !summary.isDegraded
+                        && !isObservedSlow
                 }
                 let healthyMatchedClean = matchedClean.filter(isHealthy)
                 let matchedCleanHasTrusted = healthyMatchedClean.contains { lookupHealth($0).isTrustedCandidate }

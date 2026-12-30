@@ -596,6 +596,18 @@ nonisolated enum MacReferencePlaybackMode {
         let history=SharedReferenceHistoryCoordinator()
         let foregroundNotification=effectiveForegroundRetirementNotification
         let isAppActiveAtStart=UIApplication.shared.applicationState == .active
+        if PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
+            wantsPlayback: wantsPlayback,
+            isAppActive: isAppActiveAtStart,
+            hasOtherActivePlayback: ActivePlaybackCoordinator.shared.currentActivePlayer()?.isPictureInPictureActive == true)
+        {
+            PlaybackAudioSession.shared.prewarmIfNeeded { [weak ownerAuthority] in
+                ownerAuthority?.isLive == true && UIApplication.shared.applicationState == .active
+            }
+        }
+        if isAppActiveAtStart {
+            MPVRelaySharedSessionPool.preconnectObservedHealthyOrigins(scope: .current())
+        }
         let offMainFence=OffMainStartupFence(foregroundActive:isAppActiveAtStart,
             foregroundRetirement:foregroundNotification)
         activeOwner=owner;activeEnginePreference=enginePreference;activeAuthority=ownerAuthority

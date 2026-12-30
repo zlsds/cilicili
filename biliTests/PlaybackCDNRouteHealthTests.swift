@@ -87,10 +87,16 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         }
         XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: later).first, urls[1])
         let recoveryTime = later.addingTimeInterval(60)
-        model.record(sample(hosts[0], minutesAgo: -1, startupMs: 320), now: recoveryTime)
+        // Marginal >= 250ms startups must NOT clear degradation / trigger recovery.
+        model.record(sample(hosts[0], minutesAgo: -1, startupMs: 300), now: recoveryTime)
+        model.record(sample(hosts[0], minutesAgo: -2, startupMs: 310), now: recoveryTime)
         XCTAssertEqual(
             model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: recoveryTime).first, urls[1])
-        model.record(sample(hosts[0], minutesAgo: -2, startupMs: 320), now: recoveryTime)
+        // Two genuinely fast (< 250ms) startups recover the primary.
+        model.record(sample(hosts[0], minutesAgo: -3, startupMs: 180), now: recoveryTime)
+        XCTAssertEqual(
+            model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: recoveryTime).first, urls[1])
+        model.record(sample(hosts[0], minutesAgo: -4, startupMs: 175), now: recoveryTime)
         XCTAssertEqual(
             model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: recoveryTime).first, urls[0])
         var stale = PlaybackCDNRouteHealthModel()
@@ -143,6 +149,70 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         XCTAssertFalse(wifi.host.contains("sign"))
         store.resetForTesting()
         XCTAssertEqual(store.summary(host: hosts[0], networkClass: "wifi", now: now).trustedSamples, 0)
+    }
+
+    func testLatencyOutweighsSampleVolumeAndObservedSlowHostNeverPinsAboveCleanMirrors() {
+        let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 42)
+        let slowCos = "upos-sz-mirrorcos.bilivideo.com"
+        let fastHw = "upos-sz-mirrorhw.bilivideo.com"
+        let cleanUnobserved = "upos-sz-mirrorhwo1.bilivideo.com"
+        let sparseSlowEst = "upos-sz-estgoss.bilivideo.com"
+        var model = PlaybackCDNRouteHealthModel()
+
+        // 12 clean-but-240ms samples vs 3 clean 120ms samples: real latency beats sample volume.
+        for i in 0..<12 {
+            model.record(sample(slowCos, minutesAgo: Double(i + 1), startupMs: 240, slow: false), scope: scope, now: now)
+        }
+        for i in 0..<3 {
+            model.record(sample(fastHw, minutesAgo: Double(i + 1), startupMs: 120, slow: false), scope: scope, now: now)
+        }
+        let cos240Summary = model.summary(host: slowCos, scope: scope, now: now)
+        let hw120Summary = model.summary(host: fastHw, scope: scope, now: now)
+        XCTAssertLessThan(hw120Summary.score, cos240Summary.score)
+
+        // Observed-slow host (>= 250ms, even with only 2 samples so not degraded) must NOT pin above clean unobserved mirrors.
+        for i in 0..<2 {
+            model.record(sample(sparseSlowEst, minutesAgo: Double(i + 1), startupMs: 310, slow: true), scope: scope, now: now)
+        }
+        let lookup: (String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary = { host, s in
+            model.summary(host: host, scope: s, now: self.now)
+        }
+        let plan = MPVDeclaredAutoRoutePlan.resolve(
+            primary: url(sparseSlowEst),
+            backups: [url(cleanUnobserved), url(fastHw)],
+            requestedPreference: .automatic,
+            scope: scope,
+            healthSummary: lookup,
+            isCellularNetwork: false,
+            excludeBiliMCDN: true,
+            now: now)
+        XCTAssertEqual(plan.orderedURLs, [url(fastHw), url(cleanUnobserved), url(sparseSlowEst)])
+    }
+
+    func testTopHealthyPreconnectOriginsReturnsFastObservedUPOSHostsOnly() {
+        let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 55)
+        let otherScope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 56)
+        var model = PlaybackCDNRouteHealthModel()
+
+        // No observed history -> empty (no hardcoded magic origins).
+        XCTAssertTrue(model.topHealthyPreconnectOrigins(scope: scope, limit: 3, now: now).isEmpty)
+
+        // Fast healthy UPOS hosts, plus slow, failed, and MCDN hosts that must be excluded.
+        model.record(sample("upos-sz-mirrorhw.bilivideo.com", minutesAgo: 1, startupMs: 132), scope: scope, now: now)
+        model.record(sample("upos-sz-mirrorhwo1.bilivideo.com", minutesAgo: 1, startupMs: 150), scope: scope, now: now)
+        model.record(sample("upos-sz-mirrorali.bilivideo.com", minutesAgo: 1, startupMs: 170), scope: scope, now: now)
+        model.record(sample("upos-sz-mirrorbd.bilivideo.com", minutesAgo: 1, startupMs: 210), scope: scope, now: now)
+        model.record(sample("upos-sz-mirrorcos.bilivideo.com", minutesAgo: 1, startupMs: 280, slow: true), scope: scope, now: now)
+        model.record(sample("upos-sz-estgoss.bilivideo.com", minutesAgo: 1, succeeded: false, startupMs: 120), scope: scope, now: now)
+        model.record(sample("xy11x22.mcdn.bilivideo.cn", minutesAgo: 1, startupMs: 90), scope: scope, now: now)
+
+        let top3 = model.topHealthyPreconnectOrigins(scope: scope, limit: 3, now: now)
+        XCTAssertEqual(top3.map(\.absoluteString), [
+            "https://upos-sz-mirrorhw.bilivideo.com/",
+            "https://upos-sz-mirrorhwo1.bilivideo.com/",
+            "https://upos-sz-mirrorali.bilivideo.com/",
+        ])
+        XCTAssertTrue(model.topHealthyPreconnectOrigins(scope: otherScope, limit: 3, now: now).isEmpty)
     }
 
     private func addSamples(

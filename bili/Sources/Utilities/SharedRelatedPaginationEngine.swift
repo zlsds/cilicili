@@ -70,6 +70,40 @@ nonisolated struct VideoDetailRelatedPaginationEngine: Sendable {
         }
     }
 
+    /// Non-destructively merges background-refreshed candidates into `bufferedPool` without
+    /// replacing or shifting already-visible `displayed` rows. Returns the number of newly
+    /// buffered items added.
+    @discardableResult
+    mutating func mergeIntoBufferedPool(
+        _ candidates: [VideoItem],
+        currentBVID bvid: String,
+        visibleDisplayed: [VideoItem] = []
+    ) -> Int {
+        let normalizedCurrent = bvid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentBVID.isEmpty, currentBVID != normalizedCurrent {
+            return 0
+        }
+        if currentBVID.isEmpty {
+            currentBVID = normalizedCurrent
+        }
+        if !normalizedCurrent.isEmpty { seenBVIDs.insert(normalizedCurrent) }
+        if displayed.isEmpty, !visibleDisplayed.isEmpty {
+            displayed = visibleDisplayed
+            for video in visibleDisplayed {
+                let id = video.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty { seenBVIDs.insert(id) }
+            }
+        }
+        var added = 0
+        for video in candidates {
+            let id = video.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seenBVIDs.insert(id).inserted else { continue }
+            bufferedPool.append(video)
+            added += 1
+        }
+        return added
+    }
+
     @discardableResult
     mutating func loadNextBatch() -> Int {
         guard !displayed.isEmpty, !bufferedPool.isEmpty else { return 0 }

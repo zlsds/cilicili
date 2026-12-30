@@ -675,5 +675,107 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
             nativeAt: armedAt,
             observationSource: "positionCacheSignal"))
     }
+
+    func testStartupTapPositionSignalUnthrottledAndNativeQualifierDirectGateArm() {
+        // Active startup tap window does not throttle back-to-back time-pos signals with 1/30s.
+        XCTAssertEqual(MPVStartupTapPositionSignal.minimumSignalInterval, 0)
+        let attempt = UUID()
+        let t0: CFTimeInterval = 1_000.0
+        var signal = MPVStartupTapPositionSignal(attempt: attempt, expiresAt: t0 + 30)
+        signal.record(at: t0 + 0.004)
+        XCTAssertEqual(signal.claim(now: t0 + 0.004), attempt)
+        XCTAssertTrue(signal.acknowledge(attempt))
+        signal.record(at: t0 + 0.009) // +5ms (< 33.3ms) must claim immediately during startup window.
+        XCTAssertEqual(signal.claim(now: t0 + 0.009), attempt)
+
+        // Native-queue recheck schedule mirrors Mac [8, 8, 8, 12, 14] ms.
+        XCTAssertEqual(MPVNativeStartupTapQualifier.recheckDelaysMs, [8, 8, 8, 12, 14])
+
+        // Native qualifier arms MPVStartupTapPresentationGate directly on the exact monotonic nativeAt.
+        let intent = StartupTapIntent(id: UUID(), bvid: "BV17x411w7KC", cid: 111, at: t0, source: "macLink")
+        let gate = MPVStartupTapPresentationGate(attempt: attempt)
+        let context = MPVNativeStartupTapContext(
+            intent: intent,
+            attempt: attempt,
+            generation: 7,
+            seek: 0,
+            expiresAt: t0 + 30,
+            gate: gate)
+        var qualifier = MPVNativeStartupTapQualifier()
+        qualifier.begin(context)
+        XCTAssertTrue(qualifier.isActive)
+
+        // Must not arm while paused, unconfigured, or before playback restart / audio ready.
+        XCTAssertNil(qualifier.observe(
+            position: 0.0, generation: 7, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: t0 + 0.10, source: "nativeTimePos"))
+        qualifier.videoReconfigured = true
+        qualifier.videoWidth = 1920
+        qualifier.videoHeight = 1080
+        qualifier.sawPlaybackRestart = true
+        qualifier.isPaused = false
+        qualifier.isCoreIdle = false
+        qualifier.isPausedForCache = false
+
+        // Audio not ready -> still blocked.
+        XCTAssertNil(qualifier.observe(
+            position: 0.0, generation: 7, fileLoaded: true, audioReady: false,
+            seekPending: false, seekEpoch: 0, at: t0 + 0.11, source: "nativeTimePos"))
+
+        // First ready observation seeds baseline without arming.
+        XCTAssertNil(qualifier.observe(
+            position: 0.0, generation: 7, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: t0 + 0.12, source: "nativeRestart"))
+        XCTAssertFalse(gate.isArmed)
+
+        // Non-monotonic timestamp is rejected.
+        XCTAssertNil(qualifier.observe(
+            position: 0.016, generation: 7, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: t0 + 0.12, source: "nativePoll"))
+        XCTAssertFalse(gate.isArmed)
+
+        // Subsequent strictly advancing position arms gate with exact monotonic nativeAt (never backdated).
+        let advanceAt = t0 + 0.128
+        let armed = qualifier.observe(
+            position: 0.016, generation: 7, fileLoaded: true, audioReady: true,
+            seekPending: false, seekEpoch: 0, at: advanceAt, source: "nativePoll")
+        XCTAssertEqual(armed?.armedAt, advanceAt)
+        XCTAssertEqual(armed?.nativeAt, advanceAt)
+        XCTAssertEqual(armed?.observationSource, "nativePoll")
+        XCTAssertTrue(gate.isArmed)
+        XCTAssertFalse(qualifier.isActive)
+
+        // StartupDrawableQualification.acceptsDrawable contract remains intact.
+        XCTAssertNil(gate.evaluatePresentation(presentedAt: advanceAt - 0.001, observedAt: advanceAt + 0.005))
+        let claim = gate.evaluatePresentation(presentedAt: advanceAt + 0.008, observedAt: advanceAt + 0.009)
+        XCTAssertEqual(claim?.context.armedAt, advanceAt)
+        XCTAssertTrue(gate.isClaimed)
+    }
+
+    func testIOSAudioBufferOptionLazyScaletempo2AndAudioSessionPrewarmGuard() {
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.08")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioFilterOption, "scaletempo2=max-speed=4.0")
+
+        // Default 1.0x skips mounting scaletempo2 at startup; non-1.0x applies it lazily.
+        XCTAssertFalse(MPVPlayerRenderingEngine.requiresAudioTimeStretchFilter(for: 1.0))
+        XCTAssertFalse(MPVPlayerRenderingEngine.requiresAudioTimeStretchFilter(for: 1.0005))
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioFilterValue(for: 1.0), "")
+        for speed in [0.5, 0.75, 1.25, 1.5, 2.0, 3.0, 4.0] {
+            XCTAssertTrue(MPVPlayerRenderingEngine.requiresAudioTimeStretchFilter(for: speed))
+            XCTAssertEqual(MPVPlayerRenderingEngine.audioFilterValue(for: speed), "scaletempo2=max-speed=4.0")
+        }
+
+        // Foreground AVAudioSession prewarm guard: only active foreground autoplay without interrupting other playback.
+        XCTAssertTrue(PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
+            wantsPlayback: true, isAppActive: true, isRunningUnitTests: false, hasOtherActivePlayback: false))
+        XCTAssertFalse(PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
+            wantsPlayback: false, isAppActive: true, isRunningUnitTests: false, hasOtherActivePlayback: false))
+        XCTAssertFalse(PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
+            wantsPlayback: true, isAppActive: false, isRunningUnitTests: false, hasOtherActivePlayback: false))
+        XCTAssertFalse(PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
+            wantsPlayback: true, isAppActive: true, isRunningUnitTests: false, hasOtherActivePlayback: true))
+        XCTAssertFalse(PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
+            wantsPlayback: true, isAppActive: true, isRunningUnitTests: true, hasOtherActivePlayback: false))
+    }
     #endif
 }

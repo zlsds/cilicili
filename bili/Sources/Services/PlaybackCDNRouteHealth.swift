@@ -367,7 +367,7 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
     static let candidateWindow: TimeInterval = 2 * 60 * 60
     static let minimumTrustedSamples = 4
     static let minimumCandidateSamples = 3
-    static let demotionMargin = 260.0
+    static let demotionMargin = 90.0
     static let maxSamplesPerHost = 40
     static let maxHosts = 256
     private(set) var samplesByKey: [String: [PlaybackCDNRouteHealthSample]] = [:]
@@ -503,12 +503,12 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         let averageStartup =
             durations.isEmpty ? nil : Int((Double(durations.reduce(0, +)) / Double(durations.count)).rounded())
         let count = Double(samples.count)
-        let failureRate = (Double(failures) + 0.35) / (count + 2.0)
-        let bufferingRate = (Double(bufferingEvents) + 0.35) / (count + 2.0)
-        let slowStartupRate = startups.isEmpty ? 0.25 : (Double(slowStartups) + 0.35) / (Double(startups.count) + 2.0)
-        let latencyTerm = min(Double(averageStartup ?? 1_600), 2_500) * 0.06
+        let failureRate = (Double(failures) + 0.05) / (count + 2.0)
+        let bufferingRate = (Double(bufferingEvents) + 0.05) / (count + 2.0)
+        let slowStartupRate = startups.isEmpty ? 0.25 : (Double(slowStartups) + 0.05) / (Double(startups.count) + 2.0)
+        let latencyTerm = min(Double(averageStartup ?? 1_600), 2_500) * 0.60
         let recentPenalty = Double(min(recentFailures, 4)) * 120 + Double(min(recentBuffering, 4)) * 70
-        let confidenceBonus = min(count, 12) * 14
+        let confidenceBonus = min(count, 4) * 6
         let score =
             failureRate * 1_400 + bufferingRate * 900 + slowStartupRate * 500 + latencyTerm + recentPenalty
             - confidenceBonus
@@ -644,6 +644,39 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         }.map(\.host)
     }
 
+    /// Returns up to `limit` fastest observed healthy UPOS origins (`https://<host>/`) for the
+    /// active network generation so `MPVRelaySharedSessionPool.preconnectOrigins` can warm real
+    /// observed hosts without ever synthesizing or hardcoding CDN hostnames.
+    func topHealthyPreconnectOrigins(
+        scope: PlaybackCDNRouteHealthScope,
+        limit: Int = 3,
+        now: Date = Date()
+    ) -> [URL] {
+        guard !scope.isUnknown, limit > 0 else { return [] }
+        let prefix = scope.key + "|"
+        let fastThreshold = MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+        var candidates: [(host: String, avgMs: Int, score: Double)] = []
+        for key in samplesByKey.keys where key.hasPrefix(prefix) {
+            let host = String(key.dropFirst(prefix.count))
+            guard MPVDeclaredAutoRoutePlan.isEligibleUPOSMirrorHost(host) else { continue }
+            let hostSummary = summary(host: host, scope: scope, now: now)
+            guard hostSummary.trustedSamples >= 1,
+                  !hostSummary.isDegraded,
+                  hostSummary.recentFailures == 0,
+                  hostSummary.recentBufferingEvents == 0,
+                  hostSummary.averageStartupMilliseconds.map({ $0 < fastThreshold }) ?? (hostSummary.goodStartups > 0)
+            else { continue }
+            candidates.append((host, hostSummary.averageStartupMilliseconds ?? Int.max, hostSummary.score))
+        }
+        return candidates.sorted { lhs, rhs in
+            if lhs.avgMs != rhs.avgMs { return lhs.avgMs < rhs.avgMs }
+            if abs(lhs.score - rhs.score) > 0.01 { return lhs.score < rhs.score }
+            return lhs.host < rhs.host
+        }
+        .prefix(limit)
+        .compactMap { URL(string: "https://\($0.host)/") }
+    }
+
     func hasRecovered(host rawHost: String?, networkClass: String, now: Date = Date()) -> Bool {
         hasRecovered(host: rawHost, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
     }
@@ -664,6 +697,7 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         // Keep recovery validity aligned with sampleTTL (24h) so a recovered primary does not
         // silently relapse after candidateWindow (2h) with zero new failures. Count only
         // distinct real startup timestamps that succeeded without slow startup or buffering.
+        let fastThreshold = MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
         var distinctGoodTimestamps = Set<Date>()
         for sample in sorted where
             sample.recordedAt > lastBadAt
@@ -671,6 +705,7 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             && sample.isStartup
             && !sample.slowStartup
             && !sample.buffered
+            && (sample.startupMilliseconds.map { $0 < fastThreshold } ?? true)
             && now.timeIntervalSince(sample.recordedAt) <= Self.sampleTTL
             && sample.recordedAt <= now.addingTimeInterval(120)
         {
@@ -944,6 +979,15 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
     func trustedHealthyUPOSHosts(scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> [String] {
         loadStoreIfNeeded()
         return lock.withLock { model.trustedHealthyUPOSHosts(scope: scope, now: now) }
+    }
+
+    func topHealthyPreconnectOrigins(
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        limit: Int = 3,
+        now: Date = Date()
+    ) -> [URL] {
+        loadStoreIfNeeded()
+        return lock.withLock { model.topHealthyPreconnectOrigins(scope: scope, limit: limit, now: now) }
     }
 
     func resetForTesting() {

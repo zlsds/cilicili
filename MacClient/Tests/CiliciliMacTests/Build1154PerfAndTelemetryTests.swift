@@ -512,8 +512,8 @@ final class Build1154PerfAndTelemetryTests: XCTestCase {
         // 250 ms audio round-1 single-open timeout & 420 ms general audio precheck budget
         XCTAssertEqual(MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds, 0.25, accuracy: 1e-9)
         XCTAssertEqual(MPVAudioStartupPrecheck.budgetSeconds, 0.42, accuracy: 1e-9)
-        // 900 ms video open-range trial total budget
-        XCTAssertEqual(MPVStableVideoRangeRelayPolicy.videoOpenRangeTrialMaxBudgetSeconds, 0.9, accuracy: 1e-9)
+        // 650 ms video open-range trial total budget (tightened from 900 ms in 1177)
+        XCTAssertEqual(MPVStableVideoRangeRelayPolicy.videoOpenRangeTrialMaxBudgetSeconds, 0.65, accuracy: 1e-9)
         // 1.7 s native audio attach command timeout
         XCTAssertEqual(MPVAudioRecoveryTiming.attachCommandTimeout, 1.7, accuracy: 1e-9)
     }
