@@ -2125,6 +2125,16 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
               record.intent.matches(bvid:bvid,cid:cid,now:at ?? clock()) else{return false}
         return record.boundCID==nil || record.boundCID==cid
     }
+    /// An actual claimed physical action remains owned when authoritative
+    /// detail binds an initially unknown CID. This is an owner witness, not
+    /// a native grant or permission to reinterpret a different explicit part.
+    func ownsClaimedPhysicalAction(_ intent:StartupTapIntent,ownerID:UUID,bvid:String,requestedCID:Int?)->Bool {
+        guard !intent.measurementOnly,activeByOwner[ownerID]==intent.id,
+              let record=records[intent.id],record.owner==ownerID,record.claimed,record.intent==intent,
+              record.intent.matches(bvid:bvid,cid:requestedCID ?? record.boundCID,now:clock()),
+              requestedCID==nil || record.boundCID==nil || record.boundCID==requestedCID else{return false}
+        return true
+    }
     func bind(_ intent:StartupTapIntent,bvid:String,cid:Int)->Bool {
         guard cid>0,matches(intent,bvid:bvid,cid:cid,at:clock()),var record=records[intent.id] else{return false}
         record.boundCID=cid;records[intent.id]=record
