@@ -1642,6 +1642,167 @@ import os
         XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
     }
 
+    func testOffMainMissStartupAcceptsVerifiedUnavailableMax80When112PreferredWithoutFallback() async throws {
+        let namespace="cc.bili.tests.offmain-miss-max80.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        defaults.set(true,forKey:CiliPrivacyStorage.incognito)
+        defaults.set(112,forKey:SharedPlaybackQualityPreference.preferredKey)
+        defaults.set(112,forKey:SharedPlaybackQualityPreference.cellularKey)
+        defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
+        let configuration=URLSessionConfiguration.ephemeral
+        configuration.protocolClasses=[MacReferenceHTTPFixture.self]
+        // Standard fixture advertises accept_quality:[80,64] (no 112 stream exists on this video).
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        #if os(macOS)
+        let account=SessionStore(keychain:.inMemoryOnly(service:namespace))
+        #else
+        let account=SessionStore(keychain:.inMemory(service:namespace))
+        #endif
+        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"],credentialKind:.web)
+        let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
+        let wbiKeys=WBIKeys(imgKey:"0123456789abcdef0123456789abcdef",subKey:"fedcba9876543210fedcba9876543210")
+        MacPersistedWBIKeyStore.save(
+            keys:wbiKeys,storedAt:Date(),
+            accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
+            userDefaults:defaults)
+        let authority=SharedReferenceCatalogAuthority(defaults:defaults,accountPolicy:{
+            .init(multiAccountEnabled:true,guestModeEnabled:false,privacyGeneration:0)
+        })
+        let catalog=DesktopCatalog(account:account,configuration:configuration,historyDefaults:defaults,referenceAuthority:authority)
+        let owner=UUID(),ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
+        let scope=SharedForegroundLinkScope(accountMID:try XCTUnwrap(auth.accountMID),credentialVersion:auth.version,
+            networkGeneration:NetworkPathSnapshot.shared.networkGeneration,configured:.stored(in:defaults),requestedQuality:112)
+        let coldDemand=DesktopCatalog.OffMainColdDemandContext(
+            ownerID:owner,bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,
+            confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
+            scope:scope,startupScope:catalog.referenceStartupScopeIdentity().scope,
+            wantsPlayback:true,coldScopeIsCurrent:{ownerAuthority.isLive})
+        let prep=try XCTUnwrap(try catalog.prepareOffMainMissStartup(
+            bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,seed:nil,
+            requestedEntry:nil,entryDecision:nil,requestedResume:nil,wantsPlayback:true,
+            expectedAuth:auth,ownerAuthority:ownerAuthority,coldDemand:coldDemand,
+            extraOwnerCurrent:{ownerAuthority.isLive}))
+
+        let readySem=DispatchSemaphore(value:0)
+        let boxLock=NSLock()
+        let expectedCID=Self.cid
+        var callbackRanOffMain=false
+        var callbackQuality=0
+        var callbackHasColdProof=false
+        let offMainTask=Task.detached(priority:.userInitiated) {
+            try await DesktopCatalog.executeOffMainMissStartup(prep) { plan,coldProof,_,actualCID,_,_ in
+                boxLock.withLock {
+                    callbackRanOffMain = !Thread.isMainThread
+                    callbackQuality = plan.variant.quality
+                    callbackHasColdProof = actualCID == expectedCID && coldProof?.ownerID == owner
+                }
+                readySem.signal()
+            }
+        }
+        XCTAssertEqual(readySem.wait(timeout:.now()+3),.success,
+            "Off-main MISS pipeline must stay on the fast path for verified-unavailable 80p-max videos when 112 is preferred")
+        let result=try await offMainTask.value
+        guard case .ready(let completed)=result else {
+            XCTFail("Expected .ready (not .fallbackToMainActorStream) when video legitimately maxes out at 80")
+            return
+        }
+        XCTAssertTrue(boxLock.withLock{callbackRanOffMain})
+        XCTAssertEqual(boxLock.withLock{callbackQuality},80)
+        XCTAssertTrue(boxLock.withLock{callbackHasColdProof})
+        XCTAssertEqual(completed.plan.variant.quality,80)
+        let proof=try XCTUnwrap(completed.plan.manualManifest?.data.verifiedStartupFallback)
+        XCTAssertEqual(proof.requestedQuality,112)
+        XCTAssertEqual(proof.selectedQuality,80)
+        let (plan,_,actualCID,commit,trace)=try catalog.finalizeOffMainMissStartup(completed,auth:auth,key:prep.key,referenceOwnerID:owner)
+        XCTAssertEqual(actualCID,Self.cid)
+        XCTAssertEqual(plan.variant.quality,80)
+        XCTAssertNotNil(commit,"Verified unavailable fallback must retain cacheable StartupCacheCommit")
+        XCTAssertEqual(trace.requestedQuality,112)
+        XCTAssertEqual(trace.selectedQuality,80)
+        XCTAssertEqual(trace.coldStartupProof?.ownerID,owner)
+        let events=MacReferenceHTTPFixture.events()
+        XCTAssertEqual(events.filter{$0=="viewStart"}.count,1)
+        XCTAssertEqual(events.filter{$0=="wbiStart"}.count,1)
+    }
+
+    func testOffMainMissFallbackReusesCompletedWBIInMainActorStreamWithoutDuplicateInitialRequest() async throws {
+        let namespace="cc.bili.tests.offmain-miss-fallback-reuse.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        defaults.set(true,forKey:CiliPrivacyStorage.incognito)
+        defaults.set(112,forKey:SharedPlaybackQualityPreference.preferredKey)
+        defaults.set(112,forKey:SharedPlaybackQualityPreference.cellularKey)
+        defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
+        let configuration=URLSessionConfiguration.ephemeral
+        configuration.protocolClasses=[MacReferenceHTTPFixture.self]
+        // Advertise 112 in accept_quality, but omit 112 from initial qn=112 response so genuine rescue IS required.
+        // On rescue qn=80, return playable 112 stream so @MainActor stream() completes via rescue.
+        let missing112Payload = #"{"quality":80,"accept_quality":[112,80,64],"dash":{"video":[{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v80.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}"#
+        let rescued112Payload = #"{"quality":112,"accept_quality":[112,80,64],"dash":{"video":[{"id":112,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v112.m4s?deadline=1999999999","bandwidth":4200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"},{"id":80,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/v80.m4s?deadline=1999999999","bandwidth":2200000,"codecs":"avc1.640028","codecid":7,"width":1920,"height":1080,"frameRate":"30"}],"audio":[{"id":30280,"baseUrl":"https://upos-sz-mirrorcos.bilivideo.com/a.m4s?deadline=1999999999","bandwidth":128000,"codecs":"mp4a.40.2"}]}}"#
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false,wbiPlayDataProvider:{ qn in
+            qn == 80 ? rescued112Payload : missing112Payload
+        })
+        #if os(macOS)
+        let account=SessionStore(keychain:.inMemoryOnly(service:namespace))
+        #else
+        let account=SessionStore(keychain:.inMemory(service:namespace))
+        #endif
+        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"],credentialKind:.web)
+        let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
+        let wbiKeys=WBIKeys(imgKey:"0123456789abcdef0123456789abcdef",subKey:"fedcba9876543210fedcba9876543210")
+        MacPersistedWBIKeyStore.save(
+            keys:wbiKeys,storedAt:Date(),
+            accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
+            userDefaults:defaults)
+        let authority=SharedReferenceCatalogAuthority(defaults:defaults,accountPolicy:{
+            .init(multiAccountEnabled:true,guestModeEnabled:false,privacyGeneration:0)
+        })
+        let catalog=DesktopCatalog(account:account,configuration:configuration,historyDefaults:defaults,referenceAuthority:authority)
+        let owner=UUID(),ownerAuthority=SharedReferenceOwnerAuthority(id:owner)
+        let scope=SharedForegroundLinkScope(accountMID:try XCTUnwrap(auth.accountMID),credentialVersion:auth.version,
+            networkGeneration:NetworkPathSnapshot.shared.networkGeneration,configured:.stored(in:defaults),requestedQuality:112)
+        let coldDemand=DesktopCatalog.OffMainColdDemandContext(
+            ownerID:owner,bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,
+            confirmedAt:CACurrentMediaTime(),issuedAt:DispatchTime.now().uptimeNanoseconds,
+            scope:scope,startupScope:catalog.referenceStartupScopeIdentity().scope,
+            wantsPlayback:true,coldScopeIsCurrent:{ownerAuthority.isLive})
+        let prep=try XCTUnwrap(try catalog.prepareOffMainMissStartup(
+            bvid:Self.bvid,aid:nil,page:nil,cid:Self.cid,seed:nil,
+            requestedEntry:nil,entryDecision:nil,requestedResume:nil,wantsPlayback:true,
+            expectedAuth:auth,ownerAuthority:ownerAuthority,coldDemand:coldDemand,
+            extraOwnerCurrent:{ownerAuthority.isLive}))
+
+        let coldReadyLock=NSLock()
+        var coldReadyCalled=false
+        let result=try await DesktopCatalog.executeOffMainMissStartup(prep) { _,_,_,_,_,_ in
+            coldReadyLock.withLock{coldReadyCalled=true}
+        }
+        guard case .fallbackToMainActorStream(let fb)=result else {
+            XCTFail("Expected .fallbackToMainActorStream when advertised 112 is missing from WBI")
+            return
+        }
+        XCTAssertFalse(coldReadyLock.withLock{coldReadyCalled})
+        let details:DesktopCatalog.Details=try XCTUnwrap(fb.details)
+        XCTAssertNotNil(fb.completedWBI,"Fallback must carry the already-completed WBI result")
+        XCTAssertEqual(MacReferenceHTTPFixture.wbiQueryQualities(),[112])
+
+        let receipt=DesktopCatalog.ResolvedSearchDetailReceipt(
+            details:details,key:prep.key,account:auth,requestedCID:fb.selectedCID,
+            expiresAt:Date().addingTimeInterval(20),preflightReservation:nil,
+            completedOffMainWBI:fb.completedWBI,viewNetworkWindow:fb.viewNetworkWindow)
+        let (plan,_,actualCID,_)=try await catalog.stream(
+            fb.movie,selectedCID:fb.selectedCID,entryIntent:.newOpen,
+            expectedAuth:auth,resolvedSearchReceipt:receipt)
+        XCTAssertEqual(actualCID,Self.cid)
+        XCTAssertEqual(plan.variant.quality,112)
+        let events=MacReferenceHTTPFixture.events()
+        XCTAssertEqual(events.filter{$0=="viewStart"}.count,1,"Fallback handoff must reuse /view without re-fetching")
+        // Initial qn=112 from off-main must be reused (count == 1), followed only by the legitimate qn=80 rescue!
+        let queries=MacReferenceHTTPFixture.wbiQueryQualities()
+        XCTAssertEqual(queries,[112,80],"@MainActor stream() must reuse completed off-main qn=112 without firing a duplicate qn=112 request")
+    }
+
     #if os(iOS) && DEBUG
     private final class OffMainStubRangeStream:HLSRemoteRangeTransportStream,@unchecked Sendable {
         let httpResponse:HTTPURLResponse
@@ -1825,18 +1986,23 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
     nonisolated(unsafe) private static var advertisedAVFixture=false
     nonisolated(unsafe) private static var fixtureProgressive=false
     nonisolated(unsafe) private static var progressiveOnly=false
+    nonisolated(unsafe) private static var wbiPlayDataProvider:(@Sendable (Int?)->String)?=nil
+    nonisolated(unsafe) private static var wbiQueries:[Int]=[]
     nonisolated(unsafe) private static var fence=DispatchSemaphore(value:0)
     private let cancellationLock=NSLock()
     private var stopped=false
     private var manualHeldView=false
     private var manualHeldWBI=false
-    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false,advertisedAVFixture:Bool=false,includesProgressive:Bool=false,holdsFirstWBIManually:Bool=false,progressiveOnly:Bool=false) {
+    static func reset(holdsViewForWBI:Bool,holdsFirstViewManually:Bool=false,omitSelectedAudio:Bool=false,failsFirstView:Bool=false,advertisedAVFixture:Bool=false,includesProgressive:Bool=false,holdsFirstWBIManually:Bool=false,progressiveOnly:Bool=false,wbiPlayDataProvider:(@Sendable (Int?)->String)?=nil) {
         lock.lock();defer{lock.unlock()}
-        eventLog=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;holdFirstWBIManually=holdsFirstWBIManually;omitAudio=omitSelectedAudio
-        failFirstView=failsFirstView;self.advertisedAVFixture=advertisedAVFixture;fixtureProgressive=includesProgressive;self.progressiveOnly=progressiveOnly;fence=DispatchSemaphore(value:0)
+        eventLog=[];wbiQueries=[];hold=holdsViewForWBI;holdFirstManually=holdsFirstViewManually;holdFirstWBIManually=holdsFirstWBIManually;omitAudio=omitSelectedAudio
+        failFirstView=failsFirstView;self.advertisedAVFixture=advertisedAVFixture;fixtureProgressive=includesProgressive;self.progressiveOnly=progressiveOnly;self.wbiPlayDataProvider=wbiPlayDataProvider;fence=DispatchSemaphore(value:0)
     }
-    private static func currentPlayData()->String {
-        lock.withLock{
+    static func wbiQueryQualities()->[Int]{lock.lock();defer{lock.unlock()};return wbiQueries}
+    private static func currentPlayData(qn:Int?=nil)->String {
+        let customProvider=lock.withLock{wbiPlayDataProvider}
+        if let customProvider { return customProvider(qn) }
+        return lock.withLock{
             if progressiveOnly {
                 return #"{"quality":80,"accept_quality":[80],"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/v80.mp4?deadline=1999999999","length":1000,"size":4096}]}"#
             }
@@ -1875,6 +2041,8 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
                 respond(#"{"code":0,"data":{"bvid":"BV17x411w7KC","aid":170001,"title":"fixture","cid":111,"pages":[{"cid":111,"page":1,"part":"P1","duration":120},{"cid":222,"page":2,"part":"P2","duration":120}]}}"#)
             }
         }else if path.contains("/wbi/playurl") {
+            let requestedQN=request.url.flatMap{URLComponents(url:$0,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name=="qn"})?.value}.flatMap(Int.init)
+            if let requestedQN { Self.lock.withLock{Self.wbiQueries.append(requestedQN)} }
             Self.record("wbiStart")
             if request.value(forHTTPHeaderField:"Cookie")?.contains("SESSDATA=fixture")==true {
                 Self.record("wbiFixtureAuthenticated")
@@ -1894,7 +2062,7 @@ private final class MacReferenceHTTPFixture:URLProtocol,@unchecked Sendable {
                     // another provider; exact cancelled ticket must fence it.
                     respond(#"{"code":0,"data":{"quality":80}}"#)
                 }
-            }else{respond("{\"code\":0,\"data\":"+Self.currentPlayData()+"}")}
+            }else{respond("{\"code\":0,\"data\":"+Self.currentPlayData(qn:requestedQN)+"}")}
         }else if path=="/pgc/view/web/season" {
             Self.record("pgcSeasonStart")
             respond(#"{"code":0,"result":{"season_id":900,"title":"fixture","episodes":[{"id":901,"ep_id":901,"aid":170002,"bvid":"BV1Q541167Qg","cid":333,"title":"P1","duration":120000}]}}"#)

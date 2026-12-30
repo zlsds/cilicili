@@ -568,6 +568,25 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         init(cid:Int,queryQuality:Int,keys:WBIKeys,key:StartupWarmKey,rawOwnerID:UUID?=nil) {
             self.cid=cid;self.queryQuality=queryQuality;self.keys=keys;self.key=key;self.rawOwnerID=rawOwnerID
         }
+        nonisolated static func makeCompleted(
+            cid:Int,
+            queryQuality:Int,
+            keys:WBIKeys,
+            key:StartupWarmKey,
+            startedAt:CFTimeInterval,
+            outcome:OffMainWBIHTTPOutcome,
+            suppression:StartupWBISuppressionStatus?,
+            hint:StartupWBIRouteHint?,
+            decision:StartupPlayURLSchedulingDecision
+        )->PreloadedSearchWBI {
+            let handle=PreloadedSearchWBI(cid:cid,queryQuality:queryQuality,keys:keys,key:key)
+            let flight=OffMainWBIFlight(task:Task{outcome})
+            handle.attachHTTP(flight)
+            handle.attachPreflight(Task{
+                (suppression:suppression,hint:hint,decision:decision,inFlight:(startedAt:startedAt,task:flight))
+            })
+            return handle
+        }
         func attachPreflight(_ task:Task<PreflightResult,Never>) {
             let shouldCancel=state.withLock{s -> Bool in
                 if s.cancelled{return true}
@@ -624,16 +643,20 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         private let expiresAt:Date
         private var details:Details?
         private var preflightReservation:SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>?
+        private var completedOffMainWBI:PreloadedSearchWBI?
         private var viewNetworkWindow:(start:Double,end:Double)?
         init(details:Details,key:StartupWarmKey,account:BiliAccountCredentialSnapshot,
              requestedCID:Int?,expiresAt:Date,
              preflightReservation:SharedExplicitLinkRawReservation<StartupWarmKey,PreloadedSearchWBI>?=nil,
+             completedOffMainWBI:PreloadedSearchWBI?=nil,
              viewNetworkWindow:(start:Double,end:Double)?=nil) {
             self.details=details;self.key=key;self.account=account
             self.requestedCID=requestedCID;self.expiresAt=expiresAt
-            self.preflightReservation=preflightReservation;self.viewNetworkWindow=viewNetworkWindow
+            self.preflightReservation=preflightReservation
+            self.completedOffMainWBI=completedOffMainWBI
+            self.viewNetworkWindow=viewNetworkWindow
         }
-        deinit { preflightReservation?.retire() }
+        deinit { preflightReservation?.retire();completedOffMainWBI?.cancel() }
         func take(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?,
                   now:Date=Date())->Details? {
             let taken=takeWithPreloadedWBI(expectedKey:expectedKey,account:account,selectedCID:selectedCID,now:now)
@@ -645,36 +668,58 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         func takeMetadataOnly(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?)
             ->(details:Details,viewNetworkWindow:(start:Double,end:Double)?)? {
             preflightReservation?.retire();preflightReservation=nil
+            completedOffMainWBI?.cancel();completedOffMainWBI=nil
             guard let taken=takeWithPreloadedWBI(expectedKey:expectedKey,account:account,selectedCID:selectedCID)
             else{return nil}
             return (taken.details,taken.viewNetworkWindow)
+        }
+        /// Transfers verified metadata and any already-completed post-`/view`
+        /// off-main WBI from this same action, while still retiring any
+        /// provisional pre-`/view` overlap reservation.
+        func takeMetadataWithCompletedOffMainWBI(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?)
+            ->(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)? {
+            preflightReservation?.retire();preflightReservation=nil
+            return takeWithPreloadedWBI(expectedKey:expectedKey,account:account,selectedCID:selectedCID)
         }
         func takeWithPreloadedWBI(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,
                   selectedCID:Int?,now:Date=Date())->(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)? {
             // Invalid consumers cannot retain or replay this receipt.
             let reservation=preflightReservation
+            let completedWBI=completedOffMainWBI
             let recordedViewWindow=viewNetworkWindow
             preflightReservation=nil
+            completedOffMainWBI=nil
             defer{details=nil;viewNetworkWindow=nil}
             guard key==expectedKey,self.account==account,requestedCID==selectedCID,
                   now<expiresAt,let value=details,value.bvid==key.bvid,
                   selectedCID==nil || selectedCID==value.cid || value.pages?.contains(where:{$0.cid==selectedCID})==true
             else{
                 reservation?.retire()
+                completedWBI?.cancel()
                 return nil
             }
-            // Only the exact reserved owner can transfer its real handle;
-            // /view is still usable if no raw flight survived verification.
+            let expectedQueryQuality=SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(
+                requestedQuality:expectedKey.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred)
+            let actualCID=selectedCID ?? value.cid
             let adoptedWBI:PreloadedSearchWBI?
-            if let reservation,let selectedCID,let verifiedBVID=value.bvid,
-               let transfer=reservation.take(ownerID:reservation.ownerID,bvid:verifiedBVID,cid:selectedCID,currentScope:expectedKey) {
-                let handle=transfer.handle
-                if handle.cid==selectedCID,handle.key==expectedKey,handle.rawOwnerID==transfer.ownerID,
-                   handle.queryQuality==SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(
-                    requestedQuality:expectedKey.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred) {
-                    adoptedWBI=handle
-                }else{handle.cancel();adoptedWBI=nil}
-            }else{reservation?.retire();adoptedWBI=nil}
+            if let completedWBI,
+               completedWBI.cid==actualCID,completedWBI.key==expectedKey,
+               completedWBI.queryQuality==expectedQueryQuality {
+                reservation?.retire()
+                adoptedWBI=completedWBI
+            }else{
+                completedWBI?.cancel()
+                // Only the exact reserved owner can transfer its real handle;
+                // /view is still usable if no raw flight survived verification.
+                if let reservation,let selectedCID,let verifiedBVID=value.bvid,
+                   let transfer=reservation.take(ownerID:reservation.ownerID,bvid:verifiedBVID,cid:selectedCID,currentScope:expectedKey) {
+                    let handle=transfer.handle
+                    if handle.cid==selectedCID,handle.key==expectedKey,handle.rawOwnerID==transfer.ownerID,
+                       handle.queryQuality==expectedQueryQuality {
+                        adoptedWBI=handle
+                    }else{handle.cancel();adoptedWBI=nil}
+                }else{reservation?.retire();adoptedWBI=nil}
+            }
             return (value,adoptedWBI,recordedViewWindow)
         }
     }
@@ -2452,7 +2497,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                 authoritativeBVID:data.details.bvid,pages:data.details.pages) else{return false}
         return proof.permitsCachedFallback(data:data.raw,bvid:movie.bvid,cid:data.cid,page:page.page,
             requestedQuality:quality,networkGeneration:key.scope.network.networkGeneration,
-            cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
+            cachePlatform:Self.startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
             prefersBackupAudioURL:key.scope.backupAudio,selected:plan.variant,projection:projection,
             excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
     }
@@ -3317,7 +3362,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                     if let page,page.bvid==movie.bvid,page.cid==cid {
                         data.verifiedStartupFallback = .init(bvid:movie.bvid,cid:cid,page:page.page,
                             requestedQuality:quality,selectedQuality:selectedQuality,networkGeneration:key.scope.network.networkGeneration,
-                            cachePlatform:startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
+                            cachePlatform:Self.startupProofPlatform(key),requiresHardwareDecode:key.scope.requiresHardwareDecode,
                             prefersBackupAudioURL:key.scope.backupAudio,verifiedVideoStream:video,verifiedAudioStream:audio,
                             isCIDBound:data.startupCIDBoundIdentity?.matches(bvid:movie.bvid,cid:cid)==true,
                             excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
@@ -3820,6 +3865,14 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let details:Details?
         let viewNetworkWindow:(start:Double,end:Double)?
         let searchReturnedAt:Double
+        let completedWBI:PreloadedSearchWBI?
+        init(movie:Movie,selectedCID:Int?,details:Details?,
+             viewNetworkWindow:(start:Double,end:Double)?,searchReturnedAt:Double,
+             completedWBI:PreloadedSearchWBI?=nil) {
+            self.movie=movie;self.selectedCID=selectedCID;self.details=details
+            self.viewNetworkWindow=viewNetworkWindow;self.searchReturnedAt=searchReturnedAt
+            self.completedWBI=completedWBI
+        }
     }
 
     nonisolated enum OffMainMissResult:Sendable {
@@ -4006,16 +4059,33 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let streamRequestedAt=CACurrentMediaTime()
         let detailWorkMs=prep.seed != nil ? (searchReturnedAt-detailStart)*1000 : 0
 
-        func fallback()->OffMainMissResult {
-            .fallbackToMainActorStream(.init(movie:movie,selectedCID:selectedCID,details:details,
-                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt))
-        }
-
         // 3) Adopt parallel WBI OR run serial WBI completely off @MainActor.
         let playURLStartedAt=CACurrentMediaTime()
         var wbiOutcome:PreloadedSearchWBI.OffMainWBIHTTPOutcome?
+        var wbiKeysUsed:WBIKeys?
+        var wbiStartedAt:CFTimeInterval=playURLStartedAt
+        var wbiSuppression:StartupWBISuppressionStatus?
+        var wbiHint:StartupWBIRouteHint?
+        var wbiDecision:StartupPlayURLSchedulingDecision?
         var adoptedParallelWBI=false
         var reuseHintLabel="serialNoSeed"
+
+        func fallback(reusingCompletedWBI:Bool=false) async -> OffMainMissResult {
+            let reusableWBI:PreloadedSearchWBI?
+            if reusingCompletedWBI,let outcome=wbiOutcome,let keys=wbiKeysUsed {
+                let schedulingDecision:StartupPlayURLSchedulingDecision
+                if let wbiDecision { schedulingDecision=wbiDecision }
+                else { schedulingDecision=await prep.routeOwner.performance.decision(networkClass:prep.environment.networkClass,wbiAvailable:true) }
+                reusableWBI=PreloadedSearchWBI.makeCompleted(
+                    cid:actualCID,queryQuality:initialQueryQuality,keys:keys,key:prep.key,
+                    startedAt:wbiStartedAt,outcome:outcome,
+                    suppression:wbiSuppression,hint:wbiHint,decision:schedulingDecision)
+            } else {
+                reusableWBI=nil
+            }
+            return .fallbackToMainActorStream(.init(movie:movie,selectedCID:selectedCID,details:details,
+                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt,completedWBI:reusableWBI))
+        }
 
         if prep.seed == nil {
             if (entry == .newOpen || entry == .manualPage),
@@ -4035,6 +4105,11 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                         try Task.checkCancellation()
                         guard prep.ownerCurrentOffMain(),live.task.authority.permitsConsumption else{throw CatalogError.changedScope}
                         wbiOutcome=completed
+                        wbiKeysUsed=handle.keys
+                        wbiStartedAt=live.startedAt
+                        wbiSuppression=preflight.suppression
+                        wbiHint=preflight.hint
+                        wbiDecision=preflight.decision
                         adoptedParallelWBI=true
                         reuseHintLabel="verifiedParallel"
                     }
@@ -4050,6 +4125,11 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                     try Task.checkCancellation()
                     guard prep.ownerCurrentOffMain(),live.task.authority.permitsConsumption else{throw CatalogError.changedScope}
                     wbiOutcome=completed
+                    wbiKeysUsed=handle.keys
+                    wbiStartedAt=live.startedAt
+                    wbiSuppression=preflight.suppression
+                    wbiHint=preflight.hint
+                    wbiDecision=preflight.decision
                     adoptedParallelWBI=true
                     reuseHintLabel="verifiedParallel"
                 }
@@ -4069,10 +4149,10 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             guard let keys=prep.wbiKeys,
                   let req=makeSignedOffMainWBIURLRequest(bvid:movie.bvid,cid:actualCID,queryQuality:initialQueryQuality,
                       keys:keys,auth:prep.auth,apiBase:prep.apiBase)
-            else{return fallback()}
+            else{return await fallback()}
             let suppression=await prep.routeOwner.health.suppressionStatus()
             let hint=await prep.routeOwner.hints.hint(for:hintKey)
-            guard !canSuppressWBI || (suppression == nil && hint != .webpageOnly) else{return fallback()}
+            guard !canSuppressWBI || (suppression == nil && hint != .webpageOnly) else{return await fallback()}
             try Task.checkCancellation()
             guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
 
@@ -4090,6 +4170,10 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                 }
             }
 
+            wbiKeysUsed=keys
+            wbiStartedAt=playURLStartedAt
+            wbiSuppression=suppression
+            wbiHint=hint
             if prep.seed != nil,
                SharedColdForegroundDemandAdmission.allows(bvid:movie.bvid,seedCID:cardHintedCID,
                    selectedCID:selectedCID,isPGC:movie.isPGC),
@@ -4120,26 +4204,34 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         } catch CatalogError.changedScope {
             throw CatalogError.changedScope
         } catch {
-            // Let @MainActor stream() run WBI key-refresh / webpage hedge / fallback transaction.
-            return fallback()
+            // Let @MainActor stream() run WBI key-refresh / webpage hedge / fallback transaction
+            // while reusing this already-completed WBI outcome without re-issuing the same initial request.
+            return await fallback(reusingCompletedWBI:true)
         }
 
-        // 4) Codec projection, quality validation, and route-health recording off @MainActor.
+        // 4) Codec projection, quality validation, and verified-unavailable proof off @MainActor.
         let projectionPolicy=Self.startupProjectionPolicy(for:prep.key)
+        let prepared:SharedPlayURLCodecPolicy.PreparedPiliPlusResponse
         let validatedData:PlayURLData
         do {
-            let prepared=try SharedPlayURLCodecPolicy.preparePiliPlusResponse(rawPayload,
+            prepared=try SharedPlayURLCodecPolicy.preparePiliPlusResponse(rawPayload,
                 policy:projectionPolicy,requestedQuality:quality)
             let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(prepared.data,
                 projection:prepared.projection,selectedQuality:prepared.selectedQuality,
                 requestedQuality:quality,bvid:movie.bvid,cid:actualCID)
             validatedData=validated.data
         } catch {
-            // Quality target unavailable or needs rescue query / webpage fallback / unavailable proof.
-            return fallback()
+            // Quality target advertised-but-missing or needs rescue query / webpage fallback.
+            // Pass the already-completed WBI outcome so @MainActor stream() does not fire a duplicate initial WBI request.
+            return await fallback(reusingCompletedWBI:true)
         }
         try Task.checkCancellation()
         guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
+
+        let hasRequestedMedia=prepared.projection.hasPlayableMediaQuality(quality)
+        let isVerifiedUnavailable = !hasRequestedMedia
+            && prepared.projection.canUseUnavailablePreferredStartupFallback(
+                requestedQuality:quality,isAuthoritativeSource:true)
 
         var proven=validatedData
         if let originScope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:actualCID,
@@ -4149,6 +4241,37 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             proven.audioRecoveryLaneOrigin = .init(scope:originScope,profile:.piliPlusWBI,
                 requestStartedAt:completedWBI.requestStartedAt)
         }
+        if isVerifiedUnavailable,
+           let fallbackCandidate=prepared.projection.verifiedUnavailableFallbackCandidate(requestedQuality:quality),
+           let page=knownPage,page.bvid==movie.bvid,page.cid==actualCID {
+            proven.verifiedStartupFallback = .init(
+                bvid:movie.bvid,cid:actualCID,page:page.page,
+                requestedQuality:quality,selectedQuality:fallbackCandidate.selectedQuality,
+                networkGeneration:prep.key.scope.network.networkGeneration,
+                cachePlatform:Self.startupProofPlatform(prep.key),
+                requiresHardwareDecode:prep.key.scope.requiresHardwareDecode,
+                prefersBackupAudioURL:prep.key.scope.backupAudio,
+                verifiedVideoStream:fallbackCandidate.videoStream,
+                verifiedAudioStream:fallbackCandidate.audioStream,
+                isCIDBound:proven.startupCIDBoundIdentity?.matches(bvid:movie.bvid,cid:actualCID)==true,
+                excludeBiliMCDN:prep.key.scope.networkSelection.excludeBiliMCDN)
+        }
+
+        // 5) Build MacDeclaredPlaybackPlan + ColdStartupProof off @MainActor.
+        let expiresAt=PlayURLMediaExpiration.expirationDate(for:proven,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
+        guard PlayURLMediaExpiration.isReusable(expirationDate:expiresAt) else{return await fallback(reusingCompletedWBI:true)}
+        guard var plan=MacDeclaredPlaybackPlan.resolve(
+            data:proven,scope:prep.key.scope.network,credentialVersion:prep.auth.version,
+            accountMID:prep.auth.accountMID,codec:prep.key.scope.codec,preferredQuality:quality,
+            requiresHardwareDecode:prep.key.scope.requiresHardwareDecode,prefersBackupAudioURL:prep.key.scope.backupAudio,
+            shouldPreferEfficientVideo:prep.environment.shouldPreferConservativePlayback,
+            isCellularNetwork:prep.key.scope.isCellularNetwork,networkSelection:prep.key.scope.networkSelection,
+            streamSource:prep.key.scope.streamSource,probeEvidence:prep.liveProbeEvidence),
+              plan.variant.satisfiesPreferredQuality(quality) ||
+                  (isVerifiedUnavailable && prepared.selectedQuality == plan.variant.quality),
+              (plan.variant.videoStream != nil && plan.variant.audioStream != nil) ||
+                  SharedReferenceDASHPreparation.isSingleProgressive(plan)
+        else{return await fallback(reusingCompletedWBI:true)}
 
         let wbiCompletedAt=CACurrentMediaTime()
         let playURLWorkMs=max(0,(wbiCompletedAt-playURLStartedAt)*1000)
@@ -4160,21 +4283,6 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         }
         try Task.checkCancellation()
         guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
-
-        // 5) Build MacDeclaredPlaybackPlan + ColdStartupProof off @MainActor.
-        let expiresAt=PlayURLMediaExpiration.expirationDate(for:proven,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
-        guard PlayURLMediaExpiration.isReusable(expirationDate:expiresAt) else{return fallback()}
-        guard var plan=MacDeclaredPlaybackPlan.resolve(
-            data:proven,scope:prep.key.scope.network,credentialVersion:prep.auth.version,
-            accountMID:prep.auth.accountMID,codec:prep.key.scope.codec,preferredQuality:quality,
-            requiresHardwareDecode:prep.key.scope.requiresHardwareDecode,prefersBackupAudioURL:prep.key.scope.backupAudio,
-            shouldPreferEfficientVideo:prep.environment.shouldPreferConservativePlayback,
-            isCellularNetwork:prep.key.scope.isCellularNetwork,networkSelection:prep.key.scope.networkSelection,
-            streamSource:prep.key.scope.streamSource,probeEvidence:prep.liveProbeEvidence),
-              plan.variant.satisfiesPreferredQuality(quality),
-              (plan.variant.videoStream != nil && plan.variant.audioStream != nil) ||
-                  SharedReferenceDASHPreparation.isSingleProgressive(plan)
-        else{return fallback()}
 
         plan=plan.retaining(.init(bvid:movie.bvid,cid:actualCID,data:proven,expiresAt:expiresAt,
             backup:prep.key.scope.backupAudio,cellular:prep.key.scope.isCellularNetwork))
@@ -4509,11 +4617,9 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             takenSearchReceipt=resolvedSearchReceipt?.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:selectedCID)
         }else if entryIntent == .historyContinuation || entryIntent == .recovery || entryIntent == .evictedReturn {
             // Already-verified exact part metadata is not a warm PlayURL or
-            // recovery exemption. Do not throw
-            // away /view and issue another detail request on the same intent.
-            if let metadata=resolvedSearchReceipt?.takeMetadataOnly(expectedKey:key,account:auth,selectedCID:selectedCID){
-                takenSearchReceipt=(metadata.details,nil,metadata.viewNetworkWindow)
-            }else{takenSearchReceipt=nil}
+            // recovery exemption. Do not throw away /view (or an already-completed
+            // post-/view off-main WBI from this same action) and issue another request.
+            takenSearchReceipt=resolvedSearchReceipt?.takeMetadataWithCompletedOffMainWBI(expectedKey:key,account:auth,selectedCID:selectedCID)
         }else{
             _ = resolvedSearchReceipt?.take(expectedKey:key,account:auth,selectedCID:selectedCID)
             takenSearchReceipt=nil
@@ -4682,7 +4788,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         logStartupCandidate(movie.bvid,event:"retained",reason:"committedOpen",retentionClass:.openedStartup)
         trimReadyStartupPackages()
     }
-    private func startupProofPlatform(_ key:StartupWarmKey)->String{
+    nonisolated private static func startupProofPlatform(_ key:StartupWarmKey)->String{
         "mac-startup-wbi-v18-\(key.scope.streamSource.cachePlatform)-\(key.codecPolicy)"
     }
     private func recordPreloadOutcome(_ intent:StartupTapIntent?,movie:Movie,cache:String,requestSource:StartupPlayURLRequestSource,predictionAtClaim:Bool){

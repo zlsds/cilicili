@@ -682,6 +682,65 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
         XCTAssertEqual(plan(failed:[local.host!]).knownFailedURLs,[local])
         XCTAssertEqual(plan(automatic:false).runnableURLs,[primary])
     }
+    func testAudioTrustedCleanRespectsRegionalSixPointBandAndHealthDominance()throws{
+        func makeStream(_ urls:[URL])throws->DASHStream {
+            let json=try JSONSerialization.data(withJSONObject:["id":30232,"baseUrl":urls[0].absoluteString,
+                "backupUrl":urls.dropFirst().map(\.absoluteString),
+                "bandwidth":128000,"codecs":"mp4a.40.2"])
+            return try JSONDecoder().decode(DASHStream.self,from:json)
+        }
+        func plan(_ urls:[URL],preference:PlaybackCDNRegionalPreference=preferred,backup:Bool=false,
+                  summaries:[String:PlaybackCDNRouteHealthSummary])throws->[URL] {
+            let stream=try makeStream(urls)
+            return MPVDeclaredAudioCandidatePlanner.plan(selectedStream:stream,selectedURL:urls[0],advertised:[stream],
+                isAutomaticSelection:true,scope:scope,knownFailedHosts:[],
+                preferredHealthyVideoHost:nil,prefersBackupAudioURL:backup,
+                healthSummary:{host,_ in summaries[host] ?? .empty(host:host)},
+                isCellularNetwork:false,excludeBiliMCDN:true,regionalPreference:preference).runnableURLs
+        }
+        // 1) Two clean tier1TrustedClean audio candidates within cleanTrustedScoreBand (6.0)
+        // prefer the carrier/region-matched cn-* host across input permutations and cannot chain past anchor+6.0.
+        let anchoredSummaries=[
+            other.host!:health(other,trusted:true,score:100),
+            neighbor.host!:health(neighbor,trusted:true,score:106),
+            localCarrier.host!:health(localCarrier,trusted:true,score:106.5)
+        ]
+        for order in [[other,localCarrier,neighbor],[other,neighbor,localCarrier],
+                      [localCarrier,other,neighbor],[localCarrier,neighbor,other],
+                      [neighbor,other,localCarrier],[neighbor,localCarrier,other]] {
+            XCTAssertEqual(try plan(order,preference:preferred,summaries:anchoredSummaries),
+                [neighbor,other,localCarrier])
+            XCTAssertEqual(try plan(order,preference:.automatic,summaries:anchoredSummaries),
+                [other,neighbor,localCarrier])
+        }
+        // Within 6.0 band: localCarrier (bj+ct) beats local (bj+cu) and farther other (sh+ct).
+        let inBand=[
+            other.host!:health(other,trusted:true,score:100),
+            local.host!:health(local,trusted:true,score:104),
+            localCarrier.host!:health(localCarrier,trusted:true,score:105.5)
+        ]
+        XCTAssertEqual(try plan([other,local,localCarrier],preference:preferred,summaries:inBand),
+            [localCarrier,local,other])
+        // Explicit backup-audio preference keeps declared backup order without regional re-ranking.
+        XCTAssertEqual(try plan([other,local,localCarrier],preference:preferred,backup:true,summaries:inBand),
+            [local,localCarrier,other])
+        // 2) Beyond cleanTrustedScoreBand (> 6.0): faster/higher-scored candidate wins.
+        let outOfBand=[
+            other.host!:health(other,trusted:true,score:100),
+            localCarrier.host!:health(localCarrier,trusted:true,score:106.0001)
+        ]
+        XCTAssertEqual(try plan([other,localCarrier],preference:preferred,summaries:outOfBand),
+            [other,localCarrier])
+        // 3) Adverse health (failures/slow/buffering/unproved totalFailures) never overrides a clean candidate.
+        for adverse in [health(localCarrier,trusted:true,score:101,failures:1),
+                        health(localCarrier,trusted:true,score:101,slow:1),
+                        health(localCarrier,trusted:true,score:101,buffering:1),
+                        health(localCarrier,trusted:true,score:101,failures:nil)] {
+            let summaries=[other.host!:health(other,trusted:true,score:100),localCarrier.host!:adverse]
+            XCTAssertEqual(try plan([other,localCarrier],preference:preferred,summaries:summaries),
+                [other,localCarrier])
+        }
+    }
     func testObjectFailureDoesNotBecomeNetworkHostFailure(){
         for status in [302,403,404,503] {
             let result=PlaybackCDNProbeResult(preference:.cos,elapsedMilliseconds:12,didSucceed:false,errorDescription:nil,
