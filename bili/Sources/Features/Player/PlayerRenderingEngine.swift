@@ -104,6 +104,9 @@ nonisolated final class SharedReferenceNativeQueuePermit: @unchecked Sendable {
         return issue()
     }
     var wasIssued:Bool {lock.withLock{state == .issued}}
+    func permitsIssued(generation:Int)->Bool {
+        self.generation==generation && lock.withLock{state == .issued} && validate()
+    }
     func retire(){lock.withLock{state = .retired}}
 }
 @MainActor final class ReferencePlaybackContext {

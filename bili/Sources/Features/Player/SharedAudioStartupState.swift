@@ -190,6 +190,8 @@ nonisolated struct SharedAudioStartupState {
     private(set) var isPrimary = false
     private var deferredPrimary: String?
     private(set) var initialPending = false
+    private(set) var awaitingPrecheck = false
+    private(set) var fileLoadedWhileAwaitingPrecheck = false
     private(set) var initialAbortRequested = false
     private var initialCommand: UInt64?
     private var backupAbortRequested = false
@@ -239,10 +241,87 @@ nonisolated struct SharedAudioStartupState {
         case superseded
     }
 
+    enum PrecheckDeliveryEffect: Equatable {
+        case ignore
+        case storedForFileLoaded
+        case attachNow(primary: String, isDeferredPrimary: Bool)
+        case attachBackupQueueNow
+        case recoverOrExhausted
+    }
+
     mutating func reset() {
         let id = nextCommandID
         self = Self()
         nextCommandID = id
+    }
+    mutating func beginAwaitingPrecheck(mediaURL: String, outerBudget: TimeInterval) {
+        reset()
+        self.mediaURL = mediaURL
+        self.outerBudget = outerBudget
+        self.awaitingPrecheck = true
+        self.fileLoadedWhileAwaitingPrecheck = false
+        self.initialPending = true
+        self.isPrimary = true
+    }
+    /// Delivers the completed overlapped audio precheck outcome on the serial mpv queue.
+    /// - If delivered BEFORE `FILE_LOADED`: stores the primary/deferred candidate so the
+    ///   subsequent `FILE_LOADED` runs the exact existing `.attachDeferred` path.
+    /// - If delivered AFTER `FILE_LOADED`: immediately authorizes `audio-add` while
+    ///   remaining paused until audio verification succeeds.
+    mutating func deliverAudioPrecheckOutcome(
+        primary: String?,
+        deferred: String?,
+        fallback: [String],
+        receipt: SharedAudioAttemptReceipt?,
+        exhausted: Bool,
+        now: DispatchTime
+    ) -> PrecheckDeliveryEffect {
+        guard active, awaitingPrecheck else { return .ignore }
+        awaitingPrecheck = false
+        attemptReceipt = receipt
+        if exhausted {
+            mediaURL = nil
+            initialPending = false
+            fileLoadedWhileAwaitingPrecheck = false
+            deferredPrimary = nil
+            expectedURL = nil
+            remaining = []
+            return .recoverOrExhausted
+        }
+        let chosenPrimary = deferred ?? primary
+        expectedURL = chosenPrimary
+        var seenRemaining = Set<String>()
+        remaining = fallback.filter { $0 != chosenPrimary && seenRemaining.insert($0).inserted }
+        if !fileLoadedWhileAwaitingPrecheck {
+            if let chosenPrimary {
+                deferredPrimary = chosenPrimary
+                initialPending = true
+                isPrimary = true
+            } else {
+                deferredPrimary = nil
+                initialPending = false
+                isPrimary = false
+            }
+            return .storedForFileLoaded
+        }
+        fileLoadedWhileAwaitingPrecheck = false
+        if let chosenPrimary {
+            deferredPrimary = nil
+            initialPending = true
+            initialCommand = nil
+            isPrimary = true
+            return .attachNow(primary: chosenPrimary, isDeferredPrimary: deferred != nil)
+        }
+        if !remaining.isEmpty {
+            deferredPrimary = nil
+            initialPending = false
+            isPrimary = false
+            _ = arm(now: now)
+            return .attachBackupQueueNow
+        }
+        mediaURL = nil
+        initialPending = false
+        return .recoverOrExhausted
     }
     mutating func begin(mediaURL: String?, primary: String?, deferred: String?,
                         fallback: [String], outerBudget: TimeInterval, isPrimary: Bool, receipt: SharedAudioAttemptReceipt? = nil) {
@@ -347,7 +426,7 @@ nonisolated struct SharedAudioStartupState {
         guard active, let deadline else { return nil }
         return pendingCommand == nil ? min(verificationDeadline ?? deadline, deadline) : deadline
     }
-    var canInspect: Bool { active && deadline != nil && pendingCommand == nil }
+    var canInspect: Bool { active && !awaitingPrecheck && deadline != nil && pendingCommand == nil }
     /// The deferred primary takes no track snapshot; only initial synchronous
     /// FILE_LOADED establishes the selection-dependent verification grace.
     var needsFileLoadedSelection: Bool { active && !initialPending && deadline == nil }
@@ -606,6 +685,11 @@ nonisolated struct SharedAudioStartupState {
         }
         switch event {
         case let .fileLoaded(selected, now):
+            if awaitingPrecheck {
+                fileLoadedWhileAwaitingPrecheck = true
+                let armed = arm(now: now)
+                return .armDeadline(armed)
+            }
             if let deferredPrimary, initialPending, initialCommand == nil {
                 self.deferredPrimary = nil
                 return .attachDeferred(deferredPrimary)
@@ -721,8 +805,10 @@ nonisolated struct SharedAudioStartupState {
 
         case let .check(now, mediaMatches, exactReady, selected):
             guard let deadline else { return .ignore }
-            guard now < deadline else { return .exhausted(url: expectedURL, reason: lastFailure ?? "timeout") }
-            guard pendingCommand == nil, mediaMatches else { return .wait }
+            guard now < deadline else {
+                return .exhausted(url: expectedURL, reason: lastFailure ?? (awaitingPrecheck ? "precheckTimeout" : "timeout"))
+            }
+            guard !awaitingPrecheck, pendingCommand == nil, mediaMatches else { return .wait }
             if let expectedURL, exactReady { attemptReceipt?.ready(expectedURL); return .ready(url: expectedURL, primary: isPrimary) }
             if let verificationDeadline, now < verificationDeadline { return .wait }
             let reason = lastFailure ?? (selected ? "noSampleRate" : "noTrack")

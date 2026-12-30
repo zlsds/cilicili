@@ -73,6 +73,23 @@ nonisolated enum MacReadyAudioHandoffPolicy {
         guard let pinned,approvedCandidates.contains(where:{$0.absoluteString==pinned.absoluteString}) else{return false}
         return !pinned.isPCDNOrMCDNURL && MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(pinned,now:now)
     }
+    /// Permits publishing/consuming single-open audio proof either when the relay pinned a local
+    /// video anchor OR when video fell back to an approved non-file direct candidate while the
+    /// loopback relay stays alive solely for `serveExperimentalAudio`.
+    static func permitsVideoForAudioRelay(videoURL:URL,relay:MPVStableVideoRangeRelay,
+        in approvedCandidates:[URL],now:Date=Date())->Bool {
+        if let pinned=relay.pinnedDeclaredVideoURL(for:videoURL) {
+            return permitsPinnedVideo(pinned,in:approvedCandidates,now:now)
+        }
+        guard !videoURL.isFileURL,
+              relay.isAliveForAudioOnly,
+              approvedCandidates.contains(where:{$0.absoluteString==videoURL.absoluteString}),
+              !videoURL.isPCDNOrMCDNURL,
+              BiliDeclaredMediaPolicy.acceptsRelay(videoURL),
+              MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(videoURL,now:now)
+        else{return false}
+        return true
+    }
     static func permitsOpenForegroundReservation(surface:MacStartupSurfaceAdmissionState,
         appActive:Bool,keyWindow:Bool,windowVisible:Bool,viewVisible:Bool,retirementObserved:Bool)->Bool {
         surface == .ready && appActive && keyWindow && windowVisible && viewVisible && retirementObserved
@@ -217,6 +234,7 @@ nonisolated enum MacAudioPrecheckAdapter{
         compatiblePlan:MacDeclaredPlaybackPlan?=nil,compatibleAuthorization:(@Sendable ()->Bool)?=nil,
         openAudio:(relay:MPVStableVideoRangeRelay,reservation:MPVStableVideoRangeRelay.OpenAudioReservation)?=nil,
         nativeAttempt:MPVDirectVideoOpenReceipt.Attempt?=nil,
+        overlapsVideoLoad:Bool=false,
         debugConfigureSession:(@Sendable(URLSessionConfiguration)->Void)?=nil) async -> MacAudioPrecheckResult{
         let config=SharedPlaybackTransport.makeEphemeralConfig(maxConnections:3,serviceType:.responsiveData,requestTimeout:MPVAudioStartupPrecheck.budgetSeconds,resourceTimeout:MPVAudioStartupPrecheck.budgetSeconds)
         config.httpShouldSetCookies=false;config.httpCookieStorage=nil
@@ -282,7 +300,7 @@ nonisolated enum MacAudioPrecheckAdapter{
         }()
         let capturedScope = plan.scope
         let roundBudget=MPVAudioStartupPrecheck.InitialRoundBudget(hasOpenReservation:openAudio != nil,
-            isInitialRound:audioRound==1,allowsAggressiveBudget:true)
+            isInitialRound:audioRound==1,allowsAggressiveBudget:true,overlapsVideoLoad:overlapsVideoLoad)
         let diagnosticOwner:SharedAudioTerminalEvidence.ProbePlan.Owner
         switch nativeAttempt {
         case .mobile(let generation)?:diagnosticOwner = .mobile(generation)
@@ -443,6 +461,7 @@ nonisolated enum MacPlaybackDiagLogger{
     private var completedAudio:MacAudioPrecheckResult?
     private var didLogAudioWorkerReady=false
     private var spent=false
+    private var overlapVideoSubmitted=false
     private var retired=false
     private var retainedReceipt:SharedAudioRecoveryVideoRetention.Receipt?
 
@@ -560,7 +579,8 @@ nonisolated enum MacPlaybackDiagLogger{
 
     func beginAudio(round requestedRound:Int?=nil,verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
                     compatiblePlan:MacDeclaredPlaybackPlan?=nil,compatibleAuthorization:(@Sendable ()->Bool)?=nil,
-                    openAudio:OpenAudio?=nil,debugConfigureSession:(@Sendable(URLSessionConfiguration)->Void)?=nil)->Task<MacAudioPrecheckResult,Never>? {
+                    openAudio:OpenAudio?=nil,overlapsVideoLoad:Bool=false,
+                    debugConfigureSession:(@Sendable(URLSessionConfiguration)->Void)?=nil)->Task<MacAudioPrecheckResult,Never>? {
         guard !retired,!spent else{return nil}
         if let audioTask {return audioTask}
         let round=requestedRound ?? roundNumber
@@ -569,10 +589,14 @@ nonisolated enum MacPlaybackDiagLogger{
         let task=Task.detached(priority:.userInitiated) {
             await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round,
                 verifiedWinnerOrigin:verifiedWinnerOrigin,compatiblePlan:compatiblePlan,
-                compatibleAuthorization:compatibleAuthorization,openAudio:openAudio,nativeAttempt:nativeAttempt,debugConfigureSession:debugConfigureSession)
+                compatibleAuthorization:compatibleAuthorization,openAudio:openAudio,nativeAttempt:nativeAttempt,
+                overlapsVideoLoad:overlapsVideoLoad,debugConfigureSession:debugConfigureSession)
         }
         audioTask=task;hasOpenAudioReservation=openAudio != nil
-        log("audioProducerStarted",round:round,extra:["budgetMs":Int(1000*(openAudio != nil && round==1 ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds:MPVAudioStartupPrecheck.budgetSeconds))])
+        let budgetSeconds:TimeInterval = (openAudio != nil && round==1)
+            ? (overlapsVideoLoad ? MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds : MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds)
+            : MPVAudioStartupPrecheck.budgetSeconds
+        log("audioProducerStarted",round:round,extra:["budgetMs":Int(1000*budgetSeconds)])
         return task
     }
     func beginVideo(_ relay:MPVStableVideoRangeRelay)->Task<SharedRelayStartupExecution.Result,Never>? {
@@ -744,6 +768,26 @@ nonisolated enum MacPlaybackDiagLogger{
         return nextOwner
     }
 
+    func takeVideoOnlyForAudioOverlap(video:URL,ownerCurrent:Bool,actualRelay:MPVStableVideoRangeRelay?)->Bool {
+        guard !retired,!spent,!overlapVideoSubmitted,ownerCurrent,prepared==nil else{return false}
+        if let anchor=relay?.pinnedDeclaredVideoURL(for:video) {
+            guard let relay,self.relay===actualRelay,
+                  relay.pinnedDeclaredVideoURL(for:video)==anchor else{return false}
+        } else {
+            guard plan.videoCandidates.contains(video),!video.isFileURL else{return false}
+        }
+        if let receipt=retainedReceipt {
+            guard let relay,let manifest=plan.manualManifest,
+                  let round=MacPreNativeVideoRetentionPolicy.audioRound(plan,bvid:manifest.bvid,cid:manifest.cid),
+                  receipt.permits(owner:receipt.owner,round:round,roundNumber:roundNumber,
+                      verifiedRelayURL:relay.preNativeRetainedPlaybackURL(networkGeneration:plan.scope.networkGeneration),ownerCurrent:ownerCurrent)
+            else{return false}
+        }
+        overlapVideoSubmitted=true
+        log("overlapVideoLoadTaken",round:roundNumber)
+        return true
+    }
+
     struct PreparedRound {
         let owner:SharedReferenceDASHPreparation
         let selection:Selection
@@ -752,6 +796,18 @@ nonisolated enum MacPlaybackDiagLogger{
         let relay:MPVStableVideoRangeRelay?
         let anchor:URL?
         let videoElapsedMs:Double?
+    }
+    struct VideoReadyRound {
+        let owner:SharedReferenceDASHPreparation
+        let video:URL
+        let relay:MPVStableVideoRangeRelay?
+        let anchor:URL?
+        let videoElapsedMs:Double?
+        let audioTask:Task<MacAudioPrecheckResult,Never>
+    }
+    enum ExecutionOutcome {
+        case prepared(PreparedRound)
+        case videoReadyAwaitingAudio(VideoReadyRound)
     }
     enum Failure:Error {
         case ownerRetired
@@ -774,6 +830,42 @@ nonisolated enum MacPlaybackDiagLogger{
         onRound:@escaping @MainActor (SharedReferenceDASHPreparation)->Void,
         onRelay:@escaping @MainActor (MPVStableVideoRangeRelay?)->Void,
         onVideoFailures:@escaping @MainActor (Set<URL>)->Void) async throws ->PreparedRound {
+        let outcome = try await executeInternal(recovery:recovery,initialDirectURL:initialDirectURL,
+            initialExcludedVideo:initialExcludedVideo,relaySessionID:relaySessionID,metricsID:metricsID,
+            deadline:deadline,allowAudioOverlap:false,ownerCurrent:ownerCurrent,foregroundProof:foregroundProof,
+            securityOwner:securityOwner,nativeOwner:nativeOwner,onPlanCommit:onPlanCommit,
+            onRound:onRound,onRelay:onRelay,onVideoFailures:onVideoFailures)
+        switch outcome {
+        case .prepared(let prepared):return prepared
+        case .videoReadyAwaitingAudio:throw Failure.ownerRetired
+        }
+    }
+
+    func executeAllowingAudioOverlap(recovery:SharedReferenceDASHRecoveryOwner,initialDirectURL:URL?,initialExcludedVideo:Set<URL>,
+        relaySessionID:String,metricsID:String,deadline:Double,
+        ownerCurrent:@escaping @MainActor @Sendable(MacDeclaredPlaybackPlan)->Bool,
+        foregroundProof:@escaping @MainActor ()->Bool,securityOwner:@escaping @Sendable ()->Bool,
+        nativeOwner:@escaping @MainActor (MPVStableVideoRangeRelay)->SharedAudioRecoveryVideoRetention.Owner?,
+        onPlanCommit:@escaping @MainActor (MacDeclaredPlaybackPlan,MacDeclaredPlaybackPlan)->Bool,
+        onRound:@escaping @MainActor (SharedReferenceDASHPreparation)->Void,
+        onRelay:@escaping @MainActor (MPVStableVideoRangeRelay?)->Void,
+        onVideoFailures:@escaping @MainActor (Set<URL>)->Void) async throws ->ExecutionOutcome {
+        try await executeInternal(recovery:recovery,initialDirectURL:initialDirectURL,
+            initialExcludedVideo:initialExcludedVideo,relaySessionID:relaySessionID,metricsID:metricsID,
+            deadline:deadline,allowAudioOverlap:true,ownerCurrent:ownerCurrent,foregroundProof:foregroundProof,
+            securityOwner:securityOwner,nativeOwner:nativeOwner,onPlanCommit:onPlanCommit,
+            onRound:onRound,onRelay:onRelay,onVideoFailures:onVideoFailures)
+    }
+
+    private func executeInternal(recovery:SharedReferenceDASHRecoveryOwner,initialDirectURL:URL?,initialExcludedVideo:Set<URL>,
+        relaySessionID:String,metricsID:String,deadline:Double,allowAudioOverlap:Bool,
+        ownerCurrent:@escaping @MainActor @Sendable(MacDeclaredPlaybackPlan)->Bool,
+        foregroundProof:@escaping @MainActor ()->Bool,securityOwner:@escaping @Sendable ()->Bool,
+        nativeOwner:@escaping @MainActor (MPVStableVideoRangeRelay)->SharedAudioRecoveryVideoRetention.Owner?,
+        onPlanCommit:@escaping @MainActor (MacDeclaredPlaybackPlan,MacDeclaredPlaybackPlan)->Bool,
+        onRound:@escaping @MainActor (SharedReferenceDASHPreparation)->Void,
+        onRelay:@escaping @MainActor (MPVStableVideoRangeRelay?)->Void,
+        onVideoFailures:@escaping @MainActor (Set<URL>)->Void) async throws ->ExecutionOutcome {
         // A caller cannot convert a rejected/foreign/previously failed
         // original declaration into a direct reference seed. Initial local
         // candidates require actual relay proof, not an arbitrary loopback.
@@ -879,12 +971,23 @@ nonisolated enum MacPlaybackDiagLogger{
                         guard let exact=relay.pinnedDeclaredVideoURL(for:local) else{throw Failure.ownerRetired}
                         selectedVideo=local;anchor=exact
                     case .direct(let declared):
-                        // An owned parked audio initializer may still be
-                        // running through this relay. Join the exact same
-                        // worker before closing its listener, not another GET.
-                        if current.hasOpenAudioReservation {_=await current.awaitOwnedAudio(ownerCurrent:{ownerCurrent(plan)})}
-                        guard ownerCurrent(plan) else{throw Failure.ownerRetired}
-                        relay.stop();onRelay(nil);selectedVideo=declared
+                        // An owned parked audio initializer may still be running through this
+                        // loopback relay. Preserve the live audio-only listener instead of closing
+                        // it so `serveExperimentalAudio` can still serve the verified audio leg.
+                        if allowAudioOverlap && current.hasOpenAudioReservation && relay.isAliveForAudioOnly {
+                            selectedVideo=declared
+                        } else if current.hasOpenAudioReservation {
+                            let audioResult=await current.awaitOwnedAudio(ownerCurrent:{ownerCurrent(plan)})
+                            guard ownerCurrent(plan) else{throw Failure.ownerRetired}
+                            if audioResult?.openAudioProof != nil && relay.isAliveForAudioOnly {
+                                selectedVideo=declared
+                            } else {
+                                relay.stop();onRelay(nil);selectedVideo=declared
+                            }
+                        } else {
+                            guard ownerCurrent(plan) else{throw Failure.ownerRetired}
+                            relay.stop();onRelay(nil);selectedVideo=declared
+                        }
                     case .sameQualityAlternate(let alternate,_,_):
                         current.log("sameQualityDeclaredVideoAlternate",round:current.roundNumber)
                         try replace(alternate,retained:nil);continue
@@ -897,6 +1000,33 @@ nonisolated enum MacPlaybackDiagLogger{
             }else if let relay=current.relay,let local=seedDirect {
                 // A retained exact declaration has no second video task.
                 anchor=relay.pinnedDeclaredVideoURL(for:local)
+            }
+            if allowAudioOverlap, earlyAudio == nil, current.completedAudio == nil,
+               let audioTask = current.audioTask, let video = selectedVideo {
+                var finalVideo = video
+                var finalAnchor = anchor
+                if let pin = finalAnchor, let relay = current.relay, relay.pinnedDeclaredVideoURL(for: finalVideo) != pin {
+                    let evidence = relay.startCandidateEvidenceSnapshot()
+                    let direct: SharedRelayStartupExecution.VideoRouteAdmission<Void> = SharedRelayStartupExecution.resolveVideo(
+                        localURL: finalVideo, pinnedAnchor: nil, approvedURLs: relay.scope.approvedURLs, evidence: evidence,
+                        excludedURLs: excluded, isAutomaticSelection: relay.scope.isAutomaticSelection,
+                        excludeBiliMCDN: plan.networkSelection.excludeBiliMCDN, ownerCurrent: ownerCurrent(plan), cleanAlternate: { nil })
+                    guard case .direct(let raw) = direct else { throw Failure.ownerRetired }
+                    relay.stop(); onRelay(nil); finalVideo = raw; finalAnchor = nil
+                }
+                let retainedRelay: MPVStableVideoRangeRelay?
+                if finalAnchor != nil {
+                    retainedRelay = current.relay
+                } else if let r = current.relay, current.hasOpenAudioReservation, r.isAliveForAudioOnly {
+                    retainedRelay = r
+                } else {
+                    if let r = current.relay { r.stop(); onRelay(nil) }
+                    retainedRelay = nil
+                }
+                succeeded = true
+                return .videoReadyAwaitingAudio(.init(
+                    owner: current, video: finalVideo, relay: retainedRelay,
+                    anchor: finalAnchor, videoElapsedMs: videoElapsed, audioTask: audioTask))
             }
             let checked:MacAudioPrecheckResult
             if let earlyAudio{checked=earlyAudio}
@@ -939,9 +1069,18 @@ nonisolated enum MacPlaybackDiagLogger{
                 }
                 switch admission {
                 case .submit(let selection):
+                    let retainedRelay: MPVStableVideoRangeRelay?
+                    if anchor != nil {
+                        retainedRelay = current.relay
+                    } else if let r = current.relay, checked.openAudioProof != nil, r.isAliveForAudioOnly {
+                        retainedRelay = r
+                    } else {
+                        if let r = current.relay { r.stop(); onRelay(nil) }
+                        retainedRelay = nil
+                    }
                     succeeded=true
-                    return .init(owner:current,selection:selection,audio:checked,receipt:receipt,
-                        relay:anchor != nil ? current.relay:nil,anchor:anchor,videoElapsedMs:videoElapsed)
+                    return .prepared(.init(owner:current,selection:selection,audio:checked,receipt:receipt,
+                        relay:retainedRelay,anchor:anchor,videoElapsedMs:videoElapsed))
                 case .stale:throw Failure.ownerRetired
                 case .recoverAudio(let reason):
                     let source:String
@@ -1135,10 +1274,11 @@ nonisolated enum MacPlaybackDiagLogger{
             let audioTask=Task.detached(priority:.userInitiated) {
                 await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:1,
                     verifiedWinnerOrigin:nil,compatiblePlan:nil,compatibleAuthorization:nil,
-                    openAudio:openAudio,nativeAttempt:nativeAttempt,debugConfigureSession:debugConfigureSession)
+                    openAudio:openAudio,nativeAttempt:nativeAttempt,overlapsVideoLoad:true,
+                    debugConfigureSession:debugConfigureSession)
             }
             log("audioProducerStarted",mediaID:mediaID,attempt:attempt,producerID:producerID,nativeAttempt:nativeAttempt,
-                extra:["budgetMs":Int(1000*(openAudio != nil ? MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds:MPVAudioStartupPrecheck.budgetSeconds))])
+                extra:["budgetMs":Int(1000*(openAudio != nil ? MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds:MPVAudioStartupPrecheck.budgetSeconds))])
             let videoTask:Task<SharedRelayStartupExecution.Result,Never>?
             if let relay {
                 videoTask=SharedRelayStartupExecution.launch(start:{try await relay.start()},stop:{relay.stop()})
@@ -1294,7 +1434,7 @@ nonisolated enum MacPlaybackDiagLogger{
             guard case .direct(let url)=admission else{return nil};direct=url
         }
         let openAudio:SharedReferenceDASHPreparation.OpenAudio? = if let relay,let reservation {(relay,reservation)}else{nil}
-        guard round.beginAudio(openAudio:openAudio,debugConfigureSession:debugConfigureSession) != nil else{round.retire();relay?.stop();presentation?.retire();return nil}
+        guard round.beginAudio(openAudio:openAudio,overlapsVideoLoad:true,debugConfigureSession:debugConfigureSession) != nil else{round.retire();relay?.stop();presentation?.retire();return nil}
         if let relay,round.beginVideo(relay)==nil {round.retire();relay.stop();presentation?.retire();return nil}
         let claim=Claim(round:round,relay:relay,initialDirectURL:direct,deadline:deadline,relaySessionID:sessionID,
             openAudioReservation:reservation,audioPresentation:presentation,audioAuthorization:audioAuth)

@@ -189,6 +189,20 @@ extension UIApplication {
         startupRouteMeasurement:StartupRouteMeasurementReceipt?=nil
     ) {
         guard viewModel == nil else { return }
+        if let routeID = startupRouteMeasurement?.routeID,
+           let precreated = PrecreatedVideoDetailRouteStore.shared.claim(routeID: routeID),
+           !precreated.isPlaybackInvalidatedForNavigation
+        {
+            precreated.returnsToPortraitSwipeFeedOnPop = returnsToPortraitSwipeFeedOnPop
+            if let initialPortraitDetailResumeTime, initialPortraitDetailResumeTime > 0.25 {
+                precreated.pendingPlaybackHistoryResumeTime = initialPortraitDetailResumeTime
+                precreated.pendingPlaybackHistoryResumeCID = seedVideo.cid
+            }
+            viewModel = precreated
+            VideoDetailPlaybackLocator.currentViewModel = precreated
+            cleanupPlayback = VideoDetailViewModelHolderCleanupActions(viewModel: precreated).makeCleanupPlayback()
+            return
+        }
         let vm = VideoDetailViewModel(
             seedVideo: seedVideo, api: api, libraryStore: libraryStore, sessionStore: sessionStore,
             sponsorBlockService: sponsorBlockService, playbackOptions: playbackOptions,startupRouteMeasurement:startupRouteMeasurement)

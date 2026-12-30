@@ -624,6 +624,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         absoluteAudioDeadline:DispatchTime?=nil,rawRebuildAuthorization:(@Sendable ()->Bool)?=nil,
         restoreMute:Bool?=nil,experimentalAudioLateTake:ExperimentalAudioLateTake?=nil,
         openRawAuthorization:(@Sendable ()->Bool)?=nil,isDirectSingleDURL:Bool=false,
+        awaitingOverlappedAudio:Bool=false,
         onAudioPostVerify:AudioPostVerifyObserver?=nil,callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
@@ -702,13 +703,18 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                   isLocal || ((ownedLoopback || BiliDeclaredMediaPolicy.acceptsRelay(url)) && FileManager.default.isReadableFile(atPath:"/etc/ssl/cert.pem"))
             else {lease?.dispose();fail(-1,message:"invalidMediaPolicy");return}
             let proposed=[audioURL,deferredInitialPrimary].compactMap{$0}+(fallbackAudio ?? [])
-            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}),(fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();fail(-1,message:"invalidAudioPolicy");return}
+            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}),
+                  awaitingOverlappedAudio || (fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();fail(-1,message:"invalidAudioPolicy");return}
             let hasDeferredPrimary=deferredInitialPrimary != nil
             self.backupProbeLease=lease
-            audioStartup.begin(mediaURL:(fallbackAudio != nil || hasDeferredPrimary) ? (isLocal ? url.path:url.absoluteString):nil,
-                               primary:audioURL?.absoluteString,deferred:deferredInitialPrimary?.absoluteString,
-                               fallback:(fallbackAudio ?? []).map(\.absoluteString),outerBudget:outerAudioBudgetSeconds,
-                               isPrimary:hasDeferredPrimary || audioURL != nil,receipt:audioAttemptReceipt)
+            if awaitingOverlappedAudio {
+                audioStartup.beginAwaitingPrecheck(mediaURL:isLocal ? url.path:url.absoluteString,outerBudget:outerAudioBudgetSeconds)
+            } else {
+                audioStartup.begin(mediaURL:(fallbackAudio != nil || hasDeferredPrimary) ? (isLocal ? url.path:url.absoluteString):nil,
+                                   primary:audioURL?.absoluteString,deferred:deferredInitialPrimary?.absoluteString,
+                                   fallback:(fallbackAudio ?? []).map(\.absoluteString),outerBudget:outerAudioBudgetSeconds,
+                                   isPrimary:hasDeferredPrimary || audioURL != nil,receipt:audioAttemptReceipt)
+            }
             if let absoluteAudioDeadline{audioStartup.constrainExperimentalRawRebuild(to:absoluteAudioDeadline)}
             if let experiment=experimentalAudio,absoluteAudioDeadline==nil,
                MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled,hasDeferredPrimary,
@@ -832,7 +838,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 let rc=MPVSharedCommands.setStringArray(mpv,name:"http-header-fields",values:headers.headerFields)
                 guard rc >= 0 else {fail(rc);return}
             }
-            if deferredInitialPrimary != nil {
+            if deferredInitialPrimary != nil || awaitingOverlappedAudio {
                 let rc=MPVSharedCommands.setStringArray(mpv,name:"audio-files",values:[]);guard rc>=0 else{fail(rc);return}
             }else if let expectedAudio=audioStartup.expectedURL {
                 let rc=MPVSharedCommands.setStringArray(mpv,name:"audio-files",values:[expectedAudio]);guard rc>=0 else{fail(rc);return}
@@ -882,7 +888,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             // The empty audio-files property was already successfully applied.
             // Confirm the exact native playlist entry at START_FILE, not an
             // async submission/option failure or a local relay URL.
-            if directVideoEvidenceEligible,hasDeferredPrimary,!isLocal,relay==nil {
+            if directVideoEvidenceEligible,(hasDeferredPrimary || awaitingOverlappedAudio),!isLocal,relay==nil {
                 directVideoOnlyOpenCandidate=url
             }
             audioStartup.markInitialLoadSubmitted()
@@ -1542,6 +1548,167 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if handle != nil,audioStartup.active{scheduleAudioCheck()}
         }
     }
+    func deliverOverlappedAudioPrecheck(
+        expected generation: UUID,
+        primary: URL?,
+        deferredPrimary: URL?,
+        fallback: [URL],
+        declaredAudio: [URL],
+        receipt: SharedAudioAttemptReceipt?,
+        backupProbeLease lease: MPVAudioStartupPrecheck.BackupProbeLease?,
+        relay: MPVStableVideoRangeRelay?,
+        experimentalAudioLateTake late: ExperimentalAudioLateTake?,
+        openRawAuthorization: (@Sendable () -> Bool)?
+    ) {
+        queue.async { [weak self] in
+            guard let self, self.generation == generation, let h = self.handle,
+                  self.audioStartup.active, self.audioStartup.awaitingPrecheck
+            else {
+                lease?.dispose(); late?.discard()
+                return
+            }
+            let proposed = [primary, deferredPrimary].compactMap { $0 } + fallback
+            guard proposed.allSatisfy({
+                BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0)
+                    && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)
+            }), openRawAuthorization?() ?? true else {
+                lease?.dispose(); late?.discard()
+                self.finishExperimentalAudioInconclusive()
+                return
+            }
+            if let openRawAuthorization { self.retainLateDirectAuthorization(openRawAuthorization) }
+            if let late {
+                let exactOwner = deferredPrimary != nil && deferredPrimary == late.raw
+                    && late.owner.attempt == .desktop(generation)
+                    && late.owner.seekEpoch == self.audioEvidenceSeekEpoch
+                    && relay === late.relay
+                let decision = MacExperimentalAudioRecoveryPolicy.lateNativeAdmission(
+                    exactOwner: exactOwner,
+                    authorized: late.authorization(),
+                    localAllowed: late.localAdmission?() ?? true)
+                switch decision {
+                case .carry:
+                    self.experimentalAudioLateTake = late
+                case .rawLocalDisabled, .rawLocalUnavailable:
+                    late.discard()
+                    self.retainLateDirectAuthorization(late.authorization)
+                    guard self.permitsExperimentalStartup() else {
+                        lease?.dispose(); self.finishExperimentalAudioInconclusive(); return
+                    }
+                case .retiredOwner:
+                    late.discard(); lease?.dispose(); self.finishExperimentalAudioInconclusive(); return
+                }
+            }
+            self.backupProbeLease?.dispose()
+            self.backupProbeLease = lease
+            let delivery = self.audioStartup.deliverAudioPrecheckOutcome(
+                primary: primary?.absoluteString,
+                deferred: deferredPrimary?.absoluteString,
+                fallback: fallback.map(\.absoluteString),
+                receipt: receipt,
+                exhausted: false,
+                now: .now())
+            switch delivery {
+            case .ignore:
+                self.experimentalAudioLateTake?.discard(); self.experimentalAudioLateTake = nil
+                lease?.dispose()
+                if self.backupProbeLease === lease { self.backupProbeLease = nil }
+            case .storedForFileLoaded:
+                break
+            case .attachNow(let chosenPrimary, _):
+                self.attachDeferredAudioOnQueue(h, primary: chosenPrimary)
+            case .attachBackupQueueNow:
+                self.checkAudio(h)
+                if self.handle != nil, self.audioStartup.active { self.scheduleAudioCheck() }
+            case .recoverOrExhausted:
+                self.finishAudioExhausted(reason: "precheckExhausted")
+            }
+        }
+    }
+
+    func cancelOverlappedAudioPrecheck(expected generation: UUID) {
+        queue.async { [weak self] in
+            guard let self, self.generation == generation else { return }
+            _ = self.audioStartup.deliverAudioPrecheckOutcome(
+                primary: nil, deferred: nil, fallback: [], receipt: nil, exhausted: true, now: .now())
+            self.destroy()
+        }
+    }
+
+    private func attachDeferredAudioOnQueue(_ h: OpaquePointer, primary: String) {
+        guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
+        var missedLateAuthorization:(@Sendable ()->Bool)?
+        var lateLocalAdmission:(@Sendable ()->Bool)?
+        if let late=experimentalAudioLateTake {
+            experimentalAudioLateTake=nil // one native FILE_LOADED consumer
+            guard let nativeID=generation,late.owner.attempt == .desktop(nativeID),
+                  late.raw.absoluteString==primary,stringProperty(h,"path")==audioStartup.mediaURL else{
+                late.discard();finishExperimentalAudioInconclusive();return
+            }
+            let decision:MacExperimentalAudioRecoveryPolicy.LateProofDecision
+            let attachment:ExperimentalAudioAttachment?
+            let disposition:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition?
+            if late.owner.seekEpoch != audioEvidenceSeekEpoch {
+                // This explicit seek retired local proof. Keep the
+                // ordinary exact raw audio path only if scope is current.
+                late.discard()
+                decision=late.authorization() ? .direct:.retire
+                attachment=nil;disposition=nil
+            }else{
+                (decision,attachment,disposition)=late.resolve()
+            }
+            if let observer=audioEvidenceObserver,var evidence=audioEvidence(.experimentalLateTake,raw:primary) {
+                evidence.lateProofDisposition=decision == .retire ? "ownerRetired":(disposition?.rawValue ?? "notTaken")
+                evidence.lateProofTokenTransferred=attachment != nil
+                if let loadAt=audioStartup.loadStart {
+                    evidence.pendingObservations["lateTakeSinceLoadMs"]=Double(DispatchTime.now().uptimeNanoseconds-loadAt.uptimeNanoseconds)/1e6
+                }
+                observer(nativeID,evidence)
+            }
+            if decision == .retire{finishExperimentalAudioInconclusive();return}
+            experimentalAudioAttachment=attachment
+            // Even a successful take may be rejected by actual
+            // native reducer admission; raw still needs this fence.
+            missedLateAuthorization=late.authorization
+            lateLocalAdmission=late.localAdmission
+        }
+        if let experiment=experimentalAudioAttachment,lateLocalAdmission?() ?? true,
+           experiment.raw.absoluteString==primary,
+           let nativeID=generation,experiment.owner.attempt == .desktop(nativeID),
+           experiment.owner.seekEpoch==audioEvidenceSeekEpoch,experiment.authorization(),
+           case .submitLocal(let token,let id)=audioStartup.beginExperimentalRelay(owner:experiment.owner,
+            current:experiment.owner,token:experiment.token,now:.now(),
+            enabled:MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled,
+            authorizesAudioToken:{url,owner in experiment.relay.authorizesExperimentalAudioURL(url,for:owner)}) {
+            // Actual local trial now owns its original cap. Until
+            // here the proposal could expire harmlessly to raw.
+            experimentalStartupAuthorization=experiment.authorization
+            guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
+            armExperimentalStartupDeadline()
+            let rc=MPVSharedCommands.runCommand(h,["audio-add",token.absoluteString,"select"],asyncID:id)
+            emitAudioEvidence(.experimentalLocalSubmitted,raw:primary,id:id,rc:rc)
+            let effect=audioStartup.reduceExperimentalRelay(.submit(status:rc),id:id,now:.now(),
+                current:experiment.owner,mediaMatches:stringProperty(h,"path")==audioStartup.mediaURL)
+            applyExperimentalAudioEffect(effect,h:h,experiment:experiment)
+            if handle==nil{return}
+            if rc>=0{
+                let nativeID=generation
+                queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
+                    guard let self,self.generation==nativeID,self.audioStartup.experimentalRelayCommandID==id,
+                        self.audioStartup.pendingCommand==id,let h=self.handle,
+                        let current=self.experimentalAudioAttachment else{return}
+                    self.audioCommandAbortReason[id] = "timeoutAborted"
+                    let next=self.audioStartup.reduceExperimentalRelay(.timeout,id:id,now:.now(),
+                        current:current.owner,mediaMatches:self.stringProperty(h,"path")==self.audioStartup.mediaURL)
+                    self.applyExperimentalAudioEffect(next,h:h,experiment:current)
+                }
+            }
+        }else{
+            experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
+            submitDeferredRaw(h,raw:primary,id:audioStartup.nextCommand(),authorization:missedLateAuthorization)
+        }
+    }
+
     private func scheduleAudioCheck(){
         audioTimer?.cancel();audioTimer=nil
         guard retainedAudioToken==nil,let when=audioStartup.nextCheck else{return};let epoch=generation
@@ -1643,78 +1810,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && stringProperty(h,"current-tracks/audio/selected")=="yes",now:.now()))
                 switch effect {
                 case .attachDeferred(let primary):
-                    guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
-                    var missedLateAuthorization:(@Sendable ()->Bool)?
-                    var lateLocalAdmission:(@Sendable ()->Bool)?
-                    if let late=experimentalAudioLateTake {
-                        experimentalAudioLateTake=nil // one native FILE_LOADED consumer
-                        guard let nativeID=generation,late.owner.attempt == .desktop(nativeID),
-                              late.raw.absoluteString==primary,stringProperty(h,"path")==audioStartup.mediaURL else{
-                            late.discard();finishExperimentalAudioInconclusive();return
-                        }
-                        let decision:MacExperimentalAudioRecoveryPolicy.LateProofDecision
-                        let attachment:ExperimentalAudioAttachment?
-                        let disposition:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition?
-                        if late.owner.seekEpoch != audioEvidenceSeekEpoch {
-                            // This explicit seek retired local proof. Keep the
-                            // ordinary exact raw audio path only if scope is current.
-                            late.discard()
-                            decision=late.authorization() ? .direct:.retire
-                            attachment=nil;disposition=nil
-                        }else{
-                            (decision,attachment,disposition)=late.resolve()
-                        }
-                        if let observer=audioEvidenceObserver,var evidence=audioEvidence(.experimentalLateTake,raw:primary) {
-                            evidence.lateProofDisposition=decision == .retire ? "ownerRetired":(disposition?.rawValue ?? "notTaken")
-                            evidence.lateProofTokenTransferred=attachment != nil
-                            if let loadAt=audioStartup.loadStart {
-                                evidence.pendingObservations["lateTakeSinceLoadMs"]=Double(DispatchTime.now().uptimeNanoseconds-loadAt.uptimeNanoseconds)/1e6
-                            }
-                            observer(nativeID,evidence)
-                        }
-                        if decision == .retire{finishExperimentalAudioInconclusive();return}
-                        experimentalAudioAttachment=attachment
-                        // Even a successful take may be rejected by actual
-                        // native reducer admission; raw still needs this fence.
-                        missedLateAuthorization=late.authorization
-                        lateLocalAdmission=late.localAdmission
-                    }
-                    if let experiment=experimentalAudioAttachment,lateLocalAdmission?() ?? true,
-                       experiment.raw.absoluteString==primary,
-                       let nativeID=generation,experiment.owner.attempt == .desktop(nativeID),
-                       experiment.owner.seekEpoch==audioEvidenceSeekEpoch,experiment.authorization(),
-                       case .submitLocal(let token,let id)=audioStartup.beginExperimentalRelay(owner:experiment.owner,
-                        current:experiment.owner,token:experiment.token,now:.now(),
-                        enabled:MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled,
-                        authorizesAudioToken:{url,owner in experiment.relay.authorizesExperimentalAudioURL(url,for:owner)}) {
-                        // Actual local trial now owns its original cap. Until
-                        // here the proposal could expire harmlessly to raw.
-                        experimentalStartupAuthorization=experiment.authorization
-                        guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
-                        armExperimentalStartupDeadline()
-                        let rc=MPVSharedCommands.runCommand(h,["audio-add",token.absoluteString,"select"],asyncID:id)
-                        emitAudioEvidence(.experimentalLocalSubmitted,raw:primary,id:id,rc:rc)
-                        let effect=audioStartup.reduceExperimentalRelay(.submit(status:rc),id:id,now:.now(),
-                            current:experiment.owner,mediaMatches:stringProperty(h,"path")==audioStartup.mediaURL)
-                        applyExperimentalAudioEffect(effect,h:h,experiment:experiment)
-                        if handle==nil{return}
-                        if rc>=0{
-                            let nativeID=generation
-                            queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
-                                guard let self,self.generation==nativeID,self.audioStartup.experimentalRelayCommandID==id,
-                                    self.audioStartup.pendingCommand==id,let h=self.handle,
-                                    let current=self.experimentalAudioAttachment else{return}
-                                self.audioCommandAbortReason[id] = "timeoutAborted"
-                                let next=self.audioStartup.reduceExperimentalRelay(.timeout,id:id,now:.now(),
-                                    current:current.owner,mediaMatches:self.stringProperty(h,"path")==self.audioStartup.mediaURL)
-                                self.applyExperimentalAudioEffect(next,h:h,experiment:current)
-                            }
-                        }
-                    }else{
-                        experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
-                        submitDeferredRaw(h,raw:primary,id:audioStartup.nextCommand(),authorization:missedLateAuthorization)
-                        if handle==nil{return}
-                    }
+                    attachDeferredAudioOnQueue(h, primary: primary)
+                    if handle==nil{return}
                 case .armDeadline:
                     checkAudio(h);if handle==nil{return}
                 default: break

@@ -1429,6 +1429,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var timeObserver: Timer?
     @ObservationIgnored private var didApplyResumeTime = false
     @ObservationIgnored private var mediaPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var isEnteringMediaPreparation = false
     @ObservationIgnored private var mediaPreparationGeneration = 0 {
         didSet { playbackClock.seekUndo.reset() }
     }
@@ -6320,7 +6321,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func prepareMediaAndPlay() {
         guard !isTerminated,referenceDeferredReconnect==nil else { return }
-        guard mediaPreparationTask == nil else { return }
+        guard mediaPreparationTask == nil, !isEnteringMediaPreparation else { return }
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
         let isDetachedMPVPrepare = (surfaceView == nil) && allowsSameOwnerDetachedMPVPrepare
         guard !isDetachedMPVPrepare || ActivePlaybackCoordinator.shared.isActive(self),
@@ -6350,7 +6351,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if !prefersAirPlayDirectOnStartup {
             startStartupMediaWarmup(for: initialPreparationSource)
         }
-        mediaPreparationTask = Task(priority: .userInitiated) { [weak self] in
+        var didFinishSynchronously = false
+        let prepareOperation: @MainActor () async -> Void = { [weak self] in
+            defer { didFinishSynchronously = true }
             guard let self else { return }
             let signpostState = PlayerMetricsLog.beginSignpostedInterval(
                 "PlayerPrepare", message: "id=\(self.metricsID) media=\(self.engine.hasMedia)")
@@ -6452,6 +6455,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 }
                 signpostMessage = "id=\(self.metricsID) failed \(error.localizedDescription)"
             }
+        }
+        isEnteringMediaPreparation = true
+        defer { isEnteringMediaPreparation = false }
+        if #available(iOS 26.0, *) {
+            let task = Task.immediate(priority: .userInitiated, operation: prepareOperation)
+            if !didFinishSynchronously && preparationGeneration == self.mediaPreparationGeneration && self.isPreparing {
+                self.mediaPreparationTask = task
+            }
+        } else {
+            mediaPreparationTask = Task(priority: .userInitiated, operation: prepareOperation)
         }
     }
     private func startStartupMediaWarmup(for source: PlayerStreamSource) {

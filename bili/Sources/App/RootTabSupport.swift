@@ -354,6 +354,72 @@ struct RootMineNavigationDestination: View {
     }
 }
 
+/// Single-slot route-keyed pre-creator so `RootTabView.openVideoPayload` can construct
+/// `VideoDetailViewModel` and start `beginInitialLoadIfNeeded()` at push time (`t=0`)
+/// instead of waiting for `VideoDetailInitialContent.onAppear` (~175ms into the push animation).
+/// Any unclaimed VM is immediately stopped and disposed on replacement, pop, home return, or timeout.
+@MainActor final class PrecreatedVideoDetailRouteStore {
+    static let shared = PrecreatedVideoDetailRouteStore()
+
+    private struct Entry {
+        let routeID: UUID
+        let viewModel: VideoDetailViewModel
+        let expirationTask: Task<Void, Never>
+        let dispose: @MainActor () -> Void
+    }
+
+    private var entry: Entry?
+
+    func store(
+        routeID: UUID,
+        viewModel: VideoDetailViewModel,
+        timeoutNanoseconds: UInt64 = 5_000_000_000,
+        onDispose: (@MainActor (VideoDetailViewModel) -> Void)? = nil
+    ) {
+        discardUnclaimed()
+        let disposeAction: @MainActor () -> Void = {
+            if let onDispose {
+                onDispose(viewModel)
+            } else {
+                viewModel.markExitingVideoDetailRoute()
+                viewModel.stopPlaybackForNavigation()
+            }
+        }
+        let expirationTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+            } catch {
+                return
+            }
+            guard let self, self.entry?.routeID == routeID else { return }
+            self.discardUnclaimed()
+        }
+        entry = Entry(
+            routeID: routeID,
+            viewModel: viewModel,
+            expirationTask: expirationTask,
+            dispose: disposeAction)
+    }
+
+    func claim(routeID: UUID) -> VideoDetailViewModel? {
+        guard let current = entry, current.routeID == routeID else { return nil }
+        entry = nil
+        current.expirationTask.cancel()
+        return current.viewModel
+    }
+
+    func discardUnclaimed(matching routeID: UUID? = nil) {
+        guard let current = entry else { return }
+        if let routeID, current.routeID != routeID { return }
+        entry = nil
+        current.expirationTask.cancel()
+        current.dispose()
+    }
+
+    var hasUnclaimedEntry: Bool { entry != nil }
+    var unclaimedRouteID: UUID? { entry?.routeID }
+}
+
 /// Preserves the original route and its exact admission receipt through SwiftUI.
 enum StartupMeasuredVideoPayload: Hashable {
     case video(VideoItem)
