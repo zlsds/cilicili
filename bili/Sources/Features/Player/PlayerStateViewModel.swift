@@ -1549,6 +1549,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var didFailStandbyPiPHandoff = false
     @ObservationIgnored private var standbyPiPPendingResumeTime: TimeInterval?
     @ObservationIgnored private var standbyPiPAnchor: MPVStandbyPictureInPictureAnchor?
+    @ObservationIgnored private var standbyPiPArmTask: Task<Void, Never>?
     @ObservationIgnored private var standbyPiPHandoffTask: Task<Void, Never>?
     @ObservationIgnored private var standbyPiPReturnToMPVTask: Task<Void, Never>?
     @ObservationIgnored private var standbyPiPBackgroundGraceTask: Task<Void, Never>?
@@ -1793,6 +1794,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         cancelPictureInPictureStartRetryTask()
         pictureInPictureInlineRecoveryTask?.cancel()
         pictureInPictureInlineRecoveryTask = nil
+        standbyPiPArmTask?.cancel()
+        standbyPiPArmTask = nil
         standbyPiPHandoffTask?.cancel()
         standbyPiPHandoffTask = nil
         standbyPiPReturnToMPVTask?.cancel()
@@ -1842,6 +1845,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         startupMediaWarmupTask = nil
         deferredStartupResumeTask?.cancel()
         deferredStartupResumeTask = nil
+        cancelDeferredStandbyPictureInPictureArming()
     }
     private func cancelActivePlaybackTracking() {
         cancelDeferredBufferingIndicator()
@@ -1883,7 +1887,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 }
                 .store(in: &appLifecycleCancellables)
         }
-        observe(UIApplication.didEnterBackgroundNotification) { $0.setAppInBackgroundForNowPlaying(true) }
+        observe(UIApplication.willResignActiveNotification) {
+            if $0.standbyPiPArmTask != nil { $0.syncStandbyPictureInPictureAnchorIfNeeded() }
+        }
+        observe(UIApplication.didEnterBackgroundNotification) {
+            if $0.standbyPiPArmTask != nil { $0.syncStandbyPictureInPictureAnchorIfNeeded() }
+            $0.setAppInBackgroundForNowPlaying(true)
+        }
         observe(UIApplication.willEnterForegroundNotification) { $0.setAppInBackgroundForNowPlaying(false) }
         observe(UIApplication.didBecomeActiveNotification) { $0.setAppInBackgroundForNowPlaying(false) }
         observe(.biliPlaybackConnectivityDidChange) { $0.handlePlaybackConnectivityDidChange() }
@@ -2954,7 +2964,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if let drawableView = surfaceView?.drawableView {
             standbyPiPAnchor?.reattachIfNeeded(to: drawableView)
         }
-        syncStandbyPictureInPictureAnchorIfNeeded()
+        if standbyPiPArmTask == nil {
+            syncStandbyPictureInPictureAnchorIfNeeded()
+        }
         markSurfaceLayoutRefreshed()
     }
     func stabilizeSurfaceLayoutAfterGeometryChange() {
@@ -3341,6 +3353,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 syncRemotePlaybackControls(forceNowPlayingTimeUpdate: true)
             }
             return false
+        }
+        if standbyPiPArmTask != nil {
+            syncStandbyPictureInPictureAnchorIfNeeded()
         }
         if !isPictureInPictureActive,
             !continuesPlaybackInBackground,
@@ -4939,7 +4954,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isBuffering = false
         playbackPhase = .paused
         invalidatePictureInPicturePlaybackState()
-        syncStandbyPictureInPictureAnchorIfNeeded()
+        cancelDeferredStandbyPictureInPictureArming()
+        if standbyPiPAnchor != nil {
+            syncStandbyPictureInPictureAnchorIfNeeded()
+        }
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded()
     }
@@ -4977,7 +4995,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isBuffering = false
         playbackPhase = .paused
         invalidatePictureInPicturePlaybackState()
-        syncStandbyPictureInPictureAnchorIfNeeded()
+        cancelDeferredStandbyPictureInPictureArming()
+        if standbyPiPAnchor != nil {
+            syncStandbyPictureInPictureAnchorIfNeeded()
+        }
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded()
     }
@@ -5988,6 +6009,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard isPictureInPictureEnabled else {
             stopPictureInPictureIfNeeded()
             return }
+        if standbyPiPArmTask != nil { syncStandbyPictureInPictureAnchorIfNeeded() }
         configurePictureInPictureIfNeeded()
         if pictureInPictureController == nil, engine.supportsPictureInPicture {
             engine.togglePictureInPicture()
@@ -6056,6 +6078,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard !isTerminated, playbackContentMode == .video else {
             onFailure()
             return }
+        if standbyPiPArmTask != nil { syncStandbyPictureInPictureAnchorIfNeeded() }
         if !isPictureInPictureEnabled { setPictureInPictureEnabled(true) } else { configurePictureInPictureIfNeeded() }
         if pictureInPictureController == nil, engine.supportsPictureInPicture {
             if !engine.isPictureInPictureActive { engine.togglePictureInPicture() }
@@ -7243,7 +7266,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         isBuffering = false
         playbackPhase = .playing
-        syncStandbyPictureInPictureAnchorIfNeeded()
+        if shouldNotifyFirstFrame, standbyPiPAnchor == nil,
+            !engine.canHandOffToSystemPictureInPicture,
+            playbackContentMode == .video,
+            isPictureInPictureEnabled,
+            allowsAutomaticPictureInPictureFromInline
+        {
+            scheduleDeferredStandbyPictureInPictureAnchorArming()
+        } else if standbyPiPArmTask == nil {
+            syncStandbyPictureInPictureAnchorIfNeeded()
+        }
     }
     private func installForcedPlaybackTimeGuard(for time: TimeInterval) {
         guard time > forcedPlaybackTimeGuardTolerance else {
@@ -7475,7 +7507,19 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 onPlaybackFailure?(errorMessage)
             }
         }
-        syncStandbyPictureInPictureAnchorIfNeeded()
+        if standbyPiPArmTask != nil {
+            switch state {
+            case .playing, .buffering, .ready:
+                break
+            case .idle, .preparing, .paused, .ended, .failed:
+                cancelDeferredStandbyPictureInPictureArming()
+                if standbyPiPAnchor != nil {
+                    syncStandbyPictureInPictureAnchorIfNeeded()
+                }
+            }
+        } else {
+            syncStandbyPictureInPictureAnchorIfNeeded()
+        }
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded()
         if case .ended = state, !wasPlaybackEnded {
@@ -7531,7 +7575,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
             invalidatePictureInPicturePlaybackState()
             syncRemotePlaybackControls()
         }
-        syncStandbyPictureInPictureAnchorIfNeeded()
+        if !wantsPlayback {
+            cancelDeferredStandbyPictureInPictureArming()
+            if standbyPiPAnchor != nil {
+                syncStandbyPictureInPictureAnchorIfNeeded()
+            }
+        } else if standbyPiPArmTask == nil {
+            syncStandbyPictureInPictureAnchorIfNeeded()
+        }
     }
     @discardableResult private func clearUserSeekOverlayAfterPlaybackStartsIfNeeded(snapshot: PlayerPlaybackSnapshot)
         -> Bool {
@@ -8260,7 +8311,26 @@ enum PlayerScrubInteractionSource: String, Sendable {
             && isActivePlayer
             && !isExternalPlaybackActive
     }
+    private func cancelDeferredStandbyPictureInPictureArming() {
+        standbyPiPArmTask?.cancel()
+        standbyPiPArmTask = nil
+    }
+    private func scheduleDeferredStandbyPictureInPictureAnchorArming(delayNanoseconds: UInt64 = 400_000_000) {
+        cancelDeferredStandbyPictureInPictureArming()
+        let expectedMediaGeneration = mediaPreparationGeneration
+        let expectedEngineGeneration = engineCallbackGeneration
+        standbyPiPArmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard let self, !Task.isCancelled, !self.isTerminated,
+                self.mediaPreparationGeneration == expectedMediaGeneration,
+                self.engineCallbackGeneration == expectedEngineGeneration
+            else { return }
+            self.standbyPiPArmTask = nil
+            self.syncStandbyPictureInPictureAnchorIfNeeded()
+        }
+    }
     func syncStandbyPictureInPictureAnchorIfNeeded() {
+        cancelDeferredStandbyPictureInPictureArming()
         let canPrepareStandbyAVPlayer:Bool
         if let context=referencePlaybackContext {
             canPrepareStandbyAVPlayer=context.owns(ownerID:referencePlaybackOwnerID) &&
@@ -8292,6 +8362,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     func deactivateStandbyPictureInPictureAnchor() {
+        cancelDeferredStandbyPictureInPictureArming()
         standbyPiPAnchor?.tearDown()
         standbyPiPAnchor = nil
     }

@@ -2163,7 +2163,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                   fence.0 == generation, !fence.2 else { return }
             didScheduleAudioOutputSample = true
             let pauseFence = audioOutputPauseFence
-            queue.async { [weak self] in
+            // Defer initial audio-output property snapshot past the first-frame/AO-open critical window
+            // so synchronous mpv_get_property reads never contend with ao_audiounit on libmpv's core lock.
+            queue.asyncAfter(deadline: .now() + .milliseconds(350)) { [weak self] in
                 guard let self, !self.isShutDown, self.currentGeneration == generation,
                       self.fileLoadedGeneration == generation, self.audioOutputPauseFence == pauseFence,
                       self.positionCacheLock.withLock({ $0.generation == generation && $0.seekGeneration == fence.1 && $0.requestedSeekTarget == nil }),
@@ -2797,6 +2799,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 sampleRate:Self.doubleProperty(handle,"audio-params/samplerate"))
             return "verification=\(evidence.state.rawValue) expectedHost=\(Self.diagnosticAudioHost(expected)) observedHost=\(Self.diagnosticAudioHost(observed)) exactMatch=\(evidence.exactMatch) selected=\(evidence.selected) rateValid=\(evidence.sampleRateValid)"
         }
+        private static func audioStartupVerifiedReadyFields(expected:String?)->String{
+            let host=Self.diagnosticAudioHost(expected)
+            let expectedPresent=expected != nil
+            let state=expectedPresent ? MPVAudioStartupEvidence.State.ready.rawValue : MPVAudioStartupEvidence.State.noCandidate.rawValue
+            return "verification=\(state) expectedHost=\(host) observedHost=\(host) exactMatch=\(expectedPresent) selected=true rateValid=true"
+        }
         private func logAudioStartup(_ phase:String,fields:String="",into batch:inout[MPVRuntimeEvent]){
             let now=CACurrentMediaTime()
             guard let trace=activeAudioStartupTrace(now:now) else{return}
@@ -2946,7 +2954,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
             }
             if trace != nil {
-                let readinessFields = Self.audioStartupReadinessFields(handle, expected: expectedTrackURL ?? targetURL)
+                let expected = expectedTrackURL ?? targetURL
+                // When isReady is true, externalAudioIsReady / externalAudioReadinessSnapshot just verified
+                // exact match, selection, and positive sample rate; avoid blocking mpv_get_property right after async unpause.
+                let readinessFields = (isReady
+                    ? Self.audioStartupVerifiedReadyFields(expected: expected)
+                    : Self.audioStartupReadinessFields(handle, expected: expected))
                     + (expectedTrackURL != nil ? " logicalHost=\(Self.diagnosticAudioHost(targetURL))" : "")
                 logAudioStartup(status.rawValue, fields: readinessFields, into: &batch)
                 if didUnpauseImmediately { audioStartupTrace = nil }
@@ -2994,6 +3007,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
             }
             batch.append(.audioRecovery(report))
+            if didUnpauseImmediately, !batch.isEmpty {
+                eventHandler(currentGeneration, batch)
+                batch.removeAll(keepingCapacity: true)
+            }
         }
 
         private func submitMobileDeferredRaw(_ handle:OpaquePointer,raw deferredPrimary:String,id:UInt64,into batch:inout [MPVRuntimeEvent]) {
@@ -4192,6 +4209,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var lastPlaybackFailureReason: HLSBridgeFailureReason?
 
     private var wantsPlayback = false
+    private var immediateUnpauseInFlight: (generation: Int, dispatchedAt: CFTimeInterval)?
     private var isMPVPaused = true
     private var isPausedForCache = false
     private var isCoreIdle = true
@@ -5195,6 +5213,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         lastErrorMessage = nil
         lastPlaybackFailureReason = nil
         wantsPlayback = false
+        immediateUnpauseInFlight = nil
         isMPVPaused = true
         isPausedForCache = false
         isCoreIdle = true
@@ -5232,9 +5251,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
         audioSession.prewarmIfNeeded { [weak self] in
             guard let self, self.isCurrentGeneration(generation), let owner = self.viewModel else { return false }
+            guard owner.wantsAutoplay,
+                  !self.isVideoSurfaceSuspendedForBackgroundPlayback,
+                  source.playbackContentMode == .audioOnly || UIApplication.shared.applicationState == .active
+            else { return false }
             let hasContext = self.surfaceView != nil || owner.wantsAutoplay || source.playbackContentMode == .audioOnly
             return self.audioSessionEligibility(
-                allowsStartupFirstFrameSuppression: false,
+                allowsStartupFirstFrameSuppression: !owner.isStandbyPrewarm && !self.isStandbyPrewarmMode,
                 hasPlaybackContext: hasContext
             ).canPrewarm
         }
@@ -6560,8 +6583,21 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         ).canPrewarm
     }
 
+    private var hasActiveImmediateUnpauseInFlight: Bool {
+        guard let inFlight = immediateUnpauseInFlight,
+              inFlight.generation == playbackGeneration,
+              isMPVPaused,
+              wantsPlayback,
+              !isWaitingForExternalAudio,
+              audioSession.isActiveForPlayback,
+              !isAwaitingAudioSessionActivation
+        else { return false }
+        return CACurrentMediaTime() - inFlight.dispatchedAt < 1.5
+    }
+
     func play() {
         guard canActivatePlaybackAudio, hasMedia, lastErrorMessage != DASHAudioRecovery.exhausted else { return }
+        if hasActiveImmediateUnpauseInFlight { return }
         wantsPlayback = true
         onPlaybackIntentChange?(true)
         configureAudioSession()
@@ -6587,6 +6623,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         updatePresentationActivity()
         invalidateAudioSessionActivation()
         wantsPlayback = false
+        immediateUnpauseInFlight = nil
         onPlaybackIntentChange?(false)
         #if canImport(Libmpv)
             runtime?.suspendVideoOutputSynchronously(pausePlayback: true)
@@ -6647,6 +6684,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         lastErrorMessage = nil
         lastPlaybackFailureReason = nil
         wantsPlayback = false
+        immediateUnpauseInFlight = nil
         isMPVPaused = true
         isPausedForCache = false
         isCoreIdle = true
@@ -6857,6 +6895,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         disposeActiveBackupProbeLease()
         let target = clampSeekTime(time, durationHint: nil)
         currentSeekFenceGeneration &+= 1
+        immediateUnpauseInFlight = nil
         cancelPresentationWindow()
         if source?.playbackContentMode != .audioOnly {
             pendingPresentationWindowTrigger = .seek
@@ -7173,6 +7212,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     disposeActiveBackupProbeLease()
                     if wantsPlayback {
                         if report.didUnpauseImmediately && audioSession.isActiveForPlayback {
+                            immediateUnpauseInFlight = isMPVPaused ? (generation: generation, dispatchedAt: CACurrentMediaTime()) : nil
                             applyAudioStateToMPV()
                             startupMilestones?.record(.unpauseRequested, at: CACurrentMediaTime())
                             if source?.playbackContentMode != .audioOnly {
@@ -7231,6 +7271,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     hasFailedCurrentMedia = true
                     isMPVPaused = true
                     wantsPlayback = false
+                    immediateUnpauseInFlight = nil
                     cancelPresentationWindow()
                     invalidateAudioSessionActivation()
                     deactivateAudioSessionIfPossible(immediate: true)
@@ -7319,6 +7360,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 invalidateTapMeasurement(reason: "eof")
                 isEOFReached = true
                 wantsPlayback = false
+                immediateUnpauseInFlight = nil
                 pendingPresentationWindowTrigger = nil
                 shouldUpdatePresentationActivity = true
                 publishPlaybackState(.ended)
@@ -7395,6 +7437,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 externalAudioWaitDeadline = nil
                 disposeActiveBackupProbeLease()
                 wantsPlayback = false
+                immediateUnpauseInFlight = nil
                 cancelPresentationWindow()
                 var classifiedReason = Self.classifyEndFileError(
                     code: code,
@@ -7453,6 +7496,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
             case let .pause(paused):
                 isMPVPaused = paused
+                if !paused { immediateUnpauseInFlight = nil }
                 shouldSyncState = true
                 shouldUpdatePresentationActivity = true
 
@@ -7991,6 +8035,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             publishPlaybackState(.buffering)
             return
         }
+        if hasActiveImmediateUnpauseInFlight {
+            if hasFileLoaded, !isPausedForCache, !isCoreIdle {
+                publishPlaybackState(.playing)
+            } else {
+                publishPlaybackState(.buffering)
+            }
+            return
+        }
         #if canImport(Libmpv)
             startupMilestones?.record(.unpauseRequested, at: CACurrentMediaTime())
             runtime?.setPaused(false, generation: playbackGeneration)
@@ -8089,6 +8141,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         cancelAnomalyTelemetryWindow()
         invalidateAudioSessionActivation()
         wantsPlayback = false
+        immediateUnpauseInFlight = nil
         updatePresentationActivity()
         onPlaybackIntentChange?(false)
         #if canImport(Libmpv)
@@ -8243,6 +8296,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         audioSessionActivationGeneration &+= 1
         isAwaitingAudioSessionActivation = false
         isBlockedByAudioSessionActivation = false
+        immediateUnpauseInFlight = nil
         #if canImport(Libmpv)
             runtime?.setUnpausePermit(nil, immediate: false, forGeneration: playbackGeneration)
         #endif
