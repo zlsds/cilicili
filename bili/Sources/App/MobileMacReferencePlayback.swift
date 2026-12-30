@@ -141,6 +141,21 @@ nonisolated enum MacReferencePlaybackMode {
         return true
     }
     var referenceColdStartupAuthorized:Bool {spent && referenceColdPrepareAuthorized}
+    /// Actual claimed READY metadata can authorize its first native transport
+    /// without pretending its HTTP was issued after the click. The cold
+    /// proof remains separate for measurement, recovery and health policy.
+    var referenceReadyPrepareAuthorized:Bool {
+        guard enginePreference == .mpv,isCurrent(),initialWantsPlayback,initialHistorySourceCommitted,
+              initialResumeTarget==0,entryIntent == .newOpen,!movie.isPGC,
+              let foregroundScope,coordinator?.matchesColdScope(foregroundScope)==true,
+              trace.cacheDisposition=="ready",trace.coldStartupProof==nil,
+              let proof=trace.readyStartupProof,let planProof=plan.confirmedReadyStartupProof,
+              proof===planProof,proof.ownerID==id,proof.bvid==movie.bvid,proof.cid==cid,
+              proof.key==key,proof.producerID==trace.producerOwnerID,proof.producerOrder==trace.producerOrder,
+              proof.matches(ownerID:id,plan:plan) else{return false}
+        return true
+    }
+    var referenceReadyStartupAuthorized:Bool {spent && referenceReadyPrepareAuthorized}
     var catalogIfCurrent:DesktopCatalog? {
         // An expired original signed URL is a valid reason to refresh an
         // otherwise still-owned stream. Only the candidate needs fresh URLs.
