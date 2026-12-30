@@ -1612,6 +1612,9 @@ nonisolated struct MacRelatedReturnStack {
                         guard self.nativeSession.submittedAttempt == attempt else {
                             checked.outcome.backupProbeLease?.dispose(); checked.openAudioProof?.discard()
                             videoReady.owner.retire()
+                            if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
+                                relay.stop(); self.nativeRelay = nil
+                            }
                             return
                         }
                         await self.deliverOverlappedAudioToNative(videoReady: videoReady, plan: plan,
@@ -2033,6 +2036,11 @@ nonisolated struct MacRelatedReturnStack {
             if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
                 relay.stop(); self.nativeRelay = nil
             }
+            self.native.cancelOverlappedAudioPrecheck(expected: attempt)
+            if self.generation == mediaID && self.nativeGeneration == attempt && self.nativeSession.submittedAttempt == attempt {
+                self.stopRelay(next: .terminal); self.loadingPlayback = false
+                self.playbackIssue = CatalogError.changedScope.localizedDescription
+            }
             return
         case .recoverAudio(let reason):
             result.outcome.backupProbeLease?.dispose(); result.openAudioProof?.discard()
@@ -2054,6 +2062,14 @@ nonisolated struct MacRelatedReturnStack {
             guard videoReady.owner.take(selection: selected, ownerCurrent: ownerCurrent, actualRelay: self.nativeRelay) else {
                 result.outcome.backupProbeLease?.dispose(); result.openAudioProof?.discard()
                 videoReady.owner.retire()
+                if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
+                    relay.stop(); self.nativeRelay = nil
+                }
+                self.native.cancelOverlappedAudioPrecheck(expected: attempt)
+                if self.generation == mediaID && self.nativeGeneration == attempt && self.nativeSession.submittedAttempt == attempt {
+                    self.stopRelay(next: .terminal); self.loadingPlayback = false
+                    self.playbackIssue = CatalogError.changedScope.localizedDescription
+                }
                 return
             }
             if self.referencePreparation === videoReady.owner { self.referencePreparation = nil }
@@ -3163,17 +3179,32 @@ nonisolated struct MacRelatedReturnStack {
               catalog.isCurrentSelection(plan),plan.audioCandidates.contains(restart.raw),
               restart.receipt.isValid,restart.receipt.decodedURL==nil,restart.receipt.nativeSubmittedURLs.isEmpty,
               restart.receipt.matchesDeclaredStream(plan.variant.audioStream),
-              let relay,nativeRelay===relay,relay.authorizesLocalPlaybackURL(url),
+              let relay,nativeRelay===relay,
+              MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:url,relay:relay,approvedCandidates:plan.videoCandidates),
               DispatchTime.now()<restart.deadline,
               let view=nativeSurface,view.window != nil,
               MacMPVMetalHostView.pixelSize(width:view.convertToBacking(view.bounds).width,
                 height:view.convertToBacking(view.bounds).height) != nil
         else{restart.lease?.dispose();experimentalAudioUnavailable();return}
+        let keepVideoRelay=relay.authorizesLocalPlaybackURL(url)
+        let rebuildRelay:MPVStableVideoRangeRelay?
+        if keepVideoRelay {
+            rebuildRelay=relay
+        } else {
+            // Video was already .direct; the audio-only loopback listener is no longer needed for raw audio rebuild.
+            relay.stop()
+            if self.nativeRelay === relay { self.nativeRelay = nil }
+            rebuildRelay=nil
+        }
         let accountStore=catalog.account,deadline=restart.deadline
         let authorization:@Sendable ()->Bool={
             guard DispatchTime.now()<deadline,plan.scope.isCurrent(),plan.networkSelection == .current(),
-                  plan.streamSource == .stored(),PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
-                  relay.authorizesLocalPlaybackURL(url) else{return false}
+                  plan.streamSource == .stored(),PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{return false}
+            if keepVideoRelay {
+                guard relay.authorizesLocalPlaybackURL(url) else{return false}
+            } else {
+                guard !url.isFileURL,plan.videoCandidates.contains(url),plan.networkSelection.permitsDeclaredMediaURL(url) else{return false}
+            }
             let auth=accountStore.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
             return auth.accountMID==plan.accountMID && auth.version==plan.credentialVersion
         }
@@ -3181,7 +3212,7 @@ nonisolated struct MacRelatedReturnStack {
         cancelEarlyAudioRefresh()
         audioPrecheckTask=nil;audioLaunchTask=nil
         let next=UUID()
-        guard nativeSession.prepareReplacementAfterRetirement(.init(url:url,relay:relay,mediaID:mediaID,attempt:next,
+        guard nativeSession.prepareReplacementAfterRetirement(.init(url:url,relay:rebuildRelay,mediaID:mediaID,attempt:next,
             audio:nil,fallback:fallback,deferredPrimary:restart.raw,lease:restart.lease,audioReceipt:restart.receipt,
             absoluteAudioDeadline:deadline,rawRebuildAuthorization:authorization,
             openRawAuthorization:restart.openRawAuthorization),old:oldAttempt,new:next) else {

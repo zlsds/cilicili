@@ -2144,8 +2144,17 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertTrue(taken.url?.path.hasPrefix("/mpv-audio/") == true)
         // Because audio used a weak ETag (strongETag == ""), post-acceptance seek on local relay must stay blocked.
         XCTAssertFalse(relay.advanceExperimentalAudioSeek(for:ownerWin,to:1))
+        // Direct video + audio-only loopback relay MUST still be permitted for seek retirement & raw rebuild
+        // even though relay.authorizesLocalPlaybackURL(videoURL) is false, while foreign/file/stopped URLs are denied.
+        XCTAssertFalse(relay.authorizesLocalPlaybackURL(videoURL))
+        XCTAssertTrue(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:videoURL,relay:relay))
+        XCTAssertTrue(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:videoURL,relay:relay,approvedCandidates:[videoURL]))
+        let foreignVideo=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/other.m4s?deadline=4100000000")!
+        XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:foreignVideo,relay:relay))
+        XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:URL(fileURLWithPath:"/tmp/local.mp4"),relay:relay))
         relay.stop()
         XCTAssertFalse(relay.isAliveForAudioOnly,"Relay stop must cleanly tear down audio-only loopback listener")
+        XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:videoURL,relay:relay))
     }
 
     func testOverlappedAudioPrecheckStateBeforeAndAfterFileLoadedAndBudget() throws {
@@ -2223,6 +2232,31 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertFalse(exhaustedState.active)
         XCTAssertEqual(exhaustedState.deliverAudioPrecheckOutcome(
             primary:nil,deferred:audio1.absoluteString,fallback:[],receipt:receipt,exhausted:false,now:t0+0.2),.ignore)
+
+        // (d) Overlapped precheck cancellation after FILE_LOADED clears awaitingPrecheck & active cleanly (never hangs waiting).
+        var rejectedAfterFL=SharedAudioStartupState()
+        rejectedAfterFL.beginAwaitingPrecheck(mediaURL:"http://127.0.0.1:54321/mpv-video/v.m4s",outerBudget:6.7)
+        rejectedAfterFL.loadStart=t0
+        _ = rejectedAfterFL.reduce(.fileLoaded(selected:false,now:t0+0.05))
+        XCTAssertEqual(rejectedAfterFL.deliverAudioPrecheckOutcome(
+            primary:nil,deferred:nil,fallback:[],receipt:nil,exhausted:true,now:t0+0.08),.recoverOrExhausted)
+        XCTAssertFalse(rejectedAfterFL.active)
+        XCTAssertFalse(rejectedAfterFL.awaitingPrecheck)
+        XCTAssertEqual(rejectedAfterFL.reduce(.check(now:t0+0.1,mediaMatches:true,exactReady:false,selected:false)),.ignore)
+
+        #if !os(macOS)
+        // (e) SharedReferenceNativeQueuePermit serial-queue issuance contract used to avoid .recoverAudio vs nativeSubmission race.
+        let permit=SharedReferenceNativeQueuePermit(ownerID:UUID(),generation:3,validate:{true})
+        XCTAssertFalse(permit.wasIssued)
+        XCTAssertFalse(permit.permitsIssued(generation:3))
+        XCTAssertTrue(permit.claim(generation:3))
+        XCTAssertTrue(permit.wasIssued)
+        XCTAssertTrue(permit.permitsIssued(generation:3))
+        XCTAssertFalse(permit.permitsIssued(generation:4))
+        permit.retire()
+        XCTAssertFalse(permit.wasIssued)
+        XCTAssertFalse(permit.permitsIssued(generation:3))
+        #endif
     }
 
     func testVideoRelayPrefersDistinctHostBackupTightensSlowPrimaryHedgeAndDemotesSlowMirrors() {

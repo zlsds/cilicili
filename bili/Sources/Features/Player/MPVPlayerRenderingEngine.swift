@@ -3599,9 +3599,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard submittedURLs.compactMap(URL.init(string:)).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
                     mobileLocalAudio?.discard()
                     backupProbeLease?.dispose()
+                    _ = self.audioStartup.deliverAudioPrecheckOutcome(
+                        primary: nil, deferred: nil, fallback: [], receipt: nil, exhausted: true, now: .now())
                     self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                     self.exhaustedAudioRecovery = true
                     _ = Self.runCommand(handle, ["stop"])
+                    self.eventHandler(generation, [.loadCommandResult(code: -1, message: MPVLoadRequest.mediaPolicyExcludedMessage, submittedAt: CACurrentMediaTime())])
                     return
                 }
                 let currentSeekEpoch = self.positionCacheLock.withLock { $0.seekGeneration }
@@ -3653,15 +3656,23 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        func cancelOverlappedAudioPrecheck(generation: Int) {
+        func cancelOverlappedAudioPrecheck(
+            generation: Int,
+            referencePermit: SharedReferenceNativeQueuePermit? = nil,
+            onStopped: (@Sendable (_ permitWasIssued: Bool) -> Void)? = nil
+        ) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv,
-                      self.currentGeneration == generation else { return }
+                      self.currentGeneration == generation else {
+                    onStopped?(referencePermit?.wasIssued ?? false)
+                    return
+                }
                 _ = self.audioStartup.deliverAudioPrecheckOutcome(
                     primary: nil, deferred: nil, fallback: [], receipt: nil, exhausted: true, now: .now())
                 self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                 self.exhaustedAudioRecovery = true
                 _ = Self.runCommand(handle, ["stop"])
+                onStopped?(referencePermit?.wasIssued ?? false)
             }
         }
 
@@ -4796,6 +4807,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     func cancelPendingStartupRecovery() {
+        overlappedAudioDeliveryTask?.cancel(); overlappedAudioDeliveryTask = nil
         guard !isStopped else { return }
         cancelPresentationWindow()
         playbackGeneration &+= 1
@@ -6811,6 +6823,38 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             MPVExternalAudioHostAvoidance.shared.markAvoided(host: redirected.host, scope: plan.scope, reason: "redirectDenied302", isConfirmedTransportFailure: false, ttl: 180)
                         }
                     }
+                    let retireOverlappedStartup: (String) -> Void = { underlying in
+                        videoReady.owner.retire()
+                        if let relay = videoReady.relay, self.videoRangeRelay === relay {
+                            relay.stop(); self.videoRangeRelay = nil
+                        }
+                        bridge.cancelOverlappedAudioPrecheck(generation: generation)
+                        guard self.isCurrentGeneration(generation) else { return }
+                        if let permit = self.queuedReferenceNativePermit, permit.id == capturedPermit?.id {
+                            permit.retire()
+                            self.queuedReferenceNativePermit = nil
+                        }
+                        self.referenceSubmittedVideoPath = nil
+                        self.disposeActiveBackupProbeLease()
+                        self.isWaitingForExternalAudio = false
+                        self.isWaitingForInitialExternalAudioOpen = false
+                        self.externalAudioWaitDeadline = nil
+                        self.hasLoadedOrLoadingMedia = false
+                        self.wantsPlayback = false
+                        self.isMPVPaused = true
+                        self.hasFailedCurrentMedia = true
+                        let reason = HLSBridgeFailureReason(
+                            layer: .local,
+                            category: .cancelled,
+                            statusCode: nil,
+                            urlHost: nil,
+                            rangeDescription: nil,
+                            underlyingDescription: underlying)
+                        self.lastPlaybackFailureReason = reason
+                        self.lastErrorMessage = reason.playbackMessage
+                        self.publishPlaybackState(.failed(reason.playbackMessage))
+                        self.onPlaybackIntentChange?(false)
+                    }
                     let admission = videoReady.owner.prepare(video: videoReady.video, receipt: receipt, ownerCurrent: true)
                     switch admission {
                     case .submit(let selected):
@@ -6823,15 +6867,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             else {
                                 checked.outcome.backupProbeLease?.dispose()
                                 checked.openAudioProof?.discard()
-                                videoReady.owner.retire()
-                                bridge.cancelOverlappedAudioPrecheck(generation: generation)
+                                retireOverlappedStartup("referenceRawAudioOwnerRetired")
                                 return
                             }
                         }
                         guard videoReady.owner.take(selection: selected, ownerCurrent: isOwnerStillCurrent(), actualRelay: self.videoRangeRelay) else {
                             checked.outcome.backupProbeLease?.dispose()
                             checked.openAudioProof?.discard()
-                            videoReady.owner.retire()
+                            retireOverlappedStartup("referenceNativeGrantRetired")
                             return
                         }
                         var deliveredLocalAudio: MobileExperimentalAudioAttachment?
@@ -6867,33 +6910,53 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     case .recoverAudio(let reason):
                         checked.outcome.backupProbeLease?.dispose()
                         checked.openAudioProof?.discard()
-                        videoReady.owner.retire()
-                        if videoReady.anchor == nil, let relay = videoReady.relay, self.videoRangeRelay === relay {
-                            relay.stop(); self.videoRangeRelay = nil
+                        // Barrier on the serial mpv queue BEFORE stopping `videoReady.relay` so
+                        // `loadMedia`'s `permit.claim` (which checks `relay.pinnedDeclaredVideoURL`)
+                        // has strictly completed before we retire the relay and publish `.failed`.
+                        // Synchronously mirror `markNativeQueueIssued` on MainActor if `wasIssued`
+                        // so `context.ownsNativeSubmission` never races behind `.referenceNativeQueueIssued`.
+                        let failureStatus = checked.outcome.lastFailedStatusCode
+                        let failureHost = checked.outcome.lastFailedAudioHost
+                        let failureUnderlying = reason == .transientUnavailable ? "externalAudioPrecheckTransientUnavailable"
+                            : (reason == .confirmedExhausted ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioPrecheckNoAdmissibleCandidate")
+                        bridge.cancelOverlappedAudioPrecheck(generation: generation, referencePermit: capturedPermit) { [weak self, weak capturedContext] permitWasIssued in
+                            Task { @MainActor [weak self, weak capturedContext] in
+                                videoReady.owner.retire()
+                                guard let self else {
+                                    videoReady.relay?.stop()
+                                    return
+                                }
+                                if let relay = videoReady.relay, self.videoRangeRelay === relay {
+                                    relay.stop(); self.videoRangeRelay = nil
+                                }
+                                guard self.isCurrentGeneration(generation) else { return }
+                                if permitWasIssued, let permit = self.queuedReferenceNativePermit,
+                                   permit.id == capturedPermit?.id, permit.generation == generation, permit.wasIssued {
+                                    capturedContext?.markNativeQueueIssued(permit)
+                                }
+                                self.isWaitingForExternalAudio = false
+                                self.isWaitingForInitialExternalAudioOpen = false
+                                self.externalAudioWaitDeadline = nil
+                                self.hasFailedCurrentMedia = true
+                                self.isMPVPaused = true
+                                self.wantsPlayback = false
+                                self.lastErrorMessage = DASHAudioRecovery.exhausted
+                                self.lastPlaybackFailureReason = HLSBridgeFailureReason(
+                                    layer: .local,
+                                    category: .externalAudioExhausted,
+                                    statusCode: failureStatus,
+                                    urlHost: failureHost,
+                                    rangeDescription: nil,
+                                    underlyingDescription: failureUnderlying,
+                                    audioAttemptReceipt: receipt)
+                                self.publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
+                                self.onPlaybackIntentChange?(false)
+                            }
                         }
-                        bridge.cancelOverlappedAudioPrecheck(generation: generation)
-                        self.isWaitingForExternalAudio = false
-                        self.isWaitingForInitialExternalAudioOpen = false
-                        self.externalAudioWaitDeadline = nil
-                        self.hasFailedCurrentMedia = true
-                        self.isMPVPaused = true
-                        self.wantsPlayback = false
-                        self.lastErrorMessage = DASHAudioRecovery.exhausted
-                        self.lastPlaybackFailureReason = HLSBridgeFailureReason(
-                            layer: .local,
-                            category: .externalAudioExhausted,
-                            statusCode: checked.outcome.lastFailedStatusCode,
-                            urlHost: checked.outcome.lastFailedAudioHost,
-                            rangeDescription: nil,
-                            underlyingDescription: reason == .transientUnavailable ? "externalAudioPrecheckTransientUnavailable"
-                                : (reason == .confirmedExhausted ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioPrecheckNoAdmissibleCandidate"),
-                            audioAttemptReceipt: receipt)
-                        self.publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
-                        self.onPlaybackIntentChange?(false)
                     case .stale:
                         checked.outcome.backupProbeLease?.dispose()
                         checked.openAudioProof?.discard()
-                        videoReady.owner.retire()
+                        retireOverlappedStartup("referenceOwnerRetired")
                     }
                 }
             }
@@ -7820,6 +7883,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         hasFileLoaded: hasFileLoaded,
                         didReportFirstFrame: didReportFirstFrame)
                     let policyExcluded=message==MPVLoadRequest.mediaPolicyExcludedMessage
+                    if policyExcluded {
+                        videoRangeRelay?.stop(); videoRangeRelay = nil
+                    }
                     let reason: HLSBridgeFailureReason = (policyExcluded || (classified.layer == .stream && classified.category == .unknown))
                         ? HLSBridgeFailureReason(
                             layer: .local,
