@@ -2236,6 +2236,168 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertFalse(MacReadyAudioHandoffPolicy.permitsVideoForAudioRelayRetirement(videoURL:videoURL,relay:relay))
     }
 
+    func testOpenAudioPreAcceptanceLoopbackSeekLeg2StrongETagAndWeakETagFailClosed() async throws {
+        let videoURL=URL(string:"https://upos-sz-mirrorcos.bilivideo.com/video-seek.m4s?deadline=4100000000")!
+        let audioURL=URL(string:"https://upos-sz-mirrorbd.bilivideo.com/audio-seek.m4s?deadline=4100000000")!
+        let generation=await settledNetworkGeneration(),expiry=Date(timeIntervalSince1970:4100000000)
+        let (owner,baseVideoScope)=try audioOpenRangeOwner(generation:generation,expiry:expiry,source:audioURL)
+        let videoScope=MPVStableVideoRangeRelayScope(sessionID:baseVideoScope.sessionID,
+            accountScope:baseVideoScope.accountScope,representationID:baseVideoScope.representationID,
+            approvedURLs:[videoURL],isAutomaticSelection:true)
+        // Distinct byte pattern per offset so any slice mismatch is caught immediately.
+        let payload=Data((0..<8192).map { UInt8(($0 / 64) & 0xFF) })
+
+        final class RangeAwareOpenAudioTransport:HLSRemoteRangeTransport,@unchecked Sendable {
+            private struct ExactStream:HLSRemoteRangeTransportStream {
+                let urlResponse:HTTPURLResponse
+                let slice:Data
+                var observedNoRedirects:Bool? { true }
+                func response() async throws -> URLResponse { urlResponse }
+                var chunks:AsyncThrowingStream<Data,Error> {
+                    AsyncThrowingStream { cont in
+                        cont.yield(slice)
+                        cont.finish()
+                    }
+                }
+                func releaseParkedLimit()->Bool { true }
+                func cancel() {}
+            }
+            let payload:Data
+            let videoURL:URL
+            let audioETag:String
+            private let lock=OSAllocatedUnfairLock(initialState:(audioRequests:[(range:String,ifRange:String?)](),parkedCount:0))
+            var audioRequests:[(range:String,ifRange:String?)] { lock.withLock { $0.audioRequests } }
+            var parkedCount:Int { lock.withLock { $0.parkedCount } }
+            init(payload:Data,videoURL:URL,audioETag:String) {
+                self.payload=payload;self.videoURL=videoURL;self.audioETag=audioETag
+            }
+            func startParked(request:URLRequest,maximumBytes:Int)->(any HLSRemoteRangeTransportStream)? {
+                lock.withLock { $0.parkedCount += 1 }
+                return start(request:request)
+            }
+            func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
+                let rangeHeader=request.value(forHTTPHeaderField:"Range") ?? "bytes=0-\(payload.count - 1)"
+                let isAudio = request.url?.absoluteString != videoURL.absoluteString
+                if isAudio {
+                    lock.withLock { $0.audioRequests.append((rangeHeader, request.value(forHTTPHeaderField:"If-Range"))) }
+                }
+                let startByte:Int
+                let endByte:Int
+                if rangeHeader == "bytes=0-" {
+                    startByte = 0; endByte = payload.count - 1
+                } else if let parsed = HTTPByteRange(httpHeaderValue: rangeHeader) {
+                    startByte = Int(parsed.start); endByte = Int(parsed.endInclusive)
+                } else {
+                    startByte = 0; endByte = payload.count - 1
+                }
+                let slice = Data(payload[startByte...endByte])
+                let etag = isAudio ? audioETag : "\"video-strong-etag\""
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 206,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Range": "bytes \(startByte)-\(endByte)/\(payload.count)",
+                        "Content-Length": "\(slice.count)",
+                        "Content-Type": isAudio ? "audio/mp4" : "video/mp4",
+                        "Accept-Ranges": "bytes",
+                        "Content-Encoding": "identity",
+                        "ETag": etag
+                    ])!
+                return ExactStream(urlResponse: resp, slice: slice)
+            }
+        }
+
+        // Part A: Strong ETag — pre-acceptance Leg-1 (`bytes=0-8191`) serves from single parked stream,
+        // and pre-acceptance Leg-2 (`bytes=4096-8191`, before `markExperimentalAudioAccepted`) routes
+        // through warm upstream with `If-Range` strong ETag and returns exact 206 bytes!
+        let strongTransport=RangeAwareOpenAudioTransport(payload:payload,videoURL:videoURL,audioETag:"\"audio-strong-etag\"")
+        let strongRelay=try MPVStableVideoRangeRelay(scope:videoScope,httpHeaders:[:],transport:strongTransport)
+        defer { strongRelay.stop() }
+        let strongRes=try XCTUnwrap(strongRelay.reserveOpenAudioInitializations(
+            owners:[owner],isCurrentOwner:{true},isCurrentAdmission:{true},enabled:true))
+        _ = try await strongRelay.start()
+        let strongObs=await strongRelay.runOpenAudioCandidate(strongRes,source:audioURL,requiredBytes:1024,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertEqual(strongObs?.disposition,.playable)
+        let strongProof=try XCTUnwrap(strongRes.freeze(deferredWinner:audioURL.absoluteString))
+        XCTAssertTrue(strongRelay.publishOpenAudioInitialization(strongRes,proof:strongProof,winner:audioURL,
+            receipt:SharedAudioAttemptReceipt(admitted:[audioURL])))
+        var strongTaken:(url:URL?,disposition:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition)=(nil,.listenerUnavailable)
+        for _ in 0..<20 {
+            if strongRelay.experimentalAudioReservationDisposition(for:owner) == .ready {
+                strongTaken=strongRelay.takeReadyExperimentalAudioResult(for:owner)
+                if strongTaken.disposition == .ready { break }
+            }
+            try? await Task.sleep(nanoseconds:10_000_000)
+        }
+        let localStrongURL=try XCTUnwrap(strongTaken.url)
+
+        let session=URLSession(configuration:.ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        // Leg-1 (range.start == 0) before acceptance — consumes parked stream (`bytes=0-`) with zero extra upstream requests!
+        var leg1Req=URLRequest(url:localStrongURL)
+        leg1Req.setValue("bytes=0-8191",forHTTPHeaderField:"Range")
+        let (leg1Data,leg1Resp)=try await session.data(for:leg1Req)
+        XCTAssertEqual((leg1Resp as? HTTPURLResponse)?.statusCode,206)
+        XCTAssertEqual(leg1Data,payload)
+        XCTAssertEqual(strongTransport.audioRequests.map(\.range),["bytes=0-"])
+
+        // Leg-2 (range.start > 0) STILL before `markExperimentalAudioAccepted` — routes through warm upstream with `If-Range`!
+        var leg2Req=URLRequest(url:localStrongURL)
+        leg2Req.setValue("bytes=4096-8191",forHTTPHeaderField:"Range")
+        let (leg2Data,leg2Resp)=try await session.data(for:leg2Req)
+        XCTAssertEqual((leg2Resp as? HTTPURLResponse)?.statusCode,206)
+        XCTAssertEqual(leg2Data,Data(payload[4096..<8192]))
+        XCTAssertEqual(strongTransport.audioRequests.count,2)
+        XCTAssertEqual(strongTransport.audioRequests.last?.range,"bytes=4096-8191")
+        XCTAssertEqual(strongTransport.audioRequests.last?.ifRange,"\"audio-strong-etag\"",
+            "Pre-acceptance Leg-2 seek must enforce strong ETag via If-Range")
+
+        // Part B: Weak ETag (empty strongETag) — Leg-1 (`bytes=0-8191`) STILL succeeds (`1175` fix),
+        // while pre-acceptance Leg-2 (`bytes=4096-8191`) fails closed cleanly (502) with zero extra upstream requests!
+        let weakTransport=RangeAwareOpenAudioTransport(payload:payload,videoURL:videoURL,audioETag:"W/\"weak-audio\"")
+        let weakRelay=try MPVStableVideoRangeRelay(scope:videoScope,httpHeaders:[:],transport:weakTransport)
+        defer { weakRelay.stop() }
+        let weakRes=try XCTUnwrap(weakRelay.reserveOpenAudioInitializations(
+            owners:[owner],isCurrentOwner:{true},isCurrentAdmission:{true},enabled:true))
+        _ = try await weakRelay.start()
+        let weakObs=await weakRelay.runOpenAudioCandidate(weakRes,source:audioURL,requiredBytes:1024,deadlineAt:CACurrentMediaTime()+1)
+        XCTAssertEqual(weakObs?.disposition,.playable)
+        let weakProof=try XCTUnwrap(weakRes.freeze(deferredWinner:audioURL.absoluteString))
+        XCTAssertTrue(weakRelay.publishOpenAudioInitialization(weakRes,proof:weakProof,winner:audioURL,
+            receipt:SharedAudioAttemptReceipt(admitted:[audioURL])))
+        var weakTaken:(url:URL?,disposition:MPVStableVideoRangeRelay.ExperimentalAudioTakeDisposition)=(nil,.listenerUnavailable)
+        for _ in 0..<20 {
+            if weakRelay.experimentalAudioReservationDisposition(for:owner) == .ready {
+                weakTaken=weakRelay.takeReadyExperimentalAudioResult(for:owner)
+                if weakTaken.disposition == .ready { break }
+            }
+            try? await Task.sleep(nanoseconds:10_000_000)
+        }
+        let localWeakURL=try XCTUnwrap(weakTaken.url)
+
+        var weakLeg1Req=URLRequest(url:localWeakURL)
+        weakLeg1Req.setValue("bytes=0-8191",forHTTPHeaderField:"Range")
+        let (weakLeg1Data,weakLeg1Resp)=try await session.data(for:weakLeg1Req)
+        XCTAssertEqual((weakLeg1Resp as? HTTPURLResponse)?.statusCode,206)
+        XCTAssertEqual(weakLeg1Data,payload)
+        XCTAssertEqual(weakTransport.audioRequests.map(\.range),["bytes=0-"])
+
+        var weakLeg2Req=URLRequest(url:localWeakURL)
+        weakLeg2Req.setValue("bytes=4096-8191",forHTTPHeaderField:"Range")
+        do {
+            let (_,weakLeg2Resp)=try await session.data(for:weakLeg2Req)
+            XCTAssertEqual((weakLeg2Resp as? HTTPURLResponse)?.statusCode,502,
+                "Weak ETag pre-acceptance Leg-2 seek must fail closed cleanly so MPV falls back to raw remote audio")
+        } catch {
+            // `serveExperimentalAudio` closes the loopback socket immediately on `CancellationError`
+            // (fail-closed) so MPV switches to raw remote audio without receiving any unvalidated bytes.
+        }
+        XCTAssertEqual(weakTransport.audioRequests.map(\.range),["bytes=0-"],
+            "Weak ETag pre-acceptance Leg-2 rejection must not issue any unvalidated upstream Range GET")
+    }
+
     func testOverlappedAudioPrecheckStateBeforeAndAfterFileLoadedAndBudget() throws {
         // Verify 650ms overlap budget (aligned with videoOpenRangeTrialMaxBudgetSeconds) while preserving 250ms legacy singleOpenRound1BudgetSeconds.
         XCTAssertEqual(MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds,0.25,accuracy:1e-9)

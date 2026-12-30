@@ -1472,7 +1472,16 @@ extension UIApplication {
                 nativeSubmitted:{[weak reference] in reference?.initialHistorySourceCommitted ?? true},
                 applyInitial:{[weak reference] target in reference?.setAutomaticInitialResumeTarget(target)})
         }
-        let resume=reference.commitInitialResumeTarget()
+        // For MPV, delay freezing `initialHistorySourceCommitted` until `loadMedia`
+        // submission so cloud `/x/v2/history` arriving during `prepareInit` +
+        // `relayPreflight` is adopted natively as `start=` with zero late jump.
+        // AVPlayer (including portrait standby promotion) commits immediately here.
+        let resume:Double
+        if reference.enginePreference == .mpv {
+            resume=reference.pendingInitialResumeTarget()
+        } else {
+            resume=reference.commitInitialResumeTarget()
+        }
         let wantsPlayback=shouldResumePlayback ?? reference.initialWantsPlayback
         isAwaitingInitialManualPlayback = !wantsPlayback
         let rate=playbackRate ?? BiliPlaybackRate(rawValue:libraryStore.defaultPlaybackRate) ?? .x10

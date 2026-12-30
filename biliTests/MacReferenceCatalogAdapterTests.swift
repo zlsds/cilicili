@@ -2020,6 +2020,163 @@ import os
         XCTAssertFalse(launchedAfterAccountSwitch.withLock{$0})
         XCTAssertEqual(relayCreatedCount.withLock{$0},0)
     }
+
+    func testOffMainMissDirectResolveAndResumeAutoHistoryTransportAuthorization() async throws {
+        let namespace="cc.bili.tests.mobile-1180-resume.\(UUID().uuidString)"
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        defaults.set(false,forKey:CiliPrivacyStorage.incognito)
+        defaults.set(80,forKey:SharedPlaybackQualityPreference.preferredKey)
+        defaults.set(80,forKey:SharedPlaybackQualityPreference.cellularKey)
+        defaults.set(VideoCodecPreference.forceH264.rawValue,forKey:VideoCodecPreference.storageKey)
+        let library=LibraryStore(userDefaults:defaults)
+        library.setVideoCodecPreference(.forceH264)
+        library.setPreferredVideoQuality(80)
+        library.setPlaybackEnginePreference(.mpv)
+        library.setVideoDetailAutoplayEnabled(true)
+        let account=SessionStore(keychain:.inMemory(service:namespace))
+        try account.saveLoginCookies(["DedeUserID":"310011","SESSDATA":"fixture","bili_jct":"fixture-csrf"],credentialKind:.web)
+        let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
+        MacPersistedWBIKeyStore.save(
+            keys:WBIKeys(imgKey:"0123456789abcdef0123456789abcdef",subKey:"fedcba9876543210fedcba9876543210"),
+            storedAt:Date(),
+            accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
+            userDefaults:defaults)
+
+        let fixtureConfig=URLSessionConfiguration.ephemeral
+        fixtureConfig.protocolClasses=[MacReferenceHTTPFixture.self]
+        let oldConfiguration=URLSessionConfiguration.ephemeral
+        oldConfiguration.protocolClasses=[MacReferenceLegacyTrap.self]
+        MacReferenceLegacyTrap.reset()
+        let api=BiliAPIClient(session:URLSession(configuration:oldConfiguration),sessionStore:account,
+            libraryStore:library,homeRecommendDiagnosticsStore:.shared)
+        let coordinator=MobileMacReferenceCoordinator(api:api,transportConfiguration:fixtureConfig)
+        api.macReferenceCoordinator=coordinator
+        let stubTransport=OffMainStubRangeTransport()
+        let relayCreatedCount=OSAllocatedUnfairLock(initialState:0)
+        coordinator.debugAllowsEarlyDASHReservationOverride=true
+        coordinator.debugEarlyDASHConfigureSession={ config in
+            config.protocolClasses=[ProgressiveStandbyRangeFixture.self]
+        }
+        coordinator.debugEarlyDASHRelayFactory={ scope,auth in
+            relayCreatedCount.withLock{$0+=1}
+            return try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:stubTransport,metricsID:Self.bvid,
+                experimentalVideoAuthorization:auth)
+        }
+
+        // 1) Logged-in card tap (`incognito == false`, `hasAutomaticResumeAdmission == true`) MUST use
+        //    direct off-main MISS resolution (zero wrapper Task) AND launch/adopt EarlyDASHReservation!
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        stubTransport.reset()
+        relayCreatedCount.withLock{$0=0}
+        let cardSeed=VideoItem(bvid:Self.bvid,aid:170001,title:"fixture",pic:nil,desc:nil,duration:180,pubdate:nil,owner:nil,stat:nil,cid:Self.cid,pages:nil,dimension:nil)
+        let cardPending=try coordinator.beginCard(video:cardSeed)
+        XCTAssertTrue(cardPending.usesDirectOffMainResolution,"Off-main MISS must resolve directly on @MainActor without wrapper Task")
+        let cardReceipt=try await cardPending.resolve()
+        defer{cardReceipt.retire()}
+        XCTAssertTrue(cardReceipt.historyCoordinator.hasAutomaticResumeAdmission,"Logged-in card tap must have automatic history admission")
+        XCTAssertNotNil(cardReceipt.earlyDASHReservation,"Logged-in card tap must launch and adopt EarlyDASHReservation")
+        XCTAssertEqual(relayCreatedCount.withLock{$0},1)
+        if let pre=cardReceipt.offMainPreReturnAt, let resumed=cardReceipt.mainResumedAfterOffMainAt {
+            XCTAssertGreaterThanOrEqual(resumed, pre)
+        }
+        // Single-consumer invariant preserved on direct resolve.
+        do {
+            _ = try await cardPending.resolve()
+            XCTFail("Second resolve on direct pending must throw changedScope")
+        } catch CatalogError.changedScope {}
+        // Delayed commit: automatic resume applied before commit updates pending target;
+        // transport optimization stays authorized while cold-start health proof becomes false!
+        XCTAssertNotNil(cardReceipt.take(bvid:Self.bvid,cid:Self.cid))
+        XCTAssertFalse(cardReceipt.initialHistorySourceCommitted)
+        cardReceipt.setAutomaticInitialResumeTarget(45)
+        XCTAssertEqual(cardReceipt.pendingInitialResumeTarget(),45)
+        XCTAssertFalse(cardReceipt.initialHistorySourceCommitted)
+        XCTAssertEqual(cardReceipt.commitInitialResumeTarget(),45)
+        XCTAssertTrue(cardReceipt.initialHistorySourceCommitted)
+        XCTAssertTrue(cardReceipt.referenceTransportOptimizationAuthorized,"Resume > 0 must authorize transport optimizations")
+        XCTAssertFalse(cardReceipt.referenceColdStartupAuthorized,"Resume > 0 must NEVER authorize cold-start health proof")
+        cardReceipt.commitAssignedPlan()
+        cardReceipt.retire()
+
+        // 2) READY cache hit stays on the existing non-direct Task path.
+        let readyPending=try coordinator.beginCard(video:cardSeed)
+        XCTAssertFalse(readyPending.usesDirectOffMainResolution,"READY cache hit must keep existing Task path")
+        let readyReceipt=try await readyPending.resolve()
+        XCTAssertEqual(readyReceipt.trace.cacheDisposition,"ready")
+        XCTAssertNotNil(readyReceipt.take(bvid:Self.bvid,cid:Self.cid))
+        XCTAssertTrue(readyReceipt.referenceTransportOptimizationAuthorized)
+        readyReceipt.retire()
+
+        // 3) Explicit resume link (`?cid=222&t=28`, `.historyContinuation`) uses off-main MISS direct resolve
+        //    and EarlyDASHReservation while keeping `referenceColdStartupAuthorized == false` and forbidding raw WBI overlap.
+        let linkCoordinator=MobileMacReferenceCoordinator(api:api,transportConfiguration:fixtureConfig)
+        linkCoordinator.debugAllowsEarlyDASHReservationOverride=true
+        linkCoordinator.debugEarlyDASHConfigureSession={ config in config.protocolClasses=[ProgressiveStandbyRangeFixture.self] }
+        linkCoordinator.debugEarlyDASHRelayFactory={ scope,auth in
+            relayCreatedCount.withLock{$0+=1}
+            return try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:stubTransport,metricsID:Self.bvid,
+                experimentalVideoAuthorization:auth)
+        }
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        relayCreatedCount.withLock{$0=0}
+        let resumeURL=try XCTUnwrap(URL(string:"https://www.bilibili.com/video/\(Self.bvid)?cid=222&t=28"))
+        let resumePending=try linkCoordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:222,sourceURL:resumeURL)
+        XCTAssertTrue(resumePending.usesDirectOffMainResolution)
+        let resumeReceipt=try await resumePending.resolve()
+        defer{resumeReceipt.retire()}
+        XCTAssertEqual(resumeReceipt.entryIntent,.historyContinuation)
+        XCTAssertEqual(resumeReceipt.initialResumeTarget,28)
+        XCTAssertNotNil(resumeReceipt.earlyDASHReservation,"Resume .historyContinuation must adopt EarlyDASHReservation")
+        XCTAssertNotNil(resumeReceipt.take(bvid:Self.bvid,cid:222))
+        XCTAssertTrue(resumeReceipt.referenceTransportOptimizationAuthorized)
+        XCTAssertFalse(resumeReceipt.referenceColdStartupAuthorized)
+        XCTAssertFalse(resumeReceipt.referenceReadyStartupAuthorized)
+        let resumeEvents=MacReferenceHTTPFixture.events()
+        XCTAssertLessThan(try XCTUnwrap(resumeEvents.firstIndex(of:"viewBody")),
+            try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),"history continuation still forbids early raw WBI")
+        resumeReceipt.retire()
+
+        // 4) `beginHistory` (`sourceHistoryRequest != nil`, `resume > 0`) uses off-main MISS + EarlyDASHReservation
+        //    with `referenceTransportOptimizationAuthorized == true` and `referenceColdStartupAuthorized == false`.
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        relayCreatedCount.withLock{$0=0}
+        let historyReq=try XCTUnwrap(api.cloudHistoryReadRequest())
+        let historyPending=try linkCoordinator.beginHistory(video:cardSeed,cid:Self.cid,target:64,sourceRequest:historyReq)
+        XCTAssertTrue(historyPending.usesDirectOffMainResolution)
+        let historyReceipt=try await historyPending.resolve()
+        defer{historyReceipt.retire()}
+        XCTAssertEqual(historyReceipt.entryIntent,.historyContinuation)
+        XCTAssertEqual(historyReceipt.initialResumeTarget,64)
+        XCTAssertNotNil(historyReceipt.earlyDASHReservation)
+        XCTAssertNotNil(historyReceipt.take(bvid:Self.bvid,cid:Self.cid))
+        XCTAssertTrue(historyReceipt.referenceTransportOptimizationAuthorized)
+        XCTAssertFalse(historyReceipt.referenceColdStartupAuthorized)
+        historyReceipt.retire()
+
+        // 5) `StartupTapMeasurementLedger.markResumeStartPositionCohort` records `resumeStartPosition`
+        //    without polluting `coldStartPosition`.
+        var capturedEvents:[[String:String]]=[]
+        let ledger=StartupTapMeasurementLedger(clock:{ CACurrentMediaTime() },eventSink:{ capturedEvents.append($0) })
+        let owner=UUID()
+        _ = try XCTUnwrap(ledger.begin(bvid:Self.bvid,cid:Self.cid,source:"testResumeCohort",ownerID:owner))
+        let claimed=try XCTUnwrap(ledger.claim(bvid:Self.bvid,cid:Self.cid,ownerID:owner))
+        XCTAssertTrue(ledger.bind(claimed,bvid:Self.bvid,cid:Self.cid))
+        ledger.recordPosition(0,for:claimed,owner:owner,cid:Self.cid)
+        let attempt=try XCTUnwrap(ledger.beginAttempt(claimed,bvid:Self.bvid))
+        let resumeToken=try XCTUnwrap(ledger.markResumeStartPositionCohort(claimed,attempt:attempt,targetSeconds:52))
+        XCTAssertEqual(resumeToken.target,52)
+        ledger.stage(claimed,attempt:attempt,name:"prepareMs",at:claimed.at + 0.01)
+        ledger.recordResumeFrame(resumeToken,source:.mpvEngine,at:claimed.at + 0.5)
+        let snap=try XCTUnwrap(ledger.snapshot(ownerID:owner,tapID:claimed.id,bvid:Self.bvid,cid:Self.cid,attemptID:attempt))
+        XCTAssertEqual(snap.initialTargetSeconds,52)
+        XCTAssertEqual(snap.totalEvidenceKind,.resumeUnqualifiedFrame)
+        XCTAssertNil(snap.qualifiedDrawableMs)
+        let resumeEvent=try XCTUnwrap(capturedEvents.last(where:{ $0["phase"] == "resumeUnqualifiedFrame" }))
+        XCTAssertEqual(resumeEvent["cohort"],"resumeStartPosition")
+        XCTAssertEqual(resumeEvent["resumeCohort"],"resumeStartPosition")
+        ledger.clearSnapshot(ownerID:owner)
+    }
     #endif
     private func waitForFixtureEvent(_ event:String) async throws {
         for _ in 0..<300 {

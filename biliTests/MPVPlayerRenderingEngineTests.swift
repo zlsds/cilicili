@@ -1171,6 +1171,54 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         XCTAssertNil(disabledTake.adoptedHandle)
         XCTAssertEqual(disabledTake.telemetry, .disabled)
     }
+
+    @MainActor
+    func testTryAdoptReadyStandbySynchronouslyMatchesOneShotAndFIFOQueueOrdering() {
+        let bridge = MPVRuntimeBridge()
+        let wid: Int64 = 0x1234_5678
+
+        // 1) Pending / failed / none states reject synchronous adoption.
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120", generation: 1))
+        bridge.debugSeedStandbyStateForTesting(initState: .pending, widValue: wid)
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120", generation: 1))
+        bridge.debugSeedStandbyStateForTesting(initState: .failed, widValue: wid)
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120", generation: 1))
+
+        // 2) Ready standby rejects any config mismatch (widValue, forceHardwareDecode, displayFPSOverride)
+        //    without consuming the ready slot.
+        bridge.debugSeedStandbyStateForTesting(
+            initState: .ready, widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120")
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid + 1, forceHardwareDecode: true, displayFPSOverride: "120", generation: 2))
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: false, displayFPSOverride: "120", generation: 2))
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: true, displayFPSOverride: "60", generation: 2))
+
+        // 3) Exact match adopts synchronously with zero suspension and enforces FIFO generation update.
+        let outcome = bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120", generation: 7)
+        XCTAssertEqual(outcome, .adoptedStandby)
+
+        // Subsequent queue.sync (like loadMedia) observes generation=7 and standbyHandleAvailableForAdoption=false strictly in FIFO order.
+        let snap = bridge.debugQueueStateSnapshot()
+        XCTAssertEqual(snap.currentGeneration, 7)
+        XCTAssertFalse(snap.standbyHandleAvailableForAdoption)
+
+        // 4) One-shot: a second synchronous adoption attempt returns nil.
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120", generation: 8))
+
+        // 5) Shutdown bridge rejects synchronous adoption even if previously seeded.
+        bridge.debugSeedStandbyStateForTesting(
+            initState: .ready, widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120")
+        bridge.shutdownAsync()
+        XCTAssertNil(bridge.tryAdoptReadyStandbySynchronously(
+            widValue: wid, forceHardwareDecode: true, displayFPSOverride: "120", generation: 9))
+    }
     #endif
 
     func testVideoDetailInitialPushOptimizationPolicy() {

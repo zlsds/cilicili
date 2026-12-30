@@ -160,6 +160,72 @@ import XCTest
         XCTAssertFalse(owner.hasPending)
         XCTAssertEqual(ReferenceHistoryHTTPFixture.count, 0)
     }
+
+    func testDelayedCommitInitialResumeTargetAdoptsPreLoadMediaHistoryAndPreservesLateSeek() async throws {
+        let ns = "reference.history.delayed-commit.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: ns))
+        defer { defaults.removePersistentDomain(forName: ns); ReferenceHistoryHTTPFixture.release() }
+        defaults.set(false, forKey: CiliPrivacyStorage.incognito)
+        ReferenceHistoryHTTPFixture.reset(held: true)
+        let catalog1 = try self.catalog(defaults, namespace: ns)
+
+        // 1) Delayed commit (`nativeSubmitted == false` while prepareInit + relayPreflight run):
+        //    /x/v2/history arriving BEFORE loadMedia is adopted natively as `initial` (zero late seek!).
+        var loadMediaSubmitted = false
+        var adoptedInitialTarget: Double?
+        let owner1 = SharedReferenceHistoryCoordinator(), mediaID1 = UUID()
+        owner1.begin(movie: movie, entryIntent: .newOpen, selectedCID: nil, catalog: catalog1)
+        owner1.prepare(movie: movie, cid: cid, details: details, plan: try plan(catalog1, rawTime: nil),
+                       catalog: catalog1, mediaID: mediaID1, localElapsed: { nil }, ownerCurrent: { true },
+                       nativeSubmitted: { loadMediaSubmitted }, applyInitial: { adoptedInitialTarget = $0 })
+        XCTAssertNil(adoptedInitialTarget)
+        XCTAssertTrue(owner1.hasPending)
+        await waitUntil { ReferenceHistoryHTTPFixture.count == 1 }
+        // Release /x/v2/history BEFORE loadMedia freezes `initialHistorySourceCommitted`.
+        ReferenceHistoryHTTPFixture.release()
+        await waitUntil { adoptedInitialTarget != nil || !owner1.hasPending }
+        XCTAssertEqual(adoptedInitialTarget, 60, "History arriving during prepareInit/relayPreflight must adopt natively as initial start=")
+        XCTAssertTrue(owner1.hasInitial)
+        XCTAssertFalse(owner1.hasLate)
+        loadMediaSubmitted = true
+        guard case .authorized(let auth) = owner1.takeInitialAdmission(catalog: catalog1) else {
+            return XCTFail("Delayed pre-loadMedia history must authorize initial native start=")
+        }
+        XCTAssertTrue(auth())
+        owner1.invalidate()
+
+        // 2) Post-loadMedia arrival (`nativeSubmitted == true` when /x/v2/history arrives) still routes
+        //    to `late` and respects user-seek (`editingSeek == true`) safety.
+        let ns2 = "reference.history.delayed-late.\(UUID())"
+        let defaults2 = try XCTUnwrap(UserDefaults(suiteName: ns2))
+        defer { defaults2.removePersistentDomain(forName: ns2); ReferenceHistoryHTTPFixture.release() }
+        defaults2.set(false, forKey: CiliPrivacyStorage.incognito)
+        ReferenceHistoryHTTPFixture.reset(held: true)
+        let catalog2 = try self.catalog(defaults2, namespace: ns2)
+        var loadMediaSubmitted2 = false
+        var adoptedInitialTarget2: Double?
+        let owner2 = SharedReferenceHistoryCoordinator(), mediaID2 = UUID()
+        owner2.begin(movie: movie, entryIntent: .newOpen, selectedCID: nil, catalog: catalog2)
+        owner2.prepare(movie: movie, cid: cid, details: details, plan: try plan(catalog2, rawTime: nil),
+                       catalog: catalog2, mediaID: mediaID2, localElapsed: { nil }, ownerCurrent: { true },
+                       nativeSubmitted: { loadMediaSubmitted2 }, applyInitial: { adoptedInitialTarget2 = $0 })
+        await waitUntil { ReferenceHistoryHTTPFixture.count == 1 }
+        // Freeze at loadMedia BEFORE /x/v2/history returns.
+        loadMediaSubmitted2 = true
+        ReferenceHistoryHTTPFixture.release()
+        await waitUntil { owner2.hasLate || !owner2.hasPending }
+        XCTAssertNil(adoptedInitialTarget2)
+        XCTAssertTrue(owner2.hasLate)
+        // User-seek guard: editingSeek == true must suppress late seek.
+        XCTAssertNil(owner2.takeLate(catalog: catalog2, mediaID: mediaID2, currentCID: cid, ready: true,
+            editingSeek: true, manualSwitchPending: false, playbackPaused: false, position: 1, duration: 180))
+        // Once not editingSeek, late seek delivers exact target.
+        let lateSeek = try XCTUnwrap(owner2.takeLate(catalog: catalog2, mediaID: mediaID2, currentCID: cid, ready: true,
+            editingSeek: false, manualSwitchPending: false, playbackPaused: false, position: 1, duration: 180))
+        XCTAssertEqual(lateSeek.target, 60)
+        XCTAssertTrue(lateSeek.authorization())
+        owner2.invalidate()
+    }
 }
 
 private final class ReferenceHistoryHTTPFixture: URLProtocol, @unchecked Sendable {
