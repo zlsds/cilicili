@@ -203,6 +203,13 @@ nonisolated enum AppLinkRouter {
         catch {return .playbackUnavailable("无法打开视频："+error.localizedDescription)}
     }
 
+    static func isHomeDeepLink(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "cilicili",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              (components.host ?? "").lowercased() == "home"
+        else { return false }
+        return url.pathComponents.filter { $0 != "/" && !$0.isEmpty }.isEmpty
+    }
     static func canHandle(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
         return ["http", "https", "bilibili", "cilicili"].contains(scheme)

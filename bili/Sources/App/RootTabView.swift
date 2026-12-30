@@ -985,8 +985,44 @@ struct RootTabView: View {
             traceSource: "openVideoDetailFromPortraitFeed")
     }
     func openAppURL(_ url: URL) {
+        if AppLinkRouter.isHomeDeepLink(url) {
+            returnToHomeFromDeepLink()
+            return
+        }
         guard AppLinkRouter.canHandle(url) else { return }
         startPlaybackLinkResolution{api in await AppLinkRouter.destination(for:url,api:api)}
+    }
+    private func returnToHomeFromDeepLink() {
+        cancelPlaybackLinkResolution()
+        homePortraitFeedOpenGate.cancel()
+        recentPlaybackPreloadGate.cancelAdmission()
+        AppOrientationLock.restorePortrait()
+        ActivePlaybackCoordinator.shared.stopActivePlayback()
+        if InAppMiniPlayerCoordinator.shared.activeSession != nil {
+            InAppMiniPlayerCoordinator.shared.close(flushHistory: true)
+        }
+        if SystemMiniPlayerCoordinator.shared.activeSession != nil {
+            SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
+        }
+        let poppedCount = activeRootNavigationPathCount
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if !homeNavigationPath.isEmpty { homeNavigationPath.removeLast(homeNavigationPath.count) }
+            if !searchNavigationPath.isEmpty { searchNavigationPath.removeLast(searchNavigationPath.count) }
+            if !dynamicNavigationPath.isEmpty { dynamicNavigationPath.removeLast(dynamicNavigationPath.count) }
+            if !favoritesNavigationPath.isEmpty { favoritesNavigationPath.removeLast(favoritesNavigationPath.count) }
+            if !messagesNavigationPath.isEmpty { messagesNavigationPath.removeLast(messagesNavigationPath.count) }
+            if !watchLaterNavigationPath.isEmpty { watchLaterNavigationPath.removeLast(watchLaterNavigationPath.count) }
+            if !historyNavigationPath.isEmpty { historyNavigationPath.removeLast(historyNavigationPath.count) }
+            if !liveNavigationPath.isEmpty { liveNavigationPath.removeLast(liveNavigationPath.count) }
+            if !mineNavigationPath.isEmpty { mineNavigationPath.removeLast(mineNavigationPath.count) }
+            inAppBrowserItem = nil
+            playbackLinkIssue = nil
+            selectAvailableRootTab(.home)
+        }
+        PlayerMetricsLog.record(.manifestStage, metricsID: "home",
+            message: "deepLinkHomeReturn poppedCount=\(poppedCount) remainingDepth=\(activeRootNavigationPathCount)")
     }
     private func cancelPlaybackLinkResolution(){
         playbackLinkResolutionTask?.cancel();playbackLinkResolutionTask=nil;playbackLinkResolutionID=UUID()
