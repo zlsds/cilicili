@@ -267,6 +267,7 @@ nonisolated struct MacRelatedReturnStack {
     @Published var currentDetail:DesktopCatalog.Details?
     @Published var currentCID:Int?
     let videoShotPreview = MacVideoShotPreviewStore()
+    @Published var rightInspector = MacRightInspectorStateMachine()
     @Published var shelfPanel:ShelfPanel?
     enum ShelfPanel:String {case info, episodes, continued, comments, related}
     @Published var fileTitle: String?
@@ -4705,7 +4706,10 @@ nonisolated struct MacRelatedReturnStack {
     func setPanel(_ selected:ShelfPanel?){
         let refresh=shelfPanel==selected
         shelfPanel=selected
-        if selected == .comments{loadComments(force:refresh)}
+        if selected == .comments {
+            rightInspector.returnToComments()
+            loadComments(force:refresh)
+        }
         if selected == .related{loadRelated(force:refresh)}
     }
     func ensureDetailContentLoaded(){
@@ -4965,6 +4969,7 @@ nonisolated struct MacRelatedReturnStack {
     }
     private func resetDetailContent(){
         videoShotPreview.reset()
+        rightInspector.resetForNewVideo()
         resetSupplemental()
         resetComments()
         resetRelated()
@@ -5852,7 +5857,10 @@ nonisolated struct MacRelatedReturnStack {
             else { Task { await refresh() } }
         case .navigateBack:popOrClose()
         case .openFile:openFile()
-        case .togglePlayback:togglePlayback();case .backwards:seek(-10);case .forwards:seek(10);case .slower:setSpeed(max(0.5,speed-0.25));case .faster:setSpeed(min(3,speed+0.25));case .comments:setPanel(shelfPanel == .comments ? nil:.comments);case .playerFullscreen:togglePlayerFullscreen()
+        case .togglePlayback:togglePlayback();case .backwards:seek(-10);case .forwards:seek(10);case .slower:setSpeed(max(0.5,speed-0.25));case .faster:setSpeed(min(3,speed+0.25));case .comments:
+            let shouldShowComments = rightInspector.handleCommentsShortcut(isCurrentlyShowingComments: shelfPanel == .comments)
+            setPanel(shouldShowComments ? .comments : nil)
+        case .playerFullscreen:togglePlayerFullscreen()
     }}
     func available(_ c:DesktopCommand)->Bool{switch c{case .togglePlayback,.backwards,.forwards,.slower,.faster:ready;case .comments:currentDetail?.aid != nil || current?.aid != nil;case .playerFullscreen:canTogglePlayerFullscreen;case .navigateBack:current != nil || fileTitle != nil;default:true}}
 
@@ -5939,7 +5947,6 @@ struct BrowserWindow: View {
     @State private var dynamicCommentSubject: MacDynamicCommentSubject?
     @State private var detailTab: MacPlayerDetailTab = .overview
     @State private var isDescriptionExpanded = false
-    @State private var rightInspector = MacRightInspectorStateMachine()
     @State private var isDiagnosticsSheetPresented = false
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
     @AppStorage(PlayerBottomProgressBarMode.storageKey) private var bottomProgressBarMode=PlayerBottomProgressBarMode.readStored()
@@ -6456,7 +6463,20 @@ struct BrowserWindow: View {
             .onChange(of: playerShelfAvailability) { _, available in
                 if let playerShelf, !available.contains(playerShelf) { self.playerShelf = nil }
             }
-            .onChange(of: fullscreen) { _, _ in playerShelf = nil; playerChrome.activity() }
+            .onChange(of: fullscreen) { _, _ in
+                playerShelf = nil
+                state.videoShotPreview.endHover()
+                playerChrome.activity()
+            }
+            .onChange(of: activeControlsVisible) { _, _ in
+                state.videoShotPreview.endHover()
+            }
+            .onChange(of: state.ready) { _, isReady in
+                if !isReady {
+                    state.videoShotPreview.endHover()
+                    state.videoShotPreview.endScrub()
+                }
+            }
             .onChange(of:subtitlePreference){_,_ in state.subtitlePreferenceDidChange()}
             .onAppear { playerChrome.activity(); playerChrome.setPinned(pinsPlayerChrome) }
             .onDisappear {
@@ -6549,7 +6569,7 @@ struct BrowserWindow: View {
             })
             .environment(\.playerProtectsLandscapeBottomProgress,true)
             .environment(\.colorScheme,.dark)
-            .onDisappear{idleBottomScope=nil;idleBottomDragging=false}
+            .onDisappear{idleBottomScope=nil;idleBottomDragging=false;state.videoShotPreview.endHover()}
     }
     private func transportRow(metrics:PlayerNativeControlMetrics) -> some View {
         let attempt = state.generation
@@ -6570,8 +6590,8 @@ struct BrowserWindow: View {
                             let hasChapters = state.chapterTimeline?.chapters.isEmpty == false
                             let hasEpisodes = hasMacEpisodesForInspector
                             let update = {
-                                rightInspector.toggle(targetPanel, hasChapters: hasChapters, hasEpisodes: hasEpisodes)
-                                if rightInspector.activePanel != .comments { detailTab = .comments }
+                                state.rightInspector.toggle(targetPanel, hasChapters: hasChapters, hasEpisodes: hasEpisodes)
+                                if state.rightInspector.activePanel != .comments { detailTab = .comments }
                             }
                             if reduceMotion { update() } else { withAnimation(.easeInOut(duration: 0.18), update) }
                             playerChrome.activity()
@@ -6719,7 +6739,7 @@ struct BrowserWindow: View {
             PlayerNativeShelfCards(selection: section, detail: model, selectedCID: state.currentCID,
                 pages: MacEpisodeListSelection.multiPageItems(from: detail.pages), seasonItems: items,
                 nextItems: next, pgcItems: detail.pgcEpisodes, height: 94, onComments: {
-                    playerShelf = nil; state.exitPlayerFullscreen(); state.setPanel(.comments)
+                    playerShelf = nil; state.rightInspector.returnToComments(); state.exitPlayerFullscreen(); state.setPanel(.comments)
                 }, onPage: { page in
                     playerShelf = nil
                     if page.cid != state.currentCID { state.open(movie, preferredCID: page.cid, preservingPlayerFullscreen: true) }
@@ -6833,8 +6853,12 @@ struct BrowserWindow: View {
                 }
             }
             .onChange(of: state.shelfPanel) { old, next in
-                if next == .comments { detailTab = .comments }
-                else if old == .comments { detailTab = .overview }
+                if next == .comments {
+                    state.rightInspector.returnToComments()
+                    detailTab = .comments
+                } else if old == .comments {
+                    detailTab = .overview
+                }
             }
             .onChange(of: state.currentCID) { _, _ in
                 playerShelf = nil; manualMenu=false; choices=[]
@@ -6847,7 +6871,7 @@ struct BrowserWindow: View {
                 playerShelf = nil; manualMenu=false; choices=[]
                 speedPopover = false; volumePopover = false
                 isDiagnosticsSheetPresented = false
-                rightInspector.resetForNewVideo()
+                state.rightInspector.resetForNewVideo()
                 state.videoShotPreview.reset()
                 isDescriptionExpanded = UserDefaults.standard.bool(forKey: CiliDetailPreferenceStorage.expandDescription)
                 playerChrome.activity()
@@ -6886,8 +6910,8 @@ struct BrowserWindow: View {
         let hasChapters = state.chapterTimeline?.chapters.isEmpty == false
         let hasEpisodes = hasMacEpisodesForInspector
         let update = {
-            rightInspector.select(panel, hasChapters: hasChapters, hasEpisodes: hasEpisodes)
-            if rightInspector.activePanel != .comments { detailTab = .comments }
+            state.rightInspector.select(panel, hasChapters: hasChapters, hasEpisodes: hasEpisodes)
+            if state.rightInspector.activePanel != .comments { detailTab = .comments }
         }
         if reduceMotion { update() } else { withAnimation(.easeInOut(duration: 0.18), update) }
     }
@@ -6895,8 +6919,12 @@ struct BrowserWindow: View {
     private var detailTabs: some View {
         Picker("视频内容", selection: Binding(get: { detailTab }, set: { tab in
             detailTab = tab
-            if tab == .comments, state.shelfPanel != .comments { state.setPanel(.comments) }
-            else if tab == .overview, state.shelfPanel == .comments { state.setPanel(nil) }
+            if tab == .comments {
+                state.rightInspector.returnToComments()
+                if state.shelfPanel != .comments { state.setPanel(.comments) }
+            } else if tab == .overview, state.shelfPanel == .comments {
+                state.setPanel(nil)
+            }
         })) {
             ForEach(MacPlayerDetailTab.allCases, id: \.self) { tab in
                 Text(tab.rawValue).tag(tab)
@@ -7019,7 +7047,7 @@ struct BrowserWindow: View {
     private func commentsPane(split: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !split, state.current != nil { detailTabs }
-            MacRightInspectorView(state: state, inspectorState: $rightInspector, split: split) {
+            MacRightInspectorView(state: state, inspectorState: $state.rightInspector, split: split) {
                 MacVideoComments(state: state, context: state.detailInteractionContext)
                     .id(MacDetailInteractionIdentity(bvid: state.current?.bvid, aid: state.detailAID,
                         accountEpoch: state.detailInteractionEpoch))
