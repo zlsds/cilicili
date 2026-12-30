@@ -185,6 +185,28 @@ nonisolated enum VideoDetailInitialPlaybackCoverPolicy {
     }
 }
 
+nonisolated enum VideoDetailInitialPushOptimizationPolicy {
+    /// When a precreated `VideoDetailViewModel` is already waiting to be claimed on `onAppear`
+    /// (or when autoplay starts on a black player canvas), skip building the heavyweight thrown-away
+    /// `VideoDetailNativeContentTabView` + `InitialRelatedSection` skeleton on push frame 0.
+    static func shouldUseLightweightInitialPlaceholder(
+        hasPrecreatedRoute: Bool,
+        prefersBlackInitialPlayback: Bool,
+        isPortraitFeed: Bool
+    ) -> Bool {
+        !isPortraitFeed && (hasPrecreatedRoute || prefersBlackInitialPlayback)
+    }
+
+    /// Defer installing the hidden two-column `splitSheetContainer` child VC until split mode
+    /// or an active split-sheet route actually requires it (zero wasted VC setup on iPhone portrait).
+    static func shouldInstallSplitSheetContainer(
+        isTwoColumnSplitActive: Bool,
+        hasActiveSplitSheetRoute: Bool
+    ) -> Bool {
+        isTwoColumnSplitActive || hasActiveSplitSheetRoute
+    }
+}
+
 private struct VideoDetailInitialContent: View {
     @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     let seedVideo: VideoItem
@@ -192,6 +214,7 @@ private struct VideoDetailInitialContent: View {
     let runtimeSettings: VideoDetailRuntimeSettingsSnapshot
     let portraitVideoDefaultStandardAspectEnabled: Bool
     let prefersBlackInitialPlayback: Bool
+    var isLightweightPrecreatedTransition: Bool = false
     var body: some View {
         GeometryReader { proxy in
             let aspectRatio =
@@ -214,6 +237,42 @@ private struct VideoDetailInitialContent: View {
                 }
                 return standardHeight
             }()
+            if isLightweightPrecreatedTransition {
+                ZStack(alignment: .top) {
+                    VideoDetailTheme.background.ignoresSafeArea()
+                    PlaybackDetailPlayerSurface(width: width, height: playerHeight) {
+                        Group {
+                            if prefersBlackInitialPlayback {
+                                PlayerLoadingPlaceholder(
+                                    progress: 0.08, message: "加载视频信息", isFinishing: false,
+                                    showsChromeSkeleton: true, showsProgress: true)
+                            } else {
+                                let coverURL = VideoDetailTransitionCoverResolver.resolvedTransitionCoverURL(for: seedVideo.pic)
+                                if seedVideo.pic != nil || coverURL != nil {
+                                    VideoDetailTransitionCoverPlaceholder(
+                                        rawCoverURL: seedVideo.pic, fallbackURL: coverURL,
+                                        showsChromeSkeleton: true, showsProgress: false)
+                                } else {
+                                    PlayerLoadingPlaceholder(
+                                        progress: 0.08, message: "加载视频信息", isFinishing: false,
+                                        showsChromeSkeleton: true, showsProgress: false)
+                                }
+                            }
+                        }.overlay(alignment: .bottom) {
+                            if runtimeSettings.bottomProgressBarMode != .never {
+                                VideoDetailPinnedStaticProgressTrack(progress: 0).accessibilityHidden(true).frame(
+                                    width: width, height: VideoDetailPinnedProgressBar.height)
+                            }
+                        }
+                    }
+                }
+                .frame(width: width, height: proxy.size.height, alignment: .top)
+                .overlay(alignment: .top) {
+                    VideoDetailStatusBarBackdrop(
+                        isHidden: AdaptiveLayoutPolicy.isDuoFoldedCoverDisplay(
+                            for: UIApplication.shared.playbackDetailForegroundKeyWindow))
+                }
+            } else {
             let commentsTrailingInset = AdaptiveLayoutPolicy.videoDetailCommentsTrailingInset(
                 for: UIApplication.shared.playbackDetailForegroundKeyWindow, baseInset: standardHorizontalInset,
                 containerSize: proxy.size, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
@@ -266,6 +325,7 @@ private struct VideoDetailInitialContent: View {
                         for: UIApplication.shared.playbackDetailForegroundKeyWindow))
             }.background(
                 VideoDetailTheme.background)
+            }
         }
     }
     @ViewBuilder private func initialPageBody(
@@ -1580,19 +1640,27 @@ struct VideoDetailView: View {
                 if portraitFeed != nil {
                     PortraitFeedInitialContent(video: resolvedSeed).onAppear { configureInitial() }
                 } else {
+                    let prefersBlack = VideoDetailInitialPlaybackCoverPolicy.prefersBlack(
+                        isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+                        autoplay: dependencies.libraryStore.videoDetailAutoplayEnabled,
+                        hasStableBVID: resolvedSeed.bvid.hasPrefix("BV"),
+                        isPGC: resolvedSeed.usesPGCPlaceholderPresentation, isPortraitFeed: false,
+                        hasRetainedSession: InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed)
+                            || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed))
+                    let hasPrecreatedRoute = startupRouteMeasurement.map {
+                        PrecreatedVideoDetailRouteStore.shared.unclaimedRouteID == $0.routeID
+                    } ?? false
                     VideoDetailInitialContent(
                         seedVideo: resolvedSeed, selectedContentTab: $presentationState.selectedContentTab,
                         runtimeSettings: runtimeSettings.snapshot,
                         portraitVideoDefaultStandardAspectEnabled: runtimeSettings.isBound
                             ? runtimeSettings.portraitVideoDefaultStandardAspectEnabled
                             : dependencies.libraryStore.videoDetailPortraitDefaultStandardAspectEnabled,
-                        prefersBlackInitialPlayback: VideoDetailInitialPlaybackCoverPolicy.prefersBlack(
-                            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
-                            autoplay: dependencies.libraryStore.videoDetailAutoplayEnabled,
-                            hasStableBVID: resolvedSeed.bvid.hasPrefix("BV"),
-                            isPGC: resolvedSeed.usesPGCPlaceholderPresentation, isPortraitFeed: false,
-                            hasRetainedSession: InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed)
-                                || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed))
+                        prefersBlackInitialPlayback: prefersBlack,
+                        isLightweightPrecreatedTransition: VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(
+                            hasPrecreatedRoute: hasPrecreatedRoute,
+                            prefersBlackInitialPlayback: prefersBlack,
+                            isPortraitFeed: false)
                     ).environment(
                         \.videoDetailStandardHorizontalInset, dependencies.libraryStore.standardPageHorizontalInset
                     ).environment(

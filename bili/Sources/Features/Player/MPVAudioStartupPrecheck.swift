@@ -9,8 +9,47 @@ nonisolated enum MPVAudioStartupPrecheck {
     static let budgetSeconds: TimeInterval = 0.42
     static let singleOpenRound1BudgetSeconds: TimeInterval = 0.25
     /// Extended single-open round-1 budget used when paused video `loadfile` overlaps
-    /// the in-flight audio precheck so audio isn't prematurely cut off at 250ms.
-    static let overlapSingleOpenRound1BudgetSeconds: TimeInterval = 0.42
+    /// the in-flight audio precheck (aligned with `videoOpenRangeTrialMaxBudgetSeconds = 0.65s`)
+    /// so slower single-origin hosts (e.g. `estgoss` ~460–520ms RTT) verify on their single
+    /// open connection instead of aborting at 420ms and paying a fresh ~500ms cold `audio-add`.
+    static let overlapSingleOpenRound1BudgetSeconds: TimeInterval = 0.65
+
+    /// Tight multi-origin audio hedge schedule policy.
+    /// - Proven fast primary (`< 150ms`, trusted, non-degraded): launch primary alone at `t=0`
+    ///   and hedge candidate #2 at `110ms` so fast primaries win with 0 wasted secondary stream
+    ///   while a stalled primary never burns the budget alone.
+    /// - Slow / degraded / cold primary with a distinct-host candidate #2: launch immediately (`0ms`).
+    /// - Cold primary with a same-host secondary: hedge at `110ms` to avoid competing sockets on
+    ///   the same cold host while still rescuing stalls cleanly.
+    enum HedgeSchedulePolicy {
+        static let fastPrimaryHedgeDelayNanoseconds: UInt64 = 110_000_000
+        static let fastPrimaryThresholdMilliseconds = 150
+
+        static func hedgeDelayNanoseconds(
+            primaryURL: URL,
+            secondaryURL: URL,
+            primaryHealth: PlaybackCDNRouteHealthSummary?
+        ) -> UInt64 {
+            let primaryHost = (primaryURL.host ?? "").lowercased()
+            let secondaryHost = (secondaryURL.host ?? "").lowercased()
+            let isDistinctHost = !primaryHost.isEmpty && !secondaryHost.isEmpty && primaryHost != secondaryHost
+            if let health = primaryHealth {
+                let isObservedSlow = health.averageStartupMilliseconds.map {
+                    $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+                } ?? false
+                if health.isDegraded || isObservedSlow {
+                    return 0
+                }
+                if health.isTrustedCandidate,
+                   let avgMs = health.averageStartupMilliseconds,
+                   avgMs < fastPrimaryThresholdMilliseconds
+                {
+                    return fastPrimaryHedgeDelayNanoseconds
+                }
+            }
+            return isDistinctHost ? 0 : fastPrimaryHedgeDelayNanoseconds
+        }
+    }
     /// One first-round owner deadline, used both by the parked producer and
     /// the precheck scheduler. Platform adapters supply only the existing
     /// aggressiveness parameter, not different scheduling rules.
@@ -270,6 +309,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         private let lock = NSLock()
         private var tasks: [Int: Task<Void, Never>] = [:]
         private var deadlineTask: Task<Void, Never>?
+        private var hedgeTask: Task<Void, Never>?
         private var verifiedBackupURL: String?
         private var isDisposed = false
         private var probesFinished = false
@@ -329,21 +369,44 @@ nonisolated enum MPVAudioStartupPrecheck {
             if shouldCancel { task.cancel() }
         }
 
+        fileprivate func registerHedgeTask(_ task: Task<Void, Never>) {
+            let previous: (old: Task<Void, Never>?, shouldCancelNew: Bool) = lock.withLock {
+                if isDisposed || probesFinished { return (nil, true) }
+                let old = hedgeTask
+                hedgeTask = task
+                return (old, false)
+            }
+            previous.old?.cancel()
+            if previous.shouldCancelNew { task.cancel() }
+        }
+
+        fileprivate func cancelHedgeTask() {
+            let existing = lock.withLock { () -> Task<Void, Never>? in
+                let t = hedgeTask
+                hedgeTask = nil
+                return t
+            }
+            existing?.cancel()
+        }
+
         fileprivate func cancelTasks(excludingIndices keep: Set<Int>) {
-            let toCancel: [Task<Void, Never>] = lock.withLock {
+            let cleanup: ([Task<Void, Never>], Task<Void, Never>?) = lock.withLock {
                 var removed: [Task<Void, Never>] = []
                 for key in Array(tasks.keys) where !keep.contains(key) {
                     if let task = tasks.removeValue(forKey: key) {
                         removed.append(task)
                     }
                 }
-                return removed
+                let existingHedge = hedgeTask
+                hedgeTask = nil
+                return (removed, existingHedge)
             }
-            for task in toCancel { task.cancel() }
+            cleanup.1?.cancel()
+            for task in cleanup.0 { task.cancel() }
         }
 
         fileprivate func finishProbes(keepVerifiedBackup backup: String?) {
-            let cleanup: (tasks: [Task<Void, Never>], deadline: Task<Void, Never>?, session: URLSession?, onRelease: (@Sendable () -> Void)?) = lock.withLock {
+            let cleanup: (tasks: [Task<Void, Never>], deadline: Task<Void, Never>?, hedge: Task<Void, Never>?, session: URLSession?, onRelease: (@Sendable () -> Void)?) = lock.withLock {
                 if let backup, !isDisposed, verifiedBackupURL == nil {
                     verifiedBackupURL = backup
                 }
@@ -352,22 +415,25 @@ nonisolated enum MPVAudioStartupPrecheck {
                 tasks.removeAll(keepingCapacity: false)
                 let existingDeadline = deadlineTask
                 deadlineTask = nil
+                let existingHedge = hedgeTask
+                hedgeTask = nil
                 let session = ownedSession
                 ownedSession = nil
                 let release = onSessionRelease
                 onSessionRelease = nil
-                return (existingTasks, existingDeadline, session, release)
+                return (existingTasks, existingDeadline, existingHedge, session, release)
             }
             cleanup.deadline?.cancel()
+            cleanup.hedge?.cancel()
             for task in cleanup.tasks { task.cancel() }
             cleanup.session?.invalidateAndCancel()
             cleanup.onRelease?()
         }
 
         func dispose() {
-            let cleanup: (tasks: [Task<Void, Never>], deadline: Task<Void, Never>?, session: URLSession?, onRelease: (@Sendable () -> Void)?) = lock.withLock {
+            let cleanup: (tasks: [Task<Void, Never>], deadline: Task<Void, Never>?, hedge: Task<Void, Never>?, session: URLSession?, onRelease: (@Sendable () -> Void)?) = lock.withLock {
                 if isDisposed {
-                    return ([], nil, nil, nil)
+                    return ([], nil, nil, nil, nil)
                 }
                 isDisposed = true
                 probesFinished = true
@@ -377,13 +443,16 @@ nonisolated enum MPVAudioStartupPrecheck {
                 tasks.removeAll(keepingCapacity: false)
                 let existingDeadline = deadlineTask
                 deadlineTask = nil
+                let existingHedge = hedgeTask
+                hedgeTask = nil
                 let session = ownedSession
                 ownedSession = nil
                 let release = onSessionRelease
                 onSessionRelease = nil
-                return (existingTasks, existingDeadline, session, release)
+                return (existingTasks, existingDeadline, existingHedge, session, release)
             }
             cleanup.deadline?.cancel()
+            cleanup.hedge?.cancel()
             for task in cleanup.tasks { task.cancel() }
             cleanup.session?.invalidateAndCancel()
             cleanup.onRelease?()
@@ -597,6 +666,9 @@ nonisolated enum MPVAudioStartupPrecheck {
         let lease: BackupProbeLease
         let limit: Int
         let preferDeferredPrimaryForOpenAudio: Bool
+        let primaryHedgeDelayNanoseconds: UInt64
+        var secondaryHedgeReleased: Bool
+        var hedgeTimerScheduled = false
         let probe: @Sendable (URL) async -> ProbeDisposition
         let onTransportFailure: (@Sendable (String, String) -> Void)?
         let compatibleHedge:CompatibleHedge?
@@ -636,6 +708,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             sameTrackBackupURLs: Set<URL>,
             lease: BackupProbeLease,
             preferDeferredPrimaryForOpenAudio: Bool = false,
+            primaryHedgeDelayNanoseconds: UInt64 = 0,
             probe: @escaping @Sendable (URL) async -> ProbeDisposition,
             onTransportFailure: (@Sendable (String, String) -> Void)?,
             compatibleHedge:CompatibleHedge?
@@ -648,6 +721,8 @@ nonisolated enum MPVAudioStartupPrecheck {
             self.sameTrackBackupURLs = sameTrackBackupURLs
             self.lease = lease
             self.preferDeferredPrimaryForOpenAudio = preferDeferredPrimaryForOpenAudio
+            self.primaryHedgeDelayNanoseconds = primaryHedgeDelayNanoseconds
+            self.secondaryHedgeReleased = primaryHedgeDelayNanoseconds == 0
             self.limit = max(1, min(maxConcurrency, runnableURLs.count+(compatibleHedge == nil ? 0:1)))
             self.probe = probe
             self.onTransportFailure = onTransportFailure
@@ -746,10 +821,12 @@ nonisolated enum MPVAudioStartupPrecheck {
                 handleDeadlineExpired()
                 return
             }
+            var shouldScheduleHedge = false
             lock.withLock {
                 guard !winnerFrozen, !probesCompleted, !deadlineExpired, !lease.isActiveDisposed() else { return }
+                let effectiveLimit = secondaryHedgeReleased ? limit : 1
                 var toLaunch: [(index: Int, url: URL)] = []
-                while inFlight + (compatibleInFlight ? 1 : 0) < limit {
+                while inFlight + (compatibleInFlight ? 1 : 0) < effectiveLimit {
                     if nextIndex < runnableURLs.count {
                         let idx = nextIndex
                         let url = runnableURLs[idx]
@@ -774,6 +851,12 @@ nonisolated enum MPVAudioStartupPrecheck {
                         break
                     }
                 }
+                if !secondaryHedgeReleased, !hedgeTimerScheduled, inFlight > 0,
+                   nextIndex < runnableURLs.count
+                {
+                    hedgeTimerScheduled = true
+                    shouldScheduleHedge = true
+                }
                 for item in toLaunch {
                     let task = Task.detached(priority: .userInitiated) {
                         guard !Task.isCancelled, ContinuousClock.now < self.deadline else {
@@ -786,6 +869,24 @@ nonisolated enum MPVAudioStartupPrecheck {
                     }
                     lease.registerTask(task, forIndex: item.index)
                 }
+            }
+            if shouldScheduleHedge {
+                let delayNs = primaryHedgeDelayNanoseconds
+                let hedgeTask = Task.detached(priority: .userInitiated) { [self] in
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled, ContinuousClock.now < self.deadline else { return }
+                    let shouldLaunch = self.lock.withLock { () -> Bool in
+                        guard !self.winnerFrozen, !self.probesCompleted, !self.deadlineExpired,
+                              !self.lease.isActiveDisposed(), !self.secondaryHedgeReleased
+                        else { return false }
+                        self.secondaryHedgeReleased = true
+                        return true
+                    }
+                    if shouldLaunch {
+                        self.launchNext()
+                    }
+                }
+                lease.registerHedgeTask(hedgeTask)
             }
             launchCompatibleIfSpare()
         }
@@ -904,7 +1005,26 @@ nonisolated enum MPVAudioStartupPrecheck {
                             return offset
                         })
                         let fallback = remainingCandidatesLocked(excluding: index, maxCount: 2)
-                        if let existingBackup {
+                        if preferDeferredPrimaryForOpenAudio {
+                            // Open-audio reservation already holds an active verified stream for this winner;
+                            // cancel all losing in-flight tasks immediately (0 wasted bandwidth after win).
+                            probesCompleted = true
+                            shouldDisposeLease = true
+                            if let cont {
+                                let outcome = Outcome(
+                                    audioFiles: [],
+                                    fallbackAudio: fallback,
+                                    allConfirmedUnavailable: false,
+                                    lastFailedAudioHost: nil,
+                                    lastFailedStatusCode: nil,
+                                    lastFailureReason: nil,
+                                    elapsedMs: elapsedMs(),
+                                    skippedDeadCount: knownFailedURLs.count,
+                                    probedCount: probedCount,
+                                    deferredInitialPrimary: url.absoluteString)
+                                resumeTarget = (cont, outcome)
+                            }
+                        } else if let existingBackup {
                             // Backup already passed 206 init: immediately cancel remaining probes & release Mac URLSession.
                             isDeferred = true
                             probesCompleted = true
@@ -943,25 +1063,6 @@ nonisolated enum MPVAudioStartupPrecheck {
                                     probedCount: probedCount,
                                     deferredInitialPrimary: url.absoluteString,
                                     backupProbeLease: lease)
-                                resumeTarget = (cont, outcome)
-                            }
-                        } else if preferDeferredPrimaryForOpenAudio {
-                            // Open-audio reservation already holds an active verified stream for this winner;
-                            // keep deferredInitialPrimary so the caller can publish it instead of falling back to cold sync.
-                            probesCompleted = true
-                            shouldDisposeLease = true
-                            if let cont {
-                                let outcome = Outcome(
-                                    audioFiles: [],
-                                    fallbackAudio: fallback,
-                                    allConfirmedUnavailable: false,
-                                    lastFailedAudioHost: nil,
-                                    lastFailedStatusCode: nil,
-                                    lastFailureReason: nil,
-                                    elapsedMs: elapsedMs(),
-                                    skippedDeadCount: knownFailedURLs.count,
-                                    probedCount: probedCount,
-                                    deferredInitialPrimary: url.absoluteString)
                                 resumeTarget = (cont, outcome)
                             }
                         } else {
@@ -1030,6 +1131,11 @@ nonisolated enum MPVAudioStartupPrecheck {
                     unconfirmedCount += 1
                 }
 
+                if !secondaryHedgeReleased {
+                    // Primary failed or returned unconfirmed before the hedge timer fired:
+                    // immediately release secondary candidate(s) without waiting out the hedge delay.
+                    secondaryHedgeReleased = true
+                }
                 if nextIndex < runnableURLs.count || (!deferredMCDNIndices.isEmpty && activeCleanIndices.isEmpty) || canLaunchCompatibleLocked() {
                     shouldLaunchMore = true
                 }
@@ -1076,6 +1182,7 @@ nonisolated enum MPVAudioStartupPrecheck {
                 return
             }
             if shouldLaunchMore {
+                lease.cancelHedgeTask()
                 launchNext()
             }
         }
@@ -1152,6 +1259,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
         compatibleHedge:CompatibleHedge?=nil,
         preferDeferredPrimaryForOpenAudio: Bool = false,
+        primaryHedgeDelayNanoseconds: UInt64 = 0,
         probe: @escaping @Sendable (URL) async -> ProbeDisposition,
         onTransportFailure: (@Sendable (String, String) -> Void)? = nil
     ) async -> Outcome {
@@ -1213,6 +1321,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             sameTrackBackupURLs: sameTrackBackupURLs,
             lease: lease,
             preferDeferredPrimaryForOpenAudio: preferDeferredPrimaryForOpenAudio,
+            primaryHedgeDelayNanoseconds: primaryHedgeDelayNanoseconds,
             probe: probe,
             onTransportFailure: onTransportFailure,compatibleHedge:compatibleHedge)
 

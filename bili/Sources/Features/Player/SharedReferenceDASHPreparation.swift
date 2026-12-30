@@ -329,9 +329,19 @@ nonisolated enum MacAudioPrecheckAdapter{
         }
         let diagnosticProbePlan=SharedAudioTerminalEvidence.ProbePlan(owner:diagnosticOwner,
             admitted:Set(plan.audioCandidates),networkEpoch:capturedScope.networkGeneration)
+        let primaryAudioHedgeDelayNs: UInt64 = {
+            guard plan.audioCandidates.count >= 2 else { return 0 }
+            let primaryHealth = PlaybackCDNRouteHealthStore.shared.summary(
+                host: plan.audioCandidates[0].host,
+                scope: capturedScope)
+            return MPVAudioStartupPrecheck.HedgeSchedulePolicy.hedgeDelayNanoseconds(
+                primaryURL: plan.audioCandidates[0],
+                secondaryURL: plan.audioCandidates[1],
+                primaryHealth: primaryHealth)
+        }()
         var outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,initialRoundBudget:openAudio != nil ? roundBudget:nil,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
             verifiedWinnerOrigin:retainPrefix ? verifiedWinnerOrigin:nil,compatibleHedge:hedge,
-            preferDeferredPrimaryForOpenAudio:openAudio != nil,probe:{url in
+            preferDeferredPrimaryForOpenAudio:openAudio != nil,primaryHedgeDelayNanoseconds:primaryAudioHedgeDelayNs,probe:{url in
             evidence.begin(url)
             let rawDeclared=[plan.variant.audioStream?.baseURL].compactMap{$0}+(plan.variant.audioStream?.backupURL ?? [])
             let index=plan.audioCandidates.firstIndex(of:url) ?? -1
