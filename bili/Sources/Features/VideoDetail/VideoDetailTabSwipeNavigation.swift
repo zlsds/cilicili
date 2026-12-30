@@ -1866,30 +1866,26 @@ struct VideoDetailBottomToolbarModifier: ViewModifier {
                     }
                 }
                 if !effectiveBottomBarHidden {
-                    let showsBottomBackButton =
-                        UIDevice.current.userInterfaceIdiom != .pad || returnToPortraitSwipeFeedAction != nil
                     let backSymbol =
                         returnToPortraitSwipeFeedAction != nil
                         ? HomePageOption.portraitStream.systemImage : "chevron.backward"
                     let backLabel = returnToPortraitSwipeFeedAction != nil ? "返回视频流" : "返回"
-                    if showsBottomBackButton {
-                        if let navigationHistory {
-                            ToolbarItem(placement: .bottomBar) {
-                                VideoDetailHistoryBackMenu(
-                                    history: navigationHistory,
-                                    onBack: returnToPortraitSwipeFeedAction,
-                                    onReturnToOrigin: navigationHistoryReturnToOriginAction,
-                                    systemImage: backSymbol,
-                                    accessibilityLabel: backLabel)
-                            }
-                        } else if let backAction = returnToPortraitSwipeFeedAction ?? navigationHistoryBackAction {
-                            ToolbarItem(placement: .bottomBar) {
-                                Button(action: backAction) {
-                                    Image(systemName: backSymbol).frame(width: 38, height: 38).contentShape(
-                                        Circle())
-                                }.tint(.primary).foregroundStyle(.primary).accessibilityLabel(backLabel)
-                                    .accessibilityIdentifier("video.detail.history-back")
-                            }
+                    if let navigationHistory {
+                        ToolbarItem(placement: .bottomBar) {
+                            VideoDetailHistoryBackMenu(
+                                history: navigationHistory,
+                                onBack: returnToPortraitSwipeFeedAction,
+                                onReturnToOrigin: navigationHistoryReturnToOriginAction,
+                                systemImage: backSymbol,
+                                accessibilityLabel: backLabel)
+                        }
+                    } else if let backAction = returnToPortraitSwipeFeedAction ?? navigationHistoryBackAction {
+                        ToolbarItem(placement: .bottomBar) {
+                            Button(action: backAction) {
+                                Image(systemName: backSymbol).frame(width: 38, height: 38).contentShape(
+                                    Circle())
+                            }.tint(.primary).foregroundStyle(.primary).accessibilityLabel(backLabel)
+                                .accessibilityIdentifier("video.detail.history-back")
                         }
                     }
                     let showsDanmakuAction = Self.showsToolbarDanmakuButton(

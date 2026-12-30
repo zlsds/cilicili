@@ -8720,6 +8720,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     ) {
         let context = claim.context
         let isNativeArmedClaim = context.observationSource.hasPrefix("native")
+            && context.observationSource != "nativeWake"
             && tapPresentationGate?.attempt == context.attempt
             && tapPresentationGate?.isClaimed == true
             && tapPresentationGate?.isInvalidated != true
@@ -8743,9 +8744,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         guard isTapSurfaceEligible(),
               wantsPlayback,
-              !isPausedForCache,
               !hasFailedCurrentMedia,
-              isNativeArmedClaim || (!isMPVPaused && !isWaitingForExternalAudio)
+              isNativeArmedClaim || (!isPausedForCache && !isMPVPaused && !isWaitingForExternalAudio)
         else {
             invalidateTapMeasurement(reason: "presentationSurfaceOrPlaybackChanged")
             return
