@@ -450,8 +450,13 @@ nonisolated enum MacPlaybackDiagLogger{
     /// The reference optimization authorization is shared, but the caller
     /// proves platform foreground/presentation and actual account-owner life.
     nonisolated static func videoAuthorization(plan:MacDeclaredPlaybackPlan,relayScope:MPVStableVideoRangeRelayScope,
-        preferred:URL,foregroundProof:Bool,securityOwner:@escaping @Sendable ()->Bool)->MPVVideoOpenRangeHandoff.Authorization? {
-        guard MPVVideoOpenRangeHandoff.enabled,foregroundProof,securityOwner(),let manifest=plan.manualManifest,
+        preferred:URL,foregroundProof:Bool,securityOwner:@escaping @Sendable ()->Bool,
+        startupAdmission:(@Sendable ()->Bool)?=nil)->MPVVideoOpenRangeHandoff.Authorization? {
+        // A READY admission's claim/TTL is startup-only. Once the native
+        // route is accepted the original ongoing security owner remains the
+        // authority, not the consumed transient preparation token.
+        guard MPVVideoOpenRangeHandoff.enabled,foregroundProof,securityOwner(),startupAdmission?() ?? true,
+              let manifest=plan.manualManifest,
               let mid=plan.accountMID,mid>0,plan.networkSelection.isAutomatic,
               relayScope.approvedURLs.first==preferred,
               relayScope.accountScope==(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
@@ -459,7 +464,8 @@ nonisolated enum MacPlaybackDiagLogger{
               PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt),
               MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection) else{return nil}
         return .init(networkGeneration:plan.scope.networkGeneration,reusableUntil:manifest.expiresAt,isCurrent:{
-            securityOwner() && MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection)
+            securityOwner() && (startupAdmission?() ?? true) &&
+                MPVVideoOpenRangeHandoff.permitsPath(scope:plan.scope,selection:plan.networkSelection)
                 && plan.networkSelection == .current()
         },isSecurityOwnerCurrent:securityOwner)
     }
