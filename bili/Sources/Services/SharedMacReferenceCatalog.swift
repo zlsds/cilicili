@@ -3878,6 +3878,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let coldProof:ReferenceColdStartupProof?
         let searchReturnedAt:Double
         let streamRequestedAt:Double
+        let offMainPreReturnAt:Double
         let readyAt:Double
         let viewDecodedAt:Double
         let confirmedAt:Double
@@ -3892,12 +3893,15 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let details:Details?
         let viewNetworkWindow:(start:Double,end:Double)?
         let searchReturnedAt:Double
+        let offMainPreReturnAt:Double
         let completedWBI:PreloadedSearchWBI?
         init(movie:Movie,selectedCID:Int?,details:Details?,
              viewNetworkWindow:(start:Double,end:Double)?,searchReturnedAt:Double,
+             offMainPreReturnAt:Double=CACurrentMediaTime(),
              completedWBI:PreloadedSearchWBI?=nil) {
             self.movie=movie;self.selectedCID=selectedCID;self.details=details
             self.viewNetworkWindow=viewNetworkWindow;self.searchReturnedAt=searchReturnedAt
+            self.offMainPreReturnAt=offMainPreReturnAt
             self.completedWBI=completedWBI
         }
     }
@@ -4069,7 +4073,8 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         }
         if movie.isPGC {
             return .fallbackToMainActorStream(.init(movie:movie,selectedCID:selectedCID,details:nil,
-                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt))
+                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt,
+                offMainPreReturnAt:CACurrentMediaTime()))
         }
         guard item.bvid==prep.targetBVID,let defaultCID=item.cid,defaultCID>0 else{throw CatalogError.rejected}
         let actualCID=selectedCID ?? defaultCID
@@ -4111,7 +4116,8 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                 reusableWBI=nil
             }
             return .fallbackToMainActorStream(.init(movie:movie,selectedCID:selectedCID,details:details,
-                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt,completedWBI:reusableWBI))
+                viewNetworkWindow:viewWindow,searchReturnedAt:searchReturnedAt,
+                offMainPreReturnAt:CACurrentMediaTime(),completedWBI:reusableWBI))
         }
 
         if prep.seed == nil {
@@ -4338,11 +4344,12 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         guard prep.ownerCurrentOffMain() else{throw CatalogError.changedScope}
         onColdPlanReady?(plan,coldProof,movie,actualCID,entry,selectedCID)
 
+        let offMainPreReturnAt=CACurrentMediaTime()
         return .ready(.init(
             movie:movie,details:details,selectedCID:selectedCID,actualCID:actualCID,
             decision:decision,plan:plan,startupData:startupData,coldProof:coldProof,
             searchReturnedAt:prep.seed == nil ? searchReturnedAt : prep.startedAt,
-            streamRequestedAt:streamRequestedAt,readyAt:readyAt,viewDecodedAt:viewRead.decodedAt,
+            streamRequestedAt:streamRequestedAt,offMainPreReturnAt:offMainPreReturnAt,readyAt:readyAt,viewDecodedAt:viewRead.decodedAt,
             confirmedAt:prep.confirmedAt,reuseHintLabel:reuseHintLabel,
             demandOrder:prep.demandOrder,foregroundTiming:foregroundTiming))
     }

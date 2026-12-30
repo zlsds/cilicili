@@ -1741,6 +1741,8 @@ struct VideoDetailView: View {
             adaptiveEnabled: true) == .twoColumnSplit
     }
     private func configureInitial() {
+        let signpostState = PlayerMetricsLog.beginSignpostedInterval("VideoDetailConfigureInitial")
+        defer { PlayerMetricsLog.endSignpostedInterval("VideoDetailConfigureInitial", signpostState) }
         runtimeSettings.bind(dependencies.libraryStore)
         if !hasAppliedInitialDefaultTab {
             hasAppliedInitialDefaultTab = true

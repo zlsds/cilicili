@@ -36,6 +36,8 @@ nonisolated enum MacReferencePlaybackMode {
     let driverEnteredAt:Double
     let searchReturnedAt:Double
     let streamRequestedAt:Double
+    let offMainPreReturnAt:Double?
+    let mainResumedAfterOffMainAt:Double?
     let isCardDemand:Bool
     let enginePreference:PlaybackEnginePreference
     private var key:DesktopCatalog.StartupWarmKey
@@ -51,7 +53,8 @@ nonisolated enum MacReferencePlaybackMode {
     init(ownerID:UUID,ownerAuthority:SharedReferenceOwnerAuthority,movie:Movie,video:VideoItem,cid:Int,plan:MacDeclaredPlaybackPlan,
         details:DesktopCatalog.Details,entryIntent:PlaybackLoadEntryIntent,initialWantsPlayback:Bool,historyCoordinator:SharedReferenceHistoryCoordinator,
         explicitHistoryRequest:CloudHistoryReadRequest?,explicitResumeTime:Double,trace:DesktopCatalog.ReferenceTrace,confirmedAt:Double,
-        driverEnteredAt:Double,searchReturnedAt:Double,streamRequestedAt:Double,key:DesktopCatalog.StartupWarmKey,
+        driverEnteredAt:Double,searchReturnedAt:Double,streamRequestedAt:Double,
+        offMainPreReturnAt:Double?=nil,mainResumedAfterOffMainAt:Double?=nil,key:DesktopCatalog.StartupWarmKey,
         auth:BiliAccountCredentialSnapshot,foregroundScope:SharedForegroundLinkScope?,
         commit:DesktopCatalog.StartupCacheCommit?,coordinator:MobileMacReferenceCoordinator,isCardDemand:Bool,
         enginePreference:PlaybackEnginePreference,nativeSecurityEpoch:SharedReferenceOwnerAuthority?=nil) {
@@ -61,6 +64,7 @@ nonisolated enum MacReferencePlaybackMode {
         initialResumeTarget=explicitResumeTime
         self.trace=trace;self.confirmedAt=confirmedAt;self.driverEnteredAt=driverEnteredAt
         self.searchReturnedAt=searchReturnedAt;self.streamRequestedAt=streamRequestedAt
+        self.offMainPreReturnAt=offMainPreReturnAt;self.mainResumedAfterOffMainAt=mainResumedAfterOffMainAt
         self.isCardDemand=isCardDemand;self.enginePreference=enginePreference;self.key=key;capturedAuth=auth;self.foregroundScope=foregroundScope;self.commit=commit;self.coordinator=coordinator
         if let nativeSecurityEpoch { self.nativeSecurityEpoch=nativeSecurityEpoch }
     }
@@ -745,6 +749,8 @@ nonisolated enum MacReferencePlaybackMode {
             // Fast path: off-@MainActor MISS pipeline completed without waiting
             // for @MainActor detail-page mount.
             var fallbackFromOffMain:DesktopCatalog.OffMainMissFallback?
+            var offMainPreReturnAt:Double?
+            var mainResumedAfterOffMainAt:Double?
             if let offMainTask,let offMainKey {
                 let offMainResult=try await withTaskCancellationHandler {
                     try await offMainTask.value
@@ -752,10 +758,12 @@ nonisolated enum MacReferencePlaybackMode {
                     offMainFence.retireOwner()
                     offMainTask.cancel()
                 }
+                mainResumedAfterOffMainAt=CACurrentMediaTime()
                 try Task.checkCancellation()
                 guard confirmed.ownerIsCurrent(),catalog.snapshot()==authAtStart else{throw CatalogError.changedScope}
                 switch offMainResult {
                 case .ready(let completed):
+                    offMainPreReturnAt=completed.offMainPreReturnAt
                     let (plan,details,actualCID,cacheCommit,trace)=try catalog.finalizeOffMainMissStartup(
                         completed,auth:authAtStart,key:offMainKey,referenceOwnerID:owner)
                     let movie=completed.movie,selected=completed.selectedCID
@@ -780,7 +788,8 @@ nonisolated enum MacReferencePlaybackMode {
                         plan:plan,details:details,entryIntent:entry,initialWantsPlayback:wantsPlayback,historyCoordinator:history,
                         explicitHistoryRequest:catalogHistoryRequest,explicitResumeTime:explicitTime,
                         trace:trace,confirmedAt:confirmedAt,driverEnteredAt:driverEnteredAt,searchReturnedAt:completed.searchReturnedAt,
-                        streamRequestedAt:completed.streamRequestedAt,key:offMainKey,auth:authAtStart,foregroundScope:foregroundScope,commit:cacheCommit,
+                        streamRequestedAt:completed.streamRequestedAt,offMainPreReturnAt:offMainPreReturnAt,
+                        mainResumedAfterOffMainAt:mainResumedAfterOffMainAt,key:offMainKey,auth:authAtStart,foregroundScope:foregroundScope,commit:cacheCommit,
                         coordinator:self,isCardDemand:isCardDemand,enginePreference:enginePreference,nativeSecurityEpoch:nativeSecurityEpoch)
                     let takenEarly=offMainFence.takeEarlyLaunchForAdoption()
                     let canAdoptEarly=takenEarly.permitsEarlyReservation && effectiveAllowsEarlyDASHReservation &&
@@ -817,6 +826,7 @@ nonisolated enum MacReferencePlaybackMode {
                     }
                     return receipt
                 case .fallbackToMainActorStream(let fb):
+                    offMainPreReturnAt=fb.offMainPreReturnAt
                     offMainFence.takeEarlyLaunchForAdoption().launch?.retire()
                     fallbackFromOffMain=fb
                 }
@@ -897,7 +907,8 @@ nonisolated enum MacReferencePlaybackMode {
                 plan:plan,details:details,entryIntent:entry,initialWantsPlayback:wantsPlayback,historyCoordinator:history,
                 explicitHistoryRequest:catalogHistoryRequest,explicitResumeTime:explicitTime,
                 trace:trace,confirmedAt:confirmedAt,driverEnteredAt:driverEnteredAt,searchReturnedAt:searchReturnedAt,
-                streamRequestedAt:streamRequestedAt,key:key,auth:auth,foregroundScope:foregroundScope,commit:cacheCommit,
+                streamRequestedAt:streamRequestedAt,offMainPreReturnAt:offMainPreReturnAt,
+                mainResumedAfterOffMainAt:mainResumedAfterOffMainAt,key:key,auth:auth,foregroundScope:foregroundScope,commit:cacheCommit,
                 coordinator:self,isCardDemand:isCardDemand,enginePreference:enginePreference,nativeSecurityEpoch:nativeSecurityEpoch)
             // Start only the actual cold transport transaction after authoritative
             // Catalog selection. Automatic history that may still choose an

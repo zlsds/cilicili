@@ -832,7 +832,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         // A duplicate call must never masquerade as a new ordinary probe.
         guard slot.reserve() else{return .spentUnconfirmed(reason:"duplicateReserve")}
         let owner=slot.owner,url=slot.source,audioScope=owner.relayScope
-        let now=CACurrentMediaTime(),deadline=min(deadlineAt,now+MPVAudioStartupPrecheck.budgetSeconds)
+        let now=CACurrentMediaTime(),deadline=max(now,deadlineAt)
         guard enabled,!Task.isCancelled,deadlineAt.isFinite,deadline>now,owner.seekEpoch==0,owner.cid>0,
               !owner.mediaBVID.isEmpty,!owner.sourceScope.accountScope.isEmpty,
               owner.sourceScope.accountScope==audioScope.accountScope,audioScope.accountScope==videoScope.accountScope,
@@ -1002,7 +1002,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
             abandon()
             return nil
         }
-        // Audio is substituted into the existing 420ms precheck; the
+        // Audio inherits the caller's bounded round deadline; the
         // parked task must stop even when the header/body does not arrive.
         // The video caller already owns its existing independent deadline.
         let timer:Task<Void,Never>? = initialOnly ? Task.detached{
