@@ -2218,6 +2218,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     var isAliveForAudioOnly: Bool {
         stateLock.withLock { !$0.isClosed && $0.isStarted && $0.listenerError == nil && $0.audioReservation != nil }
     }
+    /// True when the relay is still open (`!isClosed`) and held an audio reservation on this
+    /// session — remains true across `discardExperimentalAudioRoute` (which clears `audioReservation`
+    /// before raw fallback/rebuild runs) and becomes `false` immediately on `relay.stop()`.
+    var isAliveForAudioOnlyRetirement: Bool {
+        stateLock.withLock { !$0.isClosed && $0.isStarted && $0.listenerError == nil && $0.audioPreparationSpent }
+    }
 
     func runOpenAudioCandidate(_ reservation:OpenAudioReservation,source:URL,
         requiredBytes:Int,deadlineAt:CFTimeInterval) async -> MPVVideoOpenRangeHandoff.OpenAudioCandidateObservation? {

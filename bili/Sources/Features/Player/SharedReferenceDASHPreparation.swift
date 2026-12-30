@@ -91,13 +91,24 @@ nonisolated enum MacReadyAudioHandoffPolicy {
         return true
     }
     /// Permits retiring or rebuilding an accepted/in-flight experimental audio relay binding
+    /// (and validating raw-fallback authorization after `discardExperimentalAudioRoute`)
     /// either for a pinned loopback video URL OR an approved direct video URL paired with an
-    /// audio-only loopback relay.
+    /// open relay that held an audio reservation (`!isClosed && audioPreparationSpent`).
     static func permitsVideoForAudioRelayRetirement(videoURL:URL,relay:MPVStableVideoRangeRelay,
         approvedCandidates:[URL]?=nil,now:Date=Date())->Bool {
         if relay.authorizesLocalPlaybackURL(videoURL) { return true }
-        return permitsVideoForAudioRelay(videoURL:videoURL,relay:relay,
-            in:approvedCandidates ?? relay.scope.approvedURLs,now:now)
+        let candidates = approvedCandidates ?? relay.scope.approvedURLs
+        if let pinned = relay.pinnedDeclaredVideoURL(for:videoURL) {
+            return permitsPinnedVideo(pinned,in:candidates,now:now)
+        }
+        guard !videoURL.isFileURL,
+              relay.isAliveForAudioOnlyRetirement,
+              candidates.contains(where:{$0.absoluteString==videoURL.absoluteString}),
+              !videoURL.isPCDNOrMCDNURL,
+              BiliDeclaredMediaPolicy.acceptsRelay(videoURL),
+              MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(videoURL,now:now)
+        else{return false}
+        return true
     }
     static func permitsOpenForegroundReservation(surface:MacStartupSurfaceAdmissionState,
         appActive:Bool,keyWindow:Bool,windowVisible:Bool,viewVisible:Bool,retirementObserved:Bool)->Bool {
