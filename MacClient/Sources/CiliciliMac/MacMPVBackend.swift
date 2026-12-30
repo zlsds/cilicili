@@ -707,13 +707,14 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                   awaitingOverlappedAudio || (fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();fail(-1,message:"invalidAudioPolicy");return}
             let hasDeferredPrimary=deferredInitialPrimary != nil
             self.backupProbeLease=lease
+            let isResume = !isLocal && resumeTime.isFinite && resumeTime > 0.25
             if awaitingOverlappedAudio {
-                audioStartup.beginAwaitingPrecheck(mediaURL:isLocal ? url.path:url.absoluteString,outerBudget:outerAudioBudgetSeconds)
+                audioStartup.beginAwaitingPrecheck(mediaURL:isLocal ? url.path:url.absoluteString,outerBudget:outerAudioBudgetSeconds,isResume:isResume)
             } else {
                 audioStartup.begin(mediaURL:(fallbackAudio != nil || hasDeferredPrimary) ? (isLocal ? url.path:url.absoluteString):nil,
                                    primary:audioURL?.absoluteString,deferred:deferredInitialPrimary?.absoluteString,
                                    fallback:(fallbackAudio ?? []).map(\.absoluteString),outerBudget:outerAudioBudgetSeconds,
-                                   isPrimary:hasDeferredPrimary || audioURL != nil,receipt:audioAttemptReceipt)
+                                   isPrimary:hasDeferredPrimary || audioURL != nil,receipt:audioAttemptReceipt,isResume:isResume)
             }
             if let absoluteAudioDeadline{audioStartup.constrainExperimentalRawRebuild(to:absoluteAudioDeadline)}
             if let experiment=experimentalAudio,absoluteAudioDeadline==nil,

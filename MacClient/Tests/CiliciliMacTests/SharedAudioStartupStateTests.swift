@@ -366,4 +366,158 @@ final class SharedForegroundStartupAdmissionParityTests: XCTestCase {
                 primaryURL: fastPrimary, secondaryURL: distinctBackup, primaryHealth: nil),
             0)
     }
+
+    func testResumeExperimentalVerificationDeadlineExtendedAndClampedByHardOnMac() throws {
+        XCTAssertEqual(MPVAudioRecoveryTiming.primaryVerification, 0.65, accuracy: 1e-9)
+        XCTAssertEqual(MPVAudioRecoveryTiming.resumeExperimentalVerification, 1.8, accuracy: 1e-9)
+
+        let primaryRaw = "https://upos-sz-mirrorcos.bilivideo.com/mac-resume-primary.m4s"
+        let backupRaw = "https://upos-sz-mirrorhw.bilivideo.com/mac-resume-backup.m4s"
+        let primaryURL = try XCTUnwrap(URL(string: primaryRaw))
+        let backupURL = try XCTUnwrap(URL(string: backupRaw))
+        let stream = try JSONDecoder().decode(
+            DASHStream.self,
+            from: Data("""
+            {"id":30280,"baseUrl":"\(primaryRaw)","backupUrl":["\(backupRaw)"],"bandwidth":128000,"codecs":"mp4a.40.2"}
+            """.utf8))
+        let tokenURL = try XCTUnwrap(URL(string: "http://127.0.0.1:43003/mpv-audio/mac-resume-token"))
+        let nativeID = UUID()
+        let owner = MPVAudioRelayBindingExperiment.Owner(
+            attempt: .desktop(nativeID),
+            seekEpoch: 0,
+            mediaBVID: "BV1macResume",
+            cid: 1181,
+            sourceScope: PlaybackSourceContextScope(accountScope: "acct-mac", networkGeneration: 1),
+            relayScope: MPVStableVideoRangeRelayScope(
+                sessionID: nativeID.uuidString,
+                accountScope: "acct-mac",
+                representationID: "audio-30280",
+                approvedURLs: [primaryURL],
+                isAutomaticSelection: true),
+            selectedAudio: stream,
+            reusableUntil: Date().addingTimeInterval(600))
+        let receipt = SharedAudioAttemptReceipt(admitted: [primaryURL, backupURL])
+
+        func runPositiveACK(isResume: Bool, outerBudget: TimeInterval, ackOffset: TimeInterval) throws -> (SharedAudioStartupState, UInt64, DispatchTime, DispatchTime) {
+            var state = SharedAudioStartupState()
+            let t0 = DispatchTime(uptimeNanoseconds: 70_000_000_000)
+            state.beginAwaitingPrecheck(mediaURL: "http://127.0.0.1:43003/video", outerBudget: outerBudget, isResume: isResume)
+            state.loadStart = t0
+            XCTAssertEqual(state.deliverAudioPrecheckOutcome(
+                primary: nil, deferred: primaryRaw, fallback: [backupRaw],
+                receipt: receipt, exhausted: false, now: t0 + 0.02), .storedForFileLoaded)
+            XCTAssertEqual(state.reduce(.fileLoaded(selected: false, now: t0 + 0.05)), .attachDeferred(primaryRaw))
+            guard case .submitLocal(_, let cmdID) = state.beginExperimentalRelay(
+                owner: owner, current: owner, token: tokenURL, now: t0 + 0.05, enabled: true,
+                authorizesAudioToken: { url, current in url == tokenURL && current == owner })
+            else {
+                XCTFail("Expected .submitLocal")
+                throw CancellationError()
+            }
+            XCTAssertEqual(
+                state.reduceExperimentalRelay(.submit(status: 0), id: cmdID, now: t0 + 0.06, current: owner, mediaMatches: true),
+                .wait)
+            let ackAt = t0 + ackOffset
+            XCTAssertEqual(
+                state.reduceExperimentalRelay(.commandReply(status: 0), id: cmdID, now: ackAt, current: owner, mediaMatches: true),
+                .wait)
+            return (state, cmdID, t0, ackAt)
+        }
+
+        // Cold start stays strictly 0.65 s.
+        var (coldState, coldCmd, _, coldAck) = try runPositiveACK(isResume: false, outerBudget: 6.7, ackOffset: 0.1)
+        XCTAssertEqual(coldState.verificationDeadline, coldAck + 0.65)
+        XCTAssertEqual(
+            coldState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: coldCmd, now: coldAck + 0.66, current: owner, mediaMatches: true),
+            .rebuildInconclusive)
+
+        // Resume extends to 1.8 s post-ACK.
+        var (resumeState, resumeCmd, _, resumeAck) = try runPositiveACK(isResume: true, outerBudget: 6.7, ackOffset: 0.1)
+        XCTAssertEqual(resumeState.verificationDeadline, resumeAck + 1.8)
+        XCTAssertEqual(
+            resumeState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: resumeCmd, now: resumeAck + 1.2, current: owner, mediaMatches: true),
+            .wait)
+        XCTAssertEqual(
+            resumeState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: resumeCmd, now: resumeAck + 1.81, current: owner, mediaMatches: true),
+            .rebuildInconclusive)
+
+        // Resume clamped strictly by hard outer budget.
+        let (clampedState, _, clampedT0, _) = try runPositiveACK(isResume: true, outerBudget: 1.0, ackOffset: 0.25)
+        XCTAssertEqual(clampedState.verificationDeadline, clampedT0 + 1.0)
+    }
+
+    func testMacDesktopResumeTransportPolicySeparatesTransportFromColdProofAndHealth() {
+        // Transport optimizations: allowed on resume (resume > 0) when playback is active.
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+            resumePaused: false, editingSeek: false, manualSwitchPending: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+            resumePaused: true, editingSeek: false, manualSwitchPending: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+            resumePaused: false, editingSeek: true, manualSwitchPending: false))
+
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsExperimentalAudioTransport(
+            resumePaused: false, editingSeek: false, manualSwitchPending: false))
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsExperimentalAudioRelayIntent(
+            relayEnabled: true, hasLateHistory: false, gesturePreviewActive: false,
+            ready: false, usesCompatibilityFallback: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsExperimentalAudioRelayIntent(
+            relayEnabled: true, hasLateHistory: true, gesturePreviewActive: false,
+            ready: false, usesCompatibilityFallback: false))
+
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsHistoryContinuationOpenAudioTransport(
+            entryIntent: .historyContinuation, resumeTime: 188.0))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsHistoryContinuationOpenAudioTransport(
+            entryIntent: .newOpen, resumeTime: 188.0))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsHistoryContinuationOpenAudioTransport(
+            entryIntent: .historyContinuation, resumeTime: .nan))
+
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsCompatibleHedgeTransport(
+            editingSeek: false, usesCompatibilityFallback: false))
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsReferenceOverlapForegroundProof(
+            appActive: true, resumePaused: false))
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsEarlyTerminalAudioRecovery(
+            editingSeek: false, manualSwitchPending: false, resumePaused: false, ready: false))
+
+        // Late openAudio take: allowed on resume when NOT backed by a zero-start confirmedReadyColdProof,
+        // but still rejected if a confirmedReadyColdProof saw non-zero resumeTime.
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsAdmittingLateOpenAudioTake(
+            hasConfirmedReadyColdProof: false, resumeTime: 42.0, resumePaused: false,
+            editingSeek: false, gesturePreviewActive: false, surfaceVisible: true, localAdmissionAllowed: true))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsAdmittingLateOpenAudioTake(
+            hasConfirmedReadyColdProof: true, resumeTime: 42.0, resumePaused: false,
+            editingSeek: false, gesturePreviewActive: false, surfaceVisible: true, localAdmissionAllowed: true))
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsAdmittingLateOpenAudioTake(
+            hasConfirmedReadyColdProof: true, resumeTime: 0.0, resumePaused: false,
+            editingSeek: false, gesturePreviewActive: false, surfaceVisible: true, localAdmissionAllowed: true))
+
+        // Strict zero-start cold-cohort proof, body health, and raw-drawable telemetry gates:
+        // NEVER pollute with resume samples!
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsConfirmedReadyColdProof(
+            resumeTime: 0.0, entryIntent: .newOpen))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsConfirmedReadyColdProof(
+            resumeTime: 15.0, entryIntent: .newOpen))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsConfirmedReadyColdProof(
+            resumeTime: 0.0, entryIntent: .historyContinuation))
+
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+            resumeTime: 0.0, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+            resumeTime: 0.25, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+            resumeTime: 0.26, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+            resumeTime: 120.0, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
+
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
+            resumeTime: 0.0, resumePaused: false, editingSeek: false))
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
+            resumeTime: 0.25, resumePaused: false, editingSeek: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
+            resumeTime: 0.26, resumePaused: false, editingSeek: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
+            resumeTime: 188.0, resumePaused: false, editingSeek: false))
+    }
 }

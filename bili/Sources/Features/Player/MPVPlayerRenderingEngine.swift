@@ -715,6 +715,7 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
     override class var layerClass: AnyClass { MPVMetalLayer.self }
 
     var onDrawableSizeChanged: ((CGSize) -> Void)?
+    var onWindowChanged: (() -> Void)?
 
     var metalLayer: MPVMetalLayer {
         // Guaranteed by `layerClass`.
@@ -743,6 +744,9 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         syncMetalLayerGeometry()
+        if window != nil {
+            onWindowChanged?()
+        }
     }
 
     func syncMetalLayerGeometry() {
@@ -2549,17 +2553,21 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.acceptedMobileLocalAudioOwner = nil
                 self.acceptedMobileLocalAudioSeekEpoch = 0
                 let verifiesExternalAudio = request.awaitingOverlappedAudio || request.fallbackAudio != nil || hasDeferredPrimary
+                let isResume = request.resumeTime > 0.25
                 if request.awaitingOverlappedAudio {
                     self.audioStartup.beginAwaitingPrecheck(
                         mediaURL: request.primaryURL,
-                        outerBudget: request.outerAudioBudgetSeconds)
+                        outerBudget: request.outerAudioBudgetSeconds,
+                        isResume: isResume)
                     self.audioReceiptFence = receiptFence
                 } else {
                     self.audioStartup.begin(mediaURL: verifiesExternalAudio ? request.primaryURL : nil,
                         primary: request.fallbackAudio == nil ? nil : request.audioFiles.first,
                         deferred: request.deferredInitialPrimary, fallback: request.fallbackAudio ?? [],
                         outerBudget: request.outerAudioBudgetSeconds,
-                        isPrimary: hasDeferredPrimary || !request.audioFiles.isEmpty,receipt:request.audioAttemptReceipt)
+                        isPrimary: hasDeferredPrimary || !request.audioFiles.isEmpty,
+                        receipt: request.audioAttemptReceipt,
+                        isResume: isResume)
                     self.audioReceiptFence = request.audioAttemptReceipt == nil ? nil : receiptFence
                 }
                 self.recordedFailureAudioURL = nil
@@ -4568,14 +4576,33 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     refreshNativeStartupTapVideoSizeLocked(handle)
                     batch.append(.videoReconfig)
                 case MPV_EVENT_SEEK:
+                    let activeResumeTime = activeLoadRequest?.resumeTime ?? 0
+                    let seekSnapshot = positionCacheLock.withLock { state -> (matchesGeneration: Bool, seekGeneration: UInt64, requestedSeekTarget: Double?) in
+                        guard state.generation == currentGeneration else {
+                            return (false, state.seekGeneration, state.requestedSeekTarget)
+                        }
+                        let snapshot = (true, state.seekGeneration, state.requestedSeekTarget)
+                        if !MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+                            resumeTime: activeResumeTime,
+                            seekGeneration: state.seekGeneration,
+                            requestedSeekTarget: state.requestedSeekTarget
+                        ) {
+                            state.seekStarted()
+                        }
+                        return snapshot
+                    }
+                    if seekSnapshot.matchesGeneration,
+                       MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+                           resumeTime: activeResumeTime,
+                           seekGeneration: seekSnapshot.seekGeneration,
+                           requestedSeekTarget: seekSnapshot.requestedSeekTarget
+                       )
+                    {
+                        continue
+                    }
                     cancelStartupTapRecheckLocked()
                     nativeStartupTap.clear()
                     audioPendingEventTiming=nil
-                    _ = positionCacheLock.withLock { state -> UInt64 in
-                        guard state.generation == currentGeneration else { return state.seekGeneration }
-                        state.seekStarted()
-                        return state.seekGeneration
-                    }
                     let retiringLocal: MobileExperimentalAudioAttachment?
                     if let local=mobileLocalAudio {
                         if acceptedMobileLocalAudioOwner == local.owner {
@@ -5624,13 +5651,48 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var videoStartupAuthorizationSeed:MPVMobileVideoStartupAuthorizationSeed?
     private var activeForegroundStartupGrant: SharedForegroundStartupGrant?
     private var referenceAudioAdmission:(generation:Int,token:MacReadyAudioHandoffPolicy.PendingForegroundAdmission)?
+    private struct PendingReferenceAudioConfirmation {
+        let generation: Int
+        weak var context: ReferencePlaybackContext?
+        let plan: MacDeclaredPlaybackPlan
+        let readyTransportAuthorized: Bool
+    }
+    private var pendingReferenceAudioConfirmation: PendingReferenceAudioConfirmation?
     // The common READY claim is one-shot. This revocable witness belongs to
     // the actual initial mobile native generation, not a speculative receipt.
     private var referenceReadyTransportAuthority:SharedReferenceOwnerAuthority?
     private func retireReferenceReadyTransportAuthority(){
         referenceReadyTransportAuthority?.retire();referenceReadyTransportAuthority=nil
     }
-    private func retireReferenceAudioAdmission(){referenceAudioAdmission?.token.retire();referenceAudioAdmission=nil}
+    private func retireReferenceAudioAdmission(){
+        pendingReferenceAudioConfirmation = nil
+        referenceAudioAdmission?.token.retire()
+        referenceAudioAdmission = nil
+    }
+    nonisolated enum ReferenceAudioLoadMediaDisposition: Equatable {
+        case confirmNow
+        case deferUntilSurfaceReady
+        case retire
+    }
+    nonisolated static func shouldIgnoreInitialResumeSeekEvent(
+        resumeTime: TimeInterval,
+        seekGeneration: UInt64,
+        requestedSeekTarget: Double?
+    ) -> Bool {
+        resumeTime.isFinite && resumeTime > 0.1 && seekGeneration == 0 && requestedSeekTarget == nil
+    }
+    nonisolated static func referenceAudioLoadMediaDisposition(
+        resumeTime: TimeInterval,
+        allowsResumeAudio: Bool,
+        videoAllowed: Bool,
+        ownerEligible: Bool,
+        surfaceReady: Bool
+    ) -> ReferenceAudioLoadMediaDisposition {
+        guard ownerEligible, videoAllowed, (resumeTime <= 0.25 || allowsResumeAudio) else {
+            return .retire
+        }
+        return surfaceReady ? .confirmNow : .deferUntilSurfaceReady
+    }
     private func referenceAudioSurfaceIsReady()->Bool {
         guard let window=hostView.window,let surface=surfaceView,hostView.superview===surface else{return false}
         var visible=true,node:UIView?=hostView
@@ -5659,17 +5721,95 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         return ready
     }
+    private func referenceAudioOwnerIsEligible(
+        generation: Int,
+        context: ReferencePlaybackContext?,
+        plan: MacDeclaredPlaybackPlan,
+        readyTransportAuthorized: Bool = false
+    ) -> Bool {
+        guard let admission = referenceAudioAdmission, admission.generation == generation else { return false }
+        let current = context.map { context in
+            context.isCurrentScope() && (context.receipt.referenceTransportOptimizationAuthorized || context.receipt.referenceColdStartupAuthorized || readyTransportAuthorized) &&
+                context.receipt.referenceStartupOwnerID == context.receipt.id && CACurrentMediaTime() - context.receipt.confirmedAt <= 30 &&
+                context.canAdoptRecoveredPlan(plan) && MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan, plan, compatibility: plan.usesAudioCompatibilityFallback) &&
+                viewModel.map { context.owns(ownerID: $0.referencePlaybackOwnerID) && ActivePlaybackCoordinator.shared.isActive($0) &&
+                    $0.wantsAutoplay && !$0.isStandbyPrewarm && !$0.isPictureInPictureActive } == true
+        } == true
+        return current && isCurrentGeneration(generation) && UIApplication.shared.applicationState == .active
+    }
     private func confirmReferenceAudioPresentation(generation:Int,context:ReferencePlaybackContext?,plan:MacDeclaredPlaybackPlan,
         readyTransportAuthorized:Bool=false)->Bool {
         guard let admission=referenceAudioAdmission,admission.generation==generation else{return false}
-        let current=context.map{context in
-            context.isCurrentScope() && (context.receipt.referenceTransportOptimizationAuthorized || context.receipt.referenceColdStartupAuthorized || readyTransportAuthorized) &&
-                context.receipt.referenceStartupOwnerID==context.receipt.id && CACurrentMediaTime()-context.receipt.confirmedAt<=30 &&
-                context.canAdoptRecoveredPlan(plan) && MacEarlyAudioRefreshOwnership.matchesPlanIdentity(context.currentPlan,plan,compatibility:plan.usesAudioCompatibilityFallback) &&
-                viewModel.map{context.owns(ownerID:$0.referencePlaybackOwnerID) && ActivePlaybackCoordinator.shared.isActive($0) &&
-                    $0.wantsAutoplay && !$0.isStandbyPrewarm && !$0.isPictureInPictureActive}==true
-        }==true
-        return admission.token.confirmPresentation(eligible:current && isCurrentGeneration(generation) && referenceAudioSurfaceIsReady())
+        let ownerEligible = referenceAudioOwnerIsEligible(
+            generation: generation,
+            context: context,
+            plan: plan,
+            readyTransportAuthorized: readyTransportAuthorized)
+        return admission.token.confirmPresentation(eligible: ownerEligible && referenceAudioSurfaceIsReady())
+    }
+    private func confirmPendingReferenceAudioPresentationIfSurfaceReady() {
+        guard let pending = pendingReferenceAudioConfirmation,
+              let admission = referenceAudioAdmission,
+              admission.generation == pending.generation,
+              admission.token.isCurrent,
+              !admission.token.permitsConsumption
+        else { return }
+        guard referenceAudioOwnerIsEligible(
+            generation: pending.generation,
+            context: pending.context,
+            plan: pending.plan,
+            readyTransportAuthorized: pending.readyTransportAuthorized)
+        else {
+            retireReferenceAudioAdmission()
+            return
+        }
+        guard referenceAudioSurfaceIsReady() else { return }
+        if !confirmReferenceAudioPresentation(
+            generation: pending.generation,
+            context: pending.context,
+            plan: pending.plan,
+            readyTransportAuthorized: pending.readyTransportAuthorized)
+        {
+            retireReferenceAudioAdmission()
+        } else {
+            pendingReferenceAudioConfirmation = nil
+        }
+    }
+    private func authorizeOrDeferReferenceAudioPublication(
+        generation: Int,
+        context: ReferencePlaybackContext?,
+        plan: MacDeclaredPlaybackPlan,
+        readyTransportAuthorized: Bool,
+        auth: SharedForegroundAudioAuthorization
+    ) -> Bool {
+        guard referenceAudioOwnerIsEligible(
+            generation: generation,
+            context: context,
+            plan: plan,
+            readyTransportAuthorized: readyTransportAuthorized)
+        else {
+            return false
+        }
+        if referenceAudioSurfaceIsReady() {
+            guard confirmReferenceAudioPresentation(
+                generation: generation,
+                context: context,
+                plan: plan,
+                readyTransportAuthorized: readyTransportAuthorized)
+            else { return false }
+            pendingReferenceAudioConfirmation = nil
+            return auth.permitsLocalStartup()
+        }
+        guard let admission = referenceAudioAdmission,
+              admission.generation == generation,
+              admission.token.isCurrent
+        else { return false }
+        pendingReferenceAudioConfirmation = PendingReferenceAudioConfirmation(
+            generation: generation,
+            context: context,
+            plan: plan,
+            readyTransportAuthorized: readyTransportAuthorized)
+        return true
     }
     private func retireForegroundStartupGrant() {
         retireReferenceReadyTransportAuthority()
@@ -5981,6 +6121,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 self.hostView.onDrawableSizeChanged = { [weak self] size in
                     self?.handleMetalDrawableSizeChanged(size)
                 }
+                self.hostView.onWindowChanged = { [weak self] in
+                    self?.confirmPendingReferenceAudioPresentationIfSurfaceReady()
+                }
                 standby.bridge.bindEventHandler { [weak self] generation, events in
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
@@ -5997,6 +6140,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         self.hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         self.hostView.onDrawableSizeChanged = { [weak self] size in
             self?.handleMetalDrawableSizeChanged(size)
+        }
+        self.hostView.onWindowChanged = { [weak self] in
+            self?.confirmPendingReferenceAudioPresentationIfSurfaceReady()
         }
         registerAppLifecycleObserversIfNeeded()
     }
@@ -6259,7 +6405,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         if hasValidSuperviewBounds {
             handleMetalDrawableSizeChanged(hostView.currentDrawablePixelSize)
         }
-        if referenceAudioAdmission?.token.permitsConsumption==true && !referenceAudioSurfaceIsReady(){retireReferenceAudioAdmission()}
+        if referenceAudioAdmission?.token.permitsConsumption == true {
+            if !referenceAudioSurfaceIsReady() { retireReferenceAudioAdmission() }
+        } else {
+            confirmPendingReferenceAudioPresentationIfSurfaceReady()
+        }
     }
 
     func recoverSurface() {
@@ -7569,9 +7719,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                    let winner=selected.deferredInitialPrimary,let relay=prepared.relay,self.videoRangeRelay===relay,
                    let auth=openAudioOwnerAuth,!prepared.receipt.exactFailedURLs.contains(winner),
                    MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL:selected.video,relay:relay,in:prepared.owner.plan.videoCandidates),
-                   confirmReferenceAudioPresentation(generation:generation,context:context,plan:prepared.owner.plan,
-                       readyTransportAuthorized:permitsReadyTransport(prepared.owner.plan)),
-                   auth.permitsLocalStartup(),relay.publishOpenAudioInitialization(reservation,proof:proof,winner:winner,receipt:prepared.receipt) {
+                   authorizeOrDeferReferenceAudioPublication(generation:generation,context:context,plan:prepared.owner.plan,
+                       readyTransportAuthorized:permitsReadyTransport(prepared.owner.plan),auth:auth),
+                   relay.publishOpenAudioInitialization(reservation,proof:proof,winner:winner,receipt:prepared.receipt) {
                     mobileLocalAudio=MobileExperimentalAudioAttachment(relay:relay,owner:proof.owner,raw:winner,authorization:auth)
                 }else {
                     prepared.audio.openAudioProof?.discard()
@@ -7986,9 +8136,43 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         videoURL: videoURL, relay: relay, in: referenceRound.plan.videoCandidates)
                 }()
                 let allowsResumeAudio = context?.receipt.referenceTransportOptimizationAuthorized == true
-                if (actualReferenceResumeTime > 0.25 && !allowsResumeAudio) || !videoAllowed ||
-                    !confirmReferenceAudioPresentation(generation:generation,context:context,plan:referenceRound.plan,
-                        readyTransportAuthorized:authorizedReadyTransport) {retireReferenceAudioAdmission()}
+                let ownerEligible = referenceAudioOwnerIsEligible(
+                    generation: generation,
+                    context: context,
+                    plan: referenceRound.plan,
+                    readyTransportAuthorized: authorizedReadyTransport)
+                let disposition = Self.referenceAudioLoadMediaDisposition(
+                    resumeTime: actualReferenceResumeTime,
+                    allowsResumeAudio: allowsResumeAudio,
+                    videoAllowed: videoAllowed,
+                    ownerEligible: ownerEligible,
+                    surfaceReady: referenceAudioSurfaceIsReady())
+                switch disposition {
+                case .confirmNow:
+                    if !confirmReferenceAudioPresentation(
+                        generation: generation,
+                        context: context,
+                        plan: referenceRound.plan,
+                        readyTransportAuthorized: authorizedReadyTransport)
+                    {
+                        retireReferenceAudioAdmission()
+                    } else {
+                        pendingReferenceAudioConfirmation = nil
+                    }
+                case .deferUntilSurfaceReady:
+                    // Ultra-fast video preflight beat initial UIKit push layout while
+                    // foreground, owner, and video relay checks are all valid. Keep
+                    // `referenceAudioAdmission` alive in `.awaitingPresentation` so
+                    // in-flight `openAudio` is not killed early; surface readiness or
+                    // audio delivery will confirm before native consumption.
+                    pendingReferenceAudioConfirmation = PendingReferenceAudioConfirmation(
+                        generation: generation,
+                        context: context,
+                        plan: referenceRound.plan,
+                        readyTransportAuthorized: authorizedReadyTransport)
+                case .retire:
+                    retireReferenceAudioAdmission()
+                }
             }
             if referenceRound != nil {
                 referenceSubmittedVideoPath=URL(string:resolvedPrimaryURLString)
@@ -8105,8 +8289,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                            let auth = capturedOpenAudioAuth, !receipt.exactFailedURLs.contains(winner),
                            (capturedResumeTime <= 0.25 || capturedContext?.receipt.referenceTransportOptimizationAuthorized == true),
                            MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL: videoReady.video, relay: relay, in: plan.videoCandidates),
-                           self.confirmReferenceAudioPresentation(generation: generation, context: capturedContext, plan: plan, readyTransportAuthorized: capturedReadyTransport),
-                           auth.permitsLocalStartup(),
+                           self.authorizeOrDeferReferenceAudioPublication(generation: generation, context: capturedContext, plan: plan, readyTransportAuthorized: capturedReadyTransport, auth: auth),
                            relay.publishOpenAudioInitialization(reservation, proof: proof, winner: winner, receipt: receipt)
                         {
                             deliveredLocalAudio = MobileExperimentalAudioAttachment(relay: relay, owner: proof.owner, raw: winner, authorization: auth)
@@ -8440,6 +8623,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         previousHostView.metalLayer.setWindowPresentationHandler(owner: ObjectIdentifier(self), handler: nil)
         previousHostView.isHidden = true
         previousHostView.onDrawableSizeChanged = nil
+        previousHostView.onWindowChanged = nil
         previousHostView.removeFromSuperview()
         surfaceView = nil
 
@@ -8460,6 +8644,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 replacementHostView.isHidden = true
                 replacementHostView.onDrawableSizeChanged = { [weak self] size in
                     self?.handleMetalDrawableSizeChanged(size)
+                }
+                replacementHostView.onWindowChanged = { [weak self] in
+                    self?.confirmPendingReferenceAudioPresentationIfSurfaceReady()
                 }
                 self.hostView = replacementHostView
 
@@ -8483,6 +8670,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             replacementHostView.isHidden = true
             replacementHostView.onDrawableSizeChanged = { [weak self] size in
                 self?.handleMetalDrawableSizeChanged(size)
+            }
+            replacementHostView.onWindowChanged = { [weak self] in
+                self?.confirmPendingReferenceAudioPresentationIfSurfaceReady()
             }
             self.hostView = replacementHostView
         #endif
@@ -9363,7 +9553,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     private func handleMetalDrawableSizeChanged(_ size: CGSize) {
-        if referenceAudioAdmission?.token.permitsConsumption==true && !MPVSurfaceResizePolicy.isValidDrawableSize(size){retireReferenceAudioAdmission()}
+        if referenceAudioAdmission?.token.permitsConsumption == true {
+            if !MPVSurfaceResizePolicy.isValidDrawableSize(size) { retireReferenceAudioAdmission() }
+        } else if MPVSurfaceResizePolicy.isValidDrawableSize(size) {
+            confirmPendingReferenceAudioPresentationIfSurfaceReady()
+        }
         guard MPVSurfaceResizePolicy.needsDrawableReconfig(
             size, since: lastReconfiguredDrawableSize, pending: pendingSurfaceResizeReconfig)
         else { return }

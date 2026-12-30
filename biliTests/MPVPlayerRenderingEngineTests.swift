@@ -1281,5 +1281,256 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         XCTAssertFalse(PlaybackAudioSession.shouldPrewarmForForegroundVideoOpen(
             wantsPlayback: true, isAppActive: true, isRunningUnitTests: true, hasOtherActivePlayback: false))
     }
+
+    func testInitialResumeSeekEventIgnoredWhileUserSeekStillRetires() throws {
+        // MPV's own initial `start=+T` seek during resume startup has seekGeneration == 0
+        // and requestedSeekTarget == nil; it must be ignored so local audio is not destroyed.
+        XCTAssertTrue(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 125.0, seekGeneration: 0, requestedSeekTarget: nil))
+        XCTAssertTrue(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 0.11, seekGeneration: 0, requestedSeekTarget: nil))
+
+        // Cold starts (resumeTime <= 0.1) and non-finite resume values are never ignored.
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 0.0, seekGeneration: 0, requestedSeekTarget: nil))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 0.1, seekGeneration: 0, requestedSeekTarget: nil))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: .nan, seekGeneration: 0, requestedSeekTarget: nil))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: .infinity, seekGeneration: 0, requestedSeekTarget: nil))
+
+        // Any genuine app/user seek (seekGeneration > 0 or requestedSeekTarget != nil)
+        // must NEVER be ignored.
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 125.0, seekGeneration: 1, requestedSeekTarget: nil))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 125.0, seekGeneration: 0, requestedSeekTarget: 42.0))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 125.0, seekGeneration: 1, requestedSeekTarget: 42.0))
+
+        // End-to-end state interaction: initial resume seek leaves in-flight local audio intact,
+        // whereas a user seek transitions positionCache to seekGeneration == 1 and retires cleanly.
+        var positionCache = MPVPositionCacheState(generation: 7)
+        let primaryRaw = "https://upos-sz-mirrorcos.bilivideo.com/resume-seek-primary.m4s"
+        let backupRaw = "https://upos-sz-mirrorhw.bilivideo.com/resume-seek-backup.m4s"
+        let primaryURL = try XCTUnwrap(URL(string: primaryRaw))
+        let backupURL = try XCTUnwrap(URL(string: backupRaw))
+        let stream = try JSONDecoder().decode(
+            DASHStream.self,
+            from: Data("""
+            {"id":30280,"baseUrl":"\(primaryRaw)","backupUrl":["\(backupRaw)"],"bandwidth":128000,"codecs":"mp4a.40.2"}
+            """.utf8))
+        let tokenURL = try XCTUnwrap(URL(string: "http://127.0.0.1:43001/mpv-audio/resume-token"))
+        let owner = MPVAudioRelayBindingExperiment.Owner(
+            attempt: .mobile(7),
+            seekEpoch: 0,
+            mediaBVID: "BV1resumeSeek",
+            cid: 777,
+            sourceScope: PlaybackSourceContextScope(accountScope: "acct-7", networkGeneration: 1),
+            relayScope: MPVStableVideoRangeRelayScope(
+                sessionID: "BV1resumeSeek-7",
+                accountScope: "acct-7",
+                representationID: "audio-30280",
+                approvedURLs: [primaryURL],
+                isAutomaticSelection: true),
+            selectedAudio: stream,
+            reusableUntil: Date().addingTimeInterval(600))
+        let receipt = SharedAudioAttemptReceipt(admitted: [primaryURL, backupURL])
+
+        var audioStartup = SharedAudioStartupState()
+        let t0 = DispatchTime(uptimeNanoseconds: 50_000_000_000)
+        audioStartup.begin(
+            mediaURL: "http://127.0.0.1:43001/video",
+            primary: nil,
+            deferred: primaryRaw,
+            fallback: [backupRaw],
+            outerBudget: 6.7,
+            isPrimary: true,
+            receipt: receipt,
+            isResume: true)
+        audioStartup.loadStart = t0
+        XCTAssertEqual(audioStartup.reduce(.fileLoaded(selected: false, now: t0 + 0.05)), .attachDeferred(primaryRaw))
+        guard case .submitLocal(_, let cmdID) = audioStartup.beginExperimentalRelay(
+            owner: owner, current: owner, token: tokenURL, now: t0 + 0.05, enabled: true,
+            authorizesAudioToken: { url, current in url == tokenURL && current == owner })
+        else { return XCTFail("Expected .submitLocal") }
+        XCTAssertEqual(
+            audioStartup.reduceExperimentalRelay(.submit(status: 0), id: cmdID, now: t0 + 0.051, current: owner, mediaMatches: true),
+            .wait)
+
+        // Initial start=+125s MPV_EVENT_SEEK: ignored -> experimental relay stays alive.
+        XCTAssertTrue(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 125.0,
+            seekGeneration: positionCache.seekGeneration,
+            requestedSeekTarget: positionCache.requestedSeekTarget))
+        XCTAssertTrue(audioStartup.hasInFlightExperimentalRelay)
+
+        // Genuine user seek to 200s: not ignored -> clearAbortIntent retires to rebuildInconclusive.
+        _ = positionCache.requestSeek(200.0)
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldIgnoreInitialResumeSeekEvent(
+            resumeTime: 125.0,
+            seekGeneration: positionCache.seekGeneration,
+            requestedSeekTarget: positionCache.requestedSeekTarget))
+        XCTAssertEqual(audioStartup.clearAbortIntent(), .rebuildInconclusive)
+    }
+
+    func testSharedAudioStartupStateResumeVerificationDeadlineExtendedAndClampedByHard() throws {
+        XCTAssertEqual(MPVAudioRecoveryTiming.primaryVerification, 0.65, accuracy: 1e-9)
+        XCTAssertEqual(MPVAudioRecoveryTiming.resumeExperimentalVerification, 1.8, accuracy: 1e-9)
+
+        let primaryRaw = "https://upos-sz-mirrorcos.bilivideo.com/verify-primary.m4s"
+        let backupRaw = "https://upos-sz-mirrorhw.bilivideo.com/verify-backup.m4s"
+        let primaryURL = try XCTUnwrap(URL(string: primaryRaw))
+        let backupURL = try XCTUnwrap(URL(string: backupRaw))
+        let stream = try JSONDecoder().decode(
+            DASHStream.self,
+            from: Data("""
+            {"id":30280,"baseUrl":"\(primaryRaw)","backupUrl":["\(backupRaw)"],"bandwidth":128000,"codecs":"mp4a.40.2"}
+            """.utf8))
+        let tokenURL = try XCTUnwrap(URL(string: "http://127.0.0.1:43002/mpv-audio/verify-token"))
+        let owner = MPVAudioRelayBindingExperiment.Owner(
+            attempt: .mobile(9),
+            seekEpoch: 0,
+            mediaBVID: "BV1verify9",
+            cid: 999,
+            sourceScope: PlaybackSourceContextScope(accountScope: "acct-9", networkGeneration: 1),
+            relayScope: MPVStableVideoRangeRelayScope(
+                sessionID: "BV1verify9-9",
+                accountScope: "acct-9",
+                representationID: "audio-30280",
+                approvedURLs: [primaryURL],
+                isAutomaticSelection: true),
+            selectedAudio: stream,
+            reusableUntil: Date().addingTimeInterval(600))
+        let receipt = SharedAudioAttemptReceipt(admitted: [primaryURL, backupURL])
+
+        func runPositiveACK(isResume: Bool, outerBudget: TimeInterval, ackOffset: TimeInterval, awaitingPrecheck: Bool) throws -> (SharedAudioStartupState, UInt64, DispatchTime, DispatchTime) {
+            var state = SharedAudioStartupState()
+            let t0 = DispatchTime(uptimeNanoseconds: 60_000_000_000)
+            if awaitingPrecheck {
+                state.beginAwaitingPrecheck(mediaURL: "http://127.0.0.1:43002/video", outerBudget: outerBudget, isResume: isResume)
+                state.loadStart = t0
+                XCTAssertEqual(state.deliverAudioPrecheckOutcome(
+                    primary: nil, deferred: primaryRaw, fallback: [backupRaw],
+                    receipt: receipt, exhausted: false, now: t0 + 0.02), .storedForFileLoaded)
+            } else {
+                state.begin(
+                    mediaURL: "http://127.0.0.1:43002/video",
+                    primary: nil, deferred: primaryRaw, fallback: [backupRaw],
+                    outerBudget: outerBudget, isPrimary: true, receipt: receipt, isResume: isResume)
+                state.loadStart = t0
+            }
+            XCTAssertEqual(state.isResume, isResume)
+            XCTAssertEqual(state.reduce(.fileLoaded(selected: false, now: t0 + 0.05)), .attachDeferred(primaryRaw))
+            guard case .submitLocal(_, let cmdID) = state.beginExperimentalRelay(
+                owner: owner, current: owner, token: tokenURL, now: t0 + 0.05, enabled: true,
+                authorizesAudioToken: { url, current in url == tokenURL && current == owner })
+            else {
+                XCTFail("Expected .submitLocal")
+                throw CancellationError()
+            }
+            XCTAssertEqual(
+                state.reduceExperimentalRelay(.submit(status: 0), id: cmdID, now: t0 + 0.055, current: owner, mediaMatches: true),
+                .wait)
+            let ackAt = t0 + ackOffset
+            XCTAssertEqual(
+                state.reduceExperimentalRelay(.commandReply(status: 0), id: cmdID, now: ackAt, current: owner, mediaMatches: true),
+                .wait)
+            return (state, cmdID, t0, ackAt)
+        }
+
+        // Cold open (isResume == false): stays strictly 0.65 s post-ACK.
+        var (coldState, coldCmd, _, coldAck) = try runPositiveACK(isResume: false, outerBudget: 6.7, ackOffset: 0.1, awaitingPrecheck: false)
+        XCTAssertEqual(coldState.verificationDeadline, coldAck + 0.65)
+        XCTAssertEqual(
+            coldState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: coldCmd, now: coldAck + 0.60, current: owner, mediaMatches: true),
+            .wait)
+        XCTAssertEqual(
+            coldState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: coldCmd, now: coldAck + 0.66, current: owner, mediaMatches: true),
+            .rebuildInconclusive)
+
+        // Resume open (isResume == true, awaitingPrecheck): extends to 1.8 s post-ACK.
+        var (resumeState, resumeCmd, _, resumeAck) = try runPositiveACK(isResume: true, outerBudget: 6.7, ackOffset: 0.1, awaitingPrecheck: true)
+        XCTAssertEqual(resumeState.verificationDeadline, resumeAck + 1.8)
+        XCTAssertEqual(
+            resumeState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: resumeCmd, now: resumeAck + 0.85, current: owner, mediaMatches: true),
+            .wait)
+        XCTAssertEqual(
+            resumeState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: resumeCmd, now: resumeAck + 1.75, current: owner, mediaMatches: true),
+            .wait)
+        XCTAssertEqual(
+            resumeState.reduceExperimentalRelay(.readiness(observedFilename: tokenURL.absoluteString, selected: true, sampleRate: nil),
+                id: resumeCmd, now: resumeAck + 1.81, current: owner, mediaMatches: true),
+            .rebuildInconclusive)
+
+        // Resume open near hard outer budget: strictly clamped to hard deadline!
+        let (clampedState, _, clampedT0, clampedAck) = try runPositiveACK(isResume: true, outerBudget: 1.0, ackOffset: 0.2, awaitingPrecheck: false)
+        let hard = clampedT0 + 1.0
+        XCTAssertTrue(clampedAck + 1.8 > hard)
+        XCTAssertEqual(clampedState.verificationDeadline, hard)
+    }
+
+    func testReferenceAudioLoadMediaDispositionDefersSurfaceLayoutWhileRetiringRealInvalidations() {
+        // Ultra-fast video preflight (rlyP <= 25ms) before UIKit push finishes Metal layout:
+        // preserve admission in `.awaitingPresentation` while owner, foreground, and video are valid.
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.referenceAudioLoadMediaDisposition(
+                resumeTime: 0, allowsResumeAudio: false, videoAllowed: true, ownerEligible: true, surfaceReady: false),
+            .deferUntilSurfaceReady)
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.referenceAudioLoadMediaDisposition(
+                resumeTime: 45, allowsResumeAudio: true, videoAllowed: true, ownerEligible: true, surfaceReady: false),
+            .deferUntilSurfaceReady)
+
+        // When surface is already ready and all checks pass: confirm immediately.
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.referenceAudioLoadMediaDisposition(
+                resumeTime: 0, allowsResumeAudio: false, videoAllowed: true, ownerEligible: true, surfaceReady: true),
+            .confirmNow)
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.referenceAudioLoadMediaDisposition(
+                resumeTime: 45, allowsResumeAudio: true, videoAllowed: true, ownerEligible: true, surfaceReady: true),
+            .confirmNow)
+
+        // Real invalidations still retire immediately regardless of surface readiness.
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.referenceAudioLoadMediaDisposition(
+                resumeTime: 0, allowsResumeAudio: false, videoAllowed: false, ownerEligible: true, surfaceReady: false),
+            .retire)
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.referenceAudioLoadMediaDisposition(
+                resumeTime: 0, allowsResumeAudio: false, videoAllowed: true, ownerEligible: false, surfaceReady: false),
+            .retire)
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.referenceAudioLoadMediaDisposition(
+                resumeTime: 45, allowsResumeAudio: false, videoAllowed: true, ownerEligible: true, surfaceReady: true),
+            .retire)
+
+        // Verify PendingForegroundAdmission stays alive through deferred layout and still
+        // retires immediately on foreground loss before confirmation.
+        let resignNote = Notification.Name("reference-audio-defer-test-\(UUID().uuidString)")
+        let deferredOffer = MacReadyAudioHandoffPolicy.PendingForegroundAdmission(
+            requiresPresentationReady: true, retirementNotification: resignNote)
+        let deferredAuth = SharedForegroundAudioAuthorization(
+            securityOwner: { true }, startupAdmission: { deferredOffer.permitsConsumption })
+        XCTAssertTrue(deferredOffer.isCurrent)
+        XCTAssertFalse(deferredAuth.permitsLocalStartup())
+        // Surface finishes layout before FILE_LOADED -> presentation confirmed -> local startup permitted.
+        XCTAssertTrue(deferredOffer.confirmPresentation(eligible: true))
+        XCTAssertTrue(deferredAuth.permitsLocalStartup())
+
+        // Foreground loss while awaiting deferred layout still permanently retires the offer.
+        let interruptedOffer = MacReadyAudioHandoffPolicy.PendingForegroundAdmission(
+            requiresPresentationReady: true, retirementNotification: resignNote)
+        XCTAssertTrue(interruptedOffer.isCurrent)
+        NotificationCenter.default.post(name: resignNote, object: nil)
+        XCTAssertFalse(interruptedOffer.isCurrent)
+        XCTAssertFalse(interruptedOffer.confirmPresentation(eligible: true))
+    }
     #endif
 }

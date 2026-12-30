@@ -188,6 +188,7 @@ nonisolated struct SharedAudioStartupState {
     private(set) var pendingCommand: UInt64?
     private(set) var nextCommandID: UInt64 = 1024
     private(set) var isPrimary = false
+    private(set) var isResume = false
     private var deferredPrimary: String?
     private(set) var initialPending = false
     private(set) var awaitingPrecheck = false
@@ -254,10 +255,11 @@ nonisolated struct SharedAudioStartupState {
         self = Self()
         nextCommandID = id
     }
-    mutating func beginAwaitingPrecheck(mediaURL: String, outerBudget: TimeInterval) {
+    mutating func beginAwaitingPrecheck(mediaURL: String, outerBudget: TimeInterval, isResume: Bool = false) {
         reset()
         self.mediaURL = mediaURL
         self.outerBudget = outerBudget
+        self.isResume = isResume
         self.awaitingPrecheck = true
         self.fileLoadedWhileAwaitingPrecheck = false
         self.initialPending = true
@@ -324,7 +326,8 @@ nonisolated struct SharedAudioStartupState {
         return .recoverOrExhausted
     }
     mutating func begin(mediaURL: String?, primary: String?, deferred: String?,
-                        fallback: [String], outerBudget: TimeInterval, isPrimary: Bool, receipt: SharedAudioAttemptReceipt? = nil) {
+                        fallback: [String], outerBudget: TimeInterval, isPrimary: Bool,
+                        receipt: SharedAudioAttemptReceipt? = nil, isResume: Bool = false) {
         reset()
         self.mediaURL = mediaURL
         expectedURL = deferred ?? primary
@@ -334,6 +337,7 @@ nonisolated struct SharedAudioStartupState {
         initialPending = deferred != nil
         self.outerBudget = outerBudget
         self.isPrimary = isPrimary
+        self.isResume = isResume
         attemptReceipt = receipt
     }
     mutating func nextCommand() -> UInt64 {
@@ -603,7 +607,10 @@ nonisolated struct SharedAudioStartupState {
             }
             initialPending=false
             lastFailure=nil;isPrimary=true
-            verificationDeadline=min(now+MPVAudioRecoveryTiming.primaryVerification,hard)
+            let verificationWindow = isResume
+                ? MPVAudioRecoveryTiming.resumeExperimentalVerification
+                : MPVAudioRecoveryTiming.primaryVerification
+            verificationDeadline=min(now+verificationWindow,hard)
             return .wait
         case .timeout:
             if binding.phase == .submitted,pendingCommand==id {
