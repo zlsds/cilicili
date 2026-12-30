@@ -771,10 +771,11 @@ nonisolated struct MacRelatedReturnStack {
         // producer time the video listener may not yet have a local URL.
         let lateStrict=MPVAudioStartupPrecheck.readyAudioHandoffEnabled
         let ownerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:lateStrict)
+        let readyAdmission=lateStrict ? confirmedReadyStartupAdmission(origin:origin):nil
         let ongoingOwnerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:false)
         let production=MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled
         let admissionAllowed:@Sendable ()->Bool={
-            ownerAllowed() && (!production || (!PlaybackEnvironment.current.isLowPowerModeEnabled &&
+            ownerAllowed() && (readyAdmission?() ?? true) && (!production || (!PlaybackEnvironment.current.isLowPowerModeEnabled &&
                 !PlaybackEnvironment.current.isThermallyConstrained))
         }
         experimentalAudioPrepareTask=Task{@MainActor [weak self] in
@@ -787,7 +788,7 @@ nonisolated struct MacRelatedReturnStack {
             guard let lease=result.outcome.verifiedWinner else{return}
             guard let self,!Task.isCancelled,self.nativeRelay===relay,
                   let plan=self.activePlan,self.experimentalAudioOrigin(plan:plan,mediaID:origin.mediaID,attempt:origin.attempt)==origin,
-                  lease.origin==origin,(!lateStrict || ownerAllowed()),
+                  lease.origin==origin,(!lateStrict || (ownerAllowed() && (readyAdmission?() ?? true))),
                   let raw=result.outcome.deferredInitialPrimary,let winner=URL(string:raw) else {
                 if let self,self.experimentalAudioProofObservation?.attempt==origin.attempt{
                     self.experimentalAudioProofObservation?.phase = .ownerChanged
@@ -815,7 +816,7 @@ nonisolated struct MacRelatedReturnStack {
                 // The Relay uses this captured predicate at each admission
                 // and publication boundary. Re-check before exposing the
                 // observation, too, without disturbing a valid taken route.
-                if lateStrict,!ownerAllowed(){return}
+                if lateStrict,!(ownerAllowed() && (readyAdmission?() ?? true)){return}
                 if self.experimentalAudioProofObservation?.attempt==origin.attempt {
                     self.experimentalAudioProofObservation?.prepareDisposition=prepared
                     self.experimentalAudioProofObservation?.tailAt=CACurrentMediaTime()
@@ -833,6 +834,28 @@ nonisolated struct MacRelatedReturnStack {
         }
     }
 
+    /// Optional READY startup witness for local optimization admission only.
+    /// Never fold this transient READY TTL/retirement check into the ongoing
+    /// playback security owner; expiry or retirement must fall back to ordinary
+    /// raw audio instead of aborting the whole video.
+    private func confirmedReadyStartupAdmission(origin:HLSVerifiedStartupPrefix.MacWinnerOrigin)->(@Sendable ()->Bool)? {
+        guard let plan=activePlan,let proof=plan.confirmedReadyStartupProof else{return nil}
+        return catalog.makeConfirmedReadyStartupSecurityOwner(proof,ownerID:origin.mediaID,
+            plan:plan,attempt:.desktop(origin.attempt)) ?? {false}
+    }
+
+    nonisolated static func makeLateLocalAdmission(
+        foreground:MacReadyAudioHandoffPolicy.PendingForegroundAdmission?,
+        readyAdmission:(@Sendable ()->Bool)?
+    )->(@Sendable ()->Bool)? {
+        guard foreground != nil || readyAdmission != nil else{return nil}
+        return {
+            (foreground?.permitsConsumption ?? true) && (readyAdmission?() ?? true) &&
+                (foreground == nil || (!PlaybackEnvironment.current.isLowPowerModeEnabled &&
+                    !PlaybackEnvironment.current.isThermallyConstrained))
+        }
+    }
+
     /// One captured account/network/expiry policy for producer and consumer.
     /// Legacy C3 producer keeps its existing policy; late adds strict expiry
     /// and explicit network availability from first tail admission.
@@ -840,18 +863,8 @@ nonisolated struct MacRelatedReturnStack {
         lateStrict:Bool)->(@Sendable ()->Bool) {
         let accountStore=catalog.account
         let production=MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled
-        // READY is a startup-only capability. The strict producer admission
-        // and native FILE_LOADED take use its bound attempt/full current key;
-        // the ongoing relay life must not be shortened to the READY cache TTL.
-        let confirmedReadySecurityOwner:(@Sendable ()->Bool)?
-        if lateStrict,let plan=activePlan,let proof=plan.confirmedReadyStartupProof {
-            guard let witness=catalog.makeConfirmedReadyStartupSecurityOwner(proof,ownerID:origin.mediaID,
-                plan:plan,attempt:.desktop(origin.attempt)) else{return {false}}
-            confirmedReadySecurityOwner=witness
-        }else{confirmedReadySecurityOwner=nil}
         return {
-            guard confirmedReadySecurityOwner?() ?? true,
-                  (!lateStrict || origin.network.isCurrent()),origin.networkSelection == .current(),
+            guard (!lateStrict || origin.network.isCurrent()),origin.networkSelection == .current(),
                   origin.streamSource == .stored(),!NetworkPathSnapshot.shared.usesCellular,
                   !NetworkPathSnapshot.shared.isLowDataModeEnabled,
                   (!lateStrict || (NetworkPathSnapshot.shared.networkUnavailable != true &&
@@ -893,6 +906,7 @@ nonisolated struct MacRelatedReturnStack {
            receipt.admittedURLs.contains(raw),!receipt.exactFailedURLs.contains(raw) {
             let reservation=relay.experimentalAudioReservationDisposition(for:owner)
             let authorization=experimentalAudioAuthorization(origin:lease.origin,relay:relay,videoURL:launch.url)
+            let readyAdmission=confirmedReadyStartupAdmission(origin:lease.origin)
             let production=MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled
             let productionSurfaceAllowed:Bool = {
                 guard production else{return true}
@@ -912,6 +926,7 @@ nonisolated struct MacRelatedReturnStack {
             let presentationAllowed=pendingReadyAudioAdmission?.requiresPresentationReady==true
                 ? permitsSingleOpenAudioForeground():true
             let ownerAllowed=productionSurfaceAllowed && presentationAllowed && reservationAllowed && authorization() &&
+                (readyAdmission?() ?? true) &&
                 (!MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled || pendingReadyAudioAdmission?.isCurrent==true)
             if !productionSurfaceAllowed {lateDecline="lateSurfaceOrPinnedIneligible"}
             else if !reservationAllowed {lateDecline="lateReservationIneligible"}
@@ -922,13 +937,7 @@ nonisolated struct MacRelatedReturnStack {
                     : nil
                 pendingReadyAudioAdmission=foreground
                 if foreground?.requiresPresentationReady==true {foreground?.confirmPresentation(eligible:presentationAllowed && productionSurfaceAllowed)}
-                let localAdmission:(@Sendable ()->Bool)?
-                if let foreground {
-                    localAdmission={
-                        foreground.permitsConsumption && !PlaybackEnvironment.current.isLowPowerModeEnabled &&
-                            !PlaybackEnvironment.current.isThermallyConstrained
-                    }
-                }else{localAdmission=nil}
+                let localAdmission=Self.makeLateLocalAdmission(foreground:foreground,readyAdmission:readyAdmission)
                 let proposed=MacMPVBackend.ExperimentalAudioLateTake(raw:raw,owner:owner,lease:lease,relay:relay,
                     authorization:authorization,preparation:experimentalAudioPrepareTask,localAdmission:localAdmission,
                     openRawAuthorization:launch.openRawAuthorization)
@@ -975,7 +984,7 @@ nonisolated struct MacRelatedReturnStack {
                 ready=true
                 gateReason=MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled ? "nativeInputNotEligible":"nativeAttachmentDisabled"
                 if MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled,let raw=launch.deferredPrimary,
-                   launch.absoluteAudioDeadline==nil {
+                   launch.absoluteAudioDeadline==nil,confirmedReadyStartupAdmission(origin:lease.origin)?() ?? true {
                     let authorization=experimentalAudioAuthorization(origin:lease.origin,relay:relay,videoURL:launch.url)
                     attachment = .init(token:token,raw:raw,owner:owner,lease:lease,relay:relay,authorization:authorization)
                     gateReason="tokenTransferred"
@@ -1253,9 +1262,10 @@ nonisolated struct MacRelatedReturnStack {
                         retirementNotification:referencePreparation != nil ? NSApplication.didResignActiveNotification:nil)
                     let ownerAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:false)
                     let admissionAllowed=experimentalAudioOwnerAuthorization(origin:origin,lateStrict:true)
+                    let readyAdmission=confirmedReadyStartupAdmission(origin:origin)
                     if let reserved=relay.reserveOpenAudioInitializations(owners:openOwners,
                         isCurrentOwner:{life.isLive && ownerAllowed()},
-                        isCurrentAdmission:{foreground.isCurrent && admissionAllowed() &&
+                        isCurrentAdmission:{foreground.isCurrent && admissionAllowed() && (readyAdmission?() ?? true) &&
                             !PlaybackEnvironment.current.isLowPowerModeEnabled && !PlaybackEnvironment.current.isThermallyConstrained}) {
                         experimentalAudioLease=life;experimentalAudioOwner=firstOwner;pendingReadyAudioAdmission=foreground
                         beginInitialAudioPrecheck(openAudio:(relay,reserved))
@@ -3000,6 +3010,7 @@ nonisolated struct MacRelatedReturnStack {
                 !NSApp.isActive || view.window?.isKeyWindow != true || view.window?.isVisible != true ||
                 view.window?.occlusionState.contains(.visible) != true || view.isHiddenOrHasHiddenAncestor ||
                 view.alphaValue<=0.01 || late.localAdmission?() == false) {
+                launchPlan?.confirmedReadyStartupProof?.retirePreparation(ownerID:mediaID,attempt:.desktop(attempt))
                 pendingReadyAudioAdmission?.retire();pendingReadyAudioAdmission=nil
                 late.discard();return nil
             }
