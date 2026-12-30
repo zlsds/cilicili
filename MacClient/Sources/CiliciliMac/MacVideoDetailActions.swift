@@ -84,10 +84,31 @@ struct MacReadingTypography: DynamicProperty {
 }
 
 extension Color {
+    static let macThemeTintHexStorageKey = "cc.bili.appearance.tintColorHex.v1"
+
     static func macDetailAccent(for scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 251 / 255, green: 114 / 255, blue: 153 / 255)
-            : Color(red: 171 / 255, green: 45 / 255, blue: 88 / 255)
+        if let raw = UserDefaults.standard.string(forKey: macThemeTintHexStorageKey),
+           let rgb = parseMacHexRGB(raw)
+        {
+            if scheme == .light {
+                return Color(
+                    red: max(0, rgb.r * 0.78),
+                    green: max(0, rgb.g * 0.72),
+                    blue: max(0, rgb.b * 0.78))
+            }
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+        return .accentColor
+    }
+
+    private static func parseMacHexRGB(_ raw: String) -> (r: Double, g: Double, b: Double)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard trimmed.count == 6, let value = UInt64(trimmed, radix: 16) else { return nil }
+        return (
+            r: Double((value >> 16) & 0xFF) / 255.0,
+            g: Double((value >> 8) & 0xFF) / 255.0,
+            b: Double(value & 0xFF) / 255.0
+        )
     }
 }
 
@@ -166,6 +187,7 @@ struct MacVideoActions: View {
     let catalog: DesktopCatalog
     let context: MacDetailInteractionContext?
     let stat: VideoStat?
+    var onOpenDiagnostics: (() -> Void)? = nil
 
     private enum Dialog: String, Identifiable {
         case coin, favorite
@@ -243,6 +265,10 @@ struct MacVideoActions: View {
                 Button("复制链接", systemImage: "link") { copy(url.absoluteString) }
                 Button("复制 BV 号", systemImage: "number") { copy(movie.bvid) }
                 Link(destination: url) { Label("在哔哩哔哩打开", systemImage: "arrow.up.right") }
+                if let onOpenDiagnostics {
+                    Divider()
+                    Button("播放器网络诊断", systemImage: "waveform.path.ecg") { onOpenDiagnostics() }
+                }
             } label: {
                 Image(systemName: "ellipsis")
             }

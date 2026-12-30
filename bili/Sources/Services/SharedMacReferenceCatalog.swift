@@ -1954,6 +1954,21 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
     }
     /// Same signed metadata endpoint and DTO as iOS. All credential-bearing traffic
     /// stays on the existing protected API path, never the returned subtitle/mask URLs.
+    func fetchVideoShot(bvid: String, cid: Int, auth: BiliAccountCredentialSnapshot,
+        scope: PlaybackCDNRouteHealthScope) async throws -> VideoShotMetadata {
+        let purpose = BiliRequestAccountUse.commentWeb.purpose
+        let request = try VideoShotRequest.query(bvid: bvid, cid: cid)
+        func validate() throws {
+            try Task.checkCancellation()
+            guard snapshot(purpose) == auth, scope.isCurrent() else { throw CatalogError.changedScope }
+        }
+        try validate()
+        let (metadata, _) = try await get(VideoShotRequest.path, request.query, VideoShotMetadata.self,
+            auth: auth, purpose: purpose, referer: request.referer)
+        try validate()
+        guard metadata.isUsable else { throw BiliAPIError.missingPayload }
+        return metadata
+    }
     func fetchVideoSupplemental(aid:Int?,cid:Int,bvid:String?,auth:BiliAccountCredentialSnapshot,
         scope:PlaybackCDNRouteHealthScope) async throws -> VideoPlayerSupplementalInfo {
         let purpose=BiliRequestAccountUse.commentWeb.purpose

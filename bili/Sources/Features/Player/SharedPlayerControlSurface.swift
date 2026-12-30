@@ -124,6 +124,7 @@ struct PlayerNativePlaybackControlsActions {
     let onScrubEnded: (Double) -> Void
     let onScrubCancelled: () -> Void
     var onFineScrubScaleChanged: ((Double) -> Void)? = nil
+    var onHoverProgressChanged: ((Double?) -> Void)? = nil
     let onTogglePlayback: () -> Void
     let onToggleDanmaku: () -> Void
     let onToggleFullscreen: () -> Void
@@ -360,7 +361,8 @@ struct PlayerNativePlaybackControls: View {
                 } else { seekUndo.cancel() }
                 actions.onScrubEnded(progress)
             }, onScrubCancelled: { seekUndo.cancel(); actions.onScrubCancelled() },
-            onFineScrubScaleChanged: actions.onFineScrubScaleChanged
+            onFineScrubScaleChanged: actions.onFineScrubScaleChanged,
+            onHoverProgressChanged: actions.onHoverProgressChanged
         ).frame(maxWidth: .infinity).frame(height: height)
             .anchorPreference(key: PlayerProgressBoundsPreferenceKey.self, value: .bounds) { $0 }
             .accessibilityIdentifier("ui.player.progress").id(ObjectIdentifier(clock))
@@ -927,6 +929,7 @@ struct PlayerNativeProgressSlider: View {
     let onScrubEnded: (Double) -> Void
     let onScrubCancelled: () -> Void
     var onFineScrubScaleChanged: ((Double) -> Void)? = nil
+    var onHoverProgressChanged: ((Double?) -> Void)? = nil
     @State private var scrubbingState = PlayerNativeProgressScrubbingState()
     @State private var hasDeliveredScrubStart = false
     @State private var slideDetents: PlayerSlideDetents?
@@ -974,6 +977,19 @@ struct PlayerNativeProgressSlider: View {
                     onScrubChanged: { updateScrub(at: $0) }, onScrubEnded: { finishScrub(at: $0) },
                     onFineScrubScaleChanged: onFineScrubScaleChanged)
             }.frame(width: proxy.size.width, height: proxy.size.height)
+#if os(macOS)
+            .onContinuousHover { phase in
+                guard effectiveCanSeek, let onHoverProgressChanged else { return }
+                switch phase {
+                case .active(let location):
+                    let width = proxy.size.width
+                    guard width > 0 else { return }
+                    onHoverProgressChanged(Self.clampedProgress(Double(location.x / width)))
+                case .ended:
+                    onHoverProgressChanged(nil)
+                }
+            }
+#endif
         }.disabled(!effectiveCanSeek).onChange(of: effectiveCanSeek) { _, canSeek in
                 if !canSeek {
                     hasDeliveredScrubStart = false
@@ -1333,13 +1349,19 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                             }
                             if pages.count > 1 || (seasonItems.count <= 1 && pgcItems.count <= 1) {
                                 ForEach(pages) { page in
-                                    card(width: height * 1.45, selected: page.cid == selectedCID, action: { onPage(page) }) {
+                                    let selected = page.cid == selectedCID
+                                    let coverURL = page.normalizedFirstFrameURL ?? detail.pic
+                                    card(width: height * 1.50, selected: selected, action: { onPage(page) }) {
                                         VStack(alignment: .leading, spacing: 5) {
-                                            Image(systemName: "play.rectangle").font(.system(size: 28))
-                                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                            Text(page.part ?? "P\(page.page ?? 1)").font(.subheadline.weight(.medium)).lineLimit(1)
-                                            episodeStatus(page.cid == selectedCID ? "正在播放" : BiliFormatters.duration(page.duration ?? 0),
-                                                selected: page.cid == selectedCID)
+                                            artwork(coverURL, false)
+                                                .frame(width: height * 1.50 - 20, height: max(28, height - 62))
+                                                .clipped()
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            Text(page.part ?? "P\(page.page ?? 1)")
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(1)
+                                            episodeStatus(selected ? "正在播放" : BiliFormatters.duration(page.duration ?? 0),
+                                                selected: selected)
                                         }
                                     }.accessibilityIdentifier("ui.player.shelf.page.\(page.cid)").id(PlayerShelfEpisodeIdentity.part(page.cid))
                                 }
@@ -1510,6 +1532,7 @@ struct PlayerBottomEdgeIdleProgressBar: View {
     let onScrubCancelled: () -> Void
     var onFineScrubScaleChanged: ((Double) -> Void)? = nil
     var onDraggingChanged: ((Bool) -> Void)? = nil
+    var onHoverProgressChanged: ((Double?) -> Void)? = nil
     @State private var scrubbingState = PlayerNativeProgressScrubbingState()
     @State private var isDragging = false
     @State private var hasDeliveredScrubStart = false
@@ -1628,6 +1651,18 @@ struct PlayerBottomEdgeIdleProgressBar: View {
                     onFineScrubScaleChanged: onFineScrubScaleChanged)
             }
             .frame(width: width, height: proxy.size.height, alignment: .bottomLeading)
+#if os(macOS)
+            .onContinuousHover { phase in
+                guard effectiveCanSeek, let onHoverProgressChanged else { return }
+                switch phase {
+                case .active(let location):
+                    guard width > 0 else { return }
+                    onHoverProgressChanged(PlayerNativeProgressSlider.clampedProgress(Double(location.x / width)))
+                case .ended:
+                    onHoverProgressChanged(nil)
+                }
+            }
+#endif
         }
         .frame(height: Self.hitHeight)
         .padding(.horizontal, 0)

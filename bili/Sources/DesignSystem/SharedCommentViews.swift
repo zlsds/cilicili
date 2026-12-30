@@ -886,6 +886,18 @@ enum MacPublicImageStore {
                 kCGImageSourceThumbnailMaxPixelSize: limit] as CFDictionary) else { throw URLError(.cannotDecodeContentData) }
         return result
     }
+    static func fullImage(at url: URL) async throws -> CGImage {
+        guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
+            throw URLError(.unsupportedURL)
+        }
+        let (data, response) = try await session.data(from: url)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let result = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { throw URLError(.cannotDecodeContentData) }
+        return result
+    }
 }
 
 private nonisolated final class MacPublicAvatarRedirectFence:NSObject,URLSessionTaskDelegate,@unchecked Sendable{

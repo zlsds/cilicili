@@ -1903,6 +1903,49 @@ nonisolated struct VideoPage: Identifiable, Decodable, Hashable, Sendable {
     let part: String?
     let duration: Int?
     let dimension: VideoDimension?
+    let firstFrame: String?
+
+    enum CodingKeys: String, CodingKey {
+        case cid, page, part, duration, dimension
+        case firstFrame = "first_frame"
+    }
+
+    init(
+        cid: Int,
+        page: Int? = nil,
+        part: String? = nil,
+        duration: Int? = nil,
+        dimension: VideoDimension? = nil,
+        firstFrame: String? = nil
+    ) {
+        self.cid = cid
+        self.page = page
+        self.part = part
+        self.duration = duration
+        self.dimension = dimension
+        self.firstFrame = Self.normalizedFirstFrame(firstFrame)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        cid = try container.decode(Int.self, forKey: .cid)
+        page = try container.decodeIfPresent(Int.self, forKey: .page)
+        part = try container.decodeIfPresent(String.self, forKey: .part)
+        duration = try container.decodeIfPresent(Int.self, forKey: .duration)
+        dimension = try container.decodeIfPresent(VideoDimension.self, forKey: .dimension)
+        firstFrame = Self.normalizedFirstFrame(try container.decodeIfPresent(String.self, forKey: .firstFrame))
+    }
+
+    var normalizedFirstFrameURL: String? {
+        Self.normalizedFirstFrame(firstFrame)
+    }
+
+    private static func normalizedFirstFrame(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed.normalizedBiliURL()
+    }
 }
 
 nonisolated struct VideoDimension: Codable, Hashable, Sendable {

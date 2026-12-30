@@ -122,12 +122,18 @@ nonisolated struct VideoViewPoint: Decodable, Sendable, Equatable {
     let from, to: Double
     let content: String
     let type: Int?
-    enum CodingKeys: String, CodingKey { case from, to, content, type }
-    init(from: Double, to: Double, content: String, type: Int? = nil) {
+    let imgURL: String?
+    enum CodingKeys: String, CodingKey {
+        case from, to, content, type
+        case imgUrl
+        case imgURLSnake = "img_url"
+    }
+    init(from: Double, to: Double, content: String, type: Int? = nil, imgURL: String? = nil) {
         self.from = from
         self.to = to
         self.content = content
         self.type = type
+        self.imgURL = Self.normalizedImageURL(imgURL)
     }
     init(from decoder: Decoder) throws {
         // A broken view point must not discard the rest of the subtitle/mask payload.
@@ -143,9 +149,18 @@ nonisolated struct VideoViewPoint: Decodable, Sendable, Equatable {
         }
         let type = (try? c.decode(Int.self, forKey: .type))
             ?? (try? c.decode(String.self, forKey: .type)).flatMap(Int.init)
+        let rawImageURL = (try? c.decodeIfPresent(String.self, forKey: .imgUrl))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .imgURLSnake))
         let start = seconds(.from)
         self.init(from: start ?? 0, to: start == nil ? 0 : (seconds(.to) ?? 0),
-            content: (try? c.decode(String.self, forKey: .content)) ?? "", type: type)
+            content: (try? c.decode(String.self, forKey: .content)) ?? "", type: type,
+            imgURL: rawImageURL)
+    }
+    private static func normalizedImageURL(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed.normalizedBiliURL()
     }
 }
 nonisolated struct VideoPlayerSupplementalInfo: Sendable, Equatable {
@@ -235,7 +250,7 @@ nonisolated struct VideoSupplementalLoadOwnership<Key:Equatable> {
             else { return nil }
             let title = point.content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty, starts.insert(point.from).inserted else { return nil }
-            return .init(start: point.from, end: point.to, title: title)
+            return .init(start: point.from, end: point.to, title: title, imgURL: point.imgURL)
         }.sorted { $0.start < $1.start }
     }
 
@@ -248,7 +263,8 @@ nonisolated struct VideoSupplementalLoadOwnership<Key:Equatable> {
         for (index, chapter) in chapters.enumerated() {
             guard chapter.start < duration else { break }
             let nextStart = index + 1 < chapters.count ? chapters[index + 1].start : duration
-            visible.append(.init(start: chapter.start, end: min(chapter.end, nextStart, duration), title: chapter.title))
+            visible.append(.init(start: chapter.start, end: min(chapter.end, nextStart, duration), title: chapter.title,
+                imgURL: chapter.imgURL))
         }
         return VideoChapterTimeline(cid: cid, chapters: visible, duration: duration)
     }
@@ -258,7 +274,14 @@ nonisolated struct VideoChapterTimeline: Sendable {
     nonisolated struct Chapter: Identifiable, Equatable, Sendable {
         let start, end: TimeInterval
         let title: String
+        let imgURL: String?
         var id: TimeInterval { start }
+        init(start: TimeInterval, end: TimeInterval, title: String, imgURL: String? = nil) {
+            self.start = start
+            self.end = end
+            self.title = title
+            self.imgURL = imgURL
+        }
     }
     let cid: Int
     let chapters: [Chapter]

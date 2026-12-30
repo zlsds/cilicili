@@ -201,115 +201,6 @@ struct PlayerRotationTransitionSnapshotView: View {
     }
 }
 
-nonisolated struct PlayerSeekPreviewContext: Hashable, Sendable {
-    let bvid: String
-    let cid: Int
-    init?(bvid: String, cid: Int?) {
-        let normalizedBVID = bvid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedBVID.isEmpty, let cid, cid > 0 else { return nil }
-        self.bvid = normalizedBVID
-        self.cid = cid
-    }
-}
-
-nonisolated struct VideoShotTile: Hashable, Sendable {
-    let sourceURL: URL
-    let frameIndex, column, row, columnCount, rowCount: Int
-}
-
-nonisolated struct VideoShotMetadata: Decodable, Equatable, Sendable {
-    let imageColumnCount, imageRowCount: Int
-    let imageColumnSize, imageRowSize: Double
-    let imageURLs: [String]
-    let index: [Int]
-    private let isIndexSortedAscending: Bool
-    init(imageColumnCount: Int, imageRowCount: Int, imageColumnSize: Double, imageRowSize: Double, imageURLs: [String],
-        index: [Int]) {
-        self.imageColumnCount = imageColumnCount
-        self.imageRowCount = imageRowCount
-        self.imageColumnSize = imageColumnSize
-        self.imageRowSize = imageRowSize
-        self.imageURLs = imageURLs
-        self.index = index
-        self.isIndexSortedAscending = Self.isSortedAscending(index)
-    }
-    enum CodingKeys: String, CodingKey {
-        case imageColumnCount = "img_x_len"
-        case imageRowCount = "img_y_len"
-        case imageColumnSize = "img_x_size"
-        case imageRowSize = "img_y_size"
-        case imageURLs = "image"
-        case index
-    }
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        imageColumnCount = try container.decodeIfPresent(Int.self, forKey: .imageColumnCount) ?? 0
-        imageRowCount = try container.decodeIfPresent(Int.self, forKey: .imageRowCount) ?? 0
-        imageColumnSize = try container.decodeIfPresent(Double.self, forKey: .imageColumnSize) ?? 0
-        imageRowSize = try container.decodeIfPresent(Double.self, forKey: .imageRowSize) ?? 0
-        imageURLs = try container.decodeIfPresent([String].self, forKey: .imageURLs) ?? []
-        let decodedIndex = try container.decodeIfPresent([Int].self, forKey: .index) ?? []
-        index = decodedIndex
-        isIndexSortedAscending = Self.isSortedAscending(decodedIndex)
-    }
-    private static func isSortedAscending(_ values: [Int]) -> Bool {
-        guard values.count > 1 else { return true }
-        for i in 1..<values.count where values[i] < values[i - 1] { return false }
-        return true
-    }
-    private static func upperBoundCount(in values: [Int], seconds: TimeInterval) -> Int {
-        var low = 0
-        var high = values.count
-        while low < high {
-            let mid = (low + high) / 2
-            if TimeInterval(values[mid]) <= seconds { low = mid + 1 } else { high = mid }
-        }
-        return low
-    }
-    var isUsable: Bool { imageColumnCount > 0 && imageRowCount > 0 && !imageURLs.isEmpty && !index.isEmpty }
-    var previewAspectRatio: CGFloat? {
-        imageColumnSize > 0 && imageRowSize > 0 ? CGFloat(imageColumnSize / imageRowSize) : nil
-    }
-    func tile(for seconds: TimeInterval) -> VideoShotTile? {
-        guard isUsable else { return nil }
-        let matchedIndexCount = isIndexSortedAscending ? Self.upperBoundCount(in: index, seconds: seconds)
-            : index.lazy.filter { TimeInterval($0) <= seconds }.count
-        let framesPerImage = imageColumnCount * imageRowCount
-        guard framesPerImage > 0 else { return nil }
-        let frameIndex = min(max(matchedIndexCount - 2, 0), imageURLs.count * framesPerImage - 1)
-        let imageIndex = frameIndex / framesPerImage
-        guard imageURLs.indices.contains(imageIndex), let sourceURL = URL(
-                string: imageURLs[imageIndex].trimmingCharacters(in: .whitespacesAndNewlines).normalizedBiliURL())
-        else { return nil }
-        let frameInImage = frameIndex % framesPerImage
-        return VideoShotTile(sourceURL: sourceURL, frameIndex: frameIndex, column: frameInImage % imageColumnCount,
-            row: frameInImage / imageColumnCount, columnCount: imageColumnCount, rowCount: imageRowCount)
-    }
-}
-
-nonisolated enum PlayerSeekPreviewFormatter {
-    static func formattedDuration(_ value: TimeInterval) -> String {
-        let seconds = max(Int(value.rounded()), 0)
-        let hours = seconds / 3600
-        let minutes = (seconds % 3600) / 60
-        let remainingSeconds = seconds % 60
-        return hours > 0
-            ? String(format: "%d:%02d:%02d", hours, minutes, remainingSeconds)
-            : String(format: "%02d:%02d", minutes, remainingSeconds)
-    }
-    static func formattedDelta(currentTime: TimeInterval, anchorTime: TimeInterval) -> String? {
-        let deltaSeconds = Int(currentTime.rounded()) - Int(anchorTime.rounded())
-        guard deltaSeconds != 0 else { return nil }
-        let sign = deltaSeconds > 0 ? "+" : "-"
-        return "\(sign)\(formattedDuration(TimeInterval(abs(deltaSeconds))))"
-    }
-    static func fineScrubHint(for scale: Double) -> String? {
-        guard scale.isFinite, scale < 0.99 else { return nil }
-        if scale <= 0.30 { return "逐帧微调 · 0.25× 精确定位" }
-        return "精细拖动 · 0.5× 半速定位"
-    }
-}
-
 struct PlayerSeekPreviewPresentation {
     let progress: Double
     let duration: TimeInterval
@@ -736,14 +627,8 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
 
 nonisolated private enum PlayerSeekPreviewImageCropper {
     static func crop(sprite: UIImage, tile: VideoShotTile) -> UIImage? {
-        guard let source = sprite.cgImage, tile.columnCount > 0, tile.rowCount > 0 else { return nil }
-        let cellWidth = CGFloat(source.width) / CGFloat(tile.columnCount)
-        let cellHeight = CGFloat(source.height) / CGFloat(tile.rowCount)
-        guard cellWidth >= 1, cellHeight >= 1 else { return nil }
-        let cropRect = CGRect(
-            x: CGFloat(tile.column) * cellWidth, y: CGFloat(tile.row) * cellHeight, width: cellWidth, height: cellHeight
-        ).integral
-        guard let cropped = source.cropping(to: cropRect) else { return nil }
+        guard let source = sprite.cgImage,
+              let cropped = SharedVideoShotSpriteCropper.crop(sprite: source, tile: tile) else { return nil }
         let image = UIImage(cgImage: cropped, scale: sprite.scale, orientation: .up)
         return image.preparingForDisplay() ?? image
     }
@@ -751,27 +636,49 @@ nonisolated private enum PlayerSeekPreviewImageCropper {
 
 struct PlayerSeekPreviewOverlay: View {
     let presentation: PlayerSeekPreviewPresentation
+    var isCompactNonFullscreen: Bool = false
+    var chapterTitle: String? = nil
+
+    private var previewSize: CGSize {
+        PlayerSeekPreviewLayoutGeometry.previewSize(
+            isFullscreen: !isCompactNonFullscreen,
+            aspectRatio: presentation.imageAspectRatio)
+    }
+
     var body: some View {
-        VStack(spacing: 6) {
+        let horizontalPadding = isCompactNonFullscreen
+            ? PlayerSeekPreviewLayoutGeometry.compactHorizontalPadding
+            : PlayerSeekPreviewLayoutGeometry.fullscreenHorizontalPadding
+        let verticalPadding: CGFloat = isCompactNonFullscreen ? 7 : 9
+        let cornerRadius: CGFloat = isCompactNonFullscreen ? 10 : 12
+        VStack(spacing: isCompactNonFullscreen ? 4 : 6) {
             if presentation.isCancelPending {
                 Label("松开手指，取消进退", systemImage: "arrow.uturn.backward")
                     .font(.footnote.weight(.semibold))
                     .lineLimit(1)
             } else {
                 previewImage
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(timeText)
-                        .font(.footnote.weight(.semibold))
+                        .font((isCompactNonFullscreen ? Font.caption : Font.footnote).weight(.semibold))
                         .lineLimit(1)
                         .monospacedDigit()
                     if let deltaText = presentation.deltaText {
                         Text(deltaText)
                             .font(.caption2.weight(.bold))
                             .monospacedDigit()
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
                             .background(Color.white.opacity(0.20), in: Capsule())
                     }
+                }
+                if let chapterTitle, !chapterTitle.isEmpty {
+                    Text(chapterTitle)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: previewSize.width)
                 }
                 if let fineHint = presentation.fineScrubHintText {
                     Label(fineHint, systemImage: "arrow.up.and.down")
@@ -780,34 +687,42 @@ struct PlayerSeekPreviewOverlay: View {
                         .lineLimit(1)
                 }
             }
-        }.biliLiquidGlassForeground(shadowOpacity: 0.24).padding(.horizontal, 12).padding(.vertical, 9)
-            .biliPlayerLegibleClearGlass(interactive: false, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(accessibilityDescription)
+        }
+        .biliLiquidGlassForeground(shadowOpacity: 0.24)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, verticalPadding)
+        .biliPlayerLegibleClearGlass(interactive: false, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityDescription)
     }
+
     @ViewBuilder private var previewImage: some View {
+        let thumbRadius: CGFloat = isCompactNonFullscreen ? 6 : 7
         if let image = presentation.image {
-            Image(uiImage: image).resizable().scaledToFit().frame(width: previewWidth, height: previewHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            Image(uiImage: image).resizable().scaledToFill()
+                .frame(width: previewSize.width, height: previewSize.height)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: thumbRadius, style: .continuous))
         } else if presentation.isLoading {
             ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.black.opacity(0.24))
+                RoundedRectangle(cornerRadius: thumbRadius, style: .continuous).fill(.black.opacity(0.24))
                 ProgressView().controlSize(.small).tint(.white).accessibilityHidden(true)
-            }.frame(width: previewWidth, height: previewHeight)
+            }.frame(width: previewSize.width, height: previewSize.height)
         }
     }
-    private var previewWidth: CGFloat { 160 }
-    private var previewHeight: CGFloat {
-        let aspectRatio = presentation.imageAspectRatio ?? (16.0 / 9.0)
-        return aspectRatio > 0 ? min(max(previewWidth / aspectRatio, 64), 112) : 90
-    }
+
     private var timeText: String {
-        "\(PlayerSeekPreviewFormatter.formattedDuration(presentation.currentTime)) / \(PlayerSeekPreviewFormatter.formattedDuration(presentation.duration))"
+        if isCompactNonFullscreen {
+            return PlayerSeekPreviewFormatter.formattedDuration(presentation.currentTime)
+        }
+        return "\(PlayerSeekPreviewFormatter.formattedDuration(presentation.currentTime)) / \(PlayerSeekPreviewFormatter.formattedDuration(presentation.duration))"
     }
+
     private var accessibilityDescription: String {
         if presentation.isCancelPending { return "松开手指，取消进退" }
         var parts = [timeText]
         if let delta = presentation.deltaText { parts.append(delta) }
+        if let chapterTitle, !chapterTitle.isEmpty { parts.append(chapterTitle) }
         if let fineHint = presentation.fineScrubHintText { parts.append(fineHint) }
         return parts.joined(separator: "，")
     }

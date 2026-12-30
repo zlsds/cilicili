@@ -214,13 +214,11 @@ extension BiliAPIClient {
         return response.payload ?? []
     }
     func fetchVideoShot(bvid: String, cid: Int) async throws -> VideoShotMetadata {
-        let normalizedBVID = BiliVideoID.canonicalPlayableID(bvid)
-        guard !normalizedBVID.isEmpty, cid > 0 else { throw BiliAPIError.missingPayload }
-        let idParam = BiliVideoID.webViewIdentifierQueryItem(for: normalizedBVID)
+        let request = try VideoShotRequest.query(bvid: bvid, cid: cid)
         let context = await playbackAPIRequestContext()
         let metadata: VideoShotMetadata = try await getPayload(
-            path: "/x/player/videoshot", query: [idParam.key: idParam.value, "cid": String(cid), "index": "1"],
-            referer: "https://www.bilibili.com/video/\(normalizedBVID)", userAgent: Self.webUserAgent,
+            path: VideoShotRequest.path, query: request.query,
+            referer: request.referer, userAgent: Self.webUserAgent,
             cookieHeader: context.cookieHeader, responseCachePolicy: .long, priority: URLSessionTask.defaultPriority)
         guard metadata.isUsable else { throw BiliAPIError.missingPayload }
         return metadata
