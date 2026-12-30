@@ -634,6 +634,9 @@ nonisolated struct MacRelatedReturnStack {
         earlyAudioRefreshOwner.cancelUntransferred()
     }
     private func cancelExperimentalAudioProof(){
+        if let proof=activePlan?.confirmedReadyStartupProof,let attempt=nativeGeneration {
+            proof.retirePreparation(ownerID:generation,attempt:.desktop(attempt))
+        }
         pendingReadyAudioAdmission?.retire();pendingReadyAudioAdmission=nil
         experimentalAudioPrepareTask?.cancel();experimentalAudioPrepareTask=nil
         experimentalAudioLease?.discard();experimentalAudioLease=nil
@@ -678,6 +681,7 @@ nonisolated struct MacRelatedReturnStack {
               PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt) else{
             record("manifestOrTapIneligible");return nil
         }
+        var confirmedReadyProof:DesktopCatalog.ReferenceReadyStartupProof?
         if MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled {
             if MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,referencePreparation==nil,!permitsSingleOpenAudioForeground(){
                 record("preSurfaceIneligible");return nil
@@ -686,14 +690,26 @@ nonisolated struct MacRelatedReturnStack {
             let accountScope=(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
             let chain=MPVChainFailedVideoURLMemory.Key.make(bvid:movie.bvid,cid:cid,videoStream:video,
                 accountScope:accountScope,networkGeneration:plan.scope.networkGeneration)
-            guard plan.confirmedColdAudioCapability?.matches(tap:tap,entry:playURLLoadCoordinator.activeEntryIntent,
-                    bvid:movie.bvid,cid:cid,requestedCID:requestedPlaybackCID,now:CACurrentMediaTime())==true,
-                  let measurement=startupTapAttempt,
-                  (StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement) ||
-                    (preNativeTrapSingleOpenAllowed?.mediaID == mediaID
-                        && preNativeTrapSingleOpenAllowed?.variantID == plan.variant.id
-                        && preNativeTrapSingleOpenAllowed?.tapAttemptID == measurement)),
+            guard let measurement=startupTapAttempt,
                   StartupTapMeasurementLedger.shared.matches(tap,bvid:movie.bvid,cid:cid) else{
+                record("coldCapabilityIneligible");return nil
+            }
+            let initialAttempt=StartupTapMeasurementLedger.shared.isInitialAttempt(tap,attempt:measurement)
+            let coldCapabilityAllowed=plan.confirmedColdAudioCapability?.matches(tap:tap,entry:playURLLoadCoordinator.activeEntryIntent,
+                bvid:movie.bvid,cid:cid,requestedCID:requestedPlaybackCID,now:CACurrentMediaTime())==true &&
+                (initialAttempt || (preNativeTrapSingleOpenAllowed?.mediaID == mediaID
+                    && preNativeTrapSingleOpenAllowed?.variantID == plan.variant.id
+                    && preNativeTrapSingleOpenAllowed?.tapAttemptID == measurement))
+            // A genuine READY admission is its own capability. It never
+            // authorizes a trap retry, cold telemetry, or any replacement
+            // worker. Re-check the exact common key/scope at each consumer.
+            if !coldCapabilityAllowed,initialAttempt,MPVAudioStartupPrecheck.experimentalSingleOpenAudioEnabled,
+               nativeResumeTime==0,let proof=plan.confirmedReadyStartupProof,proof.entry == .newOpen,
+               proof.matches(ownerID:mediaID,plan:plan),proof.key==catalog.startupSpeculationIdentity(movie),
+               catalog.referenceReadyForegroundScope(for:proof.key) != nil {
+                confirmedReadyProof=proof
+            }
+            guard coldCapabilityAllowed || confirmedReadyProof != nil else{
                 record("coldCapabilityIneligible");return nil
             }
             guard auth.isLoggedIn,auth.isPurposeEnabled,let mid=auth.accountMID,mid>0,
@@ -726,7 +742,21 @@ nonisolated struct MacRelatedReturnStack {
                 record("signedDeclarationIneligible");return nil
             }
         }
-        record("admitted")
+        if let proof=confirmedReadyProof {
+            // Only the existing actual shared preparation producer may take
+            // the one READY grant. The final native consumer rechecks its
+            // bound attempt after takeNative has cleared referencePreparation.
+            if recordDecision {
+                guard let reference=referencePreparation,reference.mediaID==mediaID,reference.attempt==attempt,
+                      proof.claimPreparation(ownerID:mediaID,plan:plan,attempt:.desktop(attempt),producerID:reference.producerID) else{
+                    record("readyPreparationNotGranted");return nil
+                }
+            }else{
+                let producer=referencePreparation.flatMap{ $0.mediaID==mediaID && $0.attempt==attempt ? $0.producerID:nil }
+                guard proof.permitsPreparation(ownerID:mediaID,plan:plan,attempt:.desktop(attempt),producerID:producer) else{return nil}
+            }
+            record("confirmedReadyAdmitted")
+        }else{record("admitted")}
         return .init(mediaID:mediaID,attempt:attempt,tapID:tap.id,accountMID:plan.accountMID,credentialVersion:plan.credentialVersion,
             network:plan.scope,networkSelection:plan.networkSelection,streamSource:plan.streamSource,
             bvid:movie.bvid,cid:cid,seekEpoch:0,reusableUntil:manifest.expiresAt,video:video,audio:audio)
@@ -810,8 +840,18 @@ nonisolated struct MacRelatedReturnStack {
         lateStrict:Bool)->(@Sendable ()->Bool) {
         let accountStore=catalog.account
         let production=MPVAudioStartupPrecheck.strictReadyAudioHandoffEnabled
+        // READY is a startup-only capability. The strict producer admission
+        // and native FILE_LOADED take use its bound attempt/full current key;
+        // the ongoing relay life must not be shortened to the READY cache TTL.
+        let confirmedReadySecurityOwner:(@Sendable ()->Bool)?
+        if lateStrict,let plan=activePlan,let proof=plan.confirmedReadyStartupProof {
+            guard let witness=catalog.makeConfirmedReadyStartupSecurityOwner(proof,ownerID:origin.mediaID,
+                plan:plan,attempt:.desktop(origin.attempt)) else{return {false}}
+            confirmedReadySecurityOwner=witness
+        }else{confirmedReadySecurityOwner=nil}
         return {
-            guard (!lateStrict || origin.network.isCurrent()),origin.networkSelection == .current(),
+            guard confirmedReadySecurityOwner?() ?? true,
+                  (!lateStrict || origin.network.isCurrent()),origin.networkSelection == .current(),
                   origin.streamSource == .stored(),!NetworkPathSnapshot.shared.usesCellular,
                   !NetworkPathSnapshot.shared.isLowDataModeEnabled,
                   (!lateStrict || (NetworkPathSnapshot.shared.networkUnavailable != true &&
@@ -1179,8 +1219,18 @@ nonisolated struct MacRelatedReturnStack {
                 let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
                 return auth.accountMID==accountMID && auth.version==plan.credentialVersion && auth.isLoggedIn && auth.isPurposeEnabled
             }
+            // The existing Mac tap already authorizes ordinary video
+            // startup. If this initial common producer also claimed a new
+            // READY audio grant, fence its video startup handoff with the
+            // same ephemeral witness, not the long-lived route authority.
+            let readyStartupAdmission:(@Sendable ()->Bool)?
+            if experimentalOrigin != nil,let proof=plan.confirmedReadyStartupProof {
+                guard let witness=catalog.makeConfirmedReadyStartupSecurityOwner(proof,ownerID:mediaID,
+                    plan:plan,attempt:.desktop(attempt)) else{return nil}
+                readyStartupAdmission=witness
+            }else{readyStartupAdmission=nil}
             return SharedReferenceDASHPreparation.videoAuthorization(plan:plan,relayScope:scope,preferred:preferred,
-                foregroundProof:true,securityOwner:securityOwner)
+                foregroundProof:true,securityOwner:securityOwner,startupAdmission:readyStartupAdmission)
         }()
         do{
             let relay=try SharedReferenceDASHPreparation.makeRelay(scope:scope,metricsID:attempt.uuidString,authorization:videoAuthorization)
@@ -4894,13 +4944,37 @@ nonisolated struct MacRelatedReturnStack {
                         #else
                         detailObserver=nil
                         #endif
+                        // The Mac's actual accepted tap owns the same typed
+                        // READY claim as mobile. Do not turn a measurement-only
+                        // admission into a resource grant or alter cold proof.
+                        let readyDemand:DesktopCatalog.ReferenceConfirmedDemand? = {
+                            guard nextWantsPlayback,entryIntent == .newOpen,!movie.isPGC,let tap=self.startupTapIntent,!tap.measurementOnly,
+                                  StartupTapMeasurementLedger.shared.ownsClaimedPhysicalAction(tap,ownerID:self.startupMeasurementOwner,
+                                      bvid:movie.bvid,requestedCID:requestedCID),
+                                  let scope=catalog.referenceReadyForegroundScope(for:requestKey) else{return nil}
+                            let ownerCurrent:@MainActor @Sendable ()->Bool = {[weak self] in
+                                guard let self,!Task.isCancelled,self.generation==id,
+                                      self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent),
+                                      self.startupTapIntent?.id==tap.id,!self.playbackPaused,
+                                      self.catalog.snapshot()==auth,self.catalog.startupSpeculationIdentity(movie)==requestKey,
+                                      StartupTapMeasurementLedger.shared.ownsClaimedPhysicalAction(tap,ownerID:self.startupMeasurementOwner,
+                                      bvid:movie.bvid,requestedCID:requestedCID) else{return false}
+                                return true
+                            }
+                            return .init(ownerID:id,bvid:movie.bvid,aid:movie.aid,page:nil,cid:requestedCID,
+                                confirmedAt:tap.at,issuedAt:DispatchTime.now().uptimeNanoseconds,scope:scope,startupScope:requestKey.scope,
+                                ownerIsCurrent:ownerCurrent,wantsPlayback:nextWantsPlayback,coldScopeIsCurrent:{
+                                    ownerCurrent() && NSApp.isActive && catalog.referenceReadyForegroundScope(for:requestKey)==scope
+                                })
+                        }()
                         let (plan,details,cid,cacheCommit)=try await catalog.stream(movie,selectedCID:requestedCID,entryIntent:entryIntent,
                             expectedAuth:auth,startupTapIntent:self.startupTapIntent,resolvedSearchReceipt:resolvedSearchReceipt,
                             onDetailRequestStarted:{[weak self] in
                                 guard let self,self.generation==id,self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent),
                                       self.catalog.snapshot()==auth else{return}
                                 self.noteStartupSubphase("macDetailRequestStartedMs")
-                            },immediateAdmission:immediateAdmission,demandDetailObserver:detailObserver)
+                            },immediateAdmission:immediateAdmission,demandDetailObserver:detailObserver,
+                            referenceReadyDemand:readyDemand)
                         try validateOwner()
                         let apiReceived=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIResultReceivedMs",at:apiReceived)
