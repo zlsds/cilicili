@@ -107,18 +107,6 @@ nonisolated enum StartupPlayURLScopePolicy {
             cachePlatform, scope.accountScope, "net\(scope.networkGeneration)",
         ].joined(separator: "|")
     }
-
-    static func provenJoinOwnerScope(
-        existingTaskKey: String?,
-        existingOwnerScope: PlaybackSourceContextScope?,
-        requestedKey: String,
-        requestedScope: PlaybackSourceContextScope
-    ) -> PlaybackSourceContextScope? {
-        guard existingTaskKey == requestedKey, let existingOwnerScope, existingOwnerScope == requestedScope else {
-            return nil
-        }
-        return existingOwnerScope
-    }
 }
 
 nonisolated enum MPVNoDeclaredCandidatesError: LocalizedError, Equatable, Sendable {
@@ -1353,20 +1341,17 @@ extension VideoDetailViewModel {
                     matchesNoCandidateToken = true
                 }
                 return !Task.isCancelled && matchesNoCandidateToken
-                    && !self.isPlaybackInvalidatedForNavigation
-                    && self.playbackRecoveryReloadGeneration == generation
-                    && self.startupPlayURLGeneration == videoGeneration
-                    && self.selectedCID == cid && self.playbackAccountScope == account
+                    && self.hasActiveRecoveryReloadOwner(
+                        generation: generation, videoGeneration: videoGeneration,
+                        aid: aid, bvid: bvid, cid: cid, account: account)
                     && self.hasCurrentRecoveryOwner && self.stablePlayerViewModel == nil
                     && (self.selectedPlayVariant?.id == failedVariantID || self.selectedPlayVariant == nil)
-                    && self.isCurrentVideoContext(aid: aid, bvid: bvid)
             }
             let failIfAbandonedInPlace = {
-                if !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
-                    self.playbackRecoveryReloadGeneration == generation,
-                    self.startupPlayURLGeneration == videoGeneration,
-                    self.selectedCID == cid, self.playbackAccountScope == account,
-                    self.isCurrentVideoContext(aid: aid, bvid: bvid),
+                if !Task.isCancelled,
+                    self.hasActiveRecoveryReloadOwner(
+                        generation: generation, videoGeneration: videoGeneration,
+                        aid: aid, bvid: bvid, cid: cid, account: account),
                     self.selectedPlayVariant == nil, self.playURLState == .idle
                 {
                     self.playURLState = .failed(message)
@@ -1704,6 +1689,17 @@ extension VideoDetailViewModel {
         return pendingRecoveryResumeTime ?? max(0, player.currentTime)
     }
 
+    private func hasActiveRecoveryReloadOwner(
+        generation: Int, videoGeneration: Int, aid: Int?, bvid: String, cid: Int?, account: String
+    ) -> Bool {
+        !isPlaybackInvalidatedForNavigation
+            && playbackRecoveryReloadGeneration == generation
+            && startupPlayURLGeneration == videoGeneration
+            && selectedCID == cid
+            && playbackAccountScope == account
+            && isCurrentVideoContext(aid: aid, bvid: bvid)
+    }
+
     var isCurrentRecoveryLoad: Bool {
         guard let request = PlaybackRecoveryLoad.request else { return true }
         return !Task.isCancelled && request.generation == playbackRecoveryReloadGeneration
@@ -1865,11 +1861,11 @@ extension VideoDetailViewModel {
             guard let self else{return}
             defer{if self.playbackRecoveryReloadGeneration==generation{self.playbackRecoveryReloadTask=nil}}
             let ownsMedia = {
-                self.playbackRecoveryReloadGeneration==generation && self.startupPlayURLGeneration==videoGeneration
-                    && self.isCurrentVideoContext(aid:aid,bvid:bvid) && self.selectedCID==cid
-                    && self.playbackAccountScope==scope.accountScope
-                    && !self.isPlaybackInvalidatedForNavigation && self.stablePlayerViewModel==nil
-                    && self.selectedPlayVariant==nil && !self.hasPendingNavigationInterruption
+                self.hasActiveRecoveryReloadOwner(
+                    generation: generation, videoGeneration: videoGeneration,
+                    aid: aid, bvid: bvid, cid: cid, account: scope.accountScope)
+                    && self.stablePlayerViewModel == nil && self.selectedPlayVariant == nil
+                    && !self.hasPendingNavigationInterruption
                     && self.hasCurrentRecoveryOwner && self.playURLState == .loading
             }
             let ownerIsCurrent = {

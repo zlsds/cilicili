@@ -31,7 +31,6 @@ final class AppleHIGPartElevenCraftTests: XCTestCase {
     }
 
     func testVideoDetailNoticeAndCoinPoliciesExtendDurationAndExplainMaxedCoins() {
-        XCTAssertTrue(VideoDetailNoticePresentationPolicy.supportsTapToDismiss)
         XCTAssertEqual(
             VideoDetailNoticePresentationPolicy.displayDurationSeconds(
                 isVoiceOverRunning: false, isSwitchControlRunning: false),

@@ -293,7 +293,19 @@ nonisolated struct PlayerSystemVolumeWriteEvidence: Equatable {
             // In-memory route identity only; never log an output UID.
             audioSession.currentRoute.outputs.map { $0.portType.rawValue + ":" + $0.uid }.sorted()
         }
-        outputVolume = readVolume()
+        if let readSystemVolume {
+            outputVolume = readSystemVolume()
+        } else {
+            outputVolume = 0.5
+            Task.detached(priority: .utility) { [weak self] in
+                let initialVolume = AVAudioSession.sharedInstance().outputVolume
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isVolumeAdjustmentActive,
+                          initialVolume.isFinite, initialVolume >= 0, initialVolume <= 1 else { return }
+                    if initialVolume != self.outputVolume { self.outputVolume = initialVolume }
+                }
+            }
+        }
         outputVolumeCancellable = audioSession.publisher(for: \.outputVolume, options: [.new])
             .receive(on: DispatchQueue.main).sink { [weak self] _ in _ = self?.refreshOutputVolume() }
         routeChangeCancellable = NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
@@ -870,7 +882,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 onDoubleTap: {
                     clearReleasedVolumeHUD()
                     guard !viewModel.isTerminated else { return }
-                    viewModel.togglePlayback()
+                    viewModel.togglePlayback(source: "doubleTap")
                     visibilityActions.showAndSchedule()
                 }, onTwoFingerDoubleTap: onToggleDanmaku == nil ? nil : { handleTwoFingerDoubleTap() },
                 onBeginSpeedBoost: { clearReleasedVolumeHUD(); return speedBoostActions.beginIfNeeded() }, onUpdateSpeedBoost: { h, v in

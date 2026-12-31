@@ -87,8 +87,8 @@ final class MacC3FinalRecoveryTests:XCTestCase {
         func allowed(entry:PlaybackLoadEntryIntent = .newOpen,cache:String="miss",
             source:StartupPlayURLRequestSource = .foreground,response:MacStartupResponseOrigin = .wbi,
             at:Double=11,bvid:String="fixture",cid:Int=42)->Bool {
-            MacReadyAudioHandoffPolicy.isColdDemand(entry:entry,cache:cache,source:source,
-                response:response,completedAt:at,tap:tap,bvid:bvid,cid:cid)
+            MacReadyAudioHandoffPolicy.coldDemandDisposition(entry:entry,cache:cache,source:source,
+                response:response,completedAt:at,tap:tap,bvid:bvid,cid:cid) == .admitted
         }
         XCTAssertTrue(allowed())
         for cache in ["ready","joined","unusableFallback","networkFailureDeferredCache"] {
@@ -157,19 +157,13 @@ final class MacC3FinalRecoveryTests:XCTestCase {
     }
 
     func testNativeLateAdmissionUsesEffectiveReleasePolicyAndKeepsRawOnLocalOnlyRefusal() {
-        // Release has no bit15 Debug preference. Its reviewed production
-        // enablement must nevertheless reach the actual native launch gate.
-        let release=MPVAudioStartupPrecheck.readyAudioHandoffPolicy(production:true,debugOptIn:false)
-        XCTAssertTrue(release)
-        XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:true,localAllowed:true,enabled:release),.carry)
-        XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:true,localAllowed:false,enabled:release),.rawLocalUnavailable)
-        XCTAssertFalse(MPVAudioStartupPrecheck.readyAudioHandoffPolicy(production:false,debugOptIn:false))
+        XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:true,localAllowed:true,enabled:true),.carry)
+        XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:true,localAllowed:false,enabled:true),.rawLocalUnavailable)
         XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:true,localAllowed:true,enabled:false),.rawLocalDisabled)
-        XCTAssertTrue(MPVAudioStartupPrecheck.readyAudioHandoffPolicy(production:false,debugOptIn:true))
         // A stale signed owner never gets a raw fallback from either branch.
         for local in [true,false]{
-            XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:false,authorized:true,localAllowed:local,enabled:release),.retiredOwner)
-            XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:false,localAllowed:local,enabled:release),.retiredOwner)
+            XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:false,authorized:true,localAllowed:local,enabled:true),.retiredOwner)
+            XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:false,localAllowed:local,enabled:true),.retiredOwner)
         }
         XCTAssertEqual(Policy.lateNativeAdmission(exactOwner:true,authorized:true,localAllowed:true),
             MPVAudioStartupPrecheck.readyAudioHandoffEnabled ? .carry:.rawLocalDisabled)

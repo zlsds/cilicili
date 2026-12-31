@@ -762,6 +762,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
     private var entryWatchdogTask: Task<Void, Never>?
     private var exitWatchdogTask: Task<Void, Never>?
     private var activePropertyAnimator: UIViewPropertyAnimator?
+    private var transitionGeneration: UInt64 = 0
     private var geometryTrace: VideoFullscreenGeometryTrace?
     private var isInteractiveDragging = false
     private var interactiveStartLocation: CGPoint = .zero
@@ -930,7 +931,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
 
         mode = .enteringInPlace(isPortraitVideo: isPortraitVideo)
         surfaceHost.requestPlaybackControlsHideForRotation()
-        surfaceHost.setTransitionChromeHidden(true, animated: true, duration: 0.10)
+        surfaceHost.setTransitionChromeHidden(true, animated: !UIAccessibility.isReduceMotionEnabled, duration: 0.10)
         onImmersiveChanged(true)
         if isPortraitVideo {
             rotationCoordinator.setPortraitFullscreen(true)
@@ -939,59 +940,31 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         }
 
         let targetBounds = hostView.bounds
-        let targetCenter = CGPoint(x: targetBounds.midX, y: targetBounds.midY)
-        let scale = VideoFullscreenTransitionGeometry.scaleFactor(
-            inlineBounds: CGRect(origin: .zero, size: savedInlineSize),
-            fullscreenBounds: targetBounds,
-            videoAspectRatio: surfaceHost.currentVideoAspectRatio,
-            videoGravity: surfaceHost.currentVideoGravity
-        )
-
-        UIView.performWithoutAnimation {
-            disableStageContainerAutoresizingForTransition()
-            stageRootView.frame = targetBounds
-            backdropView.frame = targetBounds
-            stageClipView.frame = savedInlineFrameInHostView
-            stageView.bounds = CGRect(origin: .zero, size: targetBounds.size)
-            stageView.center = CGPoint(x: stageClipView.bounds.midX, y: stageClipView.bounds.midY)
-            stageView.transform = CGAffineTransform(scaleX: scale, y: scale)
-            layoutLoanedContent(in: stageView.bounds)
-            stageView.layoutIfNeeded()
-        }
-
-        activePropertyAnimator?.stopAnimation(true)
-        let animator = UIViewPropertyAnimator(duration: 0.36, dampingRatio: 0.90) { [weak self] in
+        let initialCenter = CGPoint(x: stageClipView.bounds.midX, y: stageClipView.bounds.midY)
+        animateStageEntry(
+            surfaceHost: surfaceHost,
+            targetBounds: targetBounds,
+            initialCenter: initialCenter,
+            resetsRootFrames: true,
+            duration: 0.36,
+            expectedMode: .enteringInPlace(isPortraitVideo: isPortraitVideo)
+        ) { [weak self] in
             guard let self else { return }
-            self.backdropView.alpha = 1
-            self.stageClipView.frame = targetBounds
-            self.stageView.center = targetCenter
-            self.stageView.transform = .identity
+            self.mode = .activeInPlace(isPortraitVideo: isPortraitVideo)
         }
-        animator.addCompletion { [weak self, weak animator] position in
-            guard let self,
-                  position == .end,
-                  self.activePropertyAnimator === animator,
-                  case .enteringInPlace(let portrait) = self.mode
-            else { return }
-            self.activePropertyAnimator = nil
-            self.mode = .activeInPlace(isPortraitVideo: portrait)
-            self.settleFullscreenStageLayout()
-            self.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.18)
-        }
-        activePropertyAnimator = animator
-        animator.startAnimation()
     }
 
     func exitFullscreen() {
         switch mode {
         case .activeLandscape, .enteringLandscape:
+            transitionGeneration &+= 1
             isInteractiveDragging = false
             entryWatchdogTask?.cancel()
             entryWatchdogTask = nil
             beginExitGeometryTrace()
             mode = .exitingLandscape
             surfaceHost?.requestPlaybackControlsHideForRotation()
-            surfaceHost?.setTransitionChromeHidden(true, animated: true, duration: 0.10)
+            surfaceHost?.setTransitionChromeHidden(true, animated: !UIAccessibility.isReduceMotionEnabled, duration: 0.10)
             let scene = mountedHostView?.window?.windowScene
             VideoFullscreenOrientationLease.shared.setOrientationLocked(false, in: scene)
             let forcesPortrait = requiresPortraitExit
@@ -1016,11 +989,13 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 scheduleExitWatchdog(didEscalateLock: false)
             }
         case .activeInPlace(let isPortraitVideo):
+            transitionGeneration &+= 1
             isInteractiveDragging = false
             beginExitGeometryTrace()
             mode = .exitingInPlace
             animateInPlaceExitToInline(wasPortraitVideo: isPortraitVideo)
         case .enteringInPlace(let isPortraitVideo):
+            transitionGeneration &+= 1
             isInteractiveDragging = false
             activePropertyAnimator?.stopAnimation(true)
             activePropertyAnimator = nil
@@ -1037,10 +1012,24 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         forceAbortAndRestore()
     }
 
+    private func applyFullStageBounds(_ size: CGSize) {
+        let targetBounds = CGRect(origin: .zero, size: size)
+        stageRootView.frame = targetBounds
+        backdropView.frame = targetBounds
+        stageClipView.transform = .identity
+        stageClipView.frame = targetBounds
+        stageView.transform = .identity
+        stageView.frame = targetBounds
+        layoutLoanedContent(in: targetBounds)
+        stageView.layoutIfNeeded()
+    }
+
     func handleViewWillTransition(
         to size: CGSize,
         with coordinator: UIViewControllerTransitionCoordinator
     ) {
+        transitionGeneration &+= 1
+        let generation = transitionGeneration
         isInteractiveDragging = false
         entryWatchdogTask?.cancel()
         entryWatchdogTask = nil
@@ -1062,18 +1051,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         case .exitingLandscape:
             if size.width > size.height {
                 coordinator.animate(alongsideTransition: { [weak self] _ in
-                    guard let self else { return }
-                    let targetBounds = CGRect(origin: .zero, size: size)
-                    self.stageRootView.frame = targetBounds
-                    self.backdropView.frame = targetBounds
-                    self.stageClipView.transform = .identity
-                    self.stageClipView.frame = targetBounds
-                    self.stageView.transform = .identity
-                    self.stageView.frame = targetBounds
-                    self.layoutLoanedContent(in: targetBounds)
-                    self.stageView.layoutIfNeeded()
+                    self?.applyFullStageBounds(size)
                 }, completion: { [weak self] _ in
-                    guard let self, self.mode == .exitingLandscape else { return }
+                    guard let self, self.transitionGeneration == generation, self.mode == .exitingLandscape else { return }
                     let forcesPortrait = self.requiresPortraitExit
                     _ = VideoFullscreenOrientationLease.shared.beginRestoringExitOrientation(
                         ownerID: self.leaseOwnerID,
@@ -1092,18 +1072,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             surfaceHost?.requestPlaybackControlsHideForRotation()
             if size.width > size.height {
                 coordinator.animate(alongsideTransition: { [weak self] _ in
-                    guard let self else { return }
-                    let targetBounds = CGRect(origin: .zero, size: size)
-                    self.stageRootView.frame = targetBounds
-                    self.backdropView.frame = targetBounds
-                    self.stageClipView.transform = .identity
-                    self.stageClipView.frame = targetBounds
-                    self.stageView.transform = .identity
-                    self.stageView.frame = targetBounds
-                    self.layoutLoanedContent(in: targetBounds)
-                    self.stageView.layoutIfNeeded()
+                    self?.applyFullStageBounds(size)
                 }, completion: { [weak self] _ in
-                    guard let self, self.mode == .activeLandscape else { return }
+                    guard let self, self.transitionGeneration == generation, self.mode == .activeLandscape else { return }
                     self.settleFullscreenStageLayout()
                 })
             } else if !PlayerFullscreenScreenLockPolicy.allowsAutoOrientationExit(
@@ -1115,42 +1086,33 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             } else {
                 beginExitGeometryTrace()
                 mode = .exitingLandscape
-                surfaceHost?.setTransitionChromeHidden(true, animated: true, duration: 0.10)
+                surfaceHost?.setTransitionChromeHidden(true, animated: !UIAccessibility.isReduceMotionEnabled, duration: 0.10)
                 animateRotationTransition(to: size, isEntering: false, with: coordinator)
             }
         case .enteringInPlace(let isPortraitVideo):
-            mode = .activeInPlace(isPortraitVideo: isPortraitVideo)
-            backdropView.alpha = 1
-            surfaceHost?.setTransitionChromeHidden(false, animated: false)
             coordinator.animate(alongsideTransition: { [weak self] _ in
-                guard let self, case .activeInPlace = self.mode else { return }
-                let targetBounds = CGRect(origin: .zero, size: size)
-                self.stageRootView.frame = targetBounds
-                self.backdropView.frame = targetBounds
-                self.stageClipView.transform = .identity
-                self.stageClipView.frame = targetBounds
-                self.stageView.transform = .identity
-                self.stageView.frame = targetBounds
-                self.layoutLoanedContent(in: targetBounds)
-                self.stageView.layoutIfNeeded()
+                guard let self, self.transitionGeneration == generation,
+                      case .enteringInPlace = self.mode
+                else { return }
+                self.backdropView.alpha = 1
+                self.applyFullStageBounds(size)
             }, completion: { [weak self] _ in
-                guard let self, case .activeInPlace = self.mode else { return }
+                guard let self, self.transitionGeneration == generation,
+                      case .enteringInPlace = self.mode
+                else { return }
+                self.mode = .activeInPlace(isPortraitVideo: isPortraitVideo)
                 self.settleFullscreenStageLayout()
+                self.surfaceHost?.setTransitionChromeHidden(
+                    false, animated: !UIAccessibility.isReduceMotionEnabled, duration: 0.16)
             })
         case .activeInPlace:
             coordinator.animate(alongsideTransition: { [weak self] _ in
                 guard let self, case .activeInPlace = self.mode else { return }
-                let targetBounds = CGRect(origin: .zero, size: size)
-                self.stageRootView.frame = targetBounds
-                self.backdropView.frame = targetBounds
-                self.stageClipView.transform = .identity
-                self.stageClipView.frame = targetBounds
-                self.stageView.transform = .identity
-                self.stageView.frame = targetBounds
-                self.layoutLoanedContent(in: targetBounds)
-                self.stageView.layoutIfNeeded()
+                self.applyFullStageBounds(size)
             }, completion: { [weak self] _ in
-                guard let self, case .activeInPlace = self.mode else { return }
+                guard let self, self.transitionGeneration == generation,
+                      case .activeInPlace = self.mode
+                else { return }
                 self.settleFullscreenStageLayout()
             })
         case .exitingInPlace:
@@ -1165,6 +1127,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
     }
 
     func forceAbortAndRestore() {
+        transitionGeneration &+= 1
         entryWatchdogTask?.cancel()
         entryWatchdogTask = nil
         exitWatchdogTask?.cancel()
@@ -1332,32 +1295,53 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         }
     }
 
-    private func animateDirectIntoLandscape(in hostView: UIView, surfaceHost: VideoDetailShellSurfaceHost) {
-        onImmersiveChanged(true)
-        let targetBounds = hostView.bounds
+    private func makeStagePropertyAnimator(
+        duration: TimeInterval, dampingRatio: CGFloat, animations: @escaping () -> Void
+    ) -> UIViewPropertyAnimator {
+        if UIAccessibility.isReduceMotionEnabled {
+            return UIViewPropertyAnimator(duration: min(duration, 0.16), curve: .easeOut, animations: animations)
+        }
+        return UIViewPropertyAnimator(duration: duration, dampingRatio: dampingRatio, animations: animations)
+    }
+
+    private func animateStageEntry(
+        surfaceHost: VideoDetailShellSurfaceHost,
+        targetBounds: CGRect,
+        initialCenter: CGPoint,
+        resetsRootFrames: Bool,
+        duration: TimeInterval,
+        expectedMode: StageMode,
+        onComplete: @escaping () -> Void
+    ) {
+        transitionGeneration &+= 1
+        let generation = transitionGeneration
         let targetCenter = CGPoint(x: targetBounds.midX, y: targetBounds.midY)
-        let scale = VideoFullscreenTransitionGeometry.scaleFactor(
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let scale = reduceMotion ? 1 : VideoFullscreenTransitionGeometry.scaleFactor(
             inlineBounds: CGRect(origin: .zero, size: savedInlineSize),
             fullscreenBounds: targetBounds,
             videoAspectRatio: surfaceHost.currentVideoAspectRatio,
             videoGravity: surfaceHost.currentVideoGravity
         )
 
-        let initialCenter = VideoFullscreenTransitionGeometry.portraitInlineVideoCenter(
-            in: stageClipView.bounds,
-            aspectRatio: surfaceHost.currentVideoAspectRatio,
-            appliesPortraitFeedLift: keepsPortraitFullscreenAfterExit()
-        )
         UIView.performWithoutAnimation {
             disableStageContainerAutoresizingForTransition()
+            if resetsRootFrames {
+                stageRootView.frame = targetBounds
+                backdropView.frame = targetBounds
+                stageClipView.frame = reduceMotion ? targetBounds : savedInlineFrameInHostView
+            } else if reduceMotion {
+                stageClipView.frame = targetBounds
+            }
             stageView.bounds = CGRect(origin: .zero, size: targetBounds.size)
-            stageView.center = initialCenter
-            stageView.transform = CGAffineTransform(scaleX: scale, y: scale)
+            stageView.center = reduceMotion ? targetCenter : initialCenter
+            stageView.transform = reduceMotion ? .identity : CGAffineTransform(scaleX: scale, y: scale)
             layoutLoanedContent(in: stageView.bounds)
             stageView.layoutIfNeeded()
         }
 
-        let animator = UIViewPropertyAnimator(duration: 0.34, dampingRatio: 0.90) { [weak self] in
+        activePropertyAnimator?.stopAnimation(true)
+        let animator = makeStagePropertyAnimator(duration: duration, dampingRatio: 0.90) { [weak self] in
             guard let self else { return }
             self.backdropView.alpha = 1
             self.stageClipView.frame = targetBounds
@@ -1368,15 +1352,36 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             guard let self,
                   position == .end,
                   self.activePropertyAnimator === animator,
-                  self.mode == .enteringLandscape
+                  self.transitionGeneration == generation,
+                  self.mode == expectedMode
             else { return }
             self.activePropertyAnimator = nil
-            self.mode = .activeLandscape
+            onComplete()
             self.settleFullscreenStageLayout()
-            self.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.18)
+            self.surfaceHost?.setTransitionChromeHidden(false, animated: !reduceMotion, duration: 0.18)
         }
         activePropertyAnimator = animator
         animator.startAnimation()
+    }
+
+    private func animateDirectIntoLandscape(in hostView: UIView, surfaceHost: VideoDetailShellSurfaceHost) {
+        onImmersiveChanged(true)
+        let targetBounds = hostView.bounds
+        let initialCenter = VideoFullscreenTransitionGeometry.portraitInlineVideoCenter(
+            in: stageClipView.bounds,
+            aspectRatio: surfaceHost.currentVideoAspectRatio,
+            appliesPortraitFeedLift: keepsPortraitFullscreenAfterExit()
+        )
+        animateStageEntry(
+            surfaceHost: surfaceHost,
+            targetBounds: targetBounds,
+            initialCenter: initialCenter,
+            resetsRootFrames: false,
+            duration: 0.34,
+            expectedMode: .enteringLandscape
+        ) { [weak self] in
+            self?.mode = .activeLandscape
+        }
     }
 
     private func animateRotationTransition(
@@ -1503,6 +1508,51 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         }
     }
 
+    private func animateStageExit(
+        surfaceHost: VideoDetailShellSurfaceHost,
+        targetInlineRect: CGRect,
+        targetCenter: CGPoint,
+        keepsBackdrop: Bool,
+        expectedMode: StageMode,
+        onComplete: @escaping () -> Void
+    ) {
+        transitionGeneration &+= 1
+        let generation = transitionGeneration
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let scale = VideoFullscreenTransitionGeometry.scaleFactor(
+            inlineBounds: CGRect(origin: .zero, size: targetInlineRect.size),
+            fullscreenBounds: stageView.bounds,
+            videoAspectRatio: surfaceHost.currentVideoAspectRatio,
+            videoGravity: surfaceHost.currentVideoGravity
+        )
+
+        activePropertyAnimator?.stopAnimation(true)
+        let animator = makeStagePropertyAnimator(duration: 0.34, dampingRatio: 0.92) { [weak self] in
+            guard let self else { return }
+            self.backdropView.alpha = keepsBackdrop ? 1 : 0
+            self.stageClipView.transform = .identity
+            self.stageClipView.layer.cornerRadius = 0
+            if !reduceMotion {
+                self.stageClipView.frame = targetInlineRect
+                self.stageView.center = targetCenter
+                self.stageView.transform = CGAffineTransform(scaleX: scale, y: scale)
+            }
+        }
+        animator.addCompletion { [weak self, weak animator] position in
+            guard let self,
+                  position == .end,
+                  self.activePropertyAnimator === animator,
+                  self.transitionGeneration == generation,
+                  self.mode == expectedMode
+            else { return }
+            self.activePropertyAnimator = nil
+            onComplete()
+            self.completeExitToInline()
+        }
+        activePropertyAnimator = animator
+        animator.startAnimation()
+    }
+
     private func animateDirectExitToInline() {
         guard let surfaceHost, let hostView = mountedHostView else {
             forceAbortAndRestore()
@@ -1513,44 +1563,24 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         let targetInlineRect = savedInlineFrameInHostView.width > 1
             ? savedInlineFrameInHostView
             : expectedPortraitInlineFrameProvider(hostView.bounds.size, hostView)
-        let scale = VideoFullscreenTransitionGeometry.scaleFactor(
-            inlineBounds: CGRect(origin: .zero, size: targetInlineRect.size),
-            fullscreenBounds: stageView.bounds,
-            videoAspectRatio: surfaceHost.currentVideoAspectRatio,
-            videoGravity: surfaceHost.currentVideoGravity
-        )
-
         let keepsPortraitFeed = keepsPortraitFullscreenAfterExit()
         let targetInlineCenter = VideoFullscreenTransitionGeometry.portraitInlineVideoCenter(
             in: CGRect(origin: .zero, size: targetInlineRect.size),
             aspectRatio: surfaceHost.currentVideoAspectRatio,
             appliesPortraitFeedLift: keepsPortraitFeed
         )
-
-        activePropertyAnimator?.stopAnimation(true)
-        let animator = UIViewPropertyAnimator(duration: 0.34, dampingRatio: 0.92) { [weak self] in
+        animateStageExit(
+            surfaceHost: surfaceHost,
+            targetInlineRect: targetInlineRect,
+            targetCenter: targetInlineCenter,
+            keepsBackdrop: keepsPortraitFeed,
+            expectedMode: .exitingLandscape
+        ) { [weak self] in
             guard let self else { return }
-            self.backdropView.alpha = keepsPortraitFeed ? 1 : 0
-            self.stageClipView.transform = .identity
-            self.stageClipView.layer.cornerRadius = 0
-            self.stageClipView.frame = targetInlineRect
-            self.stageView.center = targetInlineCenter
-            self.stageView.transform = CGAffineTransform(scaleX: scale, y: scale)
-        }
-        animator.addCompletion { [weak self, weak animator] position in
-            guard let self,
-                  position == .end,
-                  self.activePropertyAnimator === animator,
-                  self.mode == .exitingLandscape
-            else { return }
-            self.activePropertyAnimator = nil
             VideoFullscreenOrientationLease.shared.finishRestoringExitOrientation(ownerID: self.leaseOwnerID)
-            self.rotationCoordinator.reconcileStableState(isLandscape: false,
-                isPortraitFullscreen: keepsPortraitFullscreenAfterExit())
-            self.completeExitToInline()
+            self.rotationCoordinator.reconcileStableState(
+                isLandscape: false, isPortraitFullscreen: self.keepsPortraitFullscreenAfterExit())
         }
-        activePropertyAnimator = animator
-        animator.startAnimation()
     }
 
     private func inlineExitFrame(
@@ -1569,7 +1599,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             return
         }
         surfaceHost.requestPlaybackControlsHideForRotation()
-        surfaceHost.setTransitionChromeHidden(true, animated: true, duration: 0.10)
+        surfaceHost.setTransitionChromeHidden(true, animated: !UIAccessibility.isReduceMotionEnabled, duration: 0.10)
         onImmersiveChanged(false)
         disableStageContainerAutoresizingForTransition()
         let fallback = savedInlineFrameInHostView.width > 1
@@ -1577,42 +1607,25 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             : expectedPortraitInlineFrameProvider(hostView.bounds.size, hostView)
         let targetInlineRect = inlineExitFrame(
             surfaceHost, in: hostView, target: hostView.bounds, fallback: fallback, requiresFullWidth: false)
-        let scale = VideoFullscreenTransitionGeometry.scaleFactor(
-            inlineBounds: CGRect(origin: .zero, size: targetInlineRect.size),
-            fullscreenBounds: stageView.bounds,
-            videoAspectRatio: surfaceHost.currentVideoAspectRatio,
-            videoGravity: surfaceHost.currentVideoGravity
-        )
-
-        activePropertyAnimator?.stopAnimation(true)
-        let animator = UIViewPropertyAnimator(duration: 0.34, dampingRatio: 0.92) { [weak self] in
+        let targetCenter = CGPoint(x: targetInlineRect.width / 2, y: targetInlineRect.height / 2)
+        animateStageExit(
+            surfaceHost: surfaceHost,
+            targetInlineRect: targetInlineRect,
+            targetCenter: targetCenter,
+            keepsBackdrop: false,
+            expectedMode: .exitingInPlace
+        ) { [weak self] in
             guard let self else { return }
-            self.backdropView.alpha = 0
-            self.stageClipView.transform = .identity
-            self.stageClipView.layer.cornerRadius = 0
-            self.stageClipView.frame = targetInlineRect
-            self.stageView.center = CGPoint(x: targetInlineRect.width / 2, y: targetInlineRect.height / 2)
-            self.stageView.transform = CGAffineTransform(scaleX: scale, y: scale)
-        }
-        animator.addCompletion { [weak self, weak animator] position in
-            guard let self,
-                  position == .end,
-                  self.activePropertyAnimator === animator,
-                  self.mode == .exitingInPlace
-            else { return }
-            self.activePropertyAnimator = nil
             if wasPortraitVideo {
                 self.rotationCoordinator.setPortraitFullscreen(false)
             } else {
                 self.rotationCoordinator.setInPlaceFullscreen(false)
             }
-            self.completeExitToInline()
         }
-        activePropertyAnimator = animator
-        animator.startAnimation()
     }
 
     private func completeExitToInline() {
+        transitionGeneration &+= 1
         isInteractiveDragging = false
         entryWatchdogTask?.cancel()
         entryWatchdogTask = nil
@@ -1753,9 +1766,12 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             guard mode == .activeLandscape || mode == .activeInPlace(isPortraitVideo: true)
                     || mode == .activeInPlace(isPortraitVideo: false)
             else { return }
+            transitionGeneration &+= 1
+            activePropertyAnimator?.stopAnimation(true)
+            activePropertyAnimator = nil
             isInteractiveDragging = true
             interactiveDragIsLandscape = mode == .activeLandscape
-            surfaceHost?.setTransitionChromeHidden(true, animated: true, duration: 0.10)
+            surfaceHost?.setTransitionChromeHidden(true, animated: !UIAccessibility.isReduceMotionEnabled, duration: 0.10)
         case .changed:
             guard isInteractiveDragging else { return }
             let metrics = VideoFullscreenTransitionGeometry.interactiveDragState(
@@ -1779,20 +1795,29 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             if shouldCommit {
                 exitFullscreen()
             } else {
-                UIView.animate(
-                    withDuration: 0.30,
-                    delay: 0,
-                    usingSpringWithDamping: 0.86,
-                    initialSpringVelocity: 0.4,
-                    options: [.allowUserInteraction]
-                ) { [weak self] in
+                transitionGeneration &+= 1
+                let generation = transitionGeneration
+                let expectedMode = mode
+                let reduceMotion = UIAccessibility.isReduceMotionEnabled
+                activePropertyAnimator?.stopAnimation(true)
+                let animator = makeStagePropertyAnimator(duration: 0.30, dampingRatio: 0.86) { [weak self] in
                     guard let self else { return }
                     self.stageClipView.transform = .identity
                     self.stageClipView.layer.cornerRadius = 0
                     self.backdropView.alpha = 1
-                } completion: { [weak self] _ in
-                    self?.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.16)
                 }
+                animator.addCompletion { [weak self, weak animator] position in
+                    guard let self,
+                          position == .end,
+                          self.activePropertyAnimator === animator,
+                          self.transitionGeneration == generation,
+                          self.mode == expectedMode
+                    else { return }
+                    self.activePropertyAnimator = nil
+                    self.surfaceHost?.setTransitionChromeHidden(false, animated: !reduceMotion, duration: 0.16)
+                }
+                activePropertyAnimator = animator
+                animator.startAnimation()
             }
         default:
             break
@@ -1801,11 +1826,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard gestureRecognizer === dismissPanGesture else { return true }
-        guard surfaceHost?.isTouchInChapterPanel(touch) != true,
-            PlayerFullscreenScreenLockPolicy.allowsFullscreenInteractiveDismiss(
-                isLocked: surfaceHost?.isScreenLocked == true
-            )
-        else { return false }
+        guard PlayerFullscreenScreenLockPolicy.allowsFullscreenInteractiveDismiss(
+            isLocked: surfaceHost?.isScreenLocked == true
+        ) else { return false }
         var cursor = touch.view
         while let current = cursor, current !== stageRootView {
             if current is UIControl || current is UIScrollView {

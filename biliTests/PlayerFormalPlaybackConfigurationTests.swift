@@ -52,9 +52,6 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertEqual(
             PlayerNativeProgressTrackStylePolicy.unplayedTrackOpacity(
                 style: .telegram, usesCompactTrack: false, isEditing: false), 0, accuracy: 0.001)
-        XCTAssertFalse(
-            PlayerNativeProgressTrackStylePolicy.drawsManualStroke(
-                style: .bottomEdgeHairline, usesCompactTrack: false, isEditing: false))
         XCTAssertLessThanOrEqual(
             PlayerNativeProgressTrackStylePolicy.playedTrackOpacity(isEditing: false, highContrast: false), 0.60)
         XCTAssertGreaterThan(
@@ -108,13 +105,13 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
             isFullscreen: true, isLandscapeFullscreen: true)
         XCTAssertEqual(landscapeFullscreen.controlHeight, 40)
         XCTAssertEqual(landscapeFullscreen.horizontalEdgeInset, 28)
-        XCTAssertEqual(landscapeFullscreen.maxChromeWidth, 960)
+        XCTAssertNil(landscapeFullscreen.maxChromeWidth)
         let iPadWideFullscreen = PlayerNativeControlMetrics.adaptive(
             for: CGSize(width: 1366, height: 1024), horizontalSizeClass: .regular, verticalSizeClass: .regular,
             isFullscreen: true, isLandscapeFullscreen: true)
         XCTAssertEqual(iPadWideFullscreen.controlHeight, 44)
         XCTAssertEqual(iPadWideFullscreen.horizontalEdgeInset, 32)
-        XCTAssertEqual(iPadWideFullscreen.maxChromeWidth, 960)
+        XCTAssertNil(iPadWideFullscreen.maxChromeWidth)
     }
     @MainActor func testFineScrubCalculatorScalesProgressAndClampsCleanly() {
         XCTAssertEqual(PlayerNativeProgressScrubCalculator.fineScrubScale(verticalLift: 0), 1.0, accuracy: 0.001)

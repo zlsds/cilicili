@@ -1103,7 +1103,7 @@ extension VideoDetailViewModel {
             do { try await Task.sleep(nanoseconds: UInt64(durationMinutes) * 60 * 1_000_000_000) } catch { return }
             guard let self, self.videoListenSleepTimerOption == option, self.videoListenSleepTimerDeadline == deadline
             else { return }
-            self.stablePlayerViewModel?.pause()
+            self.stablePlayerViewModel?.pause(source: "sleepTimer")
             if self.playbackContentMode == .audioOnly { self.persistVideoListenPlaybackSession(wantsPlayback: false) }
             self.cancelVideoListenSleepTimer()
             PlayerMetricsLog.record(
@@ -1131,7 +1131,7 @@ extension VideoDetailViewModel {
             stablePlayerViewModel?.play()
         case .pause:
             persistVideoListenPlaybackSession(wantsPlayback: false)
-            stablePlayerViewModel?.pause()
+            stablePlayerViewModel?.pause(source: "sleepTimer")
         }
     }
     func updateVideoListenRemoteNavigationAvailability(for player: PlayerStateViewModel? = nil) {

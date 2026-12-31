@@ -663,16 +663,6 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             taken?.preloadedWBI?.cancel()
             return taken?.details
         }
-        /// Historical resume is not an ordinary cold preflight. Transfer
-        /// only the already verified metadata, never a provisional raw WBI.
-        func takeMetadataOnly(expectedKey:StartupWarmKey,account:BiliAccountCredentialSnapshot,selectedCID:Int?)
-            ->(details:Details,viewNetworkWindow:(start:Double,end:Double)?)? {
-            preflightReservation?.retire();preflightReservation=nil
-            completedOffMainWBI?.cancel();completedOffMainWBI=nil
-            guard let taken=takeWithPreloadedWBI(expectedKey:expectedKey,account:account,selectedCID:selectedCID)
-            else{return nil}
-            return (taken.details,taken.viewNetworkWindow)
-        }
         /// Transfers verified metadata and any already-completed post-`/view`
         /// off-main WBI from this same action, while still retiring any
         /// provisional pre-`/view` overlap reservation.
@@ -912,7 +902,6 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
     }
 
     private var startupPressureUntil:Date?
-    var activeStartupPressureUntil:Date? { startupPressureUntil }
     #if os(macOS)
     private var startupPressureMonitor:DispatchSourceMemoryPressure?
     #endif
@@ -2365,9 +2354,6 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let items=await relatedBroker.cached(key)
         guard snapshot(purpose)==auth else{return nil}
         return items
-    }
-    func invalidateRelatedCache(){
-        Task{await relatedBroker.invalidate()}
     }
     func relatedVideos(_ movie:Movie,forceRefresh:Bool=false,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->[VideoItem]{
         let purpose=BiliRequestAccountUse.content.purpose,auth=expectedAuth ?? snapshot(purpose)

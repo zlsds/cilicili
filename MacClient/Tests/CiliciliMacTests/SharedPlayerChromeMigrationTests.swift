@@ -50,7 +50,7 @@ final class SharedPlayerChromeMigrationTests:XCTestCase {
         let fullscreen = PlayerNativeControlMetrics.adaptiveDesktop(for:wide,isFullscreen:true)
         XCTAssertFalse(fullscreen.alignsEmbeddedTransportToContainer)
         XCTAssertNil(fullscreen.embeddedTransportContentWidth)
-        XCTAssertNotNil(fullscreen.maxTransportChromeWidth)
+        XCTAssertNil(fullscreen.maxTransportChromeWidth)
     }
     func testNativeMacAdapterUsesSharedMobileGeometry() { sharedPlayerChromeFixtures { XCTAssertTrue($0,$1) } }
 }

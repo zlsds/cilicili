@@ -9,7 +9,6 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
     @MainActor
     func testPhase1DesignPolishPolicies() {
         // Bottom-bar back button restored so playback & secondary pages never obscure the video frame
-        XCTAssertFalse(NavigationBackButtonPlacementPolicy.usesNativeTopNavigationBackButton)
         let padBottomClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(isPad: true)
         let phoneBottomClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(isPad: false)
         XCTAssertGreaterThan(padBottomClearance, phoneBottomClearance)
@@ -89,7 +88,6 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
         XCTAssertEqual(
             HomeTopBarUnreadPolicy.avatarAccessibilityValue(isLoggedIn: true, unreadBadgeText: nil), "全部已读")
 
-        XCTAssertTrue(HomeFeedMarkerAndPaginationPolicy.keepsDoubleColumnGridCard)
         XCTAssertEqual(HomeFeedMarkerAndPaginationPolicy.doubleColumnCardTitle, "上次看到这里")
         XCTAssertEqual(HomeFeedMarkerAndPaginationPolicy.doubleColumnCardSubtitle, "轻点获取新推荐")
         XCTAssertGreaterThanOrEqual(HomeFeedMarkerAndPaginationPolicy.retryFooterMinimumHeight, 44)
@@ -98,7 +96,6 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
     }
 
     func testDynamicLiveStripAndUPSelectorPolicies() {
-        XCTAssertTrue(DynamicLiveStripPresentationPolicy.keepsTapNavigationWithContextFilter)
         XCTAssertTrue(DynamicLiveStripPresentationPolicy.usesDotAndTextLiveBadge)
         XCTAssertGreaterThanOrEqual(DynamicLiveStripPresentationPolicy.upSelectorRowMinimumHeight, 44)
         XCTAssertEqual(DynamicLiveStripPresentationPolicy.itemWidth(isAccessibilitySize: false), 64)
@@ -114,7 +111,6 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             DynamicGridCardMetrics.metadataRowHeight(for: .large), 20,
             "动态页网格/瀑布流底栏应采用紧凑单行高度对齐首页有边框卡片，避免 44pt 硬撑导致底部大块空白")
-        XCTAssertTrue(DynamicWaterfallCardPresentationPolicy.usesMicroCapsuleCoverBadges)
         XCTAssertTrue(DynamicWaterfallCardPresentationPolicy.usesDotAndTextLiveBadge)
         XCTAssertEqual(
             DynamicWaterfallCardPresentationPolicy.cardAccessibilityLabel(
@@ -125,7 +121,6 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
                 authorName: "未知用户", headline: " ", badgeText: nil, durationText: nil),
             "动态卡片")
 
-        XCTAssertFalse(DynamicContentLayerBadgePolicy.usesLiquidGlassOnContentImages)
         XCTAssertEqual(DynamicContentLayerBadgePolicy.backingOpacity(forcesHighContrast: false), 0.62, accuracy: 0.001)
         XCTAssertEqual(DynamicContentLayerBadgePolicy.backingOpacity(forcesHighContrast: true), 0.88, accuracy: 0.001)
         XCTAssertGreaterThan(
@@ -144,10 +139,6 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
     func testHomeTopBarLeadingTitleSwitcherAndAppStoreGlassAvatarInNavigationBar() async throws {
         XCTAssertEqual(HomeTopBarAvatarLayoutPolicy.glassDiameter, 44, accuracy: 0.001)
         XCTAssertEqual(HomeTopBarAvatarLayoutPolicy.avatarDiameter, 34, accuracy: 0.001)
-        XCTAssertTrue(HomeTopBarAvatarLayoutPolicy.usesSystemLiquidGlassPlatter)
-        XCTAssertTrue(HomeTopBarAvatarLayoutPolicy.usesNativeBarButtonItemBadge)
-        XCTAssertFalse(HomeTopBarAvatarLayoutPolicy.opensMessagesDirectly)
-        XCTAssertTrue(HomeTopBarAvatarLayoutPolicy.opensProfileDirectly)
         XCTAssertEqual(HomeTopBarUnreadPolicy.avatarAccessibilityLabel(isLoggedIn: true), "个人账号")
         XCTAssertEqual(HomeTopBarUnreadPolicy.avatarAccessibilityLabel(isLoggedIn: false), "未登录")
         XCTAssertNil(HomeTopBarAvatarLayoutPolicy.normalizedUnreadBadgeText("50", isLoggedIn: false))
@@ -162,7 +153,6 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
             HomeTopBarAvatarLayoutPolicy.borderOpacity(increasedContrast: false))
 
         XCTAssertGreaterThanOrEqual(RootTitleSwitcherPolicy.minimumHitHeight, 44)
-        XCTAssertTrue(RootTitleSwitcherPolicy.usesSystemGlassWhenScrolled)
         XCTAssertEqual(
             RootTitleSwitcherPolicy.compactPillHeight,
             HomeTopBarAvatarLayoutPolicy.glassDiameter,

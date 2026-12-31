@@ -138,7 +138,7 @@ struct ResourceCacheManagementView: View {
                 } label: {
                     HStack(spacing: 10) {
                         if isWorking { ProgressView().controlSize(.small) }
-                        MineSettingsLabel(isWorking ? "正在清理缓存…" : (isDev ? "清理全部资源缓存" : "清理全部缓存"))
+                        MineSettingsLabel(isWorking ? "正在清理缓存…" : (isDev ? "清理全部资源缓存" : "清理浏览缓存"))
                     }
                 }
                 if let clearResultMessage {
@@ -149,20 +149,26 @@ struct ResourceCacheManagementView: View {
                 }
             }
         }.confirmationDialog(
-            isDev ? "清理全部资源缓存？" : "清理全部本地缓存？", isPresented: $isConfirmingClearAll, titleVisibility: .visible
+            isDev ? "清理全部资源缓存？" : "清理浏览缓存？", isPresented: $isConfirmingClearAll, titleVisibility: .visible
         ) {
-            Button(isDev ? "清理全部资源缓存" : "清理全部缓存", role: .destructive) {
+            Button(isDev ? "清理全部资源缓存" : "清理浏览缓存", role: .destructive) {
                 let beforeBytes = summary?.managedBytes ?? 0
                 performClear(completionMessage: { afterBytes in
                     let freed = max(beforeBytes - afterBytes, 0)
-                    return freed > 0 ? "已清理缓存，释放 \(ResourceCacheByteFormatter.bytes(freed))" : "已清理全部缓存"
+                    return freed > 0
+                        ? "已清理缓存，释放 \(ResourceCacheByteFormatter.bytes(freed))"
+                        : (isDev ? "已清理全部资源缓存" : "已清理浏览缓存")
                 }) { await ResourceCacheCenter.clearAll() }
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text(
-                summary.map { "当前已统计缓存约 \(ResourceCacheByteFormatter.bytes($0.managedBytes))，清理后下次浏览将重新加载资源。" }
-                    ?? "清理后下次浏览将重新加载封面与缓存资源。")
+                isDev
+                    ? (summary.map { "当前已统计缓存约 \(ResourceCacheByteFormatter.bytes($0.managedBytes))，清理后下次浏览将重新加载资源。" }
+                        ?? "清理后下次浏览将重新加载封面与缓存资源。")
+                    : (summary.map {
+                        "清理封面、播放片段和弹幕等浏览缓存，约 \(ResourceCacheByteFormatter.bytes($0.managedBytes))。下次浏览时会重新加载。"
+                    } ?? "清理封面、播放片段和弹幕等浏览缓存。下次浏览时会重新加载。"))
         }.tint(libraryStore.appTintColor).listStyle(.insetGrouped).standardPageHorizontalContentMargins()
             .nativeTopScrollEdgeEffect()
             .visibleInlineNavigationTitle(ResourceCachePresentationPolicy.navigationTitle(isDeveloperMode: isDev))

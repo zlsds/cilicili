@@ -212,20 +212,10 @@ private struct ArticleDetailView: View {
                 }
                 if commentsViewModel.canLoadComments {
                     Divider().padding(.top, 8)
-                    DynamicCommentsSheetContent(
-                        viewModel: commentsViewModel, highlightedCommentID: nil,
-                        selectSort: { sort in Task { await commentsViewModel.selectSort(sort) } },
-                        showReplies: {
-                            replySheetPresentation = DynamicCommentRepliesSheetPresentation(
-                                rootComment: $0, initialReplyID: nil)
-                        },
-                        showReplyInThread: { root, reply in
-                            replySheetPresentation = DynamicCommentRepliesSheetPresentation.thread(
-                                root: root, reply: reply)
-                        }, contentHorizontalPadding: 0, showsInlineComposer: false,
-                        openCommentComposer: { richCommentComposerTarget = .dynamic },
-                        replyToComment: { root, parent in richCommentComposerTarget = .reply(root: root, parent: parent)
-                        })
+                    DynamicInlineCommentsSectionView(
+                        viewModel: commentsViewModel, contentHorizontalPadding: 0,
+                        replySheetPresentation: $replySheetPresentation,
+                        richCommentComposerTarget: $richCommentComposerTarget)
                 }
             }.padding(.horizontal, articleInset).padding(.top, 12).padding(.bottom, 28).adaptiveReadableWidth().padding(
                 .trailing, viewportGeometry?.trailingChromeClearance ?? 0)

@@ -352,33 +352,6 @@ struct LibraryVideoSortMenu: View {
     }
 }
 
-struct LibrarySearchField: View {
-    @Binding var text: String
-    let prompt: String
-    let identifier: String
-    @FocusState private var isFocused: Bool
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField(prompt, text: $text).focused($isFocused).submitLabel(.search).onSubmit { isFocused = false }
-                .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier(identifier)
-            if !text.isEmpty {
-                Button {
-                    Haptics.light()
-                    text = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        .frame(
-                            minWidth: AccountLibraryPresentationPolicy.minimumControlSide,
-                            minHeight: AccountLibraryPresentationPolicy.minimumControlSide
-                        )
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("清除搜索")
-            }
-        }
-    }
-}
-
 private enum LibraryVideoDateFormatter {
     @MainActor private static let formatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -1099,8 +1072,9 @@ struct AccountLibraryVideoManagementModifier: ViewModifier {
             }
         } else {
             content.environment(\.editMode, $editMode)
-                .nativeBottomScrollEdgeBlur(isEnabled: enabled && editMode.isEditing)
-                .nativeBottomScrollEdgeBlurVisibility(isHidden: !(enabled && editMode.isEditing))
+                .navigationBarBackButtonHidden(true)
+                .nativeBottomScrollEdgeBlur(isEnabled: true)
+                .nativeBottomScrollEdgeBlurVisibility(isHidden: false)
                 .toolbar {
                     if enabled {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -1113,31 +1087,40 @@ struct AccountLibraryVideoManagementModifier: ViewModifier {
                                     .accessibilityIdentifier("library.manage.select")
                             }
                         }
-                        if editMode.isEditing {
-                            ToolbarItemGroup(placement: .bottomBar) {
-                                Button(selection.count == selectableIDs.count ? "取消全选" : "全选") {
-                                    selection = selection.count == selectableIDs.count ? [] : selectableIDs
-                                }.tint(.primary).foregroundStyle(.primary).accessibilityIdentifier("library.manage.selectAll")
-                                Spacer()
-                                if source != nil {
-                                    Button("复制", systemImage: "doc.on.doc") { transferAction = .copy(0) }
-                                        .tint(.primary).foregroundStyle(.primary).disabled(
-                                            selection.isEmpty
-                                        ).accessibilityIdentifier("library.manage.copy")
-                                    Button("移动", systemImage: "folder") { transferAction = .move(0) }
-                                        .tint(.primary).foregroundStyle(.primary).disabled(
-                                            selection.isEmpty
-                                        ).accessibilityIdentifier("library.manage.move")
-                                }
-                                Button("移除", systemImage: "trash", role: .destructive) { confirmsRemoval = true }.disabled(
-                                    selection.isEmpty
-                                ).accessibilityIdentifier("library.manage.remove")
+                    }
+                    if enabled && editMode.isEditing {
+                        ToolbarItemGroup(placement: .bottomBar) {
+                            Button(selection.count == selectableIDs.count ? "取消全选" : "全选") {
+                                selection = selection.count == selectableIDs.count ? [] : selectableIDs
+                            }.tint(.primary).foregroundStyle(.primary).accessibilityIdentifier("library.manage.selectAll")
+                            Spacer()
+                            if source != nil {
+                                Button("复制", systemImage: "doc.on.doc") { transferAction = .copy(0) }
+                                    .tint(.primary).foregroundStyle(.primary).disabled(
+                                        selection.isEmpty
+                                    ).accessibilityIdentifier("library.manage.copy")
+                                Button("移动", systemImage: "folder") { transferAction = .move(0) }
+                                    .tint(.primary).foregroundStyle(.primary).disabled(
+                                        selection.isEmpty
+                                    ).accessibilityIdentifier("library.manage.move")
                             }
+                            Button("移除", systemImage: "trash", role: .destructive) { confirmsRemoval = true }.disabled(
+                                selection.isEmpty
+                            ).accessibilityIdentifier("library.manage.remove")
                         }
+                    } else {
+                        ToolbarItem(placement: .bottomBar) {
+                            BottomBarBackButton()
+                        }
+                        ToolbarSpacer(.flexible, placement: .bottomBar)
                     }
                 }
                 .toolbarBackground(.automatic, for: .bottomBar)
-                .toolbarVisibility((enabled && editMode.isEditing) ? .visible : .hidden, for: .bottomBar)
+                .toolbarVisibility(.visible, for: .bottomBar)
+                .background {
+                    VideoDetailSystemBackGestureBridge(onNavigationGestureBegan: {}, allowsSingleControllerNavigation: false)
+                        .frame(width: 0, height: 0).allowsHitTesting(false)
+                }
         }
     }
     private var selectableIDs: Set<String> { Set(entries.filter { ($0.aid ?? 0) > 0 }.map(\.id)) }

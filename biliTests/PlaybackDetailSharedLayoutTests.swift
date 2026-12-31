@@ -83,17 +83,16 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
             accuracy: 0.001)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: 20, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: 20, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
             accuracy: 0.001)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: distance + 120, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: distance + 120, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
             accuracy: 0.001)
-        XCTAssertFalse(model.isCollapsedChromeActive)
         XCTAssertEqual(model.interactiveScrollContentMinimumPlayerHeight(forWidth: size.width), 0)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: 0, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: 0, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
             accuracy: 0.001)
@@ -114,20 +113,19 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
             accuracy: 0.001)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: 20, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: 20, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded - 20,
             accuracy: 0.001)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: distance + 120, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: distance + 120, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, minimum)
-        XCTAssertFalse(model.isCollapsedChromeActive)
         XCTAssertEqual(model.interactiveScrollContentMinimumPlayerHeight(forWidth: size.width), 0)
         XCTAssertEqual(model.prepareInteractiveTabChange(to: .comments, bounds: size), distance, accuracy: 0.001)
-        model.recordInteractiveScrollOffset(tab: .comments, offset: distance, selectedTab: .comments, bounds: size)
+        model.recordContentScrollOffset(tab: .comments, offset: distance, selectedTab: .comments, bounds: size)
         XCTAssertEqual(model.prepareInteractiveTabChange(to: .detail, bounds: size), distance + 120, accuracy: 0.001)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: distance + 120, selectedTab: .detail, bounds: size)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: 0, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: distance + 120, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: 0, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: coordinator).playerFrame.height, expanded,
             accuracy: 0.001)
@@ -146,7 +144,7 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: model.rotationCoordinator).playerFrame.height,
             size.width * 2 / 3, accuracy: 0.001)
-        model.recordInteractiveScrollOffset(tab: .detail, offset: 1000, selectedTab: .detail, bounds: size)
+        model.recordContentScrollOffset(tab: .detail, offset: 1000, selectedTab: .detail, bounds: size)
         XCTAssertEqual(
             model.layout(in: size, safeAreaTop: 59, rotationCoordinator: model.rotationCoordinator).playerFrame.height,
             size.width * 2 / 3, accuracy: 0.001)
@@ -220,7 +218,6 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(model.playerFrame.height, expanded, accuracy: 0.001)
             XCTAssertEqual(model.contentState.topInset, expanded, accuracy: 0.001)
-            XCTAssertFalse(model.isCollapsedChromeActive)
             scrollView.setContentOffset(.zero, animated: false)
             try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(model.playerFrame.height, expanded, accuracy: 0.001)
@@ -1149,12 +1146,6 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
         let policy = VideoDetailRotationPolicy()
         XCTAssertFalse(policy.hidesContentHost(duringTransitionToLandscape: true))
         XCTAssertFalse(policy.hidesContentHost(duringTransitionToLandscape: false))
-        XCTAssertFalse(policy.publishesContentLayoutDuringSystemTransition)
-        XCTAssertTrue(policy.hidesPlaybackControlsDuringSystemTransition)
-        XCTAssertTrue(policy.usesPrewarmedFastRecovery(hasPrewarmedRotationChrome: true))
-        XCTAssertFalse(policy.usesPrewarmedFastRecovery(hasPrewarmedRotationChrome: false))
-        XCTAssertTrue(policy.restoresPortraitAfterResolvingPortraitVideo(isCurrentlyLandscape: true))
-        XCTAssertFalse(policy.restoresPortraitAfterResolvingPortraitVideo(isCurrentlyLandscape: false))
     }
     func testRotationPolicyPreservesCurrentLandscapeOrUsesDeviceDirection() {
         let policy = VideoDetailRotationPolicy()

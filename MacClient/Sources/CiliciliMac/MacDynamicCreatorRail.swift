@@ -21,12 +21,6 @@ extension DynamicFollowingRawItem: Decodable {
     }
 }
 
-struct MacBrowseFilterKey: Hashable {
-    let section: WindowState.Section
-    let hostMID: Int?
-    let accountEpoch: Int
-}
-
 @MainActor final class MacFollowingDirectory: ObservableObject {
     @Published private(set) var rows: [DynamicFollowingEntry] = []
     @Published private(set) var hasMore = false

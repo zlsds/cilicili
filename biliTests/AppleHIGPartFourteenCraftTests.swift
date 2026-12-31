@@ -31,8 +31,11 @@ final class AppleHIGPartFourteenCraftTests: XCTestCase {
         XCTAssertEqual(longTitleNoDesc.metadataText, "硬件茶谈 · 42.8万观看 · 2618弹幕 · 2026-12-08")
         XCTAssertFalse(longTitleNoDesc.hasDescriptionContent)
         XCTAssertFalse(longTitleNoDesc.hasExpandedContent)
-        XCTAssertTrue(
+        XCTAssertFalse(
             VideoDetailResolvedInfoContent.canToggleExpansion(allowsCollapse: true, presentation: longTitleNoDesc))
+        XCTAssertTrue(
+            VideoDetailResolvedInfoContent.canToggleExpansion(
+                allowsCollapse: true, presentation: longTitleNoDesc, isTitleTruncated: true))
 
         snapshot.titleText = "简短标题"
         store.update(snapshot)
@@ -71,9 +74,6 @@ final class AppleHIGPartFourteenCraftTests: XCTestCase {
         XCTAssertTrue(VideoDetailNoticePresentationPolicy.isPositiveConfirmation("已更新收藏夹"))
         XCTAssertFalse(VideoDetailNoticePresentationPolicy.isPositiveConfirmation("请先登录后再进行互动操作"))
         XCTAssertFalse(VideoDetailNoticePresentationPolicy.isPositiveConfirmation("网络请求超时"))
-
-        let capsuleLayout = VideoDetailActionCapsuleStripLayout(contentWidth: 350)
-        XCTAssertEqual(capsuleLayout.contentGroupWidth, 350, accuracy: 0.5)
     }
 
     func testCompactEpisodeProgressBadgeFormatter() {

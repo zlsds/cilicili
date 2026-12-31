@@ -1,15 +1,8 @@
 import Combine
+import CoreText
 import Foundation
 import SwiftUI
 import UIKit
-
-struct VideoDetailNoticeLabel: View {
-    let message, systemImage: String
-    var body: some View {
-        Label(message, systemImage: systemImage).font(.caption).foregroundStyle(.secondary).frame(
-            maxWidth: .infinity, alignment: .leading)
-    }
-}
 
 struct VideoDetailActionStripLayout {
     let contentWidth: CGFloat
@@ -49,9 +42,6 @@ nonisolated enum VideoDetailActionCountFormatter {
 }
 
 nonisolated enum VideoDetailActionCountBadgePolicy {
-    static let usesCornerBadgeOnCircularButtons = true
-    static let placesGlassBadgesOutsideGlassContainer = true
-    static let usesBorderStroke = false
     static let fontSize: CGFloat = 10.5
     static let fontWeight: Font.Weight = .semibold
     static let fontDesign: Font.Design = .default
@@ -69,52 +59,6 @@ nonisolated enum VideoDetailActionCountBadgePolicy {
     }
 
     static let verticalOffset: CGFloat = -2.5
-}
-
-struct VideoDetailActionCapsuleStripLayout: Equatable {
-    static let preferredCapsuleWidth: CGFloat = 78
-    static let capsuleVisualHeight: CGFloat = VideoDetailActionStrip.Metrics.rowHeight
-    static let rowHeight: CGFloat = VideoDetailActionStrip.Metrics.rowHeight
-    static let preferredAvatarSide: CGFloat = VideoDetailActionStrip.Metrics.avatarImageSide
-    static let preferredMoreSide: CGFloat = VideoDetailActionStrip.Metrics.rowHeight
-    static let minimumItemSpacing: CGFloat = 5
-
-    let contentWidth: CGFloat
-    let avatarWidth: CGFloat
-    let capsuleWidth: CGFloat
-    let moreWidth: CGFloat
-    let itemSpacing: CGFloat
-
-    init(contentWidth: CGFloat) {
-        let safeWidth = max(contentWidth, 1)
-        self.contentWidth = safeWidth
-        let idealMinWidth =
-            Self.preferredAvatarSide
-            + Self.preferredCapsuleWidth * 3
-            + Self.preferredMoreSide
-            + Self.minimumItemSpacing * 4
-        if safeWidth >= idealMinWidth {
-            self.avatarWidth = Self.preferredAvatarSide
-            self.capsuleWidth = Self.preferredCapsuleWidth
-            self.moreWidth = Self.preferredMoreSide
-            let occupied = avatarWidth + capsuleWidth * 3 + moreWidth
-            self.itemSpacing = (safeWidth - occupied) / 4
-        } else {
-            let gap = min(Self.minimumItemSpacing, max((safeWidth * 0.02).rounded(.down), 0))
-            let available = max(safeWidth - gap * 4, 5)
-            let avatar = min(Self.preferredAvatarSide, max((available * 0.16).rounded(.down), 1))
-            let more = min(Self.preferredMoreSide, max((available * 0.14).rounded(.down), 1))
-            let eachCapsule = max((available - avatar - more) / 3, 1)
-            self.avatarWidth = avatar
-            self.capsuleWidth = eachCapsule
-            self.moreWidth = more
-            self.itemSpacing = max((safeWidth - avatar - more - eachCapsule * 3) / 4, 0)
-        }
-    }
-
-    var contentGroupWidth: CGFloat {
-        avatarWidth + capsuleWidth * 3 + moreWidth + itemSpacing * 4
-    }
 }
 
 struct VideoDetailActionStripModel: Equatable {
@@ -1537,36 +1481,86 @@ struct VideoDetailInfoLoadingPlaceholder: View {
 }
 
 struct VideoDetailResolvedInfoContent: View {
+    static let collapseButtonMinHeight: CGFloat = 44
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appThemeTintColor) private var appTintColor
     @ObservedObject var store: VideoDetailDescriptionRenderStore
     @Binding var isExpanded: Bool
     var allowsCollapse = true
+    @State private var headerWidth: CGFloat = 0
     private var effectiveIsExpanded: Bool { !allowsCollapse || isExpanded }
-    static func canToggleExpansion(allowsCollapse: Bool, presentation: VideoDetailInfoPresentation) -> Bool {
-        allowsCollapse
-            && (presentation.hasExpandedContent
-                || presentation.titleText.contains(where: \.isNewline) || presentation.titleText.count > 12)
+    static func isTitleTruncated(
+        _ title: String,
+        availableWidth: CGFloat,
+        font: UIFont,
+        lineLimit: Int = VideoDetailOverviewMetadataPolicy.collapsedTitleLineLimit,
+        lineSpacing: CGFloat = VideoDetailOverviewMetadataPolicy.titleLineSpacing
+    ) -> Bool {
+        guard lineLimit > 0, availableWidth > 20, !title.isEmpty else { return false }
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        style.lineBreakMode = .byWordWrapping
+        style.lineBreakStrategy = title.prefersCharacterWrappingForCJKText ? [] : .standard
+        let attr = NSAttributedString(string: title, attributes: [.font: font, .paragraphStyle: style])
+        let typesetter = CTTypesetterCreateWithAttributedString(attr)
+        let length = attr.length
+        var start = 0
+        var lines = 0
+        while start < length && lines < lineLimit {
+            let count = CTTypesetterSuggestLineBreak(typesetter, start, Double(availableWidth))
+            guard count > 0 else { break }
+            start += count
+            lines += 1
+        }
+        return start < length
+    }
+    static func canToggleExpansion(
+        allowsCollapse: Bool,
+        presentation: VideoDetailInfoPresentation,
+        isTitleTruncated: Bool? = nil
+    ) -> Bool {
+        guard allowsCollapse else { return false }
+        if presentation.hasExpandedContent { return true }
+        if let isTitleTruncated { return isTitleTruncated }
+        return presentation.titleText.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+            > VideoDetailOverviewMetadataPolicy.collapsedTitleLineLimit
+    }
+    private func resolvedCanToggleExpansion(presentation: VideoDetailInfoPresentation) -> Bool {
+        guard allowsCollapse else { return false }
+        if presentation.hasExpandedContent { return true }
+        guard headerWidth > 20 else {
+            return Self.canToggleExpansion(allowsCollapse: allowsCollapse, presentation: presentation)
+        }
+        let titleWidth = max(headerWidth - 30, 40)
+        let titleFont = AppTypography.Role.videoDetailTitle.uiFont(
+            contentSizeCategory: dynamicTypeSize.uiContentSizeCategory)
+        let truncated = Self.isTitleTruncated(
+            presentation.titleText, availableWidth: titleWidth, font: titleFont)
+        return Self.canToggleExpansion(
+            allowsCollapse: allowsCollapse, presentation: presentation, isTitleTruncated: truncated)
     }
     var body: some View {
         let presentation = VideoDetailInfoPresentation(store: store, isExpanded: effectiveIsExpanded)
+        let canToggle = resolvedCanToggleExpansion(presentation: presentation)
         VStack(alignment: .leading, spacing: 6) {
-            disclosureHeader(presentation: presentation)
+            disclosureHeader(presentation: presentation, canToggle: canToggle)
                 .commentCopyContextMenu(text: store.titleText, title: "复制标题")
                 .zIndex(1)
             if effectiveIsExpanded && presentation.hasExpandedContent {
-                expandedDetailContent(presentation: presentation)
+                expandedDetailContent(presentation: presentation, canToggle: canToggle)
                     .transition(.opacity)
                     .padding(.top, 4)
                     .zIndex(0)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, width in
+            if abs(headerWidth - width) > 1 { headerWidth = width }
+        }
         .animation(allowsCollapse && !reduceMotion ? .snappy(duration: 0.22) : nil, value: effectiveIsExpanded)
     }
-    @ViewBuilder private func disclosureHeader(presentation: VideoDetailInfoPresentation) -> some View {
-        let canToggle = Self.canToggleExpansion(allowsCollapse: allowsCollapse, presentation: presentation)
+    @ViewBuilder private func disclosureHeader(presentation: VideoDetailInfoPresentation, canToggle: Bool) -> some View {
         let headerBody = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
                 VideoDetailInfoTitleText(text: presentation.titleText, isExpanded: effectiveIsExpanded)
@@ -1625,7 +1619,7 @@ struct VideoDetailResolvedInfoContent: View {
             headerBody
         }
     }
-    @ViewBuilder private func expandedDetailContent(presentation: VideoDetailInfoPresentation) -> some View {
+    @ViewBuilder private func expandedDetailContent(presentation: VideoDetailInfoPresentation, canToggle: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if presentation.isChargingExclusive {
                 supplementaryChip(text: "充电专属", systemImage: "bolt.fill", tint: appTintColor)
@@ -1644,7 +1638,7 @@ struct VideoDetailResolvedInfoContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .commentCopyContextMenu(text: presentation.descriptionText, title: "复制简介")
             }
-            if allowsCollapse && Self.canToggleExpansion(allowsCollapse: allowsCollapse, presentation: presentation) {
+            if allowsCollapse && canToggle {
                 Button {
                     Haptics.light()
                     if reduceMotion {
@@ -1656,7 +1650,7 @@ struct VideoDetailResolvedInfoContent: View {
                     Label("收起简介", systemImage: "chevron.up")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(appTintColor)
-                        .frame(minHeight: 36, alignment: .leading)
+                        .frame(minHeight: Self.collapseButtonMinHeight, alignment: .leading)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1709,8 +1703,7 @@ struct VideoDetailInfoBlock: View {
         Group {
             if store.hasResolvedDetailMetadata || store.hasSeededMetadata {
                 VideoDetailResolvedInfoContent(
-                    store: store, isExpanded: defaultExpanded ? .constant(true) : $isExpanded,
-                    allowsCollapse: !defaultExpanded)
+                    store: store, isExpanded: $isExpanded, allowsCollapse: true)
             } else {
                 VideoDetailInfoLoadingPlaceholder(titleText: store.titleText, isExpanded: defaultExpanded)
             }

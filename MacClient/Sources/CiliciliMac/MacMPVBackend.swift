@@ -2,12 +2,6 @@ import Foundation
 import QuartzCore
 import SwiftUI
 
-nonisolated enum MacMPVSnapshotPolicy {
-    static func pausedValue(audioGate: Bool, pausedIntent: Bool, actualPause: Bool?) -> Bool? {
-        audioGate ? pausedIntent : actualPause
-    }
-}
-
 /// The original experiment owns one startup budget and one exact video.
 nonisolated enum MacExperimentalAudioRecoveryPolicy {
     enum LateProofDecision:Equatable {case local(URL),direct,retire}
@@ -1144,7 +1138,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         snapshotStateAndStop{pos,duration,_ in callback(pos,duration)}
     }
     nonisolated static func snapshotPausedValue(audioGate:Bool,pausedIntent:Bool,actualPause:Bool?)->Bool?{
-        MacMPVSnapshotPolicy.pausedValue(audioGate:audioGate,pausedIntent:pausedIntent,actualPause:actualPause)
+        audioGate ? pausedIntent : actualPause
     }
     func snapshotStateAndStop(_ callback:@escaping @Sendable(Double?,Double?,Bool?)->Void){
         queue.async{[self] in

@@ -333,24 +333,3 @@ struct BilibiliUPBadge: View {
         ).accessibilityHidden(true)
     }
 }
-
-struct DetailToolbarFollowButton: View {
-    @Environment(\.appThemeSoftBadgeTextColor) private var badgeTextColor
-    @Environment(\.appThemeTintColor) private var appTintColor
-    let isFollowing, isLoading, canFollow: Bool
-    let action: () -> Void
-    var body: some View {
-        let fill = isFollowing ? Color(.tertiarySystemFill) : appTintColor.opacity(0.12)
-        let stroke = isFollowing ? Color.secondary.opacity(0.16) : appTintColor.opacity(0.24)
-        Button(action: action) {
-            Text(isFollowing ? "已关注" : "关注").font(.caption.weight(.semibold)).lineLimit(1)
-                .padding(.horizontal, isFollowing ? 10 : 12).frame(minWidth: 58, minHeight: 30)
-                .foregroundStyle(isFollowing ? Color.secondary : badgeTextColor)
-                .background { Capsule(style: .continuous).fill(fill) }
-                .overlay { Capsule(style: .continuous).stroke(stroke, lineWidth: 0.7) }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(!canFollow || isLoading).opacity((canFollow && !isLoading) ? 1 : 0.58)
-            .accessibilityLabel(isFollowing ? "已关注" : "关注")
-    }
-}

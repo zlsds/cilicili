@@ -367,9 +367,6 @@ nonisolated enum PortraitFeedSwipeBottomActionPillLayout {
     static let minimumSideSpacerWidth: CGFloat = 14
     static let minimumToolbarEdgeInset: CGFloat = 25
     static let faceIDToolbarEdgeInset: CGFloat = 28
-    static let usesInlineStackedCounts = true
-    static let usesNativeToolbarSharedBackground = false
-    static let usesClearGlassToolbarChrome = true
     static let clearGlassButtonDiameter: CGFloat = 44
 
     static func metrics(forScreenWidth screenWidth: CGFloat) -> Metrics {
@@ -1581,7 +1578,6 @@ struct PortraitFeedExpandableTitle: View {
 nonisolated struct PortraitFeedUploaderRowContent: Equatable {
     static let avatarSide: CGFloat = 40
     static let avatarFollowBadgeSide: CGFloat = 16
-    static let showsStandaloneFollowButton = false
     static func avatarFollowBadgeSymbol(isFollowing: Bool) -> String { isFollowing ? "checkmark" : "plus" }
     static func ownerMenuFollowTitle(isFollowing: Bool) -> String { isFollowing ? "已关注" : "关注" }
     static func ownerMenuFollowSymbol(isFollowing: Bool) -> String { isFollowing ? "checkmark" : "person.badge.plus" }

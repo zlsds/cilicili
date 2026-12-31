@@ -408,9 +408,6 @@ extension VideoDetailViewModel {
         }
         return data.shouldRefetchForPreferredQuality(preferredQuality)
     }
-    func shouldRefetchForStartupQuality(_ data: PlayURLData) -> Bool {
-        !playVariants(from: data).contains(where: \.isPlayable)
-    }
     func logSelectedPlayVariant(_ variant: PlayVariant?, availableVariants: [PlayVariant], source: String) {
         let selectedFPS = variant.flatMap { DASHStream.displayFrameRate(from: $0.frameRate) } ?? "-"
         PlayerMetricsLog.logger.info(
@@ -423,10 +420,6 @@ extension VideoDetailViewModel {
     var requestedPlaybackQuality: Int? {
         currentEvictedRenditionIntent?.quality
             ?? (didSelectPlayVariantManually ? manuallySelectedPlayVariantQuality : targetPlaybackPreferredQuality)
-    }
-    func hasRequestedPlayableVariant(in variants: [PlayVariant]) -> Bool {
-        guard let requestedPlaybackQuality else { return true }
-        return variants.contains { $0.satisfiesPreferredQuality(requestedPlaybackQuality) }
     }
     func preferredDefaultVariant(in variants: [PlayVariant], preferredQuality: Int? = nil) -> PlayVariant? {
         if preferredQuality == nil, let intent = currentEvictedRenditionIntent,

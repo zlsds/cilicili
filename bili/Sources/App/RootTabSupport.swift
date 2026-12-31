@@ -261,12 +261,6 @@ struct BottomBarBackButton: View {
     }
 }
 
-nonisolated enum NavigationBackButtonPlacementPolicy {
-    /// Keep the back button in the bottom bar (with native swipe-back preserved) so pushed
-    /// secondary pages and video playback never obscure the top-left video frame.
-    static let usesNativeTopNavigationBackButton = false
-}
-
 private struct BottomBarBackButtonModifier: ViewModifier {
     let isEnabled: Bool
     let showsToolbar: Bool
@@ -432,7 +426,9 @@ struct RootMineNavigationDestination: View {
         current.dispose()
     }
 
+    #if DEBUG
     var hasUnclaimedEntry: Bool { entry != nil }
+    #endif
     var unclaimedRouteID: UUID? { entry?.routeID }
 }
 

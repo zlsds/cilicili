@@ -5,10 +5,13 @@ import UIKit
 struct BiliPlayerSurfaceChromeState {
     let presentation: BiliPlayerPresentation
     let surfaceOverlay: AnyView?
-    let rotationSnapshot, seekSnapshot, appBackgroundRecoverySnapshot: PlaybackTransitionSnapshot?
-    let rotationFallbackCoverURL: URL?
-    let rotationSnapshotOpacity, seekSnapshotOpacity, appBackgroundRecoverySnapshotOpacity: Double
-    let constrainsRotationSnapshotToVideoAspect, showsPlayerLoadingChrome, isBuffering, isPlaying: Bool
+    var rotationSnapshot: PlaybackTransitionSnapshot? = nil
+    let seekSnapshot, appBackgroundRecoverySnapshot: PlaybackTransitionSnapshot?
+    var rotationFallbackCoverURL: URL? = nil
+    var rotationSnapshotOpacity: Double = 0
+    let seekSnapshotOpacity, appBackgroundRecoverySnapshotOpacity: Double
+    var constrainsRotationSnapshotToVideoAspect: Bool = false
+    let showsPlayerLoadingChrome, isBuffering, isPlaying: Bool
     let hasPresentedPlayback, showsInlineLoadingProgress, isUserSeeking, showsActivePlaybackControls: Bool
     let playbackControlsOpacity: Double
     let playbackControlsAllowsHitTesting: Bool
@@ -21,7 +24,6 @@ struct BiliPlayerSurfaceChromeState {
     var onUndoSponsorBlockSkip: (() -> Void)? = nil
     var onRetryPlayback: (() -> Void)? = nil
     var activeLevelIndicator: PlayerLevelIndicatorState? = nil
-    var formatChipInfo: PlayerFormatChipInfo? = nil
     fileprivate var showsSeekSnapshot: Bool { seekSnapshot != nil && (isUserSeeking || seekSnapshotOpacity > 0) }
     fileprivate var seekSnapshotDisplayOpacity: Double { isUserSeeking ? 1 : seekSnapshotOpacity }
     fileprivate var showsRotationSnapshot: Bool { rotationSnapshotOpacity > 0 && rotationSnapshot != nil }
@@ -235,8 +237,6 @@ struct BiliPlayerControlsOverlayLayer: View {
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
     let fullscreenSafeAreaOverride: EdgeInsets?
     private static let idleScrubState = PlayerScrubChromeState()
-    private static let topChromeSlideTransition = AnyTransition.opacity.combined(with: .offset(y: -4))
-    private static let bottomControlsSlideTransition = AnyTransition.opacity.combined(with: .offset(y: 6))
     init(state: BiliPlayerSurfaceChromeState, playbackControls: AnyView, usesFullscreenSafeArea: Bool = false,
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
         allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
@@ -282,8 +282,7 @@ struct BiliPlayerControlsOverlayLayer: View {
         let topPad: CGFloat = usesFullscreenChromeSpacing ? 14 : 10
         let topGlideOffset: CGFloat = reduceMotion ? 0 : (1 - presentation.auxiliaryChromeOpacity) * -4
         let bottomGlideOffset: CGFloat = reduceMotion ? 0 : (1 - presentation.playbackControlsContainerOpacity) * 6
-        let topChromeTransition: AnyTransition = reduceMotion ? .identity : Self.topChromeSlideTransition
-        let bottomControlsTransition: AnyTransition = reduceMotion ? .identity : Self.bottomControlsSlideTransition
+        let chromeFadeTransition: AnyTransition = reduceMotion ? .identity : .opacity
         let shelfTransition: AnyTransition = reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity)
         let shelfControlsOffset: CGFloat = fullscreenShelfMotion.controlsLifted ? -fullscreenShelfLift : 0
         ZStack(alignment: .bottom) {
@@ -295,18 +294,18 @@ struct BiliPlayerControlsOverlayLayer: View {
                 if presentation.showsAuxiliaryChrome, let topLeading = state.topLeadingControlsAccessory {
                     topLeading.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .padding(.top, topPad + topInset).padding(.leading, leadingPad)
-                        .offset(y: topGlideOffset).transition(topChromeTransition).zIndex(8)
+                        .offset(y: topGlideOffset).transition(chromeFadeTransition).zIndex(8)
                 }
                 if presentation.showsAuxiliaryChrome, let topCenter = state.topCenterControlsAccessory {
                     topCenter.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .padding(.top, topPad + topInset).padding(.leading, leadingPad)
                         .padding(.trailing, trailingPad)
-                        .offset(y: topGlideOffset).transition(topChromeTransition).zIndex(8)
+                        .offset(y: topGlideOffset).transition(chromeFadeTransition).zIndex(8)
                 }
                 if presentation.showsAuxiliaryChrome, let topTrailing = state.topTrailingControlsAccessory {
                     topTrailing.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .padding(.top, topPad + topInset).padding(.trailing, trailingPad)
-                        .offset(y: topGlideOffset).transition(topChromeTransition).zIndex(8)
+                        .offset(y: topGlideOffset).transition(chromeFadeTransition).zIndex(8)
                 }
             }.opacity(presentation.auxiliaryChromeOpacity)
                 .allowsHitTesting(presentation.auxiliaryChromeAllowsHitTesting)
@@ -336,7 +335,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                     .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting
                         && fullscreenShelfMotion.tabsInteractive)
                     .accessibilityHidden(!fullscreenShelfMotion.tabsInteractive)
-                    .transition(bottomControlsTransition).zIndex(7)
+                    .transition(chromeFadeTransition).zIndex(7)
             }
             if presentation.showsAuxiliaryChrome, fullscreenShelfMotion.shelfVisible, let fullscreenSupplementalShelf {
                 fullscreenSupplementalShelf
@@ -437,9 +436,6 @@ struct BiliPlayerSurfaceOverlayLayer: View {
     let seekPreviewModel: PlayerSeekPreviewModel
     var onUnlockSpeedBoost: (() -> Void)? = nil
     var chapterTimeline: VideoChapterTimeline? = nil
-    var chapterSnapshotFrame: CGRect? = nil
-    var chapterSnapshotCanvasSize: CGSize? = nil
-    var chapterSnapshotAnimation: Animation? = nil
     private static let overlayScaleTransition = AnyTransition.opacity.combined(with: .scale(scale: 0.96))
     var body: some View {
         let topAccessoryPadding = max(0, state.contentInsets.top) + (state.presentation == .embedded ? 10 : 16)
@@ -463,7 +459,7 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                             .biliPlayerLegibleClearGlass(interactive: false, in: Capsule())
                     }.padding(state.presentation == .embedded ? 12 : 16).zIndex(2)
                 }
-                pictureSnapshots
+                playbackSnapshotImages
                 if state.showsRotationSnapshot {
                     PlayerRotationTransitionSnapshotView(snapshot: state.rotationSnapshot,
                         constrainsToVideoAspect: state.constrainsRotationSnapshotToVideoAspect
@@ -526,24 +522,6 @@ struct BiliPlayerSurfaceOverlayLayer: View {
             .onReceive(NotificationCenter.default.publisher(for: .biliPlaybackConnectivityDidChange)) { _ in
                 networkUnavailable = currentPlayerNetworkUnavailable()
             }.transaction { transaction in if reduceMotion { transaction.animation = nil } }
-    }
-
-    @ViewBuilder private var pictureSnapshots: some View {
-        if let frame = chapterSnapshotFrame, let canvas = chapterSnapshotCanvasSize {
-            // Keep a full-canvas transform node mounted before any seek image arrives. An image inserted
-            // mid-slide inherits the current transform instead of appearing at the final target.
-            ZStack {
-                Color.clear.accessibilityHidden(true)
-                playbackSnapshotImages
-            }.frame(width: canvas.width, height: canvas.height)
-                .animation(chapterSnapshotAnimation) { content in
-                    content.scaleEffect(frame.width / canvas.width)
-                        .position(x: frame.midX, y: frame.midY)
-                }
-                .zIndex(5.5)
-        } else {
-            playbackSnapshotImages
-        }
     }
 
     @ViewBuilder private var playbackSnapshotImages: some View {

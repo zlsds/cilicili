@@ -81,7 +81,7 @@ struct BiliPlayerNativeControlsActionBuilder {
             }, onTogglePlayback: {
                 guard !viewModel.isTerminated else { return }
                 visibilityActions.markInteraction()
-                viewModel.togglePlayback()
+                viewModel.togglePlayback(source: "controlButton")
             }, onToggleDanmaku: {
                 guard !viewModel.isTerminated else { return }
                 if let onShow = configuration.onShowDanmakuSettings {
@@ -151,21 +151,17 @@ nonisolated struct PlayerControlBarLayoutSpec: Equatable, Sendable {
     let showsInlineSpeed: Bool
     let showsDanmakuCompose: Bool
     let showsDanmakuToggle: Bool
-    let showsTopLeadingFullscreenClose: Bool
     let showsInlineQualityOnTrailing: Bool
     let showsInlineSubtitleButton: Bool
     let showsTopTrailingMoreButton: Bool
     let showsTopTrailingListenButton: Bool
     let showsTopTrailingMiniPlayerButton: Bool
     let showsTopTrailingCastButton: Bool
-    let usesGlassForNonInteractiveStatus: Bool
 }
 
 nonisolated enum PlayerControlBarLayoutPolicy {
     /// Width threshold separating compact inline iPhone / iPad Slide Over from wide embedded iPad chrome.
     static let wideEmbeddedMinWidth: CGFloat = 560
-    /// Below this width on iPad (Slide Over / narrow split), always fall back to compact inline 1B layout.
-    static let slideOverCompactMaxWidth: CGFloat = 500
 
     static func resolveMode(
         containerWidth: CGFloat,
@@ -214,14 +210,12 @@ nonisolated enum PlayerControlBarLayoutPolicy {
                 showsInlineSpeed: false,
                 showsDanmakuCompose: false,
                 showsDanmakuToggle: showsInteractiveVideoChrome,
-                showsTopLeadingFullscreenClose: false,
                 showsInlineQualityOnTrailing: showsInteractiveVideoChrome,
                 showsInlineSubtitleButton: false,
                 showsTopTrailingMoreButton: showsInteractiveVideoChrome,
                 showsTopTrailingListenButton: false,
                 showsTopTrailingMiniPlayerButton: showsInteractiveVideoChrome && !isFullscreen && hasMiniPlayerAction,
-                showsTopTrailingCastButton: showsInteractiveVideoChrome,
-                usesGlassForNonInteractiveStatus: false
+                showsTopTrailingCastButton: showsInteractiveVideoChrome
             )
         case .wideEmbedded:
             return PlayerControlBarLayoutSpec(
@@ -229,14 +223,12 @@ nonisolated enum PlayerControlBarLayoutPolicy {
                 showsInlineSpeed: true,
                 showsDanmakuCompose: true,
                 showsDanmakuToggle: true,
-                showsTopLeadingFullscreenClose: false,
                 showsInlineQualityOnTrailing: true,
                 showsInlineSubtitleButton: true,
                 showsTopTrailingMoreButton: true,
                 showsTopTrailingListenButton: isPad && canUseListenMode,
                 showsTopTrailingMiniPlayerButton: hasMiniPlayerAction,
-                showsTopTrailingCastButton: true,
-                usesGlassForNonInteractiveStatus: false
+                showsTopTrailingCastButton: true
             )
         case .landscapeFullscreen:
             return PlayerControlBarLayoutSpec(
@@ -244,14 +236,12 @@ nonisolated enum PlayerControlBarLayoutPolicy {
                 showsInlineSpeed: true,
                 showsDanmakuCompose: true,
                 showsDanmakuToggle: true,
-                showsTopLeadingFullscreenClose: !isPad,
                 showsInlineQualityOnTrailing: true,
                 showsInlineSubtitleButton: true,
                 showsTopTrailingMoreButton: true,
                 showsTopTrailingListenButton: isPad && canUseListenMode,
                 showsTopTrailingMiniPlayerButton: false,
-                showsTopTrailingCastButton: true,
-                usesGlassForNonInteractiveStatus: false
+                showsTopTrailingCastButton: true
             )
         }
     }

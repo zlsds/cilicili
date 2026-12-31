@@ -162,7 +162,7 @@ import XCTest
 
         func makeHost(isActive: Bool) -> VideoDetailCommentsTableViewHost {
             VideoDetailCommentsTableViewHost(
-                store: store, actions: actions, style: .plain, horizontalPadding: 20, ownerMID: nil,
+                store: store, actions: actions, horizontalPadding: 20, ownerMID: nil,
                 diagnosticsMetricsID: "BV1phase9inactive", cellEnvironment: cellEnvironment,
                 context: VideoDetailCommentsPageContext(
                     tab: .comments, topInset: 0, bottomInset: 96, minimumPlayerHeight: 56, standardHorizontalInset: 20,
@@ -221,7 +221,7 @@ import XCTest
             beginInitialCommentsLoad: {}, selectCommentSort: { _ in }, retryComments: {}, loadMoreComments: {},
             showReplies: { _ in }, replyToComment: nil, openCommentComposer: {}, showAllComments: nil)
         let hostView = VideoDetailCommentsTableViewHost(
-            store: store, actions: actions, style: .plain, horizontalPadding: 20, ownerMID: nil,
+            store: store, actions: actions, horizontalPadding: 20, ownerMID: nil,
             diagnosticsMetricsID: "BV1phase9singleapply",
             cellEnvironment: VideoDetailCommentsCellEnvironment(
                 dependencies: dependencies, libraryStore: libraryStore, appTintColor: .pink,
@@ -310,7 +310,7 @@ import XCTest
 
         func makeHost(isActive: Bool) -> VideoDetailCommentsTableViewHost {
             VideoDetailCommentsTableViewHost(
-                store: store, actions: actions, style: .plain, horizontalPadding: 20, ownerMID: nil,
+                store: store, actions: actions, horizontalPadding: 20, ownerMID: nil,
                 diagnosticsMetricsID: "BV1phase9relayout", cellEnvironment: cellEnvironment,
                 context: VideoDetailCommentsPageContext(
                     tab: .comments, topInset: 0, bottomInset: 96, minimumPlayerHeight: 56, standardHorizontalInset: 20,
@@ -377,7 +377,7 @@ import XCTest
             beginInitialCommentsLoad: {}, selectCommentSort: { _ in }, retryComments: {}, loadMoreComments: {},
             showReplies: { _ in }, replyToComment: nil, openCommentComposer: {}, showAllComments: nil)
         let hostView = VideoDetailCommentsTableViewHost(
-            store: store, actions: actions, style: .plain, horizontalPadding: 20, ownerMID: nil,
+            store: store, actions: actions, horizontalPadding: 20, ownerMID: nil,
             diagnosticsMetricsID: "BV1phase9hydrateResize",
             cellEnvironment: VideoDetailCommentsCellEnvironment(
                 dependencies: dependencies, libraryStore: libraryStore, appTintColor: .pink,
@@ -467,7 +467,7 @@ import XCTest
             beginInitialCommentsLoad: {}, selectCommentSort: { _ in }, retryComments: {}, loadMoreComments: {},
             showReplies: { _ in }, replyToComment: nil, openCommentComposer: {}, showAllComments: nil)
         let hostView = VideoDetailCommentsTableViewHost(
-            store: store, actions: actions, style: .plain, horizontalPadding: 20, ownerMID: nil,
+            store: store, actions: actions, horizontalPadding: 20, ownerMID: nil,
             diagnosticsMetricsID: "BV1phase9fastJump",
             cellEnvironment: VideoDetailCommentsCellEnvironment(
                 dependencies: dependencies, libraryStore: libraryStore, appTintColor: .pink,

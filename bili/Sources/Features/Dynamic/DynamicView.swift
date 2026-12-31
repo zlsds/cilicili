@@ -534,7 +534,6 @@ private struct DynamicLayoutModeMenu: View {
 // MARK: - Followed Live Strip
 
 nonisolated enum DynamicLiveStripPresentationPolicy {
-    static let keepsTapNavigationWithContextFilter = true
     static let usesDotAndTextLiveBadge = true
     static let upSelectorRowMinimumHeight: CGFloat = 44
 

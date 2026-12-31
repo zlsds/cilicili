@@ -5,8 +5,6 @@ import UIKit
 enum DailyPicksPresentationPolicy {
     static let settingsToolbarSymbolName = "gear"
     static let settingsToolbarAccessibilityLabel = "每日必看设置"
-    static let showsTopBarAvatarAlongsideSettings = true
-    static let usesPullRefreshToRotateBatch = true
     nonisolated static let usesLowThresholdPullToRefresh = true
     nonisolated static let pullRefreshDeduplicationInterval: TimeInterval = 0.8
     nonisolated static let pullRefreshMinimumIndicatorDurationNanoseconds: UInt64 = 180_000_000

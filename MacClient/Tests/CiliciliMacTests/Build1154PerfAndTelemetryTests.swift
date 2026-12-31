@@ -884,64 +884,6 @@ final class Build1154PerfAndTelemetryTests: XCTestCase {
         }
     }
 
-    func testExperimentalAudioScopedByteProgressFencesSeekEpochAndConnectionAndMinimizesMainLockFlushes() throws {
-        let routeID = UUID()
-        var scoped = MPVStableVideoRangeRelay.ExperimentalAudioScopedByteProgress(routeID: routeID, seekEpoch: 0)
-
-        // GET 1 on seekEpoch 0, connection 10
-        let box1 = try XCTUnwrap(scoped.beginGET(connectionID: 10, seekEpoch: 0, requestedStartByte: 0, requestedLengthBytes: 65536))
-        XCTAssertTrue(box1.recordBodyChunk(4096, at: 100.010))
-        // Subsequent chunks stay lock-local without requiring main-lock flush
-        XCTAssertFalse(box1.recordBodyChunk(8192, at: 100.020))
-        XCTAssertFalse(box1.recordBodyChunk(4096, at: 100.030))
-
-        // Mid-stream snapshot sees all locally accumulated bytes even before flush
-        let midSnapCapture = try XCTUnwrap(scoped.captureForSnapshot(expectedSeekEpoch: 0))
-        let midSnap = midSnapCapture.1?.overlay(onto: midSnapCapture.0) ?? midSnapCapture.0
-        XCTAssertEqual(midSnap.seekEpoch, 0)
-        XCTAssertEqual(midSnap.connectionID, 10)
-        XCTAssertEqual(midSnap.requestCount, 1)
-        XCTAssertEqual(midSnap.firstChunkBytes, 4096)
-        XCTAssertEqual(midSnap.totalDeliveredBytes, 16384)
-        XCTAssertEqual(midSnap.phase, "firstBytesDelivered")
-
-        // Superseding GET 2 on same seekEpoch (connection 11) fences stale connection 10
-        let box2 = try XCTUnwrap(scoped.beginGET(connectionID: 11, seekEpoch: 0, requestedStartByte: 16384, requestedLengthBytes: 32768))
-        XCTAssertFalse(scoped.flushFirstBodyByte(key: box1.key, counts: box1.snapshot()))
-        XCTAssertFalse(scoped.finish(key: box1.key, counts: box1.snapshot(), phase: "cancelled"))
-
-        XCTAssertTrue(box2.recordBodyChunk(2048, at: 100.050))
-        XCTAssertTrue(scoped.flushFirstBodyByte(key: box2.key, counts: box2.snapshot()))
-        let get2Capture = try XCTUnwrap(scoped.captureForSnapshot(expectedSeekEpoch: 0))
-        let get2Snap = get2Capture.1?.overlay(onto: get2Capture.0) ?? get2Capture.0
-        XCTAssertEqual(get2Snap.connectionID, 11)
-        XCTAssertEqual(get2Snap.requestCount, 2)
-        XCTAssertEqual(get2Snap.totalDeliveredBytes, 2048)
-        XCTAssertEqual(get2Snap.phase, "firstBytesDelivered")
-
-        // Advancing seekEpoch resets progress cleanly and blocks stale seekEpoch 0 flushes/completions
-        scoped.resetForSeekEpoch(1)
-        XCTAssertNil(scoped.captureForSnapshot(expectedSeekEpoch: 0))
-        XCTAssertFalse(scoped.flushFirstBodyByte(key: box2.key, counts: box2.snapshot()))
-        XCTAssertFalse(scoped.finish(key: box2.key, counts: box2.snapshot(), phase: "abortedAfterResponse"))
-
-        let seek1Capture = try XCTUnwrap(scoped.captureForSnapshot(expectedSeekEpoch: 1))
-        XCTAssertEqual(seek1Capture.0.seekEpoch, 1)
-        XCTAssertNil(seek1Capture.0.connectionID)
-        XCTAssertEqual(seek1Capture.0.requestCount, 0)
-        XCTAssertEqual(seek1Capture.0.totalDeliveredBytes, 0)
-        XCTAssertEqual(seek1Capture.0.phase, "awaitingRequest")
-
-        // GET on seekEpoch 1 completes cleanly
-        let box3 = try XCTUnwrap(scoped.beginGET(connectionID: 12, seekEpoch: 1, requestedStartByte: 100_000, requestedLengthBytes: 4096))
-        XCTAssertTrue(box3.recordBodyChunk(4096, at: 101.010))
-        XCTAssertTrue(scoped.finish(key: box3.key, counts: box3.snapshot(), phase: "completed"))
-        let doneCapture = try XCTUnwrap(scoped.captureForSnapshot(expectedSeekEpoch: 1))
-        XCTAssertEqual(doneCapture.0.totalDeliveredBytes, 4096)
-        XCTAssertEqual(doneCapture.0.phase, "completed")
-        XCTAssertNil(doneCapture.1)
-    }
-
     func testImmutableDiagSnapshotPreservesExactBoolVsNumericZeroOneJSONRoundtrip() throws {
         let payload: [String: Any] = [
             "boolTrue": true,

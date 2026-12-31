@@ -107,58 +107,6 @@ final class VideoChapterTests: XCTestCase {
             extraControlsClearance: VideoChapterButton.subtitleClearance), hidden)
     }
 
-    func testLandscapeSplitFitsEntireDrawableAndKeepsPanelOutsideIt() throws {
-        let size = CGSize(width: 852, height: 393)
-        let insets = UIEdgeInsets(top: 0, left: 50, bottom: 21, right: 50)
-        let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: size, safeArea: insets))
-        XCTAssertEqual(split.playerWidth + split.panelWidth, size.width, accuracy: 0.01)
-        XCTAssertLessThanOrEqual(split.videoFrame.maxX, split.playerWidth + 0.001)
-        XCTAssertGreaterThanOrEqual(split.videoFrame.minX, insets.left)
-        XCTAssertLessThanOrEqual(split.videoFrame.maxY, size.height - insets.bottom - 132 + 0.001)
-        XCTAssertEqual(split.videoFrame.width / split.videoFrame.height, size.width / size.height, accuracy: 0.001)
-
-        // CALayer scales about its center. Transform the centered source raster, then restore parent coordinates.
-        let source = CGRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height)
-        let mapped = source.applying(split.presentationTransform).offsetBy(dx: size.width / 2, dy: size.height / 2)
-        XCTAssertEqual(mapped.minX, split.videoFrame.minX, accuracy: 0.001)
-        XCTAssertEqual(mapped.minY, split.videoFrame.minY, accuracy: 0.001)
-        XCTAssertEqual(mapped.width, split.videoFrame.width, accuracy: 0.001)
-        XCTAssertEqual(mapped.height, split.videoFrame.height, accuracy: 0.001)
-        XCTAssertFalse(split.containsPanelPoint(CGPoint(x: split.playerWidth - 1, y: 10)))
-        XCTAssertTrue(split.containsPanelPoint(CGPoint(x: split.playerWidth, y: 10)))
-        XCTAssertTrue(split.matchesCanvas(size))
-        XCTAssertFalse(split.matchesCanvas(CGSize(width: split.playerWidth, height: size.height)))
-        XCTAssertNil(VideoChapterSplitLayout.resolve(
-            size: CGSize(width: size.height, height: size.width), safeArea: .zero))
-    }
-
-    @MainActor func testLandscapeSplitLayerPresentationNeverChangesRendererBoundsOrPosition() throws {
-        let size = CGSize(width: 852, height: 393)
-        let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: size, safeArea: .zero))
-        let video = CALayer()
-        let snapshot = CALayer()
-        let bounds = CGRect(origin: .zero, size: size)
-        let position = CGPoint(x: size.width / 2, y: size.height / 2)
-        for layer in [video, snapshot] {
-            layer.bounds = bounds
-            layer.position = position
-            layer.contentsScale = 3
-        }
-        VideoChapterSplitLayout.applyPresentation(split, to: [video, snapshot])
-        XCTAssertEqual(video.affineTransform(), split.presentationTransform)
-        XCTAssertEqual(snapshot.affineTransform(), split.presentationTransform)
-        for layer in [video, snapshot] {
-            XCTAssertEqual(layer.bounds, bounds)
-            XCTAssertEqual(layer.position, position)
-            XCTAssertEqual(layer.contentsScale, 3)
-        }
-        VideoChapterSplitLayout.applyPresentation(nil, to: [video, snapshot])
-        XCTAssertEqual(video.affineTransform(), .identity)
-        XCTAssertEqual(snapshot.affineTransform(), .identity)
-        XCTAssertEqual(video.bounds, bounds)
-        XCTAssertEqual(snapshot.bounds, bounds)
-    }
-
     @MainActor func testChapterPresentationIdentityCannotCarryAcrossRotationPartOrClock() {
         let original = PlayerPlaybackClock()
         let replacement = PlayerPlaybackClock()
@@ -195,126 +143,6 @@ final class VideoChapterTests: XCTestCase {
         XCTAssertEqual(toggles, 1)
     }
 
-    @MainActor func testChapterTransitionAnimatesOnlyPictureLayersAndRemovesItsOwnAnimation() throws {
-        let size = CGSize(width: 852, height: 393)
-        let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: size, safeArea: .zero))
-        let video = CALayer()
-        let snapshot = CALayer()
-        let danmaku = CALayer()
-        let bounds = CGRect(origin: .zero, size: size)
-        let position = CGPoint(x: size.width / 2, y: size.height / 2)
-        for layer in [video, snapshot, danmaku] {
-            layer.bounds = bounds
-            layer.position = position
-        }
-        let unrelated = CABasicAnimation(keyPath: "opacity")
-        unrelated.duration = 5
-        snapshot.add(unrelated, forKey: "unrelated")
-
-        VideoChapterSplitLayout.applyPresentation(split, to: [video, snapshot], timing: .open)
-        let key = VideoChapterPanelMotion.Timing.layerKey
-        for layer in [video, snapshot] {
-            let animation = try XCTUnwrap(layer.animation(forKey: key) as? CABasicAnimation)
-            XCTAssertEqual(animation.keyPath, "transform")
-            XCTAssertEqual(animation.duration, VideoChapterPanelMotion.Timing.open.duration)
-            let start = try XCTUnwrap(animation.fromValue as? NSValue)
-            let end = try XCTUnwrap(animation.toValue as? NSValue)
-            XCTAssertTrue(CATransform3DEqualToTransform(start.caTransform3DValue, CATransform3DIdentity))
-            XCTAssertTrue(CATransform3DEqualToTransform(
-                end.caTransform3DValue, CATransform3DMakeAffineTransform(split.presentationTransform)))
-            XCTAssertEqual(layer.affineTransform(), split.presentationTransform)
-            XCTAssertEqual(layer.bounds, bounds)
-            XCTAssertEqual(layer.position, position)
-        }
-        XCTAssertNil(danmaku.animation(forKey: key))
-        XCTAssertEqual(danmaku.affineTransform(), .identity)
-
-        VideoChapterSplitLayout.applyPresentation(nil, to: [video, snapshot])
-        for layer in [video, snapshot] {
-            XCTAssertNil(layer.animation(forKey: key))
-            XCTAssertEqual(layer.affineTransform(), .identity)
-        }
-        XCTAssertNotNil(snapshot.animation(forKey: "unrelated"))
-    }
-
-    @MainActor func testChapterClipRevealsTheExpandingPictureWhileControlsKeepTheirSplitWidth() throws {
-        let canvas = CGRect(x: 0, y: 0, width: 852, height: 393)
-        let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: canvas.size, safeArea: .zero))
-        let controlsWidth = split.playerWidth
-        var clip = VideoChapterPictureClip(width: controlsWidth)
-        XCTAssertEqual(clip.path(in: canvas).boundingRect.width, controlsWidth)
-        clip.animatableData = (controlsWidth + canvas.width) / 2
-        XCTAssertGreaterThan(clip.path(in: canvas).boundingRect.width, controlsWidth)
-        clip.animatableData = canvas.width
-        XCTAssertEqual(clip.path(in: canvas).boundingRect, canvas)
-        XCTAssertEqual(split.playerWidth, controlsWidth)
-    }
-
-    func testChapterSidebarTravelDoesNotOvertakeTheInterpolatingPicture() throws {
-        // With a shared easing curve, these linear values represent every possible eased fraction.
-        for size in [CGSize(width: 852, height: 393), CGSize(width: 1210, height: 834)] {
-            let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: size, safeArea: .zero))
-            for step in 0...20 {
-                let progress = CGFloat(step) / 20
-                let pictureRight = size.width + (split.videoFrame.maxX - size.width) * progress
-                let panelLeft = size.width - split.panelWidth * progress
-                XCTAssertLessThanOrEqual(pictureRight, panelLeft + 0.001)
-            }
-        }
-    }
-
-    func testChapterPanelMotionSupportsNaturalOpenCloseCancelAndReduceMotion() {
-        XCTAssertEqual(VideoChapterPanelMotion.Timing.open.duration, 0.32)
-        XCTAssertEqual(VideoChapterPanelMotion.Timing.close.duration, 0.30)
-
-        var motion = VideoChapterPanelMotion()
-        _ = motion.beginOpen()
-        XCTAssertEqual(motion.phase, .visible)
-
-        // Normal animated close returns a token and stays dismissing until finished.
-        let closeToken = motion.beginClose(animated: true, reduceMotion: false)
-        XCTAssertNotNil(closeToken)
-        XCTAssertTrue(motion.isDismissing)
-        // Duplicate animated close while already dismissing is idempotent.
-        XCTAssertNil(motion.beginClose(animated: true, reduceMotion: false))
-
-        // Re-opening mid-close cancels dismissal and invalidates the old close token.
-        _ = motion.beginOpen()
-        XCTAssertEqual(motion.phase, .visible)
-        if let closeToken {
-            XCTAssertFalse(motion.finishClose(generation: closeToken))
-        }
-        XCTAssertEqual(motion.phase, .visible)
-
-        // Closing again and completing with the matching token reaches hidden.
-        let finalToken = motion.beginClose(animated: true, reduceMotion: false)
-        XCTAssertNotNil(finalToken)
-        if let finalToken {
-            XCTAssertTrue(motion.finishClose(generation: finalToken))
-        }
-        XCTAssertEqual(motion.phase, .hidden)
-
-        // Reduce Motion and forced non-animated closes complete immediately without a dismissal token.
-        _ = motion.beginOpen()
-        XCTAssertNil(motion.beginClose(animated: true, reduceMotion: true))
-        XCTAssertEqual(motion.phase, .hidden)
-
-        _ = motion.beginOpen()
-        let interruptedToken = motion.beginClose(animated: true, reduceMotion: false)
-        XCTAssertNotNil(interruptedToken)
-        XCTAssertNil(motion.beginClose(animated: false, reduceMotion: false))
-        XCTAssertEqual(motion.phase, .hidden)
-        if let interruptedToken {
-            XCTAssertFalse(motion.finishClose(generation: interruptedToken))
-        }
-
-        // Resetting when already hidden is a pure no-op and does not churn generation state.
-        let hiddenGeneration = motion.generation
-        motion.resetImmediate()
-        XCTAssertEqual(motion.phase, .hidden)
-        XCTAssertEqual(motion.generation, hiddenGeneration)
-    }
-
     @MainActor func testViewPointDecodesCamelAndSnakeImgURLAndPropagatesToChapterTimeline() throws {
         let payload = try JSONDecoder().decode(VideoPlayerSubtitlePayload.self, from: Data(#"""
             {"view_points":[
@@ -339,28 +167,7 @@ final class VideoChapterTests: XCTestCase {
         XCTAssertNil(timeline.chapters[3].imgURL)
     }
 
-    func testUnifiedChapterEpisodeSheetPlacementNeverCoversPlayerAndAdaptsToIPadWideGrid() {
-        // iPhone / iPad portrait single-column always anchors below the 16:9 player.
-        XCTAssertEqual(
-            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
-                isTwoColumnSplit: false, isFullscreenLayout: false, trigger: .chapterControl),
-            .belowPlayer)
-        XCTAssertEqual(
-            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
-                isTwoColumnSplit: false, isFullscreenLayout: false, trigger: .episodeRail),
-            .belowPlayer)
-
-        // iPad landscape split-column anchors chapter control to right comments column,
-        // and left episode rail to left below-player area (never covering the 16:9 player).
-        XCTAssertEqual(
-            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
-                isTwoColumnSplit: true, isFullscreenLayout: false, trigger: .chapterControl),
-            .splitCommentsColumn)
-        XCTAssertEqual(
-            PlayerChapterEpisodeSheetPlacementPolicy.anchorMode(
-                isTwoColumnSplit: true, isFullscreenLayout: false, trigger: .episodeRail),
-            .splitPlayerColumn)
-
+    func testUnifiedChapterEpisodeSheetPlacementAdaptsToIPadWideGrid() {
         // Wide iPad portrait adopts 2-column thumbnail grid; iPhone stays 1-column; AX stays 1-column.
         XCTAssertTrue(PlayerChapterEpisodeSheetPlacementPolicy.usesTwoColumnGrid(
             sheetWidth: 760, isSplitPlayerSelectionSheet: false,

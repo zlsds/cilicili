@@ -667,10 +667,6 @@ import UIKit
         pageColorScheme.map { $0 == .dark ? .dark : .light } ?? traitCollection.userInterfaceStyle
     }
 
-    private func resolvedTraits() -> UITraitCollection {
-        UITraitCollection(userInterfaceStyle: resolvedUserInterfaceStyle())
-    }
-
     private func updateResolvedColors() {
         let style = resolvedUserInterfaceStyle()
         if overrideUserInterfaceStyle != style {
@@ -679,34 +675,23 @@ import UIKit
         let traits = UITraitCollection(userInterfaceStyle: style)
         let labelColor = UIColor.label.resolvedColor(with: traits)
         let secondaryColor = UIColor.secondaryLabel.resolvedColor(with: traits)
-        let buttonFill = UIColor.secondarySystemFill.resolvedColor(with: traits)
 
         titleLabel.textColor = labelColor
         subtitleLabel.textColor = secondaryColor
 
-        applyButtonAppearance(resumeButton, symbolName: "play.fill", foreground: labelColor, fill: buttonFill)
-        applyButtonAppearance(expandButton, symbolName: "chevron.down", foreground: labelColor, fill: buttonFill)
+        applyButtonAppearance(resumeButton, symbolName: "play.fill", foreground: labelColor)
+        applyButtonAppearance(expandButton, symbolName: "chevron.down", foreground: labelColor)
     }
 
-    private func applyButtonAppearance(_ button: UIButton, symbolName: String, foreground: UIColor, fill: UIColor) {
+    private func applyButtonAppearance(_ button: UIButton, symbolName: String, foreground: UIColor) {
         let symbolConfig = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
         let image = UIImage(systemName: symbolName, withConfiguration: symbolConfig)
-        if #available(iOS 26.0, *) {
-            var config = UIButton.Configuration.glass()
-            config.image = image
-            config.baseForegroundColor = foreground
-            config.cornerStyle = .capsule
-            config.contentInsets = .zero
-            button.configuration = config
-        } else {
-            var config = UIButton.Configuration.filled()
-            config.image = image
-            config.baseForegroundColor = foreground
-            config.baseBackgroundColor = fill
-            config.cornerStyle = .capsule
-            config.contentInsets = .zero
-            button.configuration = config
-        }
+        var config = UIButton.Configuration.glass()
+        config.image = image
+        config.baseForegroundColor = foreground
+        config.cornerStyle = .capsule
+        config.contentInsets = .zero
+        button.configuration = config
     }
 
     private func syncTitleText() {
@@ -1897,13 +1882,6 @@ nonisolated enum VideoDetailSplitCommentsHeaderPolicy {
         }
         return nil
     }
-    static func tabTitle(replyCountText: String?, knownReplyCount: Int? = nil) -> String {
-        guard let countText = resolvedCountText(replyCountText: replyCountText, knownReplyCount: knownReplyCount)
-        else {
-            return "评论"
-        }
-        return "评论 \(countText)"
-    }
     static func accessibilityLabel(replyCountText: String?, knownReplyCount: Int? = nil) -> String {
         guard let countText = resolvedCountText(replyCountText: replyCountText, knownReplyCount: knownReplyCount)
         else {
@@ -2067,21 +2045,19 @@ struct VideoDetailSplitColumnBottomToolbar: View {
     var body: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
-                if UIDevice.current.userInterfaceIdiom != .pad {
-                    if let navigationHistory {
-                        VideoDetailHistoryBackMenu(
-                            history: navigationHistory, onBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
-                            circularControlSize: 44
-                        ).biliGlassEffect(interactive: true, in: Circle())
-                    } else {
-                        Button(action: onNavigateBack) {
-                            Image(systemName: "chevron.backward").font(.system(size: 17, weight: .medium)).frame(
-                                width: 44, height: 44
-                            ).contentShape(Circle())
-                        }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("返回")
-                            .accessibilityIdentifier("video.detail.history-back").biliGlassEffect(
-                                interactive: true, in: Circle())
-                    }
+                if let navigationHistory {
+                    VideoDetailHistoryBackMenu(
+                        history: navigationHistory, onBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
+                        circularControlSize: 44
+                    ).biliGlassEffect(interactive: true, in: Circle())
+                } else {
+                    Button(action: onNavigateBack) {
+                        Image(systemName: "chevron.backward").font(.system(size: 17, weight: .medium)).frame(
+                            width: 44, height: 44
+                        ).contentShape(Circle())
+                    }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("返回")
+                        .accessibilityIdentifier("video.detail.history-back").biliGlassEffect(
+                            interactive: true, in: Circle())
                 }
                 if let onOpenCommentComposer {
                     let isInputDisabled = commentsStore.inputDisable
@@ -2167,7 +2143,6 @@ struct VideoDetailSplitUtilitySheetPayload: Identifiable {
     @Published var commentDialogSheet: VideoDetailSplitCommentDialogPayload?
     @Published var utilitySheet: VideoDetailSplitUtilitySheetPayload?
     @Published var inlineComposer: VideoDetailSplitInlineComposerPayload?
-    @Published var chapterInlinePanel: VideoChapterInlinePanel?
     @Published private(set) var hasActiveModalCommentComposer = false
     private var activeModalComposerOwnerIDs: Set<ObjectIdentifier> = []
     @Published private(set) var videoSheetContext: AppVideoSheetContext = .defaultCompact

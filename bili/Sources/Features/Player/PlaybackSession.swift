@@ -550,7 +550,7 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
     }
 
     func prewarmIfNeeded(when isCurrent: @escaping @MainActor () -> Bool = { true }) {
-        guard asyncActivateOperation != nil, !isSessionActive, !isDeactivating, pendingActivation == nil else { return }
+        guard asyncActivateOperation != nil, !isActiveForPlayback, pendingActivation == nil else { return }
         guard isCurrent() else { return }
         activate(when: isCurrent, completion: { _ in })
     }

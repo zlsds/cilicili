@@ -352,8 +352,11 @@ import XCTest
         ).firstMatch
         if closeSearchButton.exists && closeSearchButton.isHittable { closeSearchButton.tap() }
         tapRootTab(named: "我的", in: app)
-        let mineSearchField = app.textFields["mine.search.field"].firstMatch
-        XCTAssertTrue(mineSearchField.waitForExistence(timeout: 5), app.debugDescription)
+        let mineNativeSearch = app.searchFields["搜索设置与功能"].firstMatch
+        let mineInlineSearch = app.textFields["mine.search.field"].firstMatch
+        XCTAssertTrue(
+            mineNativeSearch.waitForExistence(timeout: 5) || mineInlineSearch.waitForExistence(timeout: 2),
+            app.debugDescription)
         let settingsHeader = app.staticTexts["设置"]
         let interfaceRow = app.buttons["mine.settings.interface"]
         for _ in 0..<4 where !settingsHeader.exists && !interfaceRow.exists { app.swipeUp() }

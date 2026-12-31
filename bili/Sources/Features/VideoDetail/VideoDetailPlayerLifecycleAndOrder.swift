@@ -87,18 +87,6 @@ nonisolated enum VideoDetailTransitionCoverResolver {
         return built
     }
 
-    static func candidateCoverURLs(
-        for rawPic: String?,
-        prefersConservativePlayback: Bool = PlaybackEnvironment.current.shouldPreferConservativePlayback,
-        displayScale: CGFloat = 3
-    ) -> [URL] {
-        guard let normalized = rawPic?.normalizedBiliURL(), !normalized.isEmpty else { return [] }
-        return memoizedCandidateCoverURLs(
-            normalized: normalized,
-            prefersConservativePlayback: prefersConservativePlayback,
-            displayScale: displayScale)
-    }
-
     private static func buildCandidateCoverURLs(
         normalized: String,
         prefersConservativePlayback: Bool,
@@ -720,10 +708,6 @@ extension VideoDetailViewModel {
                     PlayerMetricsLog.record(
                         .manifestStage, metricsID: detail.bvid, title: detail.title,
                         message: "relayStart state=noDeclaredCandidates \(finalPlan.routeLogFields)")
-                } else if finalPlan.usedAllDeclaredFailedUPOSRescue {
-                    PlayerMetricsLog.record(
-                        .manifestStage, metricsID: detail.bvid, title: detail.title,
-                        message: "routeRescue state=uposAllDeclaredFailedRescue media=video \(finalPlan.routeLogFields)")
                 }
             }
             if !referenceMode,isAudioOnly, let audioStream = listenAudioVariant?.stream ?? variant.audioStream {
@@ -1886,6 +1870,7 @@ extension VideoDetailViewModel {
         if isAwaitingRelatedVideoReturnPlayback {
             guard isExitingVideoDetailRoute else { return }
             isAwaitingRelatedVideoReturnPlayback = false
+            retireReferenceOwnershipIfNotRelinquished()
             if isPlaybackInvalidatedForNavigation { isPlaybackStopPending = true }
         }
         RelatedVideoSuspendedPlaybackRegistry.shared.unregister(self)
@@ -1895,14 +1880,18 @@ extension VideoDetailViewModel {
             if isExitingVideoDetailRoute {
                 if !isPlaybackInvalidatedForNavigation {
                     stopPlaybackForNavigation()
-                } else if stablePlayerViewModel != nil {
-                    stopAndClearStablePlayer()
+                } else {
+                    retireReferenceOwnershipIfNotRelinquished()
+                    if stablePlayerViewModel != nil {
+                        stopAndClearStablePlayer()
+                    }
                 }
             }
             return
         }
         isPlaybackStopPending = false
         hasCompletedNavigationExitTransition = false
+        retireReferenceOwnershipIfNotRelinquished()
         cancelPlaybackWorkForNavigation()
         currentPlayURLData = nil
         currentPlayURLContextScope = nil
@@ -1929,6 +1918,7 @@ extension VideoDetailViewModel {
                 dynamicRange: variant?.dynamicRange, resolution: variant?.resolution, frameRate: variant?.frameRate)
         }
         stopAndClearStablePlayer()
+        retireReferenceOwnershipIfNotRelinquished()
         // An old selected URL is not a cache receipt. Return through the existing
         // identity- and expiry-checked startup broker; preserve global caches and
         // page metadata. A local offline variant has no signed URL to renew.
@@ -2024,7 +2014,7 @@ extension VideoDetailViewModel {
             (detail.isPGCEpisode && videoListenPgcSeasonID == detail.pgcSeasonID) ? videoListenPgcSeasonInfo : nil
         if videoListenSleepTimerOption == .endOfCurrent {
             cancelVideoListenSleepTimer()
-            stablePlayerViewModel?.pause()
+            stablePlayerViewModel?.pause(source: "sleepTimer")
             showEndedRecommendations(caption: "已按定时关闭暂停", pgcSeasonInfo: cachedSeason)
             PlayerMetricsLog.record(
                 .playbackRecovery, metricsID: detail.bvid, title: detail.title,

@@ -269,6 +269,89 @@ import os
         XCTAssertFalse(PlaybackAudioActivationOutcome.systemFailure.allowsSingleRetry(mayRetry:true,originalEpoch:epoch,currentEpoch:session.activationEpoch))
         XCTAssertFalse(session.isActiveForPlayback)
     }
+
+    func testPrewarmDuringGraceDeactivationCancelsDeactivationAndReusesActiveSession() async throws {
+        var activateCount = 0
+        var deactivateCount = 0
+        let session = PlaybackAudioSession(
+            usesBackgroundActivation: true,
+            deactivate: {
+                deactivateCount += 1
+                return true
+            },
+            asyncActivate: {
+                activateCount += 1
+                return true
+            },
+            deactivationGraceNanoseconds: 400_000_000
+        )
+        var initialActivated = false
+        session.activate(when: { true }) { initialActivated = $0 }
+        try await wait { initialActivated }
+        XCTAssertTrue(session.isActiveForPlayback)
+        XCTAssertEqual(activateCount, 1)
+
+        // Start 400ms grace deactivation; isActiveForPlayback becomes false while grace task is pending.
+        session.deactivate(immediate: false) { _, _ in }
+        XCTAssertFalse(session.isActiveForPlayback)
+        XCTAssertFalse(session.isDeactivating)
+
+        // Calling prewarmIfNeeded during the grace window must immediately cancel deactivation and reuse session.
+        session.prewarmIfNeeded(when: { true })
+        try await wait { session.isActiveForPlayback }
+        XCTAssertTrue(session.isActiveForPlayback)
+        XCTAssertEqual(deactivateCount, 0)
+        XCTAssertEqual(activateCount, 1, "Grace reuse must avoid redundant system activation")
+    }
+
+    func testPrewarmDuringInFlightDeactivationQueuesActivationAndRespectsStaleOwner() async throws {
+        let heldDeactivation = HeldAudioDeactivation()
+        defer { heldDeactivation.release() }
+        let activateCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = PlaybackAudioSession(
+            usesBackgroundActivation: true,
+            deactivate: { heldDeactivation.run() },
+            asyncActivate: {
+                activateCount.withLock { $0 += 1 }
+                return true
+            },
+            deactivationGraceNanoseconds: 0
+        )
+        session.deactivate(immediate: true) { _, _ in }
+        try await wait { heldDeactivation.started }
+        XCTAssertTrue(session.isDeactivating)
+
+        // Prewarm while deactivation is in-flight queues reactivation after deactivation drains.
+        session.prewarmIfNeeded(when: { true })
+        heldDeactivation.release()
+        try await wait { session.isActiveForPlayback }
+        XCTAssertTrue(session.isActiveForPlayback)
+        XCTAssertEqual(activateCount.withLock { $0 }, 1)
+
+        // Now verify stale owner (isCurrent() == false) never mis-activates after deactivation drains.
+        let heldSecond = HeldAudioDeactivation()
+        defer { heldSecond.release() }
+        let staleCount = OSAllocatedUnfairLock(initialState: 0)
+        let staleSession = PlaybackAudioSession(
+            usesBackgroundActivation: true,
+            deactivate: { heldSecond.run() },
+            asyncActivate: {
+                staleCount.withLock { $0 += 1 }
+                return true
+            },
+            deactivationGraceNanoseconds: 0
+        )
+        staleSession.deactivate(immediate: true) { _, _ in }
+        try await wait { heldSecond.started }
+        var stillCurrent = true
+        staleSession.prewarmIfNeeded(when: { stillCurrent })
+        stillCurrent = false
+        heldSecond.release()
+        try await wait { !staleSession.isDeactivating }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(staleSession.isActiveForPlayback)
+        XCTAssertEqual(staleCount.withLock { $0 }, 0)
+    }
     #endif
 
     private func wait(_ predicate: () -> Bool) async throws {

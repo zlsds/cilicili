@@ -706,6 +706,7 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
     private var isApplyingIncrementalCommentMutation = false
     private let replyPreviewHydrator = CommentReplyPreviewHydrator()
     private var commentMediaPrefetchTask: Task<Void, Never>?
+    @Published private(set) var commentRefreshGeneration = 0
     private var loadGeneration = 0
     var canLoadComments: Bool { commentOID != nil && commentType != nil }
     var hasMoreComments: Bool { !commentsEnd }
@@ -902,9 +903,8 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
         {
             let pageComments = (cachedPage.topReplies ?? []) + (cachedPage.replies ?? [])
             let filteredPageComments = applyCommentFilter(pageComments, policy: filterPolicy)
-            if !filteredPageComments.isEmpty || comments.isEmpty {
-                comments = filteredPageComments.uniqueByCommentID()
-            }
+            comments = filteredPageComments.uniqueByCommentID()
+            commentRefreshGeneration &+= 1
             schedulePinnedLotteryDynamicVerificationIfNeeded(for: filteredPageComments, generation: generation)
             scheduleCommentMediaPrefetch(for: filteredPageComments)
             foldCard = cachedPage.foldCard
@@ -939,12 +939,10 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
                         page, oid: oid, type: type, sort: sort, accountIdentity: accountIdentity)
                 }
                 let filteredPageComments: [Comment]
+                let continuation = CommentRootPaginationPolicy.cursor(after: page)
                 if replacesExistingComments {
                     let filtered = applyCommentFilter(pageComments, policy: filterPolicy)
                     filteredPageComments = filtered
-                    if !filtered.isEmpty || comments.isEmpty {
-                        comments = filtered.uniqueByCommentID()
-                    }
                 } else {
                     let activePolicy = filterPolicy
                     let existingIDs = commentIDSet
@@ -962,22 +960,25 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
                         appendUniqueComments(filtered)
                     }
                 }
+                let didAppendComments =
+                    replacesExistingComments ? !filteredPageComments.isEmpty : comments.count > previousCount
+                let willSkipEmptyPage = CommentRootPaginationPolicy.shouldSkipEmptyPage(
+                    didAppend: didAppendComments, isEnd: continuation.isEnd,
+                    next: continuation.next, previous: previousCursor, remaining: remainingEmptyPageSkips)
+                if replacesExistingComments && (!filteredPageComments.isEmpty || !willSkipEmptyPage) {
+                    comments = filteredPageComments.uniqueByCommentID()
+                    commentRefreshGeneration &+= 1
+                }
                 if isInitialPage {
                     schedulePinnedLotteryDynamicVerificationIfNeeded(for: filteredPageComments, generation: generation)
                     scheduleCommentMediaPrefetch(for: filteredPageComments)
                 }
                 if let pageFoldCard = page.foldCard { foldCard = pageFoldCard } else if isInitialPage { foldCard = nil }
-                let continuation = CommentRootPaginationPolicy.cursor(after: page)
                 commentsEnd = continuation.isEnd
                 cursor = continuation.next
                 state = .loaded
                 loadMoreState = .idle
-                let didAppendComments =
-                    replacesExistingComments ? !filteredPageComments.isEmpty : comments.count > previousCount
-                guard
-                    CommentRootPaginationPolicy.shouldSkipEmptyPage(didAppend: didAppendComments, isEnd: commentsEnd,
-                        next: cursor, previous: previousCursor, remaining: remainingEmptyPageSkips)
-                else {
+                guard willSkipEmptyPage else {
                     if !commentsEnd, cursor.isEmpty || !didAppendComments {
                         if cursor.isEmpty { cursor = previousCursor }
                         loadMoreState = .failed("暂未加载到更多评论，轻点继续")
@@ -1006,52 +1007,9 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
     }
     private func scheduleCommentMediaPrefetch(for incomingComments: [Comment]) {
         guard !incomingComments.isEmpty else { return }
-        let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        let avatarPixelSize = CommentMediaThumbnailSizing.avatarPixelSize
-        let commentLimit = 6
-        let emoteLimit = conservative ? 6 : 10
-        var seenAvatars = Set<String>()
-        var avatarSources: [RemoteImageSource] = []
-        var seenEmotes = Set<String>()
-        var emoteURLs: [URL] = []
-        func collect(from comment: Comment) {
-            if avatarSources.count < commentLimit,
-                let rawAvatar = comment.member?.avatar?.normalizedBiliURL(),
-                seenAvatars.insert(rawAvatar).inserted,
-                let source = CommentMediaThumbnailSizing.avatarSource(from: rawAvatar)
-            {
-                avatarSources.append(source)
-            }
-            if emoteURLs.count < emoteLimit, let emotes = comment.content?.emotes {
-                for emote in emotes.values {
-                    guard emoteURLs.count < emoteLimit,
-                        let rawURL = emote.displayURL,
-                        seenEmotes.insert(rawURL).inserted,
-                        let url = URL(string: rawURL)
-                    else { continue }
-                    emoteURLs.append(url)
-                }
-            }
-        }
-        for comment in incomingComments.prefix(commentLimit) {
-            collect(from: comment)
-            for preview in (comment.replies ?? []).prefix(2) { collect(from: preview) }
-        }
-        guard !avatarSources.isEmpty || !emoteURLs.isEmpty else { return }
-        let concurrency = conservative ? 2 : 3
         commentMediaPrefetchTask?.cancel()
-        commentMediaPrefetchTask = Task(priority: .utility) {
-            async let avatarsTask: Void = {
-                guard !avatarSources.isEmpty else { return }
-                await RemoteImageCache.shared.prefetch(
-                    avatarSources, targetPixelSize: avatarPixelSize, maximumConcurrentLoads: concurrency)
-            }()
-            async let emotesTask: Void = {
-                guard !emoteURLs.isEmpty else { return }
-                await BiliEmoteImageStore.shared.prefetch(emoteURLs, maximumConcurrentLoads: concurrency)
-            }()
-            _ = await (avatarsTask, emotesTask)
-        }
+        commentMediaPrefetchTask = CommentMediaPrefetcher.makePrefetchTask(
+            for: incomingComments, includesPictures: false)
     }
     private nonisolated static func prepareCommentBatch(
         from pageComments: [Comment], existingIDs: Set<Int>, policy: BiliCommentFilterPolicy
@@ -1164,9 +1122,11 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
     func hydrateReplyPreviewsIfNeeded(for comment: Comment) {
         let latestComment = comments.first(where: { $0.id == comment.id }) ?? comment
         let embeddedCount = latestComment.replies?.count ?? 0
+        let visibleCount = CommentInlineReplyExpandPolicy.effectiveReplyCount(
+            reportedReplyCount: latestComment.replyCount, embeddedReplyCount: embeddedCount)
         guard
             CommentInlineReplyExpandPolicy.needsPreviewHydration(
-                embeddedReplyCount: embeddedCount, visibleReplyCount: latestComment.replyCount ?? embeddedCount,
+                embeddedReplyCount: embeddedCount, visibleReplyCount: visibleCount,
                 threshold: api.libraryStore.commentInlineReplyExpandThreshold)
         else { return }
         let currentGeneration = loadGeneration

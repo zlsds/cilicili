@@ -13,12 +13,16 @@ struct MineView: View {
     let hasBackButton: Bool
     let onOpenRoute: (MineOverlayRoute) -> Void
     @State private var loginSheet: LoginSheet?
+    @State private var isSearching = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var titleState = FeedChromeTitleState()
     @State private var loadedMainAccountCredentialVersion: Int?
     @State private var loadedHistoryAccountCredentialVersion: Int?
     @State private var loadedInteractionAccountCredentialVersion: Int?
     var body: some View {
+        let usesNativePhoneSearchBar = UIDevice.current.userInterfaceIdiom != .pad
+        let showsFloatingTitle =
+            isRootTabContent && usesNativePhoneSearchBar && !isSearching && !isSearchFocused.wrappedValue
         Group {
             if let viewModel = holder.viewModel, let accountMessageViewModel = holder.accountMessageViewModel {
                 if UIDevice.current.userInterfaceIdiom == .pad {
@@ -36,8 +40,12 @@ struct MineView: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(.systemBackground))
             .duoCoverFullWidthContainer().rootFloatingFeedTitle(
                 AppTab.mine.title, state: titleState, accessibilityID: "mine.feed.title",
-                isEnabled: isRootTabContent && UIDevice.current.userInterfaceIdiom != .pad
-            ).toolbarVisibility(.visible, for: .navigationBar).toolbarTitleDisplayMode(.inline).sheet(item: $loginSheet) {
+                isEnabled: showsFloatingTitle, hasAttachedTopSearchBar: usesNativePhoneSearchBar
+            ).onChange(of: hasBackButton) { _, hasBack in
+                if hasBack {
+                    isSearching = false
+                }
+            }.toolbarVisibility(.visible, for: .navigationBar).toolbarTitleDisplayMode(.inline).sheet(item: $loginSheet) {
             sheet in
             if let viewModel = holder.viewModel {
                 switch sheet {
@@ -142,7 +150,8 @@ struct MineView: View {
             onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: routeAction ?? onOpenRoute,
             searchText: $searchText, isSearchFocused: isSearchFocused,
             titleState: tracksFloatingTitle ? titleState : nil,
-            usesNativeSearchBar: usesNativeSearchBar
+            usesNativeSearchBar: usesNativeSearchBar,
+            isSearching: usesNativeSearchBar ? $isSearching : nil
         ).task(
             id: MineAccountRefreshTaskID(
                 mainCredentialVersion: sessionStore.playbackCredentialVersion,
@@ -322,6 +331,7 @@ struct MineContentView: View {
     var isSearchFocused: FocusState<Bool>.Binding
     var titleState: FeedChromeTitleState? = nil
     var usesNativeSearchBar: Bool = true
+    var isSearching: Binding<Bool>? = nil
     @State private var isConfirmingLogout = false
     @State private var selectedRelationKind: MineAccountRelationKind?
     var body: some View {
@@ -358,9 +368,15 @@ struct MineContentView: View {
                 .navigationHistoryTitle(kind.title)
             }
         if usesNativeSearchBar {
-            formContent
-                .searchable(text: $searchText, prompt: "搜索设置与功能")
-                .searchFocused(isSearchFocused)
+            if let isSearching {
+                formContent
+                    .searchable(text: $searchText, isPresented: isSearching, prompt: "搜索设置与功能")
+                    .searchFocused(isSearchFocused)
+            } else {
+                formContent
+                    .searchable(text: $searchText, prompt: "搜索设置与功能")
+                    .searchFocused(isSearchFocused)
+            }
         } else {
             formContent
         }
@@ -807,6 +823,7 @@ struct MineLoggedInHeaderView: View {
 struct MineLoginPanelView: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let message: String
     let onQRCodeLogin: () -> Void
     let onSMSLogin: () -> Void
@@ -816,7 +833,8 @@ struct MineLoginPanelView: View {
             Image(systemName: "person.crop.circle.badge.checkmark").font(.system(size: 38, weight: .semibold))
                 .foregroundStyle(appTintColor).accessibilityHidden(true)
             Text(message.isEmpty ? "登录账号以同步推荐、动态与观看记录。" : message).font(.footnote)
-                .foregroundStyle(.secondary).multilineTextAlignment(.center).lineLimit(2)
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             VStack(spacing: 9) {
                 loginButton(
                     "短信验证码登录", subtitle: "更适合 App 端个性化推荐", badge: "推荐", systemImage: "message.badge",
@@ -850,29 +868,55 @@ struct MineLoginPanelView: View {
     ) -> some View {
         let isProminent = badgeTone == .prominent
         let radius = MinePresentationPolicy.loginCardCornerRadius
+        let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
         return Button {
             Haptics.light()
             action()
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: systemImage).font(.title3.weight(.semibold)).foregroundStyle(tint).frame(width: 24)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+            Group {
+                if isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: systemImage).font(.title3.weight(.semibold)).foregroundStyle(tint)
+                                .accessibilityHidden(true)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary).accessibilityHidden(true)
+                        }
                         Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                            .lineLimit(1).minimumScaleFactor(0.85)
+                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                         if let badge {
                             Text(badge).font(.caption2.weight(.semibold)).foregroundStyle(badgeForeground(for: badgeTone))
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Capsule().fill(badgeBackground(for: badgeTone)))
                                 .fixedSize()
                         }
+                        Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                } else {
+                    HStack(spacing: 10) {
+                        Image(systemName: systemImage).font(.title3.weight(.semibold)).foregroundStyle(tint)
+                            .frame(minWidth: 24).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                                    .lineLimit(1).minimumScaleFactor(0.85)
+                                if let badge {
+                                    Text(badge).font(.caption2.weight(.semibold))
+                                        .foregroundStyle(badgeForeground(for: badgeTone))
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(Capsule().fill(badgeBackground(for: badgeTone)))
+                                        .fixedSize()
+                                }
+                            }
+                            Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
                 }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                    .accessibilityHidden(true)
             }.padding(.horizontal, 12).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, minHeight: MinePresentationPolicy.minimumInteractiveHitHeight, alignment: .leading)
                 .background(

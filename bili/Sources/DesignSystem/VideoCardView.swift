@@ -1,7 +1,8 @@
 import SwiftUI
 
 nonisolated struct VideoCardDisplayModel: Identifiable, Equatable {
-    let id, title, authorName, viewText, durationText, publishTimeText, recommendReasonText, metadataSummaryText: String
+    let id, title, authorName, viewText, durationText, publishTimeText, compactPublishTimeText, recommendReasonText,
+        metadataSummaryText: String
     let coverURL, largeCoverURL, sourceCoverURL: URL?
     let avatarURLString: String?
     let coverAspectRatio: CGFloat
@@ -12,6 +13,7 @@ nonisolated struct VideoCardDisplayModel: Identifiable, Equatable {
         viewText = BiliFormatters.compactCount(video.stat?.view)
         durationText = BiliFormatters.duration(video.duration)
         publishTimeText = BiliFormatters.relativeTime(video.pubdate)
+        compactPublishTimeText = BiliFormatters.compactRelativeTime(video.pubdate)
         recommendReasonText = video.recommendReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         metadataSummaryText = [
             recommendReasonText, authorName, viewText.isEmpty ? "" : "\(viewText)次观看", publishTimeText,
@@ -77,17 +79,17 @@ struct VideoCardTextStack: View {
                         }
                     }
                 } else {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         if showsAuthorIdentity {
                             authorLeadingGlyph
                             Text(display.authorName).appTypography(.homeCardAuthor, fallback: .caption.weight(.medium))
-                                .foregroundStyle(CommentPalette.authorName).lineLimit(1)
+                                .foregroundStyle(CommentPalette.authorName).lineLimit(1).layoutPriority(1)
                         }
-                        if showsPublishTimeInAuthorRow, !display.publishTimeText.isEmpty {
-                            if showsAuthorIdentity { Spacer(minLength: 6) }
-                            Text(display.publishTimeText).appTypography(.homeCardMeta, fallback: .caption)
+                        if showsPublishTimeInAuthorRow, !display.compactPublishTimeText.isEmpty {
+                            if showsAuthorIdentity { Spacer(minLength: 4) }
+                            Text(display.compactPublishTimeText).appTypography(.homeCardMeta, fallback: .caption)
                                 .monospacedDigit().foregroundStyle(CommentPalette.secondaryMeta).lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                                .minimumScaleFactor(0.8).fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }

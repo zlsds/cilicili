@@ -192,24 +192,26 @@ struct LiveDanmakuOverlaySnapshot: Equatable {
     }
 }
 
-@MainActor final class LiveDanmakuOverlayState: ObservableObject {
-    @Published private(set) var snapshot: LiveDanmakuOverlaySnapshot
-    private let store: LiveDanmakuRenderStore
-    private let rotationState: LiveRotationSurfaceAlignmentState
+@MainActor class DeferredLiveSnapshotState<Snapshot: Equatable>: ObservableObject {
+    @Published private(set) var snapshot: Snapshot
+    private let makeSnapshot: () -> Snapshot
+    private let onDeferred: () -> Void
+    private let onFlush: () -> Void
     private var cancellables = Set<AnyCancellable>()
     private var publishTask: Task<Void, Never>?
     private var defersUpdates = false
     private var hasDeferredSnapshotUpdate = false
-    init(store: LiveDanmakuRenderStore, rotationState: LiveRotationSurfaceAlignmentState) {
-        self.store = store
-        self.rotationState = rotationState
-        self.snapshot = LiveDanmakuOverlaySnapshot(store: store)
-        Publishers.MergeMany(
-            store.$itemsRevision.map { _ in () }.eraseToAnyPublisher(),
-            store.$playbackTime.map { _ in () }.eraseToAnyPublisher(),
-            store.$isEnabled.map { _ in () }.eraseToAnyPublisher(),
-            store.$settings.map { _ in () }.eraseToAnyPublisher()
-        ).sink { [weak self] in self?.schedulePublish() }.store(in: &cancellables)
+    init(
+        makeSnapshot: @escaping () -> Snapshot,
+        triggers: [AnyPublisher<Void, Never>],
+        onDeferred: @escaping () -> Void,
+        onFlush: @escaping () -> Void
+    ) {
+        self.makeSnapshot = makeSnapshot
+        self.onDeferred = onDeferred
+        self.onFlush = onFlush
+        self.snapshot = makeSnapshot()
+        Publishers.MergeMany(triggers).sink { [weak self] in self?.schedulePublish() }.store(in: &cancellables)
     }
     deinit { publishTask?.cancel() }
     func setUpdatesDeferred(_ deferred: Bool) {
@@ -224,7 +226,8 @@ struct LiveDanmakuOverlaySnapshot: Equatable {
     private func schedulePublish() {
         if defersUpdates {
             markDeferredSnapshotUpdateIfNeeded()
-            return }
+            return
+        }
         guard publishTask == nil else { return }
         publishTask = Task { @MainActor [weak self] in
             await Task.yield()
@@ -234,22 +237,40 @@ struct LiveDanmakuOverlaySnapshot: Equatable {
         }
     }
     private func publishCurrentSnapshot() {
-        let nextSnapshot = LiveDanmakuOverlaySnapshot(store: store)
+        let nextSnapshot = makeSnapshot()
         guard nextSnapshot != snapshot else {
             hasDeferredSnapshotUpdate = false
-            return }
+            return
+        }
         if defersUpdates {
             markDeferredSnapshotUpdateIfNeeded()
-            return }
+            return
+        }
         let hadDeferred = hasDeferredSnapshotUpdate
         hasDeferredSnapshotUpdate = false
         snapshot = nextSnapshot
-        if hadDeferred { rotationState.recordOverlayFlush() }
+        if hadDeferred { onFlush() }
     }
     private func markDeferredSnapshotUpdateIfNeeded() {
         guard !hasDeferredSnapshotUpdate else { return }
         hasDeferredSnapshotUpdate = true
-        rotationState.recordOverlayDeferred()
+        onDeferred()
+    }
+}
+
+@MainActor final class LiveDanmakuOverlayState: DeferredLiveSnapshotState<LiveDanmakuOverlaySnapshot> {
+    init(store: LiveDanmakuRenderStore, rotationState: LiveRotationSurfaceAlignmentState) {
+        super.init(
+            makeSnapshot: { LiveDanmakuOverlaySnapshot(store: store) },
+            triggers: [
+                store.$itemsRevision.map { _ in () }.eraseToAnyPublisher(),
+                store.$playbackTime.map { _ in () }.eraseToAnyPublisher(),
+                store.$isEnabled.map { _ in () }.eraseToAnyPublisher(),
+                store.$settings.map { _ in () }.eraseToAnyPublisher(),
+            ],
+            onDeferred: { rotationState.recordOverlayDeferred() },
+            onFlush: { rotationState.recordOverlayFlush() }
+        )
     }
 }
 

@@ -56,7 +56,6 @@ final class Build1154AudioStartupP1Tests: XCTestCase {
             state.reduceExperimentalRelay(.submit(status: 0), id: cmdID, now: loadTime + 0.11, current: owner, mediaMatches: true),
             .wait)
         XCTAssertTrue(state.hasInFlightExperimentalRelay)
-        XCTAssertTrue(state.hasUnacceptedExperimentalRelayActivity)
 
         let seekA = SharedPendingLocalAudioSeek(generation: 11, seekEpoch: 1, target: 15.0, keyframesOnly: true)
         let seekB = SharedPendingLocalAudioSeek(generation: 11, seekEpoch: 2, target: 30.0, keyframesOnly: false)

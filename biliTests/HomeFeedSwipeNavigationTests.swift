@@ -281,21 +281,6 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
             await Task.yield()
         }
         XCTAssertFalse(switcher.isSwitchInFlight)
-
-        // Explicit cancel resets immediately and stale task exit does not affect a later switch.
-        var thirdResume: CheckedContinuation<Void, Never>?
-        switcher.startSwitchTask {
-            await withCheckedContinuation { thirdResume = $0 }
-        }
-        XCTAssertTrue(switcher.isSwitchInFlight)
-        while thirdResume == nil {
-            await Task.yield()
-        }
-        switcher.cancelActiveSwitch()
-        XCTAssertFalse(switcher.isSwitchInFlight)
-        thirdResume?.resume()
-        await Task.yield()
-        XCTAssertFalse(switcher.isSwitchInFlight)
     }
 
     @MainActor func testLiveBusySwiftUIRefreshRapidReverseSwitchInertiaAndMidGestureRootOrSettingsGuards() {
@@ -358,7 +343,7 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
 
         // 4. Once switch settles, mid-gesture root loss (tab/nav push) blocks commit before selectPage.
         isSwitchInFlight = false
-        let probe = HomeFeedHorizontalSwipeBridge.ProbeView()
+        let probe = ScrollViewHierarchyProbeView()
         scrollView.addSubview(probe)
         coordinator.update(configuration: makeConfig(), probeView: probe)
         stubPan.stubTranslation = CGPoint(x: 20, y: 0)

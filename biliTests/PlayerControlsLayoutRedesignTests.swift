@@ -153,12 +153,10 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
             XCTAssertFalse(spec.showsDanmakuCompose, "1B moves compose out of cramped inline bar")
             XCTAssertFalse(spec.showsInlineSubtitleButton, "1B moves CC out of cramped inline bar")
             XCTAssertFalse(spec.showsInlineSpeed, "1B moves speed out of cramped inline bar")
-            XCTAssertFalse(spec.showsTopLeadingFullscreenClose)
             XCTAssertTrue(spec.showsTopTrailingMiniPlayerButton)
             XCTAssertTrue(spec.showsTopTrailingCastButton)
             XCTAssertTrue(spec.showsTopTrailingMoreButton)
             XCTAssertFalse(spec.showsTopTrailingListenButton)
-            XCTAssertFalse(spec.usesGlassForNonInteractiveStatus, "2A strips glass from non-interactive status")
         }
     }
 
@@ -289,7 +287,6 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
             hasMiniPlayerAction: true
         )
         XCTAssertEqual(spec.mode, .landscapeFullscreen)
-        XCTAssertTrue(spec.showsTopLeadingFullscreenClose, "iPhone fullscreen shows leading X close button")
         XCTAssertTrue(spec.showsDanmakuToggle)
         XCTAssertTrue(spec.showsDanmakuCompose)
         XCTAssertTrue(spec.showsInlineSubtitleButton)
@@ -299,7 +296,6 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
         XCTAssertTrue(spec.showsTopTrailingCastButton)
         XCTAssertTrue(spec.showsTopTrailingMoreButton)
         XCTAssertFalse(spec.showsTopTrailingListenButton)
-        XCTAssertFalse(spec.usesGlassForNonInteractiveStatus)
     }
 
     func testIPadEmbeddedWideUses3AWideEmbeddedLayout() {
@@ -315,7 +311,6 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
                 hasMiniPlayerAction: true
             )
             XCTAssertEqual(spec.mode, .wideEmbedded, "width=\(width)")
-            XCTAssertFalse(spec.showsTopLeadingFullscreenClose, "iPad uses chevron back button")
             XCTAssertTrue(spec.showsDanmakuToggle)
             XCTAssertTrue(spec.showsDanmakuCompose)
             XCTAssertTrue(spec.showsInlineSubtitleButton)
@@ -325,7 +320,6 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
             XCTAssertTrue(spec.showsTopTrailingMiniPlayerButton)
             XCTAssertTrue(spec.showsTopTrailingCastButton)
             XCTAssertTrue(spec.showsTopTrailingMoreButton)
-            XCTAssertFalse(spec.usesGlassForNonInteractiveStatus)
         }
     }
 
@@ -342,7 +336,6 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
                 hasMiniPlayerAction: true
             )
             XCTAssertEqual(spec.mode, .landscapeFullscreen, "width=\(width)")
-            XCTAssertFalse(spec.showsTopLeadingFullscreenClose, "iPad fullscreen keeps chevron back/exit button")
             XCTAssertTrue(spec.showsDanmakuToggle)
             XCTAssertTrue(spec.showsDanmakuCompose)
             XCTAssertTrue(spec.showsInlineSubtitleButton)
@@ -352,7 +345,6 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
             XCTAssertFalse(spec.showsTopTrailingMiniPlayerButton)
             XCTAssertTrue(spec.showsTopTrailingCastButton)
             XCTAssertTrue(spec.showsTopTrailingMoreButton)
-            XCTAssertFalse(spec.usesGlassForNonInteractiveStatus)
         }
     }
 
@@ -485,7 +477,9 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
         }
         XCTAssertTrue(PlayerNativeControlMetrics.shouldAlignWideLandscapeFullscreen(containerWidth: 0,
             isLandscapeFullscreen: true, isRegularWidth: true, isPad: true))
-        // Preserve compact phone fullscreen, portrait full-screen/feed, audio, live and desktop defaults.
+        XCTAssertTrue(PlayerNativeControlMetrics.shouldAlignWideLandscapeFullscreen(containerWidth: 834,
+            isLandscapeFullscreen: false, isRegularWidth: true, isPad: true, isPortraitFullscreen: true))
+        // Preserve compact phone fullscreen, non-fullscreen, audio, live and desktop defaults.
         XCTAssertFalse(PlayerNativeControlMetrics.shouldAlignWideLandscapeFullscreen(containerWidth: 956,
             isLandscapeFullscreen: true, isRegularWidth: false, isPad: false))
         XCTAssertFalse(PlayerNativeControlMetrics.shouldAlignWideLandscapeFullscreen(containerWidth: 1024,
@@ -499,7 +493,7 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
                 alignsWideLandscapeFullscreen: true)
             XCTAssertFalse(metrics.alignsEmbeddedTransportToContainer)
             XCTAssertNil(metrics.embeddedTransportContentWidth)
-            XCTAssertEqual(metrics.maxChromeWidth, 960)
+            XCTAssertNil(metrics.maxChromeWidth)
         }
     }
 }

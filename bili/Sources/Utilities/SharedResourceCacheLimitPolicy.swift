@@ -44,6 +44,7 @@ nonisolated struct ResourceCacheCategoryBreakdown: Equatable, Sendable {
 nonisolated enum ResourceCacheByteFormatter {
     static func bytes(_ bytes: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+            .replacingOccurrences(of: " ", with: "\u{00A0}")
     }
     static func megabytes(_ megabytes: Int) -> String { bytes(megabytes * 1024 * 1024) }
 }

@@ -126,27 +126,6 @@ import XCTest
         XCTAssertEqual(VideoDetailActionCountFormatter.badgeText(for: 1_286_000), "1.2m")
         XCTAssertEqual(VideoDetailActionCountFormatter.badgeText(for: 12_000_000), "12m")
 
-        for width in [CGFloat(342), 358, 370, 408, 596, 768] {
-            let capsuleLayout = VideoDetailActionCapsuleStripLayout(contentWidth: width)
-            XCTAssertEqual(capsuleLayout.avatarWidth, 44, accuracy: 0.001)
-            XCTAssertEqual(capsuleLayout.capsuleWidth, 78, accuracy: 0.001, "常规与宽屏下胶囊长度应固定一致为 78pt")
-            XCTAssertEqual(
-                VideoDetailActionCapsuleStripLayout.capsuleVisualHeight,
-                capsuleLayout.avatarWidth,
-                accuracy: 0.001,
-                "胶囊视觉高度必须与 44pt 头像按钮高度完全一致"
-            )
-            XCTAssertEqual(capsuleLayout.moreWidth, 44, accuracy: 0.001, "更多圆钮直径应与 44pt 头像及胶囊高度一致")
-            let expectedSpacing = (width - 44 - 78 * 3 - 44) / 4
-            XCTAssertEqual(capsuleLayout.itemSpacing, expectedSpacing, accuracy: 0.001, "五个按钮之间的四段间距必须严格相等")
-            XCTAssertEqual(capsuleLayout.contentGroupWidth, width, accuracy: 0.001)
-        }
-        for narrowWidth in [CGFloat(160), 280] {
-            let narrowLayout = VideoDetailActionCapsuleStripLayout(contentWidth: narrowWidth)
-            XCTAssertLessThanOrEqual(narrowLayout.contentGroupWidth, narrowWidth + 0.001)
-            XCTAssertGreaterThan(narrowLayout.capsuleWidth, 0)
-        }
-
         let baseStat = VideoStat(view: 1000, danmaku: 5, reply: 8, like: 12, coin: 0, favorite: 3)
         let seed = VideoItem(
             bvid: "BV1TestCount", aid: 1001, title: "计数测试", pic: nil, desc: nil, duration: 60, pubdate: nil,

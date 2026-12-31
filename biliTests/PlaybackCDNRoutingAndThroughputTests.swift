@@ -259,8 +259,8 @@ final class PlaybackCDNRoutingAndThroughputTests: XCTestCase {
         XCTAssertEqual(Set(grouped), Set(PlaybackCDNPreference.allCases))
         XCTAssertEqual(grouped.count, PlaybackCDNPreference.allCases.count)
         XCTAssertTrue(
-            PlaybackCDNPreference.quickProbeCandidates.count < PlaybackCDNPreference.manualProbeCandidates.count)
-        XCTAssertTrue(PlaybackCDNPreference.domesticProbeCandidates.allSatisfy { !$0.isOverseas })
+            PlaybackCDNPreference.domesticProbeCandidates.count < PlaybackCDNPreference.manualProbeCandidates.count)
+        XCTAssertTrue(PlaybackCDNPreference.domesticProbeCandidates.allSatisfy { $0.group != .overseas })
     }
     private func makeMediaURL(
         scheme: String = "https", hostLabels: [String], port: Int? = nil, path: String, percentEncodedQuery: String? = nil

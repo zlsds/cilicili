@@ -77,7 +77,8 @@ nonisolated struct VideoDetailCommentDisplayModel: Equatable, Sendable {
         isUpReplied = comment.isUpReplied
         replyPreviews = Array(
             (comment.replies ?? []).prefix(CommentInlineReplyExpandPolicy.maximumEmbeddedPreviewCount))
-        visibleReplyCount = comment.replyCount ?? comment.replies?.count ?? 0
+        visibleReplyCount = CommentInlineReplyExpandPolicy.effectiveReplyCount(
+            reportedReplyCount: comment.replyCount, embeddedReplyCount: comment.replies?.count ?? 0)
         pictures = comment.content?.pictures ?? []
     }
     nonisolated func isVideoUploader(ownerMID: Int?) -> Bool {
@@ -156,6 +157,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
     var replyCountText: String?
     var inputDisable: Bool
     var inputDisableText: String?
+    var commentRefreshGeneration: Int
     private(set) var commentsSignature: VideoDetailCommentListSignature
     // A separately constructed snapshot must never look like an append, even after deferral.
     private(set) var nonAppendGeneration = UUID()
@@ -174,6 +176,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
             && lhs.replyCountText == rhs.replyCountText
             && lhs.inputDisable == rhs.inputDisable
             && lhs.inputDisableText == rhs.inputDisableText
+            && lhs.commentRefreshGeneration == rhs.commentRefreshGeneration
             && lhs.commentsSignature == rhs.commentsSignature
     }
     var shouldShowEmptyCommentsState: Bool {
@@ -188,7 +191,8 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
         loadMoreState: LoadingState = .idle, selectedSort: CommentSort = .hot, didCompleteInitialLoad: Bool = false,
         hasMoreComments: Bool = false, foldCard: CommentFoldCard? = nil, isLoadingFoldedComments: Bool = false,
         isRefreshingComments: Bool = false,
-        replyCountText: String? = nil, inputDisable: Bool = false, inputDisableText: String? = nil
+        replyCountText: String? = nil, inputDisable: Bool = false, inputDisableText: String? = nil,
+        commentRefreshGeneration: Int = 0
     ) {
         self.detail = detail
         self.comments = comments
@@ -205,6 +209,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
         self.replyCountText = replyCountText ?? Self.makeReplyCountText(detail: detail)
         self.inputDisable = inputDisable
         self.inputDisableText = inputDisableText
+        self.commentRefreshGeneration = commentRefreshGeneration
     }
     var changeSignature: VideoDetailCommentsRenderChangeSignature {
         VideoDetailCommentsRenderChangeSignature(
@@ -214,7 +219,8 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
             didCompleteInitialLoad: didCompleteInitialLoad, hasMoreComments: hasMoreComments, foldCard: foldCard,
             isLoadingFoldedComments: isLoadingFoldedComments, isRefreshingComments: isRefreshingComments,
             replyCountText: replyCountText,
-            inputDisable: inputDisable, inputDisableText: inputDisableText)
+            inputDisable: inputDisable, inputDisableText: inputDisableText,
+            commentRefreshGeneration: commentRefreshGeneration)
     }
     mutating func setComments(_ newComments: [Comment]) {
         if comments.count == newComments.count,
@@ -661,6 +667,7 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     let replyCountText: String?
     let inputDisable: Bool
     let inputDisableText: String?
+    let commentRefreshGeneration: Int
 }
 
 @MainActor final class VideoDetailCommentsRenderStore: ObservableObject {
@@ -683,6 +690,7 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     var replyCountText: String? { snapshot.replyCountText }
     var inputDisable: Bool { snapshot.inputDisable }
     var inputDisableText: String? { snapshot.inputDisableText }
+    var commentRefreshGeneration: Int { snapshot.commentRefreshGeneration }
     func commentsLoadTaskID(autoLoads: Bool) -> String {
         [
             detail?.aid.map(String.init) ?? "aid-", detail?.bvid ?? "",
@@ -1587,6 +1595,7 @@ extension VideoDetailViewModel {
         let allComments = commentListState.comments
         commentsRenderStore.updateSnapshot { snapshot in
             if isInitialPage {
+                snapshot.commentRefreshGeneration &+= 1
                 if allComments.count == addedComments.count {
                     if let preparedDisplayItems, let preparedSignatures {
                         snapshot.setComments([])
@@ -1806,7 +1815,8 @@ extension VideoDetailViewModel {
         let threshold = libraryStore.commentInlineReplyExpandThreshold
         let latestComment = comments.first(where: { $0.id == comment.id }) ?? comment
         let embeddedCount = latestComment.replies?.count ?? 0
-        let visibleCount = latestComment.replyCount ?? embeddedCount
+        let visibleCount = CommentInlineReplyExpandPolicy.effectiveReplyCount(
+            reportedReplyCount: latestComment.replyCount, embeddedReplyCount: embeddedCount)
         guard
             CommentInlineReplyExpandPolicy.needsPreviewHydration(
                 embeddedReplyCount: embeddedCount, visibleReplyCount: visibleCount, threshold: threshold)
@@ -2149,6 +2159,7 @@ extension VideoDetailViewModel {
         }
     }
     private func resetCommentListStateWithoutPublishing(clearsSubjectControl: Bool = false) {
+        replyPreviewHydrator.reset()
         commentMediaPrefetchTask?.cancel()
         commentMediaPrefetchTask = nil
         commentListState.needsMediaPrefetchOnVisible = false
@@ -2317,73 +2328,9 @@ extension VideoDetailViewModel {
             return
         }
         commentListState.needsMediaPrefetchOnVisible = false
-        let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        let avatarPixelSize = CommentMediaThumbnailSizing.avatarPixelSize
-        let picturePixelSize = CommentMediaThumbnailSizing.pictureTargetPixelSize(usesCompactImages: conservative)
-        let commentLimit = 6
-        let pictureLimit = 2
-        let emoteLimit = conservative ? 6 : 10
-        var seenAvatars = Set<String>()
-        var avatarSources: [RemoteImageSource] = []
-        var seenEmotes = Set<String>()
-        var emoteURLs: [URL] = []
-        var seenPictures = Set<String>()
-        var pictureSources: [RemoteImageSource] = []
-        func collect(from comment: Comment) {
-            if avatarSources.count < commentLimit,
-                let rawAvatar = comment.member?.avatar?.normalizedBiliURL(),
-                seenAvatars.insert(rawAvatar).inserted,
-                let source = CommentMediaThumbnailSizing.avatarSource(from: rawAvatar)
-            {
-                avatarSources.append(source)
-            }
-            if emoteURLs.count < emoteLimit, let emotes = comment.content?.emotes {
-                for emote in emotes.values {
-                    guard emoteURLs.count < emoteLimit,
-                        let rawURL = emote.displayURL,
-                        seenEmotes.insert(rawURL).inserted,
-                        let url = URL(string: rawURL)
-                    else { continue }
-                    emoteURLs.append(url)
-                }
-            }
-            if pictureSources.count < pictureLimit, let pictures = comment.content?.pictures {
-                for picture in pictures {
-                    guard pictureSources.count < pictureLimit else { break }
-                    let rawPic = picture.url.normalizedBiliURL()
-                    guard seenPictures.insert(rawPic).inserted,
-                        let source = CommentMediaThumbnailSizing.pictureSource(
-                            from: rawPic, usesCompactImages: conservative)
-                    else { continue }
-                    pictureSources.append(source)
-                }
-            }
-        }
-        for comment in incomingComments.prefix(commentLimit) {
-            collect(from: comment)
-            for preview in (comment.replies ?? []).prefix(2) { collect(from: preview) }
-        }
-        guard !avatarSources.isEmpty || !emoteURLs.isEmpty || !pictureSources.isEmpty else { return }
-        let concurrency = conservative ? 2 : 3
-        let pictureConcurrency = conservative ? 1 : 2
         commentMediaPrefetchTask?.cancel()
-        commentMediaPrefetchTask = Task(priority: .utility) {
-            async let avatarsTask: Void = {
-                guard !avatarSources.isEmpty else { return }
-                await RemoteImageCache.shared.prefetch(
-                    avatarSources, targetPixelSize: avatarPixelSize, maximumConcurrentLoads: concurrency)
-            }()
-            async let emotesTask: Void = {
-                guard !emoteURLs.isEmpty else { return }
-                await BiliEmoteImageStore.shared.prefetch(emoteURLs, maximumConcurrentLoads: concurrency)
-            }()
-            async let picturesTask: Void = {
-                guard !pictureSources.isEmpty else { return }
-                await RemoteImageCache.shared.prefetch(
-                    pictureSources, targetPixelSize: picturePixelSize, maximumConcurrentLoads: pictureConcurrency)
-            }()
-            _ = await (avatarsTask, emotesTask, picturesTask)
-        }
+        commentMediaPrefetchTask = CommentMediaPrefetcher.makePrefetchTask(
+            for: incomingComments, includesPictures: true)
     }
 }
 

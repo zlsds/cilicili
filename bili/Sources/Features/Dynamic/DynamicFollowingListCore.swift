@@ -290,11 +290,6 @@ nonisolated struct DynamicFollowingPaginationEngine: Equatable, Sendable {
             replacesExisting: false)
     }
 
-    func makePortalToken() -> DynamicFollowingPortalToken? {
-        guard isLoggedIn else { return nil }
-        return DynamicFollowingPortalToken(generation: generation, accountIdentityKey: accountIdentityKey)
-    }
-
     func isValid(_ token: DynamicFollowingRequestToken, currentAccountIdentityKey: String? = nil) -> Bool {
         guard isLoggedIn,
             token.generation == generation,

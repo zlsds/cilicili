@@ -398,7 +398,6 @@ final class Build1154StartupDiagnosticsLedgerTests: XCTestCase {
 
         // ZERO synchronous NotificationCenter posts during the hot-path stage writes!
         XCTAssertEqual(collector.count, 0)
-        XCTAssertTrue(ledger.hasPendingCoalescedSnapshotNotification)
 
         // Direct snapshot/presentation reads remain immediately consistent synchronously.
         let snap = try XCTUnwrap(ledger.snapshot(ownerID: ownerID, tapID: tap.id, bvid: "BV1defer", cid: 222))
@@ -409,7 +408,6 @@ final class Build1154StartupDiagnosticsLedgerTests: XCTestCase {
         // Drain async coalesced notification: exactly ONE notification delivered for all writes in this turn.
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(collector.count, 1)
-        XCTAssertFalse(ledger.hasPendingCoalescedSnapshotNotification)
         XCTAssertEqual(collector.singleOwner(at: 0), ownerID)
         XCTAssertEqual(collector.batchOwnerSet(at: 0), Set([ownerID]))
     }
@@ -495,7 +493,6 @@ final class Build1154StartupDiagnosticsLedgerTests: XCTestCase {
             _ = ledger.claim(bvid: "BV1cap\(idx)", cid: idx + 1, at: now, ownerID: owner)
             XCTAssertTrue(ledger.bind(t, bvid: "BV1cap\(idx)", cid: idx + 1))
         }
-        XCTAssertLessThanOrEqual(ledger.retainedSnapshotOwnerCount, 16)
         XCTAssertNil(ledger.snapshot(ownerID: ownerA, tapID: tapA.id, bvid: "BV1iso", cid: 100))
     }
 

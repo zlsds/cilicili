@@ -109,7 +109,6 @@ nonisolated enum VideoDetailUploaderSummaryPolicy {
 nonisolated enum VideoDetailNoticePresentationPolicy {
     static let standardDisplaySeconds: Double = 4.0
     static let assistiveDisplaySeconds: Double = 7.0
-    static let supportsTapToDismiss = true
     static let minimumNoticeHeight: CGFloat = 44
 
     static func displayDurationSeconds(isVoiceOverRunning: Bool, isSwitchControlRunning: Bool) -> Double {

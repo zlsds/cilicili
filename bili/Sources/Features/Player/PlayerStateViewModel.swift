@@ -464,8 +464,8 @@ enum PlayerNowPlayingPublicationPolicy {
         center.skipForwardCommand.preferredIntervals = [15]
         center.skipBackwardCommand.preferredIntervals = [15]
         registerCommand(center.playCommand) { $0.playFromUserInteraction() }
-        registerCommand(center.pauseCommand) { $0.pause() }
-        registerCommand(center.togglePlayPauseCommand) { $0.togglePlayback() }
+        registerCommand(center.pauseCommand) { $0.pause(source: "remotePause") }
+        registerCommand(center.togglePlayPauseCommand) { $0.togglePlayback(source: "remoteToggle") }
         registerCommand(center.skipForwardCommand) { $0.seek(by: 15) }
         registerCommand(center.skipBackwardCommand) { $0.seek(by: -15) }
         registerCommand(center.nextTrackCommand, isEnabled: false) { $0.requestNextTrack() }
@@ -1335,7 +1335,6 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private let durationHint: TimeInterval?
     private var resumeTime: TimeInterval
     @ObservationIgnored private var referenceHistoryBinding: MobileReferenceHistoryBinding?
-    var hasReferenceHistoryBinding: Bool { referenceHistoryBinding != nil }
     func configureReferenceHistory(_ coordinator: SharedReferenceHistoryCoordinator,
         catalog: DesktopCatalog, movie: Movie, cid: Int, mediaID: UUID, diagnosticsOwnerID: UUID? = nil,
         explicitResumeAuthorization: (@Sendable () -> Bool)? = nil, defaults: UserDefaults = .standard,
@@ -1844,15 +1843,18 @@ enum PlayerScrubInteractionSource: String, Sendable {
         timeObserver?.invalidate()
         let engine = engine
         Task { @MainActor in
-            engine.onPlaybackStateChange = nil
-            engine.onPlaybackIntentChange = nil
-            engine.onLoadingProgressChange = nil
-            engine.onFirstFrame = nil
-            engine.onExternalPlaybackActiveChange = nil
-            (engine as? MPVPlayerRenderingEngine)?.onAcceptedLocalAudioSeekRetired = nil
-            engine.stop()
-            engine.setViewModel(nil)
+            Self.detachAndStopEngine(engine)
         }
+    }
+    private static func detachAndStopEngine(_ engine: any PlayerRenderingEngine) {
+        engine.onPlaybackStateChange = nil
+        engine.onPlaybackIntentChange = nil
+        engine.onLoadingProgressChange = nil
+        engine.onFirstFrame = nil
+        engine.onExternalPlaybackActiveChange = nil
+        (engine as? MPVPlayerRenderingEngine)?.onAcceptedLocalAudioSeekRetired = nil
+        engine.stop()
+        engine.setViewModel(nil)
     }
     private func cancelPreparationAndStartupTasks() {
         mediaPreparationTask?.cancel()
@@ -2047,7 +2049,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         pauseForAudioRouteLoss()
     }
     private func pauseForAudioRouteLoss() {
-        pause()
+        pause(source: "audioRouteLoss")
         manualResumeRecoveryTiming = nil
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
         if let mpvEngine = engine as? MPVPlayerRenderingEngine {
@@ -2426,7 +2428,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isSwitchingAirPlayDirectStream = false
         engine.setExternalPlaybackAllowed(false)
         isExternalPlaybackActivePublished = engine.isExternalPlaybackActive
-        pause()
+        pause(source: "airPlayExit")
         if referencePlaybackContext != nil,isUsingAirPlayDirectStream {
             if !returnReferenceAirPlayToLocal(preservedIntent:false) {
                 airPlayDirectStreamErrorMessage="无法恢复原播放线路，请重试播放"
@@ -4907,7 +4909,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 "stage=audioSessionDeactivation audioDeactivationMs=\(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), milliseconds)) succeeded=\(succeeded) sampleID=\(sampleID)"
         )
     }
-    func pause() {
+    func pause(source: String = "unspecified") {
         invalidateReferenceHistoryResume()
         if !isTerminated, hasPresentedPlayback, engine.hasMedia, !isUserSeeking, wantsAutoplay || isPlaying {
             let pausedAt = CACurrentMediaTime()
@@ -4915,7 +4917,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             manualResumeRecoveryTiming = ManualResumeRecoveryTiming(
                 pausedAt: pausedAt, baselineRenderedVideoTime: baselineFrameTime)
             let baseline = baselineFrameTime.map { String(format: "%.3f", $0) } ?? "-"
-            recordManualResumeRecovery("stage=paused baselineFrame=\(baseline)")
+            recordManualResumeRecovery("stage=paused baselineFrame=\(baseline) source=\(source)")
         } else { manualResumeRecoveryTiming = nil }
         #if DEBUG
             if !isTerminated, hasPresentedPlayback, engine.hasMedia, !isUserSeeking, wantsAutoplay || isPlaying {
@@ -5236,14 +5238,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         onPictureInPictureDidStop = nil
         onPictureInPictureFailedToStart = nil
         onSponsorBlockSegmentSkipped = nil
-        engine.onPlaybackStateChange = nil
-        engine.onPlaybackIntentChange = nil
-        engine.onLoadingProgressChange = nil
-        engine.onFirstFrame = nil
-        engine.onExternalPlaybackActiveChange = nil
-        (engine as? MPVPlayerRenderingEngine)?.onAcceptedLocalAudioSeekRetired = nil
-        engine.stop()
-        engine.setViewModel(nil)
+        Self.detachAndStopEngine(engine)
         surfaceView?.detachPlayerSurface()
         surfaceReadinessResetTask?.cancel()
         surfaceReadinessResetTask = nil
@@ -5358,12 +5353,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if let elapsedMilliseconds { parts.append("elapsed=\(String(format: "%.0fms", elapsedMilliseconds))") }
         PlayerMetricsLog.record(.seek, metricsID: metricsID, title: title, message: parts.joined(separator: " "))
     }
-    @discardableResult func togglePlayback() -> Bool {
+    @discardableResult func togglePlayback(source: String = "unspecified") -> Bool {
         guard !isTerminated else { return false }
         let snapshot = engine.snapshot(durationHint: durationHint)
         let shouldPause = wantsAutoplay || isPlaying || (snapshot.isPlaying && playbackPhase != .paused)
         if shouldPause {
-            pause()
+            pause(source: source)
             return false
         } else {
             playFromUserInteraction()
@@ -5488,11 +5483,60 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if handleParkedReferenceReconnectSeek(progress:progress){return}
         guard engine.hasMedia else { return }
         cancelLiveScrubPreview()
-        markUserSeekIntent()
-        cancelSeekRecoveryTracking()
         cancelDeferredBufferingIndicator()
         playbackRecoveryWatchdogTask?.cancel()
         playbackRecoveryWatchdogTask = nil
+        let seekContext = beginUserSeekContext(progress: progress)
+        #if DEBUG
+            debugManualPauseStartedAt = nil
+            engine.debugBeginRecoveryTrace(type: "userSeek", at: seekContext.userSeekStart,
+                fields: ["rawTarget": seekContext.optimisticTargetTime.map { String($0) } ?? "-",
+                    "wasPlayingBeforeSeek": String(seekContext.shouldResumeAfterSeek), ])
+        #endif
+        let scrubSource = activeUserScrubSource
+        let scrubElapsed = activeUserScrubStartedAt.map { PlayerMetricsLog.elapsedMilliseconds(since: $0) }
+        clearActiveUserScrubInteraction()
+        if let scrubSource {
+            recordScrubInteraction(
+                source: scrubSource, result: "commit", progress: seekContext.targetProgress, elapsedMilliseconds: scrubElapsed)
+        }
+        let signpostState = PlayerMetricsLog.beginSignpostedInterval(
+            "PlayerSeek", message: "mode=slider target=\(String(format: "%.3f", seekContext.targetProgress))")
+        isUserSeeking = true
+        isPreparing = false
+        isBuffering = true
+        loadingProgress = hasPresentedPlayback ? max(loadingProgress, 0.22) : max(loadingProgress, 0.78)
+        playbackPhase = .seeking
+        engine.setTemporaryAudioSuppressed(true)
+        isPlaying = false
+        if let optimisticTargetTime = seekContext.optimisticTargetTime {
+            setPendingUserSeekRevealTarget(optimisticTargetTime)
+            _ = updatePlaybackTime(
+                optimisticTargetTime, force: true, countsAsNaturalPlayback: false, isExplicitSeek: true)
+        }
+        engine.pauseForUserScrub()
+        rescheduleTimeObserverIfNeeded(force: true)
+        scheduleCommittedScrubSeekTask(
+            isSliderCommit: true, targetProgress: seekContext.targetProgress, resolvedDuration: seekContext.resolvedDuration,
+            optimisticTargetTime: seekContext.optimisticTargetTime, shouldResumeAfterSeek: seekContext.shouldResumeAfterSeek,
+            externalAudioEpoch: seekContext.externalAudioEpoch,
+            recoveryBaselineContext: seekContext.recoveryBaselineContext, userSeekStart: seekContext.userSeekStart,
+            generation: seekContext.generation, signpostState: signpostState)
+        invalidatePictureInPicturePlaybackState()
+    }
+    private struct UserSeekContext {
+        let shouldResumeAfterSeek: Bool
+        let externalAudioEpoch: UInt64?
+        let generation: Int
+        let targetProgress: Double
+        let resolvedDuration: TimeInterval
+        let optimisticTargetTime: TimeInterval?
+        let recoveryBaselineContext: String
+        let userSeekStart: CFTimeInterval
+    }
+    private func beginUserSeekContext(progress: Double) -> UserSeekContext {
+        markUserSeekIntent()
+        cancelSeekRecoveryTracking()
         let initialSnapshot = engine.snapshot(durationHint: durationHint)
         // A delayed decoder/first-frame callback can make the visible phase
         // look playing after an explicit pause. Only user playback intent (or
@@ -5507,48 +5551,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
         scrubSeekGeneration &+= 1
         let generation = scrubSeekGeneration
         let targetProgress = min(max(progress, 0), 1)
+        let userSeekStart = CACurrentMediaTime()
         let resolvedDuration = duration ?? durationHint ?? playbackClock.duration ?? initialSnapshot.duration ?? 0
         let optimisticTargetTime = resolvedDuration > 0 ? targetProgress * resolvedDuration : nil
         lastExplicitSeekTarget = optimisticTargetTime
         let recoveryBaselineContext = recoveryBaseline(snapshot: initialSnapshot, targetTime: optimisticTargetTime,
             mode: shouldResumeAfterSeek ? "seekPlaying" : "seekPaused").diagnosticText
-        let userSeekStart = CACurrentMediaTime()
-        #if DEBUG
-            debugManualPauseStartedAt = nil
-            engine.debugBeginRecoveryTrace(type: "userSeek", at: userSeekStart,
-                fields: ["rawTarget": optimisticTargetTime.map { String($0) } ?? "-",
-                    "wasPlayingBeforeSeek": String(shouldResumeAfterSeek), ])
-        #endif
-        let scrubSource = activeUserScrubSource
-        let scrubElapsed = activeUserScrubStartedAt.map { PlayerMetricsLog.elapsedMilliseconds(since: $0) }
-        clearActiveUserScrubInteraction()
-        if let scrubSource {
-            recordScrubInteraction(
-                source: scrubSource, result: "commit", progress: targetProgress, elapsedMilliseconds: scrubElapsed)
-        }
-        let signpostState = PlayerMetricsLog.beginSignpostedInterval(
-            "PlayerSeek", message: "mode=slider target=\(String(format: "%.3f", targetProgress))")
-        isUserSeeking = true
-        isPreparing = false
-        isBuffering = true
-        loadingProgress = hasPresentedPlayback ? max(loadingProgress, 0.22) : max(loadingProgress, 0.78)
-        playbackPhase = .seeking
-        engine.setTemporaryAudioSuppressed(true)
-        isPlaying = false
-        if let optimisticTargetTime {
-            setPendingUserSeekRevealTarget(optimisticTargetTime)
-            _ = updatePlaybackTime(
-                optimisticTargetTime, force: true, countsAsNaturalPlayback: false, isExplicitSeek: true)
-        }
-        engine.pauseForUserScrub()
-        rescheduleTimeObserverIfNeeded(force: true)
-        scheduleCommittedScrubSeekTask(
-            isSliderCommit: true, targetProgress: targetProgress, resolvedDuration: resolvedDuration,
-            optimisticTargetTime: optimisticTargetTime, shouldResumeAfterSeek: shouldResumeAfterSeek,
-            externalAudioEpoch: externalAudioEpoch,
-            recoveryBaselineContext: recoveryBaselineContext, userSeekStart: userSeekStart, generation: generation,
-            signpostState: signpostState)
-        invalidatePictureInPicturePlaybackState()
+        return UserSeekContext(
+            shouldResumeAfterSeek: shouldResumeAfterSeek, externalAudioEpoch: externalAudioEpoch,
+            generation: generation, targetProgress: targetProgress, resolvedDuration: resolvedDuration,
+            optimisticTargetTime: optimisticTargetTime, recoveryBaselineContext: recoveryBaselineContext,
+            userSeekStart: userSeekStart)
     }
     private func scheduleCommittedScrubSeekTask(
         isSliderCommit: Bool, targetProgress: Double, resolvedDuration: TimeInterval,
@@ -5706,32 +5719,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard !isTerminated else{return}
         if handleParkedReferenceReconnectSeek(progress:progress){return}
         guard engine.hasMedia else { return }
-        markUserSeekIntent()
-        cancelSeekRecoveryTracking()
-        let initialSnapshot = engine.snapshot(durationHint: durationHint)
-        // A delayed decoder/first-frame callback can make the visible phase
-        // look playing after an explicit pause. Only user playback intent (or
-        // the saved intent of the still-current drag) may authorize a resume.
-        let shouldResumeAfterSeek = wantsAutoplay || (isUserSeeking && shouldResumePlaybackAfterUserScrub)
-        let externalAudioEpoch = isUserSeeking
-            ? (scrubExternalAudioEpoch ?? currentScrubExternalAudioEpoch) : currentScrubExternalAudioEpoch
-        scrubExternalAudioEpoch = externalAudioEpoch
-        committedSeekRevealAudioPermit = nil
-        shouldResumePlaybackAfterUserScrub = shouldResumeAfterSeek
-        wantsAutoplay = false
-        scrubSeekGeneration &+= 1
-        let generation = scrubSeekGeneration
-        let targetProgress = min(max(progress, 0), 1)
-        let userSeekStart = CACurrentMediaTime()
-        let resolvedDuration =
-            duration ?? durationHint ?? playbackClock.duration ?? engine.snapshot(durationHint: durationHint).duration
-            ?? 0
-        let optimisticTargetTime = resolvedDuration > 0 ? targetProgress * resolvedDuration : nil
-        lastExplicitSeekTarget = optimisticTargetTime
-        let recoveryBaselineContext = recoveryBaseline(snapshot: initialSnapshot, targetTime: optimisticTargetTime,
-            mode: shouldResumeAfterSeek ? "seekPlaying" : "seekPaused").diagnosticText
+        let seekContext = beginUserSeekContext(progress: progress)
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
-            "PlayerSeek", message: "mode=scrub target=\(String(format: "%.3f", targetProgress))")
+            "PlayerSeek", message: "mode=scrub target=\(String(format: "%.3f", seekContext.targetProgress))")
         isUserSeeking = true
         isBuffering = true
         loadingProgress = hasPresentedPlayback ? 0.22 : max(loadingProgress, 0.78)
@@ -5740,11 +5730,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
         engine.setTemporaryAudioSuppressed(true)
         rescheduleTimeObserverIfNeeded(force: true)
         scheduleCommittedScrubSeekTask(
-            isSliderCommit: false, targetProgress: targetProgress, resolvedDuration: resolvedDuration,
-            optimisticTargetTime: optimisticTargetTime, shouldResumeAfterSeek: shouldResumeAfterSeek,
-            externalAudioEpoch: externalAudioEpoch,
-            recoveryBaselineContext: recoveryBaselineContext, userSeekStart: userSeekStart, generation: generation,
-            signpostState: signpostState)
+            isSliderCommit: false, targetProgress: seekContext.targetProgress, resolvedDuration: seekContext.resolvedDuration,
+            optimisticTargetTime: seekContext.optimisticTargetTime, shouldResumeAfterSeek: seekContext.shouldResumeAfterSeek,
+            externalAudioEpoch: seekContext.externalAudioEpoch,
+            recoveryBaselineContext: seekContext.recoveryBaselineContext, userSeekStart: seekContext.userSeekStart,
+            generation: seekContext.generation, signpostState: signpostState)
     }
     func beginUserScrubInteraction(source: PlayerScrubInteractionSource = .nativeProgress) {
         #if DEBUG
@@ -6232,7 +6222,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func pauseForBackgroundPictureInPictureDismissal() {
         pictureInPictureInlineRecoveryTask?.cancel()
         pictureInPictureInlineRecoveryTask = nil
-        pause()
+        pause(source: "pipDismiss")
     }
     private func handlePictureInPictureWillStop() {
         (engine as? AVPlayerHLSBridgeEngine)?.setCurrentPiPForwardBufferActive(false)
@@ -7664,7 +7654,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if let permit = committedSeekRevealAudioPermit,
            permit.engineGeneration == engineCallbackGeneration,
            currentScrubExternalAudioEpoch != permit.externalAudioEpoch {
-            pause()
+            pause(source: "seekRevealExternalEpochMismatch")
             return
         }
         engine.setTemporaryAudioSuppressed(false)
@@ -8864,9 +8854,6 @@ enum PlayerScrubInteractionSource: String, Sendable {
         var hasConfiguredPictureInPictureControllerForTesting: Bool { pictureInPictureController != nil }
         var debugHasStandbyPictureInPictureAnchor: Bool { standbyPiPAnchor != nil }
         var debugStandbyPictureInPictureAnchorDesiredPlaying: Bool { standbyPiPAnchor?.desiredPlaying ?? false }
-        var debugStandbyPictureInPictureAnchorPlayer: AVPlayer? { standbyPiPAnchor?.player }
-        var debugIsSwappedToAVPlayerForMPVBackgroundPiP: Bool { isSwappedToAVPlayerForMPVBackgroundPiP }
-        var debugNeedsRestoreMPVOnForeground: Bool { needsRestoreMPVOnForeground }
     #endif
     private func elapsedMessage() -> String { "\(elapsedMilliseconds())ms" }
     private func elapsedMilliseconds() -> Int {

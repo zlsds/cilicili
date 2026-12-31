@@ -16,19 +16,19 @@ final class MPVAudioVerifiedPrefixProducerTests:XCTestCase {
         typealias Plan = MPVDeclaredAudioCandidatePlanner.Plan
         let empty = Plan(runnableURLs: [], knownFailedURLs: [])
         XCTAssertFalse(empty.hasDeclaredCandidates)
-        XCTAssertFalse(empty.allDeclaredAreKnownFailed)
+        XCTAssertTrue(empty.runnableURLs.isEmpty && empty.knownFailedURLs.isEmpty)
 
         let failedOnly = Plan(runnableURLs: [], knownFailedURLs: [primary])
         XCTAssertTrue(failedOnly.hasDeclaredCandidates)
-        XCTAssertTrue(failedOnly.allDeclaredAreKnownFailed)
+        XCTAssertTrue(failedOnly.runnableURLs.isEmpty && !failedOnly.knownFailedURLs.isEmpty)
 
         let runnableOnly = Plan(runnableURLs: [primary], knownFailedURLs: [])
         XCTAssertTrue(runnableOnly.hasDeclaredCandidates)
-        XCTAssertFalse(runnableOnly.allDeclaredAreKnownFailed)
+        XCTAssertFalse(runnableOnly.runnableURLs.isEmpty)
 
         let mixed = Plan(runnableURLs: [backup], knownFailedURLs: [primary])
         XCTAssertTrue(mixed.hasDeclaredCandidates)
-        XCTAssertFalse(mixed.allDeclaredAreKnownFailed)
+        XCTAssertFalse(mixed.runnableURLs.isEmpty)
     }
 
     func testSharedNativeAudioPrefixScopeRequiresInitializerAndExactTrack() throws {
@@ -148,7 +148,7 @@ final class MPVAudioVerifiedPrefixProducerTests:XCTestCase {
                 lease.discard()
             }
             retain(payload) // late completion cannot refill the frozen slot
-            XCTAssertNil(evidence.takeVerifiedPrefix(winner:url.absoluteString,scopeIsCurrent:true))
+            XCTAssertNil(evidence.takeVerifiedPrefixResult(winner:url.absoluteString,scopeIsCurrent:true).payload)
         }
     }
 
@@ -218,12 +218,12 @@ final class MPVAudioVerifiedPrefixProducerTests:XCTestCase {
         let retain=try XCTUnwrap(evidence.retentionCallback(for:[primary]))
         retain(payload)
         evidence.observe(primary,disposition:.playable)
-        XCTAssertNil(evidence.takeVerifiedPrefix(winner:backup.absoluteString,scopeIsCurrent:true))
+        XCTAssertNil(evidence.takeVerifiedPrefixResult(winner:backup.absoluteString,scopeIsCurrent:true).payload)
         let unconfirmed=MPVAudioStartupPrecheck.FirstByteEvidence(retainsVerifiedPrefix:true)
         let capture=try XCTUnwrap(unconfirmed.retentionCallback(for:[primary]))
         capture(payload)
         unconfirmed.observe(primary,disposition:.unconfirmed)
-        XCTAssertNil(unconfirmed.takeVerifiedPrefix(winner:primary.absoluteString,scopeIsCurrent:true))
+        XCTAssertNil(unconfirmed.takeVerifiedPrefixResult(winner:primary.absoluteString,scopeIsCurrent:true).payload)
         XCTAssertNil(MPVAudioStartupPrecheck.FirstByteEvidence().retentionCallback(for:[primary]))
     }
 }

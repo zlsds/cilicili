@@ -2886,6 +2886,17 @@ nonisolated enum BiliFormatters {
         if seconds < 604_800 { return "\(seconds / 86_400)天前" }
         return formatDate(date, relativeTo: now)
     }
+    static func compactRelativeTime(_ timestamp: Int?) -> String {
+        guard let timestamp, timestamp > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let now = Date()
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(seconds / 60)分钟前" }
+        if seconds < 86_400 { return "\(seconds / 3600)小时前" }
+        if seconds < 604_800 { return "\(seconds / 86_400)天前" }
+        return formatDate(date, relativeTo: now, usesShortCrossYear: true)
+    }
     static func publishDate(_ timestamp: Int?) -> String {
         guard let timestamp, timestamp > 0 else { return "-" }
         return formatDate(Date(timeIntervalSince1970: TimeInterval(timestamp)), relativeTo: Date())
@@ -2899,7 +2910,7 @@ nonisolated enum BiliFormatters {
         else { return nil }
         return "\(fourDigits(y))-\(twoDigits(m))-\(twoDigits(d)) \(twoDigits(h)):\(twoDigits(min))"
     }
-    private static func formatDate(_ date: Date, relativeTo now: Date) -> String {
+    private static func formatDate(_ date: Date, relativeTo now: Date, usesShortCrossYear: Bool = false) -> String {
         let nowReference = now.timeIntervalSinceReferenceDate
         let (comps, nowYear) = calendarLock.withLock {
             let comps = gregorianCalendar.dateComponents([.year, .month, .day], from: date)
@@ -2915,7 +2926,8 @@ nonisolated enum BiliFormatters {
             return (comps, currentYear)
         }
         guard let year = comps.year, let month = comps.month, let day = comps.day else { return "-" }
-        return year == nowYear ? "\(month)月\(day)日" : "\(year)年\(month)月\(day)日"
+        if year == nowYear { return "\(month)月\(day)日" }
+        return usesShortCrossYear ? "\(twoDigits(year % 100))/\(month)/\(day)" : "\(year)年\(month)月\(day)日"
     }
 }
 

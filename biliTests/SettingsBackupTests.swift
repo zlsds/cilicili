@@ -219,8 +219,6 @@ final class SettingsBackupTests: XCTestCase {
 
         XCTAssertEqual(SettingsBackupDocument.writableContentTypes, [.json])
         XCTAssertEqual(SettingsBackupDocument.readableContentTypes, allowed)
-        XCTAssertEqual(DailyPicksBackupJSONDocument.writableContentTypes, [.json])
-        XCTAssertEqual(DailyPicksBackupJSONDocument.readableContentTypes, allowed)
     }
 
     func testDefaultExportFilenameHasJSONExtensionWithoutDoubling() {

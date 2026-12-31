@@ -125,9 +125,6 @@ final class PortraitPlaybackModeTests: XCTestCase {
         XCTAssertEqual(full.uploader, owner)
         XCTAssertNil(full.followerText, "Portrait playback must not display UP follower counts")
         XCTAssertEqual(full.title, "标题")
-        XCTAssertFalse(
-            PortraitFeedUploaderRowContent.showsStandaloneFollowButton,
-            "Portrait feed must host follow inside the avatar menu instead of a standalone follow button")
         XCTAssertEqual(PortraitFeedUploaderRowContent.avatarFollowBadgeSymbol(isFollowing: false), "plus")
         XCTAssertEqual(PortraitFeedUploaderRowContent.avatarFollowBadgeSymbol(isFollowing: true), "checkmark")
         XCTAssertEqual(PortraitFeedUploaderRowContent.ownerMenuFollowTitle(isFollowing: false), "关注")
@@ -612,7 +609,6 @@ final class PortraitPlaybackModeTests: XCTestCase {
     }
 
     func testSwipeFeedBottomActionPillFitsEveryIPhoneWidthAndEnforcesStackedCountTypographyFloor() {
-        XCTAssertTrue(PortraitFeedSwipeBottomActionPillLayout.usesInlineStackedCounts)
         XCTAssertEqual(PortraitFeedSwipeBottomActionPillLayout.pillHeight, 44)
         XCTAssertGreaterThanOrEqual(PortraitFeedSwipeBottomActionPillLayout.slotWidth, 44)
         XCTAssertGreaterThanOrEqual(PortraitFeedSwipeBottomActionPillLayout.stackedCountSpacing, 2.5)
@@ -721,8 +717,6 @@ final class PortraitPlaybackModeTests: XCTestCase {
 
             let toolbarItems: [UIBarButtonItem] =
                 (toolbar.items?.isEmpty == false ? toolbar.items : nav.topViewController?.toolbarItems) ?? []
-            XCTAssertTrue(PortraitFeedSwipeBottomActionPillLayout.usesClearGlassToolbarChrome)
-            XCTAssertFalse(PortraitFeedSwipeBottomActionPillLayout.usesNativeToolbarSharedBackground)
             XCTAssertFalse(
                 toolbarItems.contains { $0.menu != nil },
                 "No bottom toolbar button should overflow into a More menu at \(testWidth) pt")

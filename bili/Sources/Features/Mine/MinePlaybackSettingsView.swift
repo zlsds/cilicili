@@ -169,7 +169,9 @@ struct MinePlaybackSettingsView: View {
         }
         Section("手势与播放参数") {
             MineSettingsToggle(
-                "视频三分手势", get: { libraryStore.playerThreeZoneVerticalGestureEnabled },
+                "视频三分手势",
+                info: "开启后，在播放画面左侧上下滑动调亮度，中间上下滑动切换全屏，右侧上下滑动调音量。",
+                get: { libraryStore.playerThreeZoneVerticalGestureEnabled },
                 set: { libraryStore.setPlayerThreeZoneVerticalGestureEnabled($0) }
             ).accessibilityIdentifier("mine.settings.playback.threeZoneVerticalGesture")
             MineSettingsToggle(
@@ -217,7 +219,7 @@ struct MinePlaybackSettingsView: View {
     }
     private func qualityPickerLabel(_ title: String, network: MinePlaybackQualityNetworkKind) -> some View {
         HStack(spacing: 6) {
-            Text(title)
+            Text(network.accessibilityLabel(for: title))
             Image(systemName: network.symbolName)
                 .font(.footnote.weight(.medium))
                 .symbolRenderingMode(.monochrome)

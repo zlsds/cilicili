@@ -150,72 +150,75 @@ extension String {
     }
 }
 
-nonisolated struct CommentLikeDisplayState: Equatable, Sendable {
-    let isLiked: Bool
-    let likeCount: Int
-    func toggled() -> Self { Self(isLiked: !isLiked, likeCount: max(0, likeCount + (isLiked ? -1 : 1))) }
-}
-
-nonisolated struct CommentLikeEntryKey: Hashable, Sendable {
-    let accountScope, oid: String
-    let type, rpid: Int
-}
-
-@MainActor final class CommentLikeStateStore {
-    static let shared = CommentLikeStateStore()
-    private static let maximumEntryCount = 512
-    private var overrides: [CommentLikeEntryKey: CommentLikeDisplayState] = [:]
-    private var insertionOrder: [CommentLikeEntryKey] = []
-    private var inFlightKeys: Set<CommentLikeEntryKey> = []
-    private var dislikedKeys: Set<CommentLikeEntryKey> = []
-    let didChange = PassthroughSubject<(key: CommentLikeEntryKey, state: CommentLikeDisplayState), Never>()
-    let didChangeDislike = PassthroughSubject<(key: CommentLikeEntryKey, isDisliked: Bool), Never>()
-    init() {}
-    func resolvedState(for comment: Comment, key: CommentLikeEntryKey?) -> CommentLikeDisplayState {
-        if let key, let override = overrides[key] { return override }
-        return CommentLikeDisplayState(isLiked: comment.likeState == 1, likeCount: max(0, comment.like ?? 0))
-    }
-    func setOverride(_ state: CommentLikeDisplayState, for key: CommentLikeEntryKey) {
-        let existed = overrides[key] != nil
-        overrides[key] = state
-        if state.isLiked { setDisliked(false, for: key, comment: nil) }
-        if !existed {
-            insertionOrder.append(key)
-            if insertionOrder.count > Self.maximumEntryCount {
-                let evicted = insertionOrder.removeFirst()
-                overrides.removeValue(forKey: evicted)
+@MainActor enum CommentMediaPrefetcher {
+    static func makePrefetchTask(for incomingComments: [Comment], includesPictures: Bool) -> Task<Void, Never>? {
+        guard !incomingComments.isEmpty else { return nil }
+        let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let avatarPixelSize = CommentMediaThumbnailSizing.avatarPixelSize
+        let picturePixelSize = CommentMediaThumbnailSizing.pictureTargetPixelSize(usesCompactImages: conservative)
+        let commentLimit = 6
+        let pictureLimit = includesPictures ? 2 : 0
+        let emoteLimit = conservative ? 6 : 10
+        var seenAvatars = Set<String>()
+        var avatarSources: [RemoteImageSource] = []
+        var seenEmotes = Set<String>()
+        var emoteURLs: [URL] = []
+        var seenPictures = Set<String>()
+        var pictureSources: [RemoteImageSource] = []
+        func collect(from comment: Comment) {
+            if avatarSources.count < commentLimit,
+                let rawAvatar = comment.member?.avatar?.normalizedBiliURL(),
+                seenAvatars.insert(rawAvatar).inserted,
+                let source = CommentMediaThumbnailSizing.avatarSource(from: rawAvatar)
+            {
+                avatarSources.append(source)
+            }
+            if emoteURLs.count < emoteLimit, let emotes = comment.content?.emotes {
+                for emote in emotes.values {
+                    guard emoteURLs.count < emoteLimit,
+                        let rawURL = emote.displayURL,
+                        seenEmotes.insert(rawURL).inserted,
+                        let url = URL(string: rawURL)
+                    else { continue }
+                    emoteURLs.append(url)
+                }
+            }
+            if pictureSources.count < pictureLimit, let pictures = comment.content?.pictures {
+                for picture in pictures {
+                    guard pictureSources.count < pictureLimit else { break }
+                    let rawPic = picture.url.normalizedBiliURL()
+                    guard seenPictures.insert(rawPic).inserted,
+                        let source = CommentMediaThumbnailSizing.pictureSource(
+                            from: rawPic, usesCompactImages: conservative)
+                    else { continue }
+                    pictureSources.append(source)
+                }
             }
         }
-        didChange.send((key: key, state: state))
-    }
-    func isDisliked(for key: CommentLikeEntryKey?) -> Bool {
-        guard let key else { return false }
-        return dislikedKeys.contains(key)
-    }
-    func setDisliked(_ disliked: Bool, for key: CommentLikeEntryKey, comment: Comment?) {
-        let changed: Bool
-        if disliked {
-            changed = dislikedKeys.insert(key).inserted
-            if let comment {
-                let current = resolvedState(for: comment, key: key)
-                if current.isLiked { setOverride(current.toggled(), for: key) }
-            }
-        } else {
-            changed = dislikedKeys.remove(key) != nil
+        for comment in incomingComments.prefix(commentLimit) {
+            collect(from: comment)
+            for preview in (comment.replies ?? []).prefix(2) { collect(from: preview) }
         }
-        if changed { didChangeDislike.send((key: key, isDisliked: disliked)) }
-    }
-    func beginMutation(for key: CommentLikeEntryKey) -> Bool { inFlightKeys.insert(key).inserted }
-    func endMutation(for key: CommentLikeEntryKey) { inFlightKeys.remove(key) }
-    func isMutating(_ key: CommentLikeEntryKey?) -> Bool {
-        guard let key else { return false }
-        return inFlightKeys.contains(key)
-    }
-    func clear() {
-        overrides.removeAll()
-        insertionOrder.removeAll()
-        inFlightKeys.removeAll()
-        dislikedKeys.removeAll()
+        guard !avatarSources.isEmpty || !emoteURLs.isEmpty || !pictureSources.isEmpty else { return nil }
+        let concurrency = conservative ? 2 : 3
+        let pictureConcurrency = conservative ? 1 : 2
+        return Task(priority: .utility) {
+            async let avatarsTask: Void = {
+                guard !avatarSources.isEmpty else { return }
+                await RemoteImageCache.shared.prefetch(
+                    avatarSources, targetPixelSize: avatarPixelSize, maximumConcurrentLoads: concurrency)
+            }()
+            async let emotesTask: Void = {
+                guard !emoteURLs.isEmpty else { return }
+                await BiliEmoteImageStore.shared.prefetch(emoteURLs, maximumConcurrentLoads: concurrency)
+            }()
+            async let picturesTask: Void = {
+                guard !pictureSources.isEmpty else { return }
+                await RemoteImageCache.shared.prefetch(
+                    pictureSources, targetPixelSize: picturePixelSize, maximumConcurrentLoads: pictureConcurrency)
+            }()
+            _ = await (avatarsTask, emotesTask, picturesTask)
+        }
     }
 }
 
@@ -252,9 +255,12 @@ struct CommentLikeButton: View {
     @State private var displayState: CommentLikeDisplayState?
     @State private var isMutating = false
     @State private var fallbackErrorMessage: String?
+    @State private var activeRPID: Int
+    @State private var activeEntryKey: CommentLikeEntryKey?
     init(comment: Comment, likeStore: CommentLikeStateStore = .shared) {
         self.comment = comment
         self.likeStore = likeStore
+        _activeRPID = State(initialValue: comment.rpid)
     }
     var body: some View {
         if isOffscreenMeasurement {
@@ -274,11 +280,15 @@ struct CommentLikeButton: View {
                 } else {
                     badge(for: resolved)
                 }
-            }.onChange(of: comment.rpid) { _, _ in
+            }.onChange(of: comment.rpid) { _, newRPID in
+                activeRPID = newRPID
+                activeEntryKey = entryKey
                 isMutating = false
                 fallbackErrorMessage = nil
                 displayState = likeStore.resolvedState(for: comment, key: entryKey)
             }.onChange(of: signature) { _, newSignature in
+                activeRPID = comment.rpid
+                activeEntryKey = newSignature.key
                 guard !isMutating else { return }
                 displayState = likeStore.resolvedState(for: comment, key: newSignature.key)
             }.onReceive(likeStore.didChange) { change in
@@ -343,24 +353,31 @@ struct CommentLikeButton: View {
         }
         guard likeStore.beginMutation(for: key) else { return }
         Haptics.light()
+        let requestedRPID = comment.rpid
         let previousState = effectiveState
         let targetState = previousState.toggled()
+        activeRPID = requestedRPID
+        activeEntryKey = key
         isMutating = true
         applyStateChange(targetState)
         likeStore.setOverride(targetState, for: key)
         Task { @MainActor in
             defer {
                 likeStore.endMutation(for: key)
-                isMutating = false
+                if activeRPID == requestedRPID && activeEntryKey == key {
+                    isMutating = false
+                }
             }
             do {
                 try await dependencies.api.setCommentLike(
-                    oid: target.oid, type: target.type, rpid: comment.rpid, liked: targetState.isLiked,
+                    oid: target.oid, type: target.type, rpid: requestedRPID, liked: targetState.isLiked,
                     referer: target.referer)
                 Haptics.success()
             } catch {
-                applyStateChange(previousState)
-                likeStore.setOverride(previousState, for: key)
+                likeStore.removeOverride(for: key, fallbackState: previousState)
+                if activeRPID == requestedRPID && activeEntryKey == key {
+                    applyStateChange(previousState)
+                }
                 emitNonBlockingFeedback("点赞未成功：\(error.localizedDescription)")
             }
         }

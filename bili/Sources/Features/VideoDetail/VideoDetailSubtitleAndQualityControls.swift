@@ -355,38 +355,51 @@ struct VideoDetailSubtitleMenuButton: UIViewRepresentable {
     @ObservedObject var store: VideoDetailSubtitleStore
     let metrics: PlayerNativeControlMetrics
     let onMenuWillOpen: () -> Void
+    var onMenuDidClose: () -> Void = {}
     let onSelect: (String?) -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(onMenuWillOpen: onMenuWillOpen, onSelect: onSelect) }
-    func makeUIView(context: Context) -> UIButton {
-        let button = VideoDetailSubtitleControlButton.makeBaseButton(primaryAction: nil)
-        button.showsMenuAsPrimaryAction = true
-        button.addAction(context.coordinator.menuWillOpenAction, for: .menuActionTriggered)
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose, onSelect: onSelect)
+    }
+    func makeUIView(context: Context) -> VideoDetailQualityMenuUIButton {
+        let coordinator = context.coordinator
+        let button = PlayerInlineMenuUIButtonFactory.makeMenuButton(
+            accessibilityLabel: "字幕", accessibilityIdentifier: "ui.player.subtitle.toggle",
+            showsMenuAsPrimaryAction: true,
+            onMenuWillDisplay: { [weak coordinator] in coordinator?.onMenuWillOpen() },
+            onMenuDidEnd: { [weak coordinator] in coordinator?.onMenuDidClose() })
+        button.imageView?.contentMode = .center
         return button
     }
-    func updateUIView(_ button: UIButton, context: Context) {
-        context.coordinator.onMenuWillOpen = onMenuWillOpen
-        context.coordinator.onSelect = onSelect
+    func updateUIView(_ button: VideoDetailQualityMenuUIButton, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onMenuWillOpen = onMenuWillOpen
+        coordinator.onMenuDidClose = onMenuDidClose
+        coordinator.onSelect = onSelect
         VideoDetailSubtitleControlButton.applySymbolIfNeeded(
-            to: button, store: store, metrics: metrics, lastSymbol: &context.coordinator.lastSymbolName,
-            lastIconSize: &context.coordinator.lastIconSize)
-        if context.coordinator.lastTracks != store.tracks || context.coordinator.lastSelectedLan != store.selectedLan
+            to: button, store: store, metrics: metrics, lastSymbol: &coordinator.lastSymbolName,
+            lastIconSize: &coordinator.lastIconSize)
+        if coordinator.lastTracks != store.tracks || coordinator.lastSelectedLan != store.selectedLan
             || button.menu == nil
         {
-            context.coordinator.lastTracks = store.tracks
-            context.coordinator.lastSelectedLan = store.selectedLan
-            button.menu = context.coordinator.makeMenu(store: store)
+            coordinator.lastTracks = store.tracks
+            coordinator.lastSelectedLan = store.selectedLan
+            button.menu = coordinator.makeMenu(store: store)
         }
     }
     @MainActor final class Coordinator {
         var onMenuWillOpen: () -> Void
+        var onMenuDidClose: () -> Void
         var onSelect: (String?) -> Void
         var lastSymbolName: String?
         var lastIconSize: CGFloat?
         var lastTracks: [VideoSubtitleTrack]?
         var lastSelectedLan: String?
-        lazy var menuWillOpenAction = UIAction { [weak self] _ in self?.onMenuWillOpen() }
-        init(onMenuWillOpen: @escaping () -> Void, onSelect: @escaping (String?) -> Void) {
+        init(
+            onMenuWillOpen: @escaping () -> Void, onMenuDidClose: @escaping () -> Void,
+            onSelect: @escaping (String?) -> Void
+        ) {
             self.onMenuWillOpen = onMenuWillOpen
+            self.onMenuDidClose = onMenuDidClose
             self.onSelect = onSelect
         }
         func makeMenu(store: VideoDetailSubtitleStore) -> UIMenu {
@@ -533,6 +546,67 @@ struct VideoDetailInlineQualityMenuControl: View {
     }
 }
 
+@MainActor fileprivate enum PlayerInlineMenuUIButtonFactory {
+    struct TextStyleKey: Equatable {
+        let title: String
+        let fontSize: CGFloat
+        let horizontalPadding: CGFloat
+        let monospacedDigits: Bool
+    }
+
+    static func makeMenuButton(
+        accessibilityLabel: String, accessibilityIdentifier: String, showsMenuAsPrimaryAction: Bool,
+        primaryAction: UIAction? = nil,
+        onMenuWillDisplay: @escaping () -> Void, onMenuDidEnd: @escaping () -> Void
+    ) -> VideoDetailQualityMenuUIButton {
+        let button = VideoDetailQualityMenuUIButton(type: .system)
+        if let primaryAction { button.addAction(primaryAction, for: .touchUpInside) }
+        button.showsMenuAsPrimaryAction = showsMenuAsPrimaryAction
+        button.onMenuWillDisplay = onMenuWillDisplay
+        button.onMenuDidEnd = onMenuDidEnd
+        button.accessibilityLabel = accessibilityLabel
+        button.accessibilityIdentifier = accessibilityIdentifier
+        button.overrideUserInterfaceStyle = .dark
+        button.tintColor = .white
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return button
+    }
+
+    static func measuredSize(for button: UIButton, controlHeight: CGFloat) -> CGSize {
+        let measured = button.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: controlHeight))
+        return CGSize(width: max(ceil(measured.width) + 2, controlHeight), height: controlHeight)
+    }
+
+    static func applyTextStyleIfNeeded(
+        to button: UIButton, title: String, metrics: PlayerNativeControlMetrics,
+        monospacedDigits: Bool, lastKey: inout TextStyleKey?
+    ) {
+        let fontSize = PlayerNativeSelectorPresentation.fontSize(iconSize: metrics.iconSize)
+        let key = TextStyleKey(
+            title: title, fontSize: fontSize, horizontalPadding: metrics.qualityHorizontalPadding,
+            monospacedDigits: monospacedDigits)
+        guard lastKey != key else { return }
+        lastKey = key
+        var config = UIButton.Configuration.plain()
+        config.baseForegroundColor = .white
+        config.titleLineBreakMode = .byClipping
+        config.contentInsets = NSDirectionalEdgeInsets(
+            top: 0, leading: metrics.qualityHorizontalPadding, bottom: 0, trailing: metrics.qualityHorizontalPadding)
+        config.title = title
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer {
+            [fontSize, monospacedDigits] attrs in
+            var updated = attrs
+            updated.font = monospacedDigits
+                ? .monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+                : .systemFont(ofSize: fontSize, weight: .semibold)
+            return updated
+        }
+        button.configuration = config
+        button.invalidateIntrinsicContentSize()
+    }
+}
+
 private struct VideoDetailInlineQualityMenuButton: UIViewRepresentable {
     @ObservedObject var store: VideoDetailQualityControlRenderStore
     let title: String
@@ -544,23 +618,16 @@ private struct VideoDetailInlineQualityMenuButton: UIViewRepresentable {
     let selectPlayVariant: (PlayVariant) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(store: store) }
     func makeUIView(context: Context) -> VideoDetailQualityMenuUIButton {
-        let button = VideoDetailQualityMenuUIButton(type: .system)
         let coordinator = context.coordinator
-        button.addAction(coordinator.primaryAction, for: .touchUpInside)
-        button.onMenuWillDisplay = { [weak coordinator] in coordinator?.onMenuWillOpen() }
-        button.onMenuDidEnd = { [weak coordinator] in coordinator?.onMenuDidClose() }
-        button.accessibilityLabel = "清晰度"
-        button.accessibilityIdentifier = "ui.player.quality.quick"
-        button.overrideUserInterfaceStyle = .dark
-        button.tintColor = .white
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return button
+        return PlayerInlineMenuUIButtonFactory.makeMenuButton(
+            accessibilityLabel: "清晰度", accessibilityIdentifier: "ui.player.quality.quick",
+            showsMenuAsPrimaryAction: false, primaryAction: coordinator.primaryAction,
+            onMenuWillDisplay: { [weak coordinator] in coordinator?.onMenuWillOpen() },
+            onMenuDidEnd: { [weak coordinator] in coordinator?.onMenuDidClose() })
     }
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: VideoDetailQualityMenuUIButton, context: Context) -> CGSize?
     {
-        let measured = uiView.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: metrics.controlHeight))
-        return CGSize(width: max(ceil(measured.width) + 2, metrics.controlHeight), height: metrics.controlHeight)
+        PlayerInlineMenuUIButtonFactory.measuredSize(for: uiView, controlHeight: metrics.controlHeight)
     }
     func updateUIView(_ button: VideoDetailQualityMenuUIButton, context: Context) {
         let coordinator = context.coordinator
@@ -569,20 +636,9 @@ private struct VideoDetailInlineQualityMenuButton: UIViewRepresentable {
         coordinator.onMenuWillOpen = onMenuWillOpen
         coordinator.onMenuDidClose = onMenuDidClose
         coordinator.selectPlayVariant = selectPlayVariant
-        let fontSize = PlayerNativeSelectorPresentation.fontSize(iconSize:metrics.iconSize)
-        var config = UIButton.Configuration.plain()
-        config.baseForegroundColor = .white
-        config.titleLineBreakMode = .byClipping
-        config.contentInsets = NSDirectionalEdgeInsets(
-            top: 0, leading: metrics.qualityHorizontalPadding, bottom: 0, trailing: metrics.qualityHorizontalPadding)
-        config.title = title
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { [fontSize] attrs in
-            var updated = attrs
-            updated.font = .systemFont(ofSize: fontSize, weight: .semibold)
-            return updated
-        }
-        button.configuration = config
-        button.invalidateIntrinsicContentSize()
+        PlayerInlineMenuUIButtonFactory.applyTextStyleIfNeeded(
+            to: button, title: title, metrics: metrics, monospacedDigits: false,
+            lastKey: &coordinator.lastStyleKey)
         button.accessibilityValue = title
         button.showsMenuAsPrimaryAction = isLandscape && store.hasQualityMenu
         if isLandscape && store.hasQualityMenu {
@@ -602,6 +658,7 @@ private struct VideoDetailInlineQualityMenuButton: UIViewRepresentable {
         var onMenuDidClose: () -> Void = {}
         var selectPlayVariant: (PlayVariant) -> Void = { _ in }
         var cachedMenuItems: [VideoDetailPlaybackQualityMenuItem]?
+        fileprivate var lastStyleKey: PlayerInlineMenuUIButtonFactory.TextStyleKey?
         lazy var primaryAction = UIAction { [weak self] _ in self?.onPress() }
         init(store: VideoDetailQualityControlRenderStore) { self.store = store }
         func makeMenu() -> UIMenu {
@@ -639,43 +696,25 @@ struct VideoDetailPlaybackSpeedMenuButton: UIViewRepresentable {
         Coordinator(onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose, onSelectRate: onSelectRate)
     }
     func makeUIView(context: Context) -> VideoDetailQualityMenuUIButton {
-        let button = VideoDetailQualityMenuUIButton(type: .system)
         let coordinator = context.coordinator
-        button.showsMenuAsPrimaryAction = true
-        button.onMenuWillDisplay = { [weak coordinator] in coordinator?.onMenuWillOpen() }
-        button.onMenuDidEnd = { [weak coordinator] in coordinator?.onMenuDidClose() }
-        button.accessibilityLabel = "播放倍速"
-        button.accessibilityIdentifier = "ui.player.speed.quick"
-        button.overrideUserInterfaceStyle = .dark
-        button.tintColor = .white
-        button.setContentHuggingPriority(.required, for: .horizontal)
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return button
+        return PlayerInlineMenuUIButtonFactory.makeMenuButton(
+            accessibilityLabel: "播放倍速", accessibilityIdentifier: "ui.player.speed.quick",
+            showsMenuAsPrimaryAction: true,
+            onMenuWillDisplay: { [weak coordinator] in coordinator?.onMenuWillOpen() },
+            onMenuDidEnd: { [weak coordinator] in coordinator?.onMenuDidClose() })
     }
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: VideoDetailQualityMenuUIButton, context: Context) -> CGSize?
     {
-        let measured = uiView.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: metrics.controlHeight))
-        return CGSize(width: max(ceil(measured.width) + 2, metrics.controlHeight), height: metrics.controlHeight)
+        PlayerInlineMenuUIButtonFactory.measuredSize(for: uiView, controlHeight: metrics.controlHeight)
     }
     func updateUIView(_ button: VideoDetailQualityMenuUIButton, context: Context) {
         let coordinator = context.coordinator
         coordinator.onMenuWillOpen = onMenuWillOpen
         coordinator.onMenuDidClose = onMenuDidClose
         coordinator.onSelectRate = onSelectRate
-        let fontSize = PlayerNativeSelectorPresentation.fontSize(iconSize:metrics.iconSize)
-        var config = UIButton.Configuration.plain()
-        config.baseForegroundColor = .white
-        config.titleLineBreakMode = .byClipping
-        config.contentInsets = NSDirectionalEdgeInsets(
-            top: 0, leading: metrics.qualityHorizontalPadding, bottom: 0, trailing: metrics.qualityHorizontalPadding)
-        config.title = displayTitle
-        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { [fontSize] attrs in
-            var updated = attrs
-            updated.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
-            return updated
-        }
-        button.configuration = config
-        button.invalidateIntrinsicContentSize()
+        PlayerInlineMenuUIButtonFactory.applyTextStyleIfNeeded(
+            to: button, title: displayTitle, metrics: metrics, monospacedDigits: true,
+            lastKey: &coordinator.lastStyleKey)
         button.accessibilityValue = playbackRate.title
         if coordinator.lastRate != playbackRate || button.menu == nil {
             coordinator.lastRate = playbackRate
@@ -687,6 +726,7 @@ struct VideoDetailPlaybackSpeedMenuButton: UIViewRepresentable {
         var onMenuDidClose: () -> Void
         var onSelectRate: (BiliPlaybackRate) -> Void
         var lastRate: BiliPlaybackRate?
+        fileprivate var lastStyleKey: PlayerInlineMenuUIButtonFactory.TextStyleKey?
         init(
             onMenuWillOpen: @escaping () -> Void, onMenuDidClose: @escaping () -> Void,
             onSelectRate: @escaping (BiliPlaybackRate) -> Void

@@ -503,7 +503,7 @@ struct PlayerNativePlaybackControls: View {
                         - PlayerSeekUndoPlacementPolicy.fallbackClearance)
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: shelfFadesProgress != nil ? seekUndoEntry != nil : showsSeekUndoPill)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsSeekUndoPill)
             .onChange(of: seekUndoEntry != nil, initial: true) { _, active in
                 actions.onSeekUndoVisibilityChanged?(active)
             }
@@ -881,12 +881,6 @@ nonisolated enum PlayerNativeProgressTrackStylePolicy {
         }
         return isEditing ? editingPlayedOpacity : idlePlayedOpacity
     }
-
-    static func drawsManualStroke(style: PlayerNativeProgressStyle, usesCompactTrack: Bool, isEditing: Bool) -> Bool {
-        // Pure `.glassEffect(.clear)` renders its own optical specular rim; extra white strokes cloud the glass.
-        let _ = (style, usesCompactTrack, isEditing)
-        return false
-    }
 }
 
 private struct PlayerNativeProgressTrackBackdrop: View, Equatable {
@@ -906,6 +900,99 @@ private struct PlayerNativeProgressTrackBackdrop: View, Equatable {
                 color: drawsShadow ? Color.black.opacity(isEditing ? 0.22 : 0.12) : .clear,
                 radius: drawsShadow ? (isEditing ? 5 : 2) : 0,
                 y: drawsShadow ? (isEditing ? 1.5 : 0.5) : 0)
+    }
+}
+
+@MainActor private struct PlayerProgressScrubSession {
+    var scrubbingState = PlayerNativeProgressScrubbingState()
+    var hasDeliveredScrubStart = false
+    var slideDetents: PlayerSlideDetents?
+
+    mutating func update(
+        at progress: Double, canSeek: Bool, updatesEditingProgress: Bool,
+        onBegin: (() -> Void)? = nil, onScrubStart: (Double) -> Void, onScrubChanged: (Double) -> Void
+    ) {
+        var didBegin = false
+        scrubbingState.beginScrub(at: progress, canSeek: canSeek, onScrubStart: { startProgress in
+            didBegin = true
+            onBegin?()
+            slideDetents = PlayerSlideDetents(origin: startProgress)
+            PlayerSlideDetentHaptics.prepare()
+            NativePlayerTactile.light()
+            onScrubStart(startProgress)
+            hasDeliveredScrubStart = true
+        })
+        if !didBegin, hasDeliveredScrubStart, scrubbingState.shouldReportChange(at: progress, minimumDelta: 0.001) {
+            if updatesEditingProgress {
+                scrubbingState.editingProgress = PlayerNativeProgressSlider.clampedProgress(progress)
+            }
+            if var detents = slideDetents {
+                let event = detents.update(progress: progress)
+                slideDetents = detents
+                if event != .none { PlayerSlideDetentHaptics.play(event) }
+            }
+            onScrubChanged(progress)
+        }
+    }
+
+    mutating func finish(
+        at progress: Double, canSeek: Bool, onScrubStart: (Double) -> Void, onScrubEnded: (Double) -> Void,
+        onEnd: (() -> Void)? = nil
+    ) {
+        let shouldHaptic = scrubbingState.isEditing && canSeek
+        if canSeek, !hasDeliveredScrubStart {
+            onScrubStart(scrubbingState.isEditing ? scrubbingState.editingProgress : progress)
+        }
+        hasDeliveredScrubStart = false
+        slideDetents = nil
+        scrubbingState.finishScrub(at: progress, canSeek: canSeek, onScrubEnded: onScrubEnded)
+        onEnd?()
+        if shouldHaptic { NativePlayerTactile.light() }
+    }
+
+    mutating func cancel(onEnd: (() -> Void)? = nil, onScrubCancelled: () -> Void) {
+        let wasEditing = scrubbingState.isEditing
+        hasDeliveredScrubStart = false
+        slideDetents = nil
+        scrubbingState.reset()
+        onEnd?()
+        if wasEditing { onScrubCancelled() }
+    }
+}
+
+private extension View {
+    func playerProgressHover(width: CGFloat, canSeek: Bool, onHoverProgressChanged: ((Double?) -> Void)?) -> some View {
+#if os(macOS)
+        onContinuousHover { phase in
+            guard let onHoverProgressChanged else { return }
+            switch phase {
+            case .active(let location):
+                guard canSeek else { onHoverProgressChanged(nil); return }
+                guard width > 0 else { return }
+                onHoverProgressChanged(PlayerNativeProgressSlider.clampedProgress(Double(location.x / width)))
+            case .ended:
+                onHoverProgressChanged(nil)
+            }
+        }
+#else
+        self
+#endif
+    }
+
+    func playerProgressAccessibilityAdjustable(
+        canSeek: Bool, duration: Double?, displayProgress: Double,
+        onScrubStart: @escaping (Double) -> Void, onScrubChanged: @escaping (Double) -> Void,
+        onScrubEnded: @escaping (Double) -> Void
+    ) -> some View {
+        accessibilityAdjustableAction { direction in
+            guard canSeek, let duration, duration > 0 else { return }
+            let step = min(max(10.0 / duration, 0.02), 0.10)
+            let delta = direction == .increment ? step : -step
+            let target = min(max(displayProgress + delta, 0), 1)
+            onScrubStart(displayProgress)
+            onScrubChanged(target)
+            onScrubEnded(target)
+        }
     }
 }
 
@@ -930,17 +1017,16 @@ struct PlayerNativeProgressSlider: View {
     let onScrubCancelled: () -> Void
     var onFineScrubScaleChanged: ((Double) -> Void)? = nil
     var onHoverProgressChanged: ((Double?) -> Void)? = nil
-    @State private var scrubbingState = PlayerNativeProgressScrubbingState()
-    @State private var hasDeliveredScrubStart = false
-    @State private var slideDetents: PlayerSlideDetents?
-    private var isVisuallyEditing: Bool { scrubbingState.isEditing || isExternallyScrubbing }
+    @State private var scrubSession = PlayerProgressScrubSession()
+    private var isVisuallyEditing: Bool { scrubSession.scrubbingState.isEditing || isExternallyScrubbing }
     private var effectiveCanSeek: Bool { canSeek && (clock.nativeControlDuration ?? 0) > 0 }
     nonisolated static func clampedProgress(_ progress: Double) -> Double {
         guard progress.isFinite else { return 0 }
         return min(max(progress, 0), 1)
     }
     private var displayProgress: Double {
-        Self.clampedProgress(scrubbingState.isEditing ? scrubbingState.editingProgress : clock.displayProgress)
+        Self.clampedProgress(
+            scrubSession.scrubbingState.isEditing ? scrubSession.scrubbingState.editingProgress : clock.displayProgress)
     }
     private var trackHeight: CGFloat {
         if usesCompactTrack, style == .bottomEdgeHairline {
@@ -967,59 +1053,37 @@ struct PlayerNativeProgressSlider: View {
                         ? -max(Self.bottomEdgeHitHeight - Self.bottomEdgeLayoutHeight - 2, 0) : -8,
                     bottomHitPaddingOverride: style.usesEdgeToEdgeBottomAlignment ? -2 : nil,
                     usesFineScrubbing: true,
-                    onScrubCancelled: {
-                        let wasEditing = scrubbingState.isEditing
-                        hasDeliveredScrubStart = false
-                        slideDetents = nil
-                        scrubbingState.reset()
-                        if wasEditing { onScrubCancelled() }
+                    onScrubCancelled: { scrubSession.cancel(onScrubCancelled: onScrubCancelled) },
+                    onScrubChanged: {
+                        scrubSession.update(
+                            at: $0, canSeek: effectiveCanSeek, updatesEditingProgress: false,
+                            onScrubStart: onScrubStart, onScrubChanged: onScrubChanged)
                     },
-                    onScrubChanged: { updateScrub(at: $0) }, onScrubEnded: { finishScrub(at: $0) },
+                    onScrubEnded: {
+                        scrubSession.finish(
+                            at: $0, canSeek: effectiveCanSeek, onScrubStart: onScrubStart, onScrubEnded: onScrubEnded)
+                    },
                     onFineScrubScaleChanged: onFineScrubScaleChanged)
             }.frame(width: proxy.size.width, height: proxy.size.height)
-#if os(macOS)
-            .onContinuousHover { phase in
-                guard let onHoverProgressChanged else { return }
-                switch phase {
-                case .active(let location):
-                    guard effectiveCanSeek else { onHoverProgressChanged(nil); return }
-                    let width = proxy.size.width
-                    guard width > 0 else { return }
-                    onHoverProgressChanged(Self.clampedProgress(Double(location.x / width)))
-                case .ended:
-                    onHoverProgressChanged(nil)
-                }
-            }
-#endif
+                .playerProgressHover(
+                    width: proxy.size.width, canSeek: effectiveCanSeek,
+                    onHoverProgressChanged: onHoverProgressChanged)
         }.disabled(!effectiveCanSeek).onChange(of: effectiveCanSeek) { _, canSeek in
                 if !canSeek {
                     onHoverProgressChanged?(nil)
-                    hasDeliveredScrubStart = false
-                    slideDetents = nil
-                    if scrubbingState.isEditing { onScrubCancelled() }
-                    scrubbingState.reset()
+                    scrubSession.cancel(onScrubCancelled: onScrubCancelled)
                 }
             }.onDisappear {
                 onHoverProgressChanged?(nil)
-                let wasEditing = scrubbingState.isEditing
-                scrubbingState.reset()
-                hasDeliveredScrubStart = false
-                slideDetents = nil
-                if wasEditing { onScrubCancelled() }
+                scrubSession.cancel(onScrubCancelled: onScrubCancelled)
             }
             .transaction { transaction in if !style.usesEdgeToEdgeBottomAlignment { transaction.animation = nil } }
             .accessibilityLabel("播放进度").accessibilityValue(
                 PlayerProgressAccessibilityFormatter.accessibilityValue(
                     progress: displayProgress, duration: clock.nativeControlDuration))
-            .accessibilityAdjustableAction { direction in
-                guard effectiveCanSeek, let duration = clock.nativeControlDuration, duration > 0 else { return }
-                let step = min(max(10.0 / duration, 0.02), 0.10)
-                let delta = direction == .increment ? step : -step
-                let target = min(max(displayProgress + delta, 0), 1)
-                onScrubStart(displayProgress)
-                onScrubChanged(target)
-                onScrubEnded(target)
-            }
+            .playerProgressAccessibilityAdjustable(
+                canSeek: effectiveCanSeek, duration: clock.nativeControlDuration, displayProgress: displayProgress,
+                onScrubStart: onScrubStart, onScrubChanged: onScrubChanged, onScrubEnded: onScrubEnded)
     }
     @ViewBuilder private func progressTrack(width: CGFloat) -> some View {
         let isEditing = isVisuallyEditing
@@ -1062,37 +1126,6 @@ struct PlayerNativeProgressSlider: View {
         guard width > 0, thumbDiameter > 0 else { return 0 }
         let proposed = width * CGFloat(min(max(progress, 0), 1)) - thumbDiameter / 2
         return min(max(proposed, 0), max(width - thumbDiameter, 0))
-    }
-    private func updateScrub(at progress: Double) {
-        var didBegin = false
-        scrubbingState.beginScrub(at: progress, canSeek: effectiveCanSeek, onScrubStart: { startProgress in
-                didBegin = true
-                slideDetents = PlayerSlideDetents(origin: startProgress)
-                PlayerSlideDetentHaptics.prepare()
-                NativePlayerTactile.light()
-                onScrubStart(startProgress)
-                hasDeliveredScrubStart = true
-            })
-        if !didBegin, hasDeliveredScrubStart, scrubbingState.shouldReportChange(at: progress, minimumDelta: 0.001) {
-            if var detents = slideDetents {
-                let event = detents.update(progress: progress)
-                slideDetents = detents
-                if event != .none { PlayerSlideDetentHaptics.play(event) }
-            }
-            onScrubChanged(progress)
-        }
-    }
-    private func finishScrub(at progress: Double) {
-        let shouldHaptic = scrubbingState.isEditing && effectiveCanSeek
-        // Some protected timeline taps are admitted only on release. Capture the
-        // actual old time before their first (and only) committed seek.
-        if effectiveCanSeek, !hasDeliveredScrubStart {
-            onScrubStart(scrubbingState.isEditing ? scrubbingState.editingProgress : progress)
-        }
-        hasDeliveredScrubStart = false
-        slideDetents = nil
-        scrubbingState.finishScrub(at: progress, canSeek: effectiveCanSeek, onScrubEnded: onScrubEnded)
-        if shouldHaptic { NativePlayerTactile.light() }
     }
 }
 
@@ -1427,7 +1460,6 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
 
 nonisolated enum LoadingPresentationPolicy {
     static let minimumIndicatorDelay: Duration = .milliseconds(300)
-    static func shouldPresentIndicator(after elapsed: Duration) -> Bool { elapsed >= minimumIndicatorDelay }
 }
 
 
@@ -1536,10 +1568,8 @@ struct PlayerBottomEdgeIdleProgressBar: View {
     var onFineScrubScaleChanged: ((Double) -> Void)? = nil
     var onDraggingChanged: ((Bool) -> Void)? = nil
     var onHoverProgressChanged: ((Double?) -> Void)? = nil
-    @State private var scrubbingState = PlayerNativeProgressScrubbingState()
+    @State private var scrubSession = PlayerProgressScrubSession()
     @State private var isDragging = false
-    @State private var hasDeliveredScrubStart = false
-    @State private var slideDetents: PlayerSlideDetents?
     private static var willResignActiveNotification:Notification.Name {
 #if os(macOS)
         NSApplication.willResignActiveNotification
@@ -1551,7 +1581,7 @@ struct PlayerBottomEdgeIdleProgressBar: View {
     private var highContrast: Bool { reduceTransparency || colorSchemeContrast == .increased }
     private var displayProgress: Double {
         PlayerNativeProgressSlider.clampedProgress(
-            scrubbingState.isEditing ? scrubbingState.editingProgress : clock.displayProgress)
+            scrubSession.scrubbingState.isEditing ? scrubSession.scrubbingState.editingProgress : clock.displayProgress)
     }
     private var trackHeight: CGFloat {
         if isDragging { return Self.draggingTrackHeight }
@@ -1649,24 +1679,28 @@ struct PlayerBottomEdgeIdleProgressBar: View {
                     usesFineScrubbing: true,
                     requiresIntentionalDrag: true,
                     onScrubCancelled: cancelActiveScrub,
-                    onScrubChanged: { updateScrub(at: $0) },
-                    onScrubEnded: { finishScrub(at: $0) },
+                    onScrubChanged: {
+                        scrubSession.update(
+                            at: $0, canSeek: effectiveCanSeek, updatesEditingProgress: true,
+                            onBegin: { isDragging = true; onDraggingChanged?(true) },
+                            onScrubStart: onScrubStart, onScrubChanged: onScrubChanged)
+                    },
+                    onScrubEnded: {
+                        scrubSession.finish(
+                            at: $0, canSeek: effectiveCanSeek, onScrubStart: onScrubStart, onScrubEnded: onScrubEnded,
+                            onEnd: {
+                                if isDragging {
+                                    isDragging = false
+                                    onDraggingChanged?(false)
+                                }
+                            })
+                    },
                     onFineScrubScaleChanged: onFineScrubScaleChanged)
             }
             .frame(width: width, height: proxy.size.height, alignment: .bottomLeading)
-#if os(macOS)
-            .onContinuousHover { phase in
-                guard let onHoverProgressChanged else { return }
-                switch phase {
-                case .active(let location):
-                    guard effectiveCanSeek else { onHoverProgressChanged(nil); return }
-                    guard width > 0 else { return }
-                    onHoverProgressChanged(PlayerNativeProgressSlider.clampedProgress(Double(location.x / width)))
-                case .ended:
-                    onHoverProgressChanged(nil)
-                }
-            }
-#endif
+            .playerProgressHover(
+                width: width, canSeek: effectiveCanSeek,
+                onHoverProgressChanged: onHoverProgressChanged)
         }
         .frame(height: Self.hitHeight)
         .padding(.horizontal, 0)
@@ -1679,17 +1713,17 @@ struct PlayerBottomEdgeIdleProgressBar: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.willResignActiveNotification)) { _ in
             onHoverProgressChanged?(nil)
-            if isDragging || scrubbingState.isEditing {
+            if isDragging || scrubSession.scrubbingState.isEditing {
                 cancelActiveScrub()
             }
         }
         .onDisappear {
             onHoverProgressChanged?(nil)
-            if isDragging || scrubbingState.isEditing {
+            if isDragging || scrubSession.scrubbingState.isEditing {
                 cancelActiveScrub()
             } else {
-                hasDeliveredScrubStart = false
-                slideDetents = nil
+                scrubSession.hasDeliveredScrubStart = false
+                scrubSession.slideDetents = nil
             }
         }
         .accessibilityElement(children: .ignore)
@@ -1698,62 +1732,19 @@ struct PlayerBottomEdgeIdleProgressBar: View {
             PlayerProgressAccessibilityFormatter.accessibilityValue(
                 progress: displayProgress, duration: clock.nativeControlDuration))
         .accessibilityIdentifier("player.bottomIdleProgressBar")
-        .accessibilityAdjustableAction { direction in
-            guard effectiveCanSeek, let duration = clock.nativeControlDuration, duration > 0 else { return }
-            let step = min(max(10.0 / duration, 0.02), 0.10)
-            let delta = direction == .increment ? step : -step
-            let target = min(max(displayProgress + delta, 0), 1)
-            onScrubStart(displayProgress)
-            onScrubChanged(target)
-            onScrubEnded(target)
-        }
-    }
-    private func updateScrub(at progress: Double) {
-        var didBegin = false
-        scrubbingState.beginScrub(at: progress, canSeek: effectiveCanSeek, onScrubStart: { startProgress in
-            didBegin = true
-            isDragging = true
-            onDraggingChanged?(true)
-            slideDetents = PlayerSlideDetents(origin: startProgress)
-            PlayerSlideDetentHaptics.prepare()
-            NativePlayerTactile.light()
-            onScrubStart(startProgress)
-            hasDeliveredScrubStart = true
-        })
-        if !didBegin, hasDeliveredScrubStart, scrubbingState.shouldReportChange(at: progress, minimumDelta: 0.001) {
-            scrubbingState.editingProgress = PlayerNativeProgressSlider.clampedProgress(progress)
-            if var detents = slideDetents {
-                let event = detents.update(progress: progress)
-                slideDetents = detents
-                if event != .none { PlayerSlideDetentHaptics.play(event) }
-            }
-            onScrubChanged(progress)
-        }
-    }
-    private func finishScrub(at progress: Double) {
-        let shouldHaptic = scrubbingState.isEditing && effectiveCanSeek
-        if effectiveCanSeek, !hasDeliveredScrubStart {
-            onScrubStart(scrubbingState.isEditing ? scrubbingState.editingProgress : progress)
-        }
-        hasDeliveredScrubStart = false
-        slideDetents = nil
-        scrubbingState.finishScrub(at: progress, canSeek: effectiveCanSeek, onScrubEnded: onScrubEnded)
-        if isDragging {
-            isDragging = false
-            onDraggingChanged?(false)
-        }
-        if shouldHaptic { NativePlayerTactile.light() }
+        .playerProgressAccessibilityAdjustable(
+            canSeek: effectiveCanSeek, duration: clock.nativeControlDuration, displayProgress: displayProgress,
+            onScrubStart: onScrubStart, onScrubChanged: onScrubChanged, onScrubEnded: onScrubEnded)
     }
     private func cancelActiveScrub() {
-        let wasEditing = scrubbingState.isEditing
-        hasDeliveredScrubStart = false
-        slideDetents = nil
-        scrubbingState.reset()
-        if isDragging {
-            isDragging = false
-            onDraggingChanged?(false)
-        }
-        if wasEditing { onScrubCancelled() }
+        scrubSession.cancel(
+            onEnd: {
+                if isDragging {
+                    isDragging = false
+                    onDraggingChanged?(false)
+                }
+            },
+            onScrubCancelled: onScrubCancelled)
     }
 }
 

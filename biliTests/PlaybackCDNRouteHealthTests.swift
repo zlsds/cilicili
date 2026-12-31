@@ -4,6 +4,9 @@ import XCTest
 
 final class PlaybackCDNRouteHealthTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 2_000_000)
+    private let wifiScope = PlaybackCDNRouteHealthScope(networkClass: "wifi")
+    private let unknownScope = PlaybackCDNRouteHealthScope(networkClass: "unknown")
+    private let cellularScope = PlaybackCDNRouteHealthScope(networkClass: "cellular")
     private let hosts = [
         "upos-sz-mirrorali.bilivideo.com", "upos-sz-mirror08h.bilivideo.com", "upos-sz-mirrorcos.bilivideo.com",
     ]
@@ -12,7 +15,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         var model = PlaybackCDNRouteHealthModel()
         let urls = hosts.map { url($0) }
         XCTAssertEqual(
-            model.orderedURLs(urls, fallbackOrder: [urls[1], urls[0], urls[2]], networkClass: "wifi", now: now),
+            model.orderedURLs(urls, fallbackOrder: [urls[1], urls[0], urls[2]], scope: wifiScope, now: now),
             [urls[1], urls[0], urls[2]])
     }
 
@@ -21,32 +24,32 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         addSamples(&model, host: hosts[0], count: 6, startupMs: 480)
         addSamples(&model, host: hosts[1], count: 6, startupMs: 300)
         let urls = hosts.map { url($0) }
-        XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now).first, urls[0])
+        XCTAssertEqual(model.orderedURLs(urls, scope: wifiScope, now: now).first, urls[0])
     }
 
     func testPersistentlyDegradedPrimaryPromotesTrustedStableCandidate() {
         var model = PlaybackCDNRouteHealthModel()
         addSamples(&model, host: hosts[0], count: 3, startupMs: 2_300, slow: true, buffered: true)
-        model.record(sample(hosts[0], minutesAgo: 2, succeeded: false), now: now)
+        model.record(sample(hosts[0], minutesAgo: 2, succeeded: false), scope: wifiScope, now: now)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 320)
         addSamples(&model, host: hosts[2], count: 4, startupMs: 330)
         let urls = hosts.map { url($0) }
-        XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now).first, urls[1])
+        XCTAssertEqual(model.orderedURLs(urls, scope: wifiScope, now: now).first, urls[1])
     }
 
     func testAllSlowKeepsExistingOrderWithoutThrash() {
         var model = PlaybackCDNRouteHealthModel()
         for host in hosts { addSamples(&model, host: host, count: 4, startupMs: 2_500, slow: true, buffered: true) }
         let urls = hosts.map { url($0) }
-        XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now), urls)
+        XCTAssertEqual(model.orderedURLs(urls, scope: wifiScope, now: now), urls)
     }
 
     func testSingleFailureOrSingleSampleDoesNotReorder() {
         var model = PlaybackCDNRouteHealthModel()
-        model.record(sample(hosts[0], minutesAgo: 1, succeeded: false), now: now)
+        model.record(sample(hosts[0], minutesAgo: 1, succeeded: false), scope: wifiScope, now: now)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
         let urls = hosts.map { url($0) }
-        XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now), urls)
+        XCTAssertEqual(model.orderedURLs(urls, scope: wifiScope, now: now), urls)
     }
 
     func testUnknownNetworkKeepsExistingOrder() {
@@ -54,7 +57,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         addSamples(&model, host: hosts[0], count: 4, startupMs: 2_400, slow: true, buffered: true)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
         let urls = hosts.map { url($0) }
-        XCTAssertEqual(model.orderedURLs(urls, networkClass: "unknown", now: now), urls)
+        XCTAssertEqual(model.orderedURLs(urls, scope: unknownScope, now: now), urls)
     }
 
     func testTrustedEvidenceRequiresCandidateSamplesAndKeepsHealthyPrimary() {
@@ -62,59 +65,63 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         addSamples(&model, host: hosts[0], count: 4, startupMs: 350)
         addSamples(&model, host: hosts[1], count: 4, startupMs: 280)
         let urls = hosts.map { url($0) }
-        XCTAssertTrue(model.hasTrustedEvidence(urls, networkClass: "wifi", now: now))
-        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: now).first, urls[0])
+        XCTAssertTrue(model.hasTrustedEvidence(urls, scope: wifiScope, now: now))
+        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, scope: wifiScope, now: now).first, urls[0])
         var empty = PlaybackCDNRouteHealthModel()
-        XCTAssertFalse(empty.hasTrustedEvidence(urls, networkClass: "wifi", now: now))
+        XCTAssertFalse(empty.hasTrustedEvidence(urls, scope: wifiScope, now: now))
         addSamples(&empty, host: hosts[0], count: 1, startupMs: 300)
-        XCTAssertFalse(empty.hasTrustedEvidence(urls, networkClass: "wifi", now: now))
+        XCTAssertFalse(empty.hasTrustedEvidence(urls, scope: wifiScope, now: now))
     }
 
     func testRecentWindowAndTTLExpireOldDegradation() {
         var model = PlaybackCDNRouteHealthModel()
         for minutesAgo in [180.0, 240.0] {
-            model.record(sample(hosts[0], minutesAgo: minutesAgo, startupMs: 350), now: now)
+            model.record(sample(hosts[0], minutesAgo: minutesAgo, startupMs: 350), scope: wifiScope, now: now)
         }
-        for index in 0..<2 { model.record(sample(hosts[0], minutesAgo: Double(index + 1), succeeded: false), now: now) }
+        for index in 0..<2 {
+            model.record(sample(hosts[0], minutesAgo: Double(index + 1), succeeded: false), scope: wifiScope, now: now)
+        }
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
         let urls = hosts.map { url($0) }
-        XCTAssertEqual(model.orderedURLs(urls, networkClass: "wifi", now: now).first, urls[1])
+        XCTAssertEqual(model.orderedURLs(urls, scope: wifiScope, now: now).first, urls[1])
         let later = now.addingTimeInterval(90 * 60)
         for index in 0..<4 {
             model.record(
                 sample(hosts[1], minutesAgo: -Double(35 + index), startupMs: 2_400, slow: true, buffered: true),
-                now: later)
+                scope: wifiScope, now: later)
         }
-        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: later).first, urls[1])
+        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, scope: wifiScope, now: later).first, urls[1])
         let recoveryTime = later.addingTimeInterval(60)
         // Marginal >= 250ms startups must NOT clear degradation / trigger recovery.
-        model.record(sample(hosts[0], minutesAgo: -1, startupMs: 300), now: recoveryTime)
-        model.record(sample(hosts[0], minutesAgo: -2, startupMs: 310), now: recoveryTime)
+        model.record(sample(hosts[0], minutesAgo: -1, startupMs: 300), scope: wifiScope, now: recoveryTime)
+        model.record(sample(hosts[0], minutesAgo: -2, startupMs: 310), scope: wifiScope, now: recoveryTime)
         XCTAssertEqual(
-            model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: recoveryTime).first, urls[1])
+            model.orderedURLs(urls, fallbackOrder: urls, scope: wifiScope, now: recoveryTime).first, urls[1])
         // Two genuinely fast (< 250ms) startups recover the primary.
-        model.record(sample(hosts[0], minutesAgo: -3, startupMs: 180), now: recoveryTime)
+        model.record(sample(hosts[0], minutesAgo: -3, startupMs: 180), scope: wifiScope, now: recoveryTime)
         XCTAssertEqual(
-            model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: recoveryTime).first, urls[1])
-        model.record(sample(hosts[0], minutesAgo: -4, startupMs: 175), now: recoveryTime)
+            model.orderedURLs(urls, fallbackOrder: urls, scope: wifiScope, now: recoveryTime).first, urls[1])
+        model.record(sample(hosts[0], minutesAgo: -4, startupMs: 175), scope: wifiScope, now: recoveryTime)
         XCTAssertEqual(
-            model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: recoveryTime).first, urls[0])
+            model.orderedURLs(urls, fallbackOrder: urls, scope: wifiScope, now: recoveryTime).first, urls[0])
         var stale = PlaybackCDNRouteHealthModel()
-        for _ in 0..<4 { stale.record(sample(hosts[0], minutesAgo: 26 * 60, succeeded: false), now: now) }
-        XCTAssertEqual(stale.summary(host: hosts[0], networkClass: "wifi", now: now).trustedSamples, 0)
+        for _ in 0..<4 {
+            stale.record(sample(hosts[0], minutesAgo: 26 * 60, succeeded: false), scope: wifiScope, now: now)
+        }
+        XCTAssertEqual(stale.summary(host: hosts[0], scope: wifiScope, now: now).trustedSamples, 0)
     }
 
     func testDegradedStickyHostIsDropped() {
         var model = PlaybackCDNRouteHealthModel()
         for index in 0..<4 {
-            model.record(sample(hosts[0], minutesAgo: Double(index + 1), succeeded: false), now: now)
+            model.record(sample(hosts[0], minutesAgo: Double(index + 1), succeeded: false), scope: wifiScope, now: now)
         }
         addSamples(&model, host: hosts[1], count: 4, startupMs: 300)
         let urls = hosts.map { url($0) }
-        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: now).first, urls[1])
+        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, scope: wifiScope, now: now).first, urls[1])
         addSamples(&model, host: hosts[1], count: 3, startupMs: 2_400, slow: true, buffered: true)
         addSamples(&model, host: hosts[2], count: 4, startupMs: 320)
-        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, networkClass: "wifi", now: now).first, urls[2])
+        XCTAssertEqual(model.orderedURLs(urls, fallbackOrder: urls, scope: wifiScope, now: now).first, urls[2])
     }
 
     func testScopeSeparatesProtocolAndGeneration() {
@@ -140,15 +147,15 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = PlaybackCDNRouteHealthStore(directory: directory)
         store.record(
-            url: url(hosts[0], path: "a.m4s?sign=secret"), networkClass: "wifi", succeeded: true, isStartup: true,
+            url: url(hosts[0], path: "a.m4s?sign=secret"), scope: wifiScope, succeeded: true, isStartup: true,
             slowStartup: true, buffered: true, startupMilliseconds: 2_400, now: now)
-        let wifi = store.summary(host: hosts[0], networkClass: "wifi", now: now)
-        let cellular = store.summary(host: hosts[0], networkClass: "cellular", now: now)
+        let wifi = store.summary(host: hosts[0], scope: wifiScope, now: now)
+        let cellular = store.summary(host: hosts[0], scope: cellularScope, now: now)
         XCTAssertEqual(wifi.trustedSamples, 1)
         XCTAssertEqual(cellular.trustedSamples, 0)
         XCTAssertFalse(wifi.host.contains("sign"))
         store.resetForTesting()
-        XCTAssertEqual(store.summary(host: hosts[0], networkClass: "wifi", now: now).trustedSamples, 0)
+        XCTAssertEqual(store.summary(host: hosts[0], scope: wifiScope, now: now).trustedSamples, 0)
     }
 
     func testLatencyOutweighsSampleVolumeAndObservedSlowHostNeverPinsAboveCleanMirrors() {
@@ -285,7 +292,7 @@ final class PlaybackCDNRouteHealthTests: XCTestCase {
         for index in 0..<count {
             model.record(
                 sample(host, minutesAgo: Double(index + 1), startupMs: startupMs, slow: slow, buffered: buffered),
-                now: now)
+                scope: wifiScope, now: now)
         }
     }
 

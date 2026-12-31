@@ -598,7 +598,6 @@ extension UIView {
         @Published var pageColorScheme: ColorScheme?
         weak var chapterInlineHost: VideoDetailSplitColumnOverlayController?
         @Published var allowsInlineChapters = false
-        var applyChapterVideoPresentation: ((VideoChapterSplitLayout?, VideoChapterPanelMotion.Timing?) -> Bool)?
         init(playerViewModel: PlayerStateViewModel) { self.playerViewModel = playerViewModel }
         func setBareSurfaceTransitionActive(_ active: Bool, retainsChromeTree: Bool) {
             if active {
@@ -639,8 +638,6 @@ extension UIView {
     var pausedHeaderFadeCoverForTesting: UIView { playerFadeCoverView }
     private let surfaceHostView: DirectUIKitPlayerSurfaceHostView
     private let playbackTransitionImageView = UIImageView()
-    private var chapterVideoPresentation: VideoChapterSplitLayout?
-    private var isClosingChapterVideoPresentation = false
     private var nativeOptionsButton, nativeSendDanmakuButton, nativeQualityButton: UIButton?
     private var nativeOptionsContainerView: UIView?
     private var nativeControlsGlassGroup: NativeControlsGlassGroup?
@@ -793,7 +790,7 @@ extension UIView {
         overlayHostingController.view.backgroundColor = .clear
         overlayHostingController.view.isOpaque = false
         overlayHostingController.view.isUserInteractionEnabled = usesCustomOverlay
-        if #available(iOS 16.4, *) { overlayHostingController.safeAreaRegions = [] }
+        overlayHostingController.safeAreaRegions = []
         surfaceHostView.isUserInteractionEnabled = !usesCustomOverlay
         playbackTransitionImageView.backgroundColor = .black
         playbackTransitionImageView.clipsToBounds = true
@@ -806,9 +803,6 @@ extension UIView {
         playerContentContainerView.addSubview(overlayHostingController.view)
         surfaceHostView.pinEdges(to: playerContentContainerView)
         playbackTransitionImageView.pinEdges(to: playerContentContainerView)
-        state.applyChapterVideoPresentation = { [weak self] split, timing in
-            self?.setChapterVideoPresentation(split, timing: timing) ?? false
-        }
         nativeDanmakuController.containerView.pinEdges(to: playerContentContainerView)
         overlayHostingController.view.pinEdges(to: playerContentContainerView)
         nativeDanmakuController.bind(store: detailViewModel.danmakuRenderStore, playerViewModel: playerViewModel) {
@@ -1869,44 +1863,9 @@ extension UIView {
         updatePlayerFadeCoverColor()
     }
     func bindChapterInlineHost(_ host: VideoDetailSplitColumnOverlayController?, isAllowed: Bool) {
-        if state.chapterInlineHost !== host { clearOwnedInlineChapterPanel() }
         state.chapterInlineHost = host
         let resolved = host != nil && isAllowed
         if state.allowsInlineChapters != resolved { state.allowsInlineChapters = resolved }
-    }
-    private func clearOwnedInlineChapterPanel() {
-        if state.chapterInlineHost?.chapterInlinePanel?.ownerID == ObjectIdentifier(state) {
-            state.chapterInlineHost?.chapterInlinePanel = nil
-        }
-    }
-    @discardableResult private func setChapterVideoPresentation(
-        _ split: VideoChapterSplitLayout?, timing: VideoChapterPanelMotion.Timing? = nil
-    ) -> Bool {
-        guard !isTornDown else { return false }
-        if let split {
-            guard split.matchesCanvas(surfaceHostView.bounds.size),
-                split.matchesCanvas(playbackTransitionImageView.bounds.size),
-                rotationCoordinator.isAnyFullscreen, rotationCoordinator.chromeLandscape,
-                !rotationCoordinator.isTransitioning, !state.playerViewModel.isNativeFullScreenPresented
-            else { return false }
-        }
-        let pictureLayers = [surfaceHostView.layer, playbackTransitionImageView.layer]
-        if timing == .close {
-            guard chapterVideoPresentation != nil, !isClosingChapterVideoPresentation else { return true }
-            // Keep gesture exclusion in the sidebar until SwiftUI's slide-out actually ends.
-            isClosingChapterVideoPresentation = true
-            VideoChapterSplitLayout.applyPresentation(nil, to: pictureLayers, timing: timing)
-            return true
-        }
-        guard chapterVideoPresentation != split || isClosingChapterVideoPresentation else { return true }
-        isClosingChapterVideoPresentation = false
-        chapterVideoPresentation = split
-        VideoChapterSplitLayout.applyPresentation(split, to: pictureLayers, timing: timing)
-        return true
-    }
-    func isTouchInChapterPanel(_ touch: UITouch) -> Bool {
-        guard let split = chapterVideoPresentation else { return false }
-        return split.containsPanelPoint(touch.location(in: playerContentContainerView))
     }
     private func updatePlayerFadeCoverColor() {
         let style: UIUserInterfaceStyle =
@@ -2182,8 +2141,6 @@ extension UIView {
     }
     func tearDown() {
         guard !isTornDown else { return }
-        clearOwnedInlineChapterPanel()
-        setChapterVideoPresentation(nil)
         if isContentLoanedToFullscreenStage {
             reclaimContentContainerFromFullscreenStage()
         }
@@ -2218,7 +2175,6 @@ extension UIView {
     }
     func requestPlaybackControlsHideForRotation() {
         playbackControlsVisibility.hideForRotation()
-        setChapterVideoPresentation(nil)
         state.requestPlaybackControlsHideForRotation()
     }
     #if DEBUG
@@ -2307,7 +2263,6 @@ extension UIView {
     func setPlayerViewModel(_ playerViewModel: PlayerStateViewModel) {
         guard canMutateBoundPlayer, state.playerViewModel !== playerViewModel else { return }
         didBindPlayerSurface = true
-        setChapterVideoPresentation(nil)
         state.playerViewModel = playerViewModel
         if let detailViewModel {
             nativeDanmakuController.bind(store: detailViewModel.danmakuRenderStore, playerViewModel: playerViewModel) {
@@ -2626,7 +2581,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @ObservedObject private var chapterStore: VideoChapterStore
     @State private var presentedChapterPicker: VideoChapterPresentationIdentity?
     @State private var presentedChapterSheet: VideoChapterSheetRequest?
-    @State private var landscapeChapterMotion = VideoChapterPanelMotion()
     @State private var hasChapterBlockingCastRoute = false
     @State private var isSubtitleSelectionPresented = false
     @StateObject private var screenLockModel = PlayerFullscreenScreenLockModel()
@@ -2930,11 +2884,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     private struct PlaybackCanvasLayout {
         let containerSize, playerSize: CGSize
         let fullscreenInsets: UIEdgeInsets
-        let offeredSplit, split: VideoChapterSplitLayout?
         let videoInsets: EdgeInsets
-        let pictureFrame: CGRect
-        let pictureClipWidth: CGFloat
-        let chapterTiming: VideoChapterPanelMotion.Timing?
     }
 
     private func playbackCanvas(
@@ -2961,34 +2911,29 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }
     }
 
-    private func usesWideLandscapeFullscreenEdges(in size: CGSize) -> Bool {
+    private func usesWideFullscreenEdges(in size: CGSize) -> Bool {
         PlayerNativeControlMetrics.shouldAlignWideLandscapeFullscreen(containerWidth: size.width,
             isLandscapeFullscreen: fullscreenMode?.isLandscape == true,
             isRegularWidth: horizontalSizeClass == .regular,
-            isPad: (state.controlCanvasView?.traitCollection.userInterfaceIdiom ?? UIDevice.current.userInterfaceIdiom) == .pad)
+            isPad: (state.controlCanvasView?.traitCollection.userInterfaceIdiom ?? UIDevice.current.userInterfaceIdiom) == .pad,
+            isPortraitFullscreen: isPortraitFullscreen && !isPortraitFeedChromeActive)
     }
-    private func playbackCanvasLayout(in size: CGSize, picker: VideoChapterPresentationIdentity?) -> PlaybackCanvasLayout {
-        let fullscreenInsets = usesWideLandscapeFullscreenEdges(in: size)
-            ? (state.controlCanvasView?.window?.safeAreaInsets ?? .zero) : fullscreenSafeAreaInsets()
+    private func playbackCanvasLayout(in size: CGSize) -> PlaybackCanvasLayout {
+        let fullscreenInsets = fullscreenSafeAreaInsets()
         // Chapters always present as a native bottom sheet in both portrait and landscape;
         // never shrink, shift, clip, or resize the video viewport / MPV drawable surface.
         let videoInsets = visibleVideoInsets(in: size)
         return PlaybackCanvasLayout(
             containerSize: size, playerSize: size, fullscreenInsets: fullscreenInsets,
-            offeredSplit: nil, split: nil, videoInsets: videoInsets,
-            pictureFrame: CGRect(origin: .zero, size: size),
-            pictureClipWidth: size.width, chapterTiming: nil)
+            videoInsets: videoInsets)
     }
 
     private func playbackCanvasContents(in size: CGSize, render: PlaybackCanvasRender) -> some View {
-        let layout = playbackCanvasLayout(in: size, picker: render.picker)
+        let layout = playbackCanvasLayout(in: size)
         return playbackColumn(render: render, layout: layout)
             .frame(width: size.width, height: size.height, alignment: .leading)
             .onChange(of: render.picker) { _, next in
                 if let current = presentedChapterPicker, next != current { closeChapterPicker() }
-            }
-            .onAppear {
-                _ = state.applyChapterVideoPresentation?(nil, nil)
             }
     }
 
@@ -3000,7 +2945,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 for: layout.playerSize, horizontalSizeClass: horizontalSizeClass, verticalSizeClass: verticalSizeClass,
                 isFullscreen: isFullscreenOverlayActive,
                 isLandscapeFullscreen: fullscreenMode?.isLandscape == true, isLive: false)
-        let chromeContentInsets: EdgeInsets = (isPortraitFullscreen && !isPortraitFeedChromeActive)
+        let wideFullscreenEdges = usesWideFullscreenEdges(in: layout.playerSize)
+        let chromeContentInsets: EdgeInsets = (isPortraitFullscreen && !isPortraitFeedChromeActive && !wideFullscreenEdges)
             ? EdgeInsets(
                 top: layout.videoInsets.top, leading: 0, bottom: layout.videoInsets.bottom,
                 trailing: portraitFeedControlsTrailingInset(for: layout.playerSize))
@@ -3013,17 +2959,16 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         // Measure once from the actual UIKit-hosted canvas before AnyView/glass
         // layout. The fullscreen overlay consumes this same safe-area snapshot,
         // so asymmetric window insets are accounted for exactly once.
-        let wideLandscapeEdges = usesWideLandscapeFullscreenEdges(in: layout.playerSize)
         let baseTransportInset = dynamicMetrics.horizontalEdgeInset + chromeState.controlsHorizontalInset
         dynamicMetrics.configureEmbeddedTransport(
             containerWidth: layout.playerSize.width,
             leadingPad: baseTransportInset + max(chromeState.contentInsets.leading,
-                wideLandscapeEdges ? layout.fullscreenInsets.left : 0),
+                wideFullscreenEdges ? layout.fullscreenInsets.left : 0),
             trailingPad: baseTransportInset + max(chromeState.contentInsets.trailing,
-                wideLandscapeEdges ? (layout.split == nil ? layout.fullscreenInsets.right : 0) : 0),
+                wideFullscreenEdges ? layout.fullscreenInsets.right : 0),
             isPresentedFullscreen: isFullscreenOverlayActive,
             isAudioOnly: isAudioOnlyPlayback, isPortraitFeed: isPortraitFeedChromeActive,
-            isLive: viewModel.isLiveStream, alignsWideLandscapeFullscreen: wideLandscapeEdges)
+            isLive: viewModel.isLiveStream, alignsWideLandscapeFullscreen: wideFullscreenEdges)
         let proposedChapterPlacement = !usesFullscreenChapterShelf && render.picker != nil
             ? chapterBottomPlacement(layout: layout, chromeState: chromeState, metrics: dynamicMetrics,
                 layoutSpec: layoutSpec, configuration: render.context.configuration)
@@ -3079,11 +3024,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     clock: viewModel.playbackClock, cid: overlaySnapshot.selectedCID,
                     isFullscreen: configuration.isFullscreenActive, contentInsets: layout.videoInsets,
                     extraControlsClearance: chapterClearance,
-                    controlsOverlayVideo: layout.split == nil,
+                    controlsOverlayVideo: true,
                     loadTracks: { await detailViewModel.loadSubtitleTracksForCurrentVideo() }
-                ).frame(width: layout.pictureFrame.width, height: layout.pictureFrame.height)
-                    .position(x: layout.pictureFrame.midX, y: layout.pictureFrame.midY)
-                    .animation(layout.chapterTiming?.swiftUIAnimation, value: layout.pictureFrame)
+                ).frame(width: layout.playerSize.width, height: layout.playerSize.height)
                     .onReceive(detailViewModel.api.sessionStore.$accountConfigurationVersion.dropFirst()){_ in
                         Task { @MainActor in await detailViewModel.refreshSubtitleCredentialScopeIfNeeded() }
                     }
@@ -3117,14 +3060,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let renderState = render.state
         let visibilityActions = renderState.visibilityActions
         let speedActions = renderState.speedBoostActions
-        let onSurfaceSingleTap: (() -> Void)?
-        if fullscreenShelfSelection != nil && canOfferFullscreenShelf {
-            onSurfaceSingleTap = { self.closeFullscreenShelf() }
-        } else if layout.split != nil {
-            onSurfaceSingleTap = { self.closeChapterPicker(animated: true) }
-        } else {
-            onSurfaceSingleTap = nil
-        }
+        let onSurfaceSingleTap: (() -> Void)? =
+            (fullscreenShelfSelection != nil && canOfferFullscreenShelf) ? { self.closeFullscreenShelf() } : nil
         return Group {
             surfaceGestureLayer(
                 renderContext: renderContext, visibilityActions: visibilityActions,
@@ -3135,10 +3072,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     chromeState, context: renderContext, renderState: renderState),
                 speedBoostModel: renderContext.speedBoostModel,
                 seekPreviewModel: renderContext.seekPreviewModel, onUnlockSpeedBoost: speedActions.unlock,
-                chapterTimeline: render.timeline,
-                chapterSnapshotFrame: layout.offeredSplit == nil ? nil : layout.pictureFrame,
-                chapterSnapshotCanvasSize: layout.offeredSplit?.canvasSize,
-                chapterSnapshotAnimation: layout.chapterTiming?.swiftUIAnimation
+                chapterTimeline: render.timeline
             ).zIndex(2)
             if isPortraitFeedChromeActive, !isScreenLocked {
                 let safeInsets = fullscreenSafeAreaInsets()
@@ -3280,9 +3214,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         chapterPlacement: VideoChapterBottomPlacementPolicy.Placement?
     ) -> some View {
         let renderContext = render.context
-        let fullscreenSafeAreaOverride: EdgeInsets? = layout.split != nil || usesWideLandscapeFullscreenEdges(in: layout.playerSize)
+        let fullscreenSafeAreaOverride: EdgeInsets? = isFullscreenOverlayActive
             ? EdgeInsets(top: layout.fullscreenInsets.top, leading: layout.fullscreenInsets.left,
-                bottom: layout.fullscreenInsets.bottom, trailing: layout.split == nil ? layout.fullscreenInsets.right : 0)
+                bottom: layout.fullscreenInsets.bottom, trailing: layout.fullscreenInsets.right)
             : nil
         let layoutSpec = controlBarLayoutSpec(for: layout.playerSize)
         var resolvedConfig = renderContext.configuration
@@ -3387,7 +3321,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             onDraggingChanged: { dragging in
                 isIdleBottomBarDragging = dragging
             })
-        let offersShelf = canOfferFullscreenShelf && layout.split == nil
+        let offersShelf = canOfferFullscreenShelf
         let shelfHeight = min(max(layout.playerSize.height * 0.30, 104), 156)
         let shelf: AnyView? = if offersShelf, !isUserProgressScrubbing,
             let displayed = fullscreenShelfMotion.displayedSection {
@@ -3443,23 +3377,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             .zIndex(3)
     }
 
-    private func landscapeChapterPanel(
-        timeline: VideoChapterTimeline, split: VideoChapterSplitLayout, layout: PlaybackCanvasLayout,
-        commit: @escaping (Double) -> Void
-    ) -> some View {
-        chapterList(timeline, commit: commit)
-            .padding(.horizontal, 8).padding(.trailing, layout.fullscreenInsets.right)
-            .padding(.top, layout.fullscreenInsets.top).padding(.bottom, layout.fullscreenInsets.bottom)
-            .frame(width: split.panelWidth, height: layout.playerSize.height)
-            .background(Color(white: 0.075))
-            .contentShape(Rectangle()).clipped()
-            .environment(\.colorScheme, .dark)
-            .offset(x: landscapeChapterMotion.isDismissing ? split.panelWidth : 0)
-            .allowsHitTesting(!landscapeChapterMotion.isDismissing)
-            .accessibilityHidden(landscapeChapterMotion.isDismissing)
-            .transition(reduceMotion ? .identity : .offset(x: split.panelWidth))
-    }
-
     private func surfaceGestureLayer(
         renderContext: BiliPlayerViewRenderContext, visibilityActions: BiliPlayerPlaybackControlsVisibilityActions,
         speedActions: BiliPlayerSpeedBoostActions, onSurfaceSingleTap: (() -> Void)?
@@ -3512,7 +3429,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }.onDisappear {
             closeFullscreenShelf(reschedule: false)
             VideoDetailMoreMenuActionBridge.setMiniPlayerHandler(nil, for: detailViewModel)
-            _ = state.applyChapterVideoPresentation?(nil, nil)
             closeChapterPicker()
             setQualitySelectionPresented(false)
             setCastSelectionPresented(false)
@@ -3597,6 +3513,25 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }
     }
 
+    private func dismissTransientPlaybackPanels(
+        dismissesMoreControls: Bool = false, cancelsPendingCast: Bool = false,
+        clearsMorePressState: Bool = false, forcesScreenLockReset: Bool = false
+    ) {
+        if forcesScreenLockReset { resetFullscreenScreenLockIfNeeded(force: true) }
+        if cancelsPendingCast {
+            pendingPortraitCastAfterFullscreenExit = false
+            pendingPortraitCastTask?.cancel()
+            pendingPortraitCastTask = nil
+        }
+        isMoreControlsPresented = false
+        isVideoListenQueuePresented = false
+        portraitMoreControlsRequestID = nil
+        setQualitySelectionPresented(false)
+        setCastSelectionPresented(false)
+        if clearsMorePressState { isMoreControlsButtonPressed = false }
+        if dismissesMoreControls { onDismissMoreControls() }
+    }
+
     private func observePlaybackTransitions<Content: View>(
         _ content: Content, context: BiliPlayerViewRuntimeContext
     ) -> some View {
@@ -3615,11 +3550,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             setQualitySelectionPresented(false)
             playbackControlsVisibility.hideForRotation()
             if isLandscape {
-                portraitMoreControlsRequestID = nil
-                onDismissMoreControls()
-                isVideoListenQueuePresented = false
+                dismissTransientPlaybackPanels(dismissesMoreControls: true)
                 detailViewModel.isShowingSubtitleSelection = false
-                setCastSelectionPresented(false)
             } else {
                 isMoreControlsPresented = false
                 resetFullscreenScreenLockIfNeeded()
@@ -3639,15 +3571,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }.onChange(of: overlaySnapshot.playbackContentMode) { _, mode in
             if mode != .audioOnly { isVideoListenQueuePresented = false }
             guard mode == .audioOnly else { return }
-            resetFullscreenScreenLockIfNeeded(force: true)
-            isMoreControlsPresented = false
-            pendingPortraitCastAfterFullscreenExit = false
-            pendingPortraitCastTask?.cancel()
-            pendingPortraitCastTask = nil
-            setQualitySelectionPresented(false)
-            setCastSelectionPresented(false)
-            portraitMoreControlsRequestID = nil
-            onDismissMoreControls()
+            dismissTransientPlaybackPanels(
+                dismissesMoreControls: true, cancelsPendingCast: true, forcesScreenLockReset: true)
             if isLandscape { onExitFullscreen() }
         }.onChange(of: isBareSurfaceTransitionActive) { _, isActive in
             if !isActive {
@@ -3658,22 +3583,13 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) {
-                isMoreControlsPresented = false
-                isVideoListenQueuePresented = false
-                setQualitySelectionPresented(false)
-                setCastSelectionPresented(false)
-                isMoreControlsButtonPressed = false
-                portraitMoreControlsRequestID = nil
+                dismissTransientPlaybackPanels(clearsMorePressState: true)
             }
             onDismissMoreControls()
             playbackControlsVisibility.cancelAutoHide()
         }.onChange(of: state.playbackControlsHideRequestGeneration) { _, _ in
             closeChapterPicker()
-            isMoreControlsPresented = false
-            isVideoListenQueuePresented = false
-            portraitMoreControlsRequestID = nil
-            setQualitySelectionPresented(false)
-            setCastSelectionPresented(false)
+            dismissTransientPlaybackPanels()
             playbackControlsVisibility.hideForRotation()
         }.onChange(of: state.playbackControlsRevealRequestGeneration) { _, _ in
             playbackControlsVisibility.markInteraction(
@@ -3724,7 +3640,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         .onChange(of: presentedChapterSheet?.id) { _, nextID in
             if nextID == nil, presentedChapterPicker != nil {
                 presentedChapterPicker = nil
-                landscapeChapterMotion.resetImmediate()
             }
         }
     }
@@ -3756,12 +3671,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         guard !isAudioOnlyPlayback else { return nil }
         if isLandscape { return .landscape(.landscapeRight) }
         return isPortraitFullscreen ? .portrait : nil
-    }
-    private var danmakuUsesLandscapePlaybackChrome: Bool {
-        if rotationCoordinator.prewarmLandscape != nil {
-            return rotationCoordinator.isLandscape || isPortraitFullscreen
-        }
-        return rotationCoordinator.layoutLandscape || isPortraitFullscreen
     }
     private var isAudioOnlyPlayback: Bool { overlaySnapshot.playbackContentMode == .audioOnly }
     private var hasOtherPlaybackPanel: Bool {
@@ -3867,7 +3776,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 isLayoutTransitioning: configuration.isLayoutTransitioning)
             // Present chapters identically as a native bottom sheet in both portrait and landscape
             // without shifting, clipping, resizing, pausing, or remounting the video viewport.
-            landscapeChapterMotion.resetImmediate()
             presentedChapterPicker = picker
             presentedChapterSheet = VideoChapterSheetRequest(
                 identity: picker, timeline: timeline, commit: commit)
@@ -3953,32 +3861,15 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         return ("选集", [], [])
     }
 
-    private func chapterList(_ timeline: VideoChapterTimeline, commit: @escaping (Double) -> Void) -> some View {
-        VideoChapterList(clock: viewModel.playbackClock, timeline: timeline, select: {
-            selectChapter(from: timeline, $0, commit: commit)
-        }, close: { closeChapterPicker(animated: true) })
-    }
     private func closeChapterPicker(animated: Bool = false) {
-        let hadPicker = presentedChapterPicker != nil || presentedChapterSheet != nil
-        guard hadPicker else {
-            if !animated { landscapeChapterMotion.resetImmediate() }
-            return
-        }
-        let picker = presentedChapterPicker
-        landscapeChapterMotion.resetImmediate()
+        guard presentedChapterPicker != nil || presentedChapterSheet != nil else { return }
         presentedChapterPicker = nil
         presentedChapterSheet = nil
-        _ = state.applyChapterVideoPresentation?(nil, nil)
-        if let picker, let panel = state.chapterInlineHost?.chapterInlinePanel,
-            panel.id == picker, panel.ownerID == ObjectIdentifier(state)
-        {
-            state.chapterInlineHost?.chapterInlinePanel = nil
-        }
     }
     private func chapterSelectionProgress(
         from shown: VideoChapterTimeline, picker: VideoChapterPresentationIdentity, chapter: VideoChapterTimeline.Chapter
     ) -> Double? {
-        guard !landscapeChapterMotion.isDismissing, let current = videoTimeline,
+        guard let current = videoTimeline,
             shown.cid == current.cid, chapterPickerIdentity(for: current) == picker,
             detailViewModel.selectedCID == current.cid, !isUserProgressScrubbing, !surfaceState.isUserSeeking,
             viewModel.canSeek, !viewModel.isPictureInPictureActive, !viewModel.isExternalPlaybackActive,
@@ -4510,22 +4401,17 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             top: max(0, insets.top - lift), leading: insets.leading, bottom: insets.bottom + lift,
             trailing: insets.trailing)
     }
-    private func danmakuExtraInsets(in size: CGSize, videoInsets: EdgeInsets) -> (top: CGFloat, bottom: CGFloat) {
-        guard isPortraitFullscreen, size.width > 1, size.height > 1 else { return (0, 0) }
-        let canvas = DanmakuVideoViewport.scrollingCanvas(
-            in: CGRect(origin: .zero, size: size), aspectRatio: videoAspectRatio)
-        let canvasBottomInset = max(0, size.height - canvas.maxY)
-        return (top: max(0, videoInsets.top - canvas.minY), bottom: max(0, videoInsets.bottom - canvasBottomInset))
-    }
     private var usesFullscreenChromeSpacing: Bool {
         configuration.presentation == .fullScreen || configuration.isFullscreenActive
     }
     private var topControlsPadding: CGFloat { usesFullscreenChromeSpacing ? 14 : 10 }
     private var horizontalControlsPadding: CGFloat { 20 }
     private func fullscreenSafeAreaInsets() -> UIEdgeInsets {
-        guard configuration.isFullscreenActive, let window = UIApplication.shared.playbackDetailForegroundKeyWindow
-        else { return .zero }
-        return window.safeAreaInsets
+        guard configuration.isFullscreenActive || isFullscreenOverlayActive else { return .zero }
+        if let window = state.controlCanvasView?.window {
+            return window.safeAreaInsets
+        }
+        return UIApplication.shared.playbackDetailForegroundKeyWindow?.safeAreaInsets ?? .zero
     }
     private var isFullscreenOverlayActive: Bool { fullscreenMode != nil || isLandscape || isPortraitFullscreen }
     private var controlMetrics: PlayerNativeControlMetrics {
@@ -4561,31 +4447,17 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 detailViewModel.setVideoListenModeEnabled(!detailViewModel.isVideoListenModeEnabled)
             }
             switch layoutSpec.mode {
-            case .landscapeFullscreen:
+            case .landscapeFullscreen, .wideEmbedded:
+                let isFullscreenBar = layoutSpec.mode == .landscapeFullscreen
                 topLeadingAccessory = nil
                 topCenterAccessory = AnyView(
-                    VideoDetailFullscreenStatusBarView(
+                    VideoDetailTopChromeBar(
                         title: overlaySnapshot.historyVideo.title,
+                        isFullscreen: isFullscreenBar,
                         showsListenButton: layoutSpec.showsTopTrailingListenButton,
                         isSwitchingListenMode: overlaySnapshot.isSwitchingVideoListenMode,
                         onToggleListen: toggleListenAction,
-                        onOpenCast: presentCast,
-                        onMorePressBegan: handleMorePressBegan,
-                        onMorePressEnded: handleMorePressEnded,
-                        onMoreAction: presentMoreControls,
-                        onNavigateBack: onNavigateBack,
-                        onExitFullscreen: onExitFullscreen,
-                        onReturnToOrigin: onReturnToOrigin))
-                topTrailingAccessory = nil
-            case .wideEmbedded:
-                topLeadingAccessory = nil
-                topCenterAccessory = AnyView(
-                    VideoDetailWideEmbeddedTopBarView(
-                        title: overlaySnapshot.historyVideo.title,
-                        showsListenButton: layoutSpec.showsTopTrailingListenButton,
-                        isSwitchingListenMode: overlaySnapshot.isSwitchingVideoListenMode,
-                        onToggleListen: toggleListenAction,
-                        onMinimizeToInAppMiniPlayer: layoutSpec.showsTopTrailingMiniPlayerButton
+                        onMinimizeToInAppMiniPlayer: !isFullscreenBar && layoutSpec.showsTopTrailingMiniPlayerButton
                             ? onMinimizeToInAppMiniPlayer : nil,
                         onOpenCast: presentCast,
                         onMorePressBegan: handleMorePressBegan,
@@ -4596,20 +4468,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                         onReturnToOrigin: onReturnToOrigin))
                 topTrailingAccessory = nil
             case .compactInline:
-                topLeadingAccessory = VideoDetailIPadPlayerBackButtonPolicy.showsEmbeddedTopLeadingBackButton(
-                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                    isPortraitFeedChromeActive: isPortraitFeedChromeActive,
-                    showsFullscreenStatusControls: false,
-                    isFullscreenActive: context.configuration.isFullscreenActive || isFullscreenOverlayActive,
-                    hasBackAction: onNavigateBack != nil
-                )
-                    ? AnyView(
-                        VideoDetailIPadPlayerBackButton(
-                            isFullscreenActive: context.configuration.isFullscreenActive,
-                            onBack: onNavigateBack ?? {},
-                            onExitFullscreen: onExitFullscreen,
-                            onReturnToOrigin: onReturnToOrigin))
-                    : context.configuration.topLeadingControlsAccessory
+                topLeadingAccessory = context.configuration.topLeadingControlsAccessory
                 topCenterAccessory = nil
                 let onCastAction: (() -> Void)? = layoutSpec.showsTopTrailingCastButton ? { presentCast() } : nil
                 let onMoreAction: (() -> Void)? = layoutSpec.showsTopTrailingMoreButton ? { presentMoreControls() } : nil
@@ -4628,11 +4487,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }
         return BiliPlayerSurfaceChromeState(
             presentation: isLandscape ? .fullScreen : .embedded, surfaceOverlay: context.configuration.surfaceOverlay,
-            rotationSnapshot: nil, seekSnapshot: seekTransitionSnapshotModel.snapshot,
-            appBackgroundRecoverySnapshot: appBackgroundRecoverySnapshotModel.snapshot, rotationFallbackCoverURL: nil,
-            rotationSnapshotOpacity: 0, seekSnapshotOpacity: seekTransitionSnapshotModel.opacity,
+            seekSnapshot: seekTransitionSnapshotModel.snapshot,
+            appBackgroundRecoverySnapshot: appBackgroundRecoverySnapshotModel.snapshot,
+            seekSnapshotOpacity: seekTransitionSnapshotModel.opacity,
             appBackgroundRecoverySnapshotOpacity: appBackgroundRecoverySnapshotModel.opacity,
-            constrainsRotationSnapshotToVideoAspect: false,
             showsPlayerLoadingChrome: renderState.showsPlayerLoadingChrome && !overlaySnapshot.isSwitchingPlayQuality,
             isBuffering: context.surfaceState.isBuffering, isPlaying: context.surfaceState.isPlaying,
             hasPresentedPlayback: context.surfaceState.hasPresentedPlayback,
@@ -5041,7 +4899,8 @@ private struct VideoDetailTrailingVODControlsGroup: View {
     @ViewBuilder private var subtitleButton: some View {
         if usesInlineMenus {
             VideoDetailSubtitleMenuButton(
-                store: subtitleStore, metrics: metrics, onMenuWillOpen: onMenuWillOpen, onSelect: onSelectSubtitleTrack)
+                store: subtitleStore, metrics: metrics, onMenuWillOpen: onMenuWillOpen,
+                onMenuDidClose: onMenuDidClose, onSelect: onSelectSubtitleTrack)
         } else {
             VideoDetailSubtitleControlButton(
                 store: subtitleStore, metrics: metrics, onSelect: onShowPortraitSubtitleSheet)
@@ -5195,44 +5054,52 @@ private struct VideoDetailTopTrailingActionCluster: View {
     }
 }
 
-private struct VideoDetailWideEmbeddedTopBarView: View {
+private struct VideoDetailTopChromeBar: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
     let title: String
-    let showsListenButton: Bool
-    let isSwitchingListenMode: Bool
-    let onToggleListen: () -> Void
-    let onMinimizeToInAppMiniPlayer: (() -> Void)?
+    let isFullscreen: Bool
+    var showsListenButton = false
+    var isSwitchingListenMode = false
+    var onToggleListen: () -> Void = {}
+    var onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
     let onOpenCast: () -> Void
-    let onMorePressBegan: () -> Void
-    let onMorePressEnded: () -> Void
-    let onMoreAction: () -> Void
+    var onMorePressBegan: () -> Void = {}
+    var onMorePressEnded: () -> Void = {}
+    var onMoreAction: (() -> Void)? = nil
     var onNavigateBack: (() -> Void)? = nil
     var onExitFullscreen: (() -> Void)? = nil
     var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
-        let controlHeight = max(metrics.controlHeight - 4, 32)
+        let controlHeight = isFullscreen ? max(metrics.controlHeight, 44) : max(metrics.controlHeight - 4, 32)
         PlayerNativeTopBar(title: title, metrics: metrics) {
-            if let onNavigateBack {
-                VideoDetailIPadPlayerBackButton(
-                    diameter: controlHeight,
-                    isFullscreenActive: false,
-                    onBack: onNavigateBack,
-                    onExitFullscreen: onExitFullscreen ?? onNavigateBack,
-                    onReturnToOrigin: onReturnToOrigin)
+            if isFullscreen {
+                if VideoDetailIPadPlayerBackButtonPolicy.showsFullscreenStatusBarBackButton(
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                    hasBackAction: onNavigateBack != nil
+                ) {
+                    VideoDetailIPadPlayerBackButton(
+                        diameter: controlHeight,
+                        isFullscreenActive: true,
+                        onBack: onNavigateBack ?? {},
+                        onExitFullscreen: onExitFullscreen ?? onNavigateBack ?? {},
+                        onReturnToOrigin: onReturnToOrigin)
+                } else if let onExitFullscreen {
+                    VideoDetailFullscreenCloseButton(diameter: controlHeight, action: onExitFullscreen)
+                }
             }
         } trailing: {
             VideoDetailTopTrailingActionCluster(
                 diameter: controlHeight,
+                usesIndependentGlass: isFullscreen,
                 showsListenButton: showsListenButton,
                 isSwitchingListenMode: isSwitchingListenMode,
                 onToggleListen: onToggleListen,
-                onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer,
+                onMinimizeToInAppMiniPlayer: isFullscreen ? nil : onMinimizeToInAppMiniPlayer,
                 onOpenCast: onOpenCast,
                 onMorePressBegan: onMorePressBegan,
                 onMorePressEnded: onMorePressEnded,
                 onMoreAction: onMoreAction)
         }
-
     }
 }
 
@@ -5271,10 +5138,9 @@ nonisolated enum VideoDetailIPadPlayerBackButtonPolicy {
         isFullscreenActive: Bool = false,
         hasBackAction: Bool
     ) -> Bool {
-        guard !isPortraitFeedChromeActive, !showsFullscreenStatusControls, hasBackAction else {
-            return false
-        }
-        return userInterfaceIdiom == .pad || !isFullscreenActive
+        // Non-fullscreen navigation back lives exclusively in the detail bottom toolbar so the
+        // 16:9 video frame is never obscured by a top-left back button on iPhone or iPad.
+        false
     }
 
     static func showsFullscreenStatusBarBackButton(
@@ -5342,52 +5208,6 @@ struct VideoDetailIPadPlayerBackButton: View {
             .accessibilityAction { performShortTap() }
             .accessibilityAction(named: Text("返回首页")) { performLongPressReturnToOrigin() }
             .accessibilityIdentifier("video.detail.ipad.player-back")
-    }
-}
-
-private struct VideoDetailFullscreenStatusBarView: View {
-    @Environment(\.playerNativeControlMetrics) private var metrics
-    let title: String
-    var showsListenButton = false
-    var isSwitchingListenMode = false
-    var onToggleListen: () -> Void = {}
-    let onOpenCast: () -> Void
-    var onMorePressBegan: () -> Void = {}
-    var onMorePressEnded: () -> Void = {}
-    var onMoreAction: (() -> Void)? = nil
-    var onNavigateBack: (() -> Void)? = nil
-    var onExitFullscreen: (() -> Void)? = nil
-    var onReturnToOrigin: (() -> Void)? = nil
-    var body: some View {
-        let controlHeight = max(metrics.controlHeight, 44)
-        PlayerNativeTopBar(title: title, metrics: metrics) {
-            if VideoDetailIPadPlayerBackButtonPolicy.showsFullscreenStatusBarBackButton(
-                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                hasBackAction: onNavigateBack != nil
-            ) {
-                VideoDetailIPadPlayerBackButton(
-                    diameter: controlHeight,
-                    isFullscreenActive: true,
-                    onBack: onNavigateBack ?? {},
-                    onExitFullscreen: onExitFullscreen ?? onNavigateBack ?? {},
-                    onReturnToOrigin: onReturnToOrigin)
-            } else if let onExitFullscreen {
-                VideoDetailFullscreenCloseButton(diameter: controlHeight, action: onExitFullscreen)
-            }
-        } trailing: {
-            HStack(spacing: 12) {
-                VideoDetailTopTrailingActionCluster(
-                    diameter: controlHeight, usesIndependentGlass: true,
-                    showsListenButton: showsListenButton,
-                    isSwitchingListenMode: isSwitchingListenMode,
-                    onToggleListen: onToggleListen,
-                    onMinimizeToInAppMiniPlayer: nil,
-                    onOpenCast: onOpenCast,
-                    onMorePressBegan: onMorePressBegan,
-                    onMorePressEnded: onMorePressEnded,
-                    onMoreAction: onMoreAction)
-            }
-        }
     }
 }
 

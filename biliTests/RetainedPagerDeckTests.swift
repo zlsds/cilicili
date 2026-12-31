@@ -201,17 +201,6 @@ final class RetainedPagerDeckTests: XCTestCase {
         XCTAssertEqual(PagerIndicatorLayoutPolicy.capsuleWidth(for: 1, progress: 0), 5, accuracy: 0.001)
 
         XCTAssertEqual(
-            HomePageOption.pagerFeedModes(from: [.recommend, .popular, .live, .portraitStream]),
-            [.recommend, .popular])
-        XCTAssertEqual(
-            HomePageOption.pagerFeedModes(from: [.popular, .recommend]),
-            [.popular, .recommend])
-        XCTAssertEqual(
-            HomePageOption.pagerFeedModes(from: [.recommend, .live]),
-            [.recommend])
-        XCTAssertEqual(HomePageOption.pagerFeedModes(from: [.live]), [])
-
-        XCTAssertEqual(
             HomePageOption.pagerPages(from: HomePageOption.defaultOrder),
             [.feed(.recommend), .dailyPicks, .feed(.popular)])
         XCTAssertEqual(PagerIndicatorLayoutPolicy.inactiveCapsuleFillOpacity, 0.36, accuracy: 0.001)

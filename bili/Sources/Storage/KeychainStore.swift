@@ -240,8 +240,16 @@ enum KeychainError: LocalizedError {
     case unhandled(OSStatus), invalidData, recoveryRequired
     var errorDescription: String? {
         switch self {
-        case .unhandled(let status): "无法访问安全凭据存储（\(status)），请解锁设备后重试；若仍失败，请检查应用签名权限。"
-        case .invalidData: "安全凭据存储中的数据无法读取，请重试。"
+        case .unhandled(let status):
+            switch status {
+            case errSecMissingEntitlement:
+                "这个版本暂时无法读取已保存的登录状态。请从原安装渠道更新应用，再重试。"
+            case errSecInteractionNotAllowed:
+                "设备处于锁定状态，暂时无法读取已保存的登录状态。请解锁设备后重试。"
+            default:
+                "暂时无法读取已保存的登录状态，请重试。"
+            }
+        case .invalidData: "本地保存的登录状态无法读取，请重试或重新登录。"
         case .recoveryRequired: "请先在“我的”页面重试读取账号，再修改登录状态。"
         }
     }

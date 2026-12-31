@@ -65,7 +65,7 @@ import UIKit
         surfaceHostView.isUserInteractionEnabled = false
         overlayHostingController.view.backgroundColor = .clear
         overlayHostingController.view.isOpaque = false
-        if #available(iOS 16.4, *) { overlayHostingController.safeAreaRegions = [] }
+        overlayHostingController.safeAreaRegions = []
         for subview in [surfaceHostView, overlayHostingController.view!] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             addSubview(subview)
@@ -578,12 +578,11 @@ private struct LiveRoomSurfaceOnlyOverlay: View {
             ))
             : nil
         return BiliPlayerSurfaceChromeState(
-            presentation: context.configuration.presentation, surfaceOverlay: nil, rotationSnapshot: nil,
+            presentation: context.configuration.presentation, surfaceOverlay: nil,
             seekSnapshot: seekTransitionSnapshotModel.snapshot,
-            appBackgroundRecoverySnapshot: appBackgroundRecoverySnapshotModel.snapshot, rotationFallbackCoverURL: nil,
-            rotationSnapshotOpacity: 0, seekSnapshotOpacity: seekTransitionSnapshotModel.opacity,
+            appBackgroundRecoverySnapshot: appBackgroundRecoverySnapshotModel.snapshot,
+            seekSnapshotOpacity: seekTransitionSnapshotModel.opacity,
             appBackgroundRecoverySnapshotOpacity: appBackgroundRecoverySnapshotModel.opacity,
-            constrainsRotationSnapshotToVideoAspect: false,
             showsPlayerLoadingChrome: renderState.showsPlayerLoadingChrome,
             isBuffering: context.surfaceState.isBuffering, isPlaying: context.surfaceState.isPlaying,
             hasPresentedPlayback: context.surfaceState.hasPresentedPlayback,

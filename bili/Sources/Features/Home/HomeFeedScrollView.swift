@@ -530,48 +530,19 @@ struct LowThresholdPullToRefreshBridge: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(isEnabled: isEnabled, action: action) }
 
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        let coordinator = context.coordinator
-        view.onHierarchyChange = { [weak coordinator, weak view] in
-            guard let coordinator, let view else { return }
-            coordinator.attachIfNeeded(from: view)
-        }
-        view.onDetach = { [weak coordinator] in coordinator?.detach() }
-        return view
+    func makeUIView(context: Context) -> ScrollViewHierarchyProbeView {
+        ScrollViewHierarchyProbeView.make(
+            onAttach: { [weak coordinator = context.coordinator] view in coordinator?.attachIfNeeded(from: view) },
+            onDetach: { [weak coordinator = context.coordinator] in coordinator?.detach() })
     }
 
-    func updateUIView(_ uiView: ProbeView, context: Context) {
+    func updateUIView(_ uiView: ScrollViewHierarchyProbeView, context: Context) {
         context.coordinator.update(isEnabled: isEnabled, action: action, sourceView: uiView)
     }
 
-    static func dismantleUIView(_ uiView: ProbeView, coordinator: Coordinator) {
-        uiView.onHierarchyChange = nil
-        uiView.onDetach = nil
+    static func dismantleUIView(_ uiView: ScrollViewHierarchyProbeView, coordinator: Coordinator) {
+        uiView.teardown()
         coordinator.detach()
-    }
-
-    final class ProbeView: UIView {
-        var onHierarchyChange: (() -> Void)?
-        var onDetach: (() -> Void)?
-        init() {
-            super.init(frame: .zero)
-            isUserInteractionEnabled = false
-            backgroundColor = .clear
-        }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func didMoveToSuperview() {
-            super.didMoveToSuperview()
-            if superview != nil { onHierarchyChange?() }
-        }
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window == nil { onDetach?() } else { onHierarchyChange?() }
-        }
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            onHierarchyChange?()
-        }
     }
 
     @MainActor final class Coordinator: NSObject {

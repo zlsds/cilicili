@@ -684,7 +684,7 @@ import XCTest
             isActive: true, tabSwipeDriver: nil, sheetDriver: nil, showsBottomEdgeEffect: false,
             scrollAdjustment: nil, onScrollOffsetChange: nil, onScrollPhaseChange: nil)
         let hostView = VideoDetailCommentsTableViewHost(
-            store: store, actions: actions, style: .plain, horizontalPadding: 20, ownerMID: nil,
+            store: store, actions: actions, horizontalPadding: 20, ownerMID: nil,
             diagnosticsMetricsID: "BV1reloadPrompt",
             cellEnvironment: VideoDetailCommentsCellEnvironment(
                 dependencies: dependencies, libraryStore: libraryStore, appTintColor: .pink,
@@ -775,7 +775,7 @@ import XCTest
                 tabSwipeDriver: nil, sheetDriver: nil, showsBottomEdgeEffect: false, scrollAdjustment: nil,
                 onScrollOffsetChange: nil, onScrollPhaseChange: nil)
             return VideoDetailCommentsTableViewHost(
-                store: store, actions: actions, style: .plain, horizontalPadding: horizontalPadding,
+                store: store, actions: actions, horizontalPadding: horizontalPadding,
                 trailingPadding: trailingPadding, ownerMID: nil, diagnosticsMetricsID: "BV1duoOuterTrailing",
                 cellEnvironment: cellEnvironment, context: context)
         }

@@ -489,11 +489,6 @@ actor OfflineChunkWriter {
             etag: etag)
     }
 
-    func cleanupTempFiles() {
-        closeHandle()
-        resetTempFiles()
-    }
-
     private func openHandleIfNeeded() throws -> FileHandle {
         if let fileHandle { return fileHandle }
         let handle = try FileHandle(forUpdating: partialURL)

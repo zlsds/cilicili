@@ -70,9 +70,18 @@ import XCTest
         store.update(longTitleNoDescription)
         let presentationLongTitle = VideoDetailInfoPresentation(store: store, isExpanded: false)
         XCTAssertFalse(presentationLongTitle.hasDescriptionContent)
+        XCTAssertFalse(
+            VideoDetailResolvedInfoContent.canToggleExpansion(
+                allowsCollapse: true, presentation: presentationLongTitle, isTitleTruncated: false))
         XCTAssertTrue(
-            VideoDetailResolvedInfoContent.canToggleExpansion(allowsCollapse: true, presentation: presentationLongTitle)
-        )
+            VideoDetailResolvedInfoContent.canToggleExpansion(
+                allowsCollapse: true, presentation: presentationLongTitle, isTitleTruncated: true))
+        let font = UIFont.preferredFont(forTextStyle: .headline)
+        XCTAssertFalse(
+            VideoDetailResolvedInfoContent.isTitleTruncated("小米 18 Pro 深度评测", availableWidth: 350, font: font))
+        XCTAssertTrue(
+            VideoDetailResolvedInfoContent.isTitleTruncated(
+                String(repeating: "超长标题实测折行验证", count: 8), availableWidth: 350, font: font))
         var shortTitleNoDescription = VideoDetailDescriptionRenderSnapshot()
         shortTitleNoDescription.titleText = "简短标题"
         shortTitleNoDescription.descriptionText = ""

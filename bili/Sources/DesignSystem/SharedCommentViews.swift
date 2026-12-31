@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 #if os(macOS)
 import ImageIO
@@ -204,9 +205,89 @@ nonisolated enum CommentInlineReplyExpandPolicy {
             visibleReplies: visibleReplies, isFullyExpandedInline: isFullyExpandedInline,
             showsReplyCountAction: !isFullyExpandedInline && clampedCount > 0)
     }
+    static func effectiveReplyCount(reportedReplyCount: Int?, embeddedReplyCount: Int) -> Int {
+        max(reportedReplyCount ?? 0, max(embeddedReplyCount, 0))
+    }
     static func needsPreviewHydration(embeddedReplyCount: Int, visibleReplyCount: Int, threshold: Int) -> Bool {
         let targetCount = min(normalizedThreshold(threshold), max(visibleReplyCount, 0))
         return targetCount > 0 && embeddedReplyCount < targetCount
+    }
+}
+
+nonisolated struct CommentLikeDisplayState: Equatable, Sendable {
+    let isLiked: Bool
+    let likeCount: Int
+    func toggled() -> Self { Self(isLiked: !isLiked, likeCount: max(0, likeCount + (isLiked ? -1 : 1))) }
+}
+
+nonisolated struct CommentLikeEntryKey: Hashable, Sendable {
+    let accountScope, oid: String
+    let type, rpid: Int
+}
+
+@MainActor final class CommentLikeStateStore {
+    static let shared = CommentLikeStateStore()
+    private static let maximumEntryCount = 512
+    private var overrides: [CommentLikeEntryKey: CommentLikeDisplayState] = [:]
+    private var insertionOrder: [CommentLikeEntryKey] = []
+    private var inFlightKeys: Set<CommentLikeEntryKey> = []
+    private var dislikedKeys: Set<CommentLikeEntryKey> = []
+    let didChange = PassthroughSubject<(key: CommentLikeEntryKey, state: CommentLikeDisplayState), Never>()
+    let didChangeDislike = PassthroughSubject<(key: CommentLikeEntryKey, isDisliked: Bool), Never>()
+    init() {}
+    func resolvedState(isLiked: Bool, likeCount: Int, key: CommentLikeEntryKey?) -> CommentLikeDisplayState {
+        if let key, let override = overrides[key] { return override }
+        return CommentLikeDisplayState(isLiked: isLiked, likeCount: max(0, likeCount))
+    }
+    func resolvedState(for comment: Comment, key: CommentLikeEntryKey?) -> CommentLikeDisplayState {
+        resolvedState(isLiked: comment.likeState == 1, likeCount: comment.like ?? 0, key: key)
+    }
+    func setOverride(_ state: CommentLikeDisplayState, for key: CommentLikeEntryKey) {
+        let existed = overrides[key] != nil
+        overrides[key] = state
+        if state.isLiked { setDisliked(false, for: key, comment: nil) }
+        if !existed {
+            insertionOrder.append(key)
+            if insertionOrder.count > Self.maximumEntryCount {
+                let evicted = insertionOrder.removeFirst()
+                overrides.removeValue(forKey: evicted)
+            }
+        }
+        didChange.send((key: key, state: state))
+    }
+    func removeOverride(for key: CommentLikeEntryKey, fallbackState: CommentLikeDisplayState? = nil) {
+        let removed = overrides.removeValue(forKey: key) != nil
+        if removed { insertionOrder.removeAll { $0 == key } }
+        if let fallbackState { didChange.send((key: key, state: fallbackState)) }
+    }
+    func isDisliked(for key: CommentLikeEntryKey?) -> Bool {
+        guard let key else { return false }
+        return dislikedKeys.contains(key)
+    }
+    func setDisliked(_ disliked: Bool, for key: CommentLikeEntryKey, comment: Comment?) {
+        let changed: Bool
+        if disliked {
+            changed = dislikedKeys.insert(key).inserted
+            if let comment {
+                let current = resolvedState(for: comment, key: key)
+                if current.isLiked { setOverride(current.toggled(), for: key) }
+            }
+        } else {
+            changed = dislikedKeys.remove(key) != nil
+        }
+        if changed { didChangeDislike.send((key: key, isDisliked: disliked)) }
+    }
+    func beginMutation(for key: CommentLikeEntryKey) -> Bool { inFlightKeys.insert(key).inserted }
+    func endMutation(for key: CommentLikeEntryKey) { inFlightKeys.remove(key) }
+    func isMutating(_ key: CommentLikeEntryKey?) -> Bool {
+        guard let key else { return false }
+        return inFlightKeys.contains(key)
+    }
+    func clear() {
+        overrides.removeAll()
+        insertionOrder.removeAll()
+        inFlightKeys.removeAll()
+        dislikedKeys.removeAll()
     }
 }
 
@@ -476,7 +557,7 @@ private extension Shape {
     private var pendingQueue: [(id: Int, work: @MainActor () async -> Void)] = []
     private var activeTasks: [Int: Task<Void, Never>] = [:]
     private var lastLaunchInstant: ContinuousClock.Instant?
-    init(maxConcurrent: Int = 2, maxQueuedCount: Int = 8, minRequestInterval: Duration = .milliseconds(120)) {
+    init(maxConcurrent: Int = 2, maxQueuedCount: Int = 32, minRequestInterval: Duration = .milliseconds(120)) {
         self.maxConcurrent = max(1, maxConcurrent)
         self.maxQueuedCount = max(1, maxQueuedCount)
         self.minRequestInterval = minRequestInterval

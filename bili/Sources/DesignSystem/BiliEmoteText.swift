@@ -239,34 +239,91 @@ nonisolated enum BiliEmoteTextRenderPath: Equatable, Sendable {
     case attributedLabel
 }
 
-nonisolated enum BiliEmoteTextRenderPathPolicy {
-    /// Conservative bound ensuring inline `… 展开` can never trigger even at large Dynamic Type sizes.
-    static func fitsConservativelyWithinLineLimit(
-        _ trimmed: String, lineLimit: Int, isLargeDynamicType: Bool = false
-    ) -> Bool {
-        _ = isLargeDynamicType
-        guard lineLimit > 0 else { return false }
-        guard trimmed.utf16.count <= lineLimit * 10 else { return false }
-        var newlineCount = 0
-        var previousWasCR = false
-        for scalar in trimmed.unicodeScalars {
-            if scalar == "\n" {
-                if !previousWasCR {
-                    newlineCount += 1
-                    if newlineCount >= lineLimit { return false }
-                }
-                previousWasCR = false
-            } else if scalar == "\r" || scalar == "\u{2028}" || scalar == "\u{2029}" {
-                newlineCount += 1
-                if newlineCount >= lineLimit { return false }
-                previousWasCR = (scalar == "\r")
-            } else {
-                previousWasCR = false
+nonisolated enum BiliTextWrappingPolicy {
+    private static let wordJoiner = "\u{2060}"
+    private static let nonBreakingSpace = "\u{00A0}"
+    private static let numericSpaceUnitRegex = try? NSRegularExpression(
+        pattern: #"(?<!\d)(\d+(?:[.,]\d+)?)([+＋]?)[ ]+([A-Za-z%℃°]{1,6}|[万亿千百个条页集章期部篇项次遍倍秒分时天周月年岁米克斤度元块帧级档位人名家款件套版代])(?![A-Za-z0-9])"#
+    )
+    private static let numericAttachedUnitRegex = try? NSRegularExpression(
+        pattern: #"(?<!\d)(\d+(?:[.,]\d+)?)([+＋]?)([%℃°万亿千百个条页集章期部篇项次遍倍秒分时天周月年岁米克斤度元块帧级档位人名家款件套版代])"#
+    )
+    private static let numericTrailingPlusRegex = try? NSRegularExpression(
+        pattern: #"(?<!\d)(\d+(?:[.,]\d+)?)([+＋])(?![0-9\u{2060}\u{00A0}])"#
+    )
+
+    static func protectNumericUnitPhrases(_ text: String) -> String {
+        guard text.utf8.contains(where: { $0 >= 48 && $0 <= 57 }) else { return text }
+        var current = text
+        if let regex = numericSpaceUnitRegex {
+            current = replacingMatches(in: current, regex: regex) { source, match in
+                let number = source.substring(with: match.range(at: 1))
+                let plus = source.substring(with: match.range(at: 2))
+                let unit = source.substring(with: match.range(at: 3))
+                return plus.isEmpty
+                    ? "\(number)\(nonBreakingSpace)\(unit)"
+                    : "\(number)\(wordJoiner)\(plus)\(nonBreakingSpace)\(unit)"
             }
         }
-        return true
+        if let regex = numericAttachedUnitRegex {
+            current = replacingMatches(in: current, regex: regex) { source, match in
+                let number = source.substring(with: match.range(at: 1))
+                let plus = source.substring(with: match.range(at: 2))
+                let unit = source.substring(with: match.range(at: 3))
+                return plus.isEmpty
+                    ? "\(number)\(wordJoiner)\(unit)"
+                    : "\(number)\(wordJoiner)\(plus)\(wordJoiner)\(unit)"
+            }
+        }
+        if let regex = numericTrailingPlusRegex {
+            current = replacingMatches(in: current, regex: regex) { source, match in
+                let number = source.substring(with: match.range(at: 1))
+                let plus = source.substring(with: match.range(at: 2))
+                return "\(number)\(wordJoiner)\(plus)"
+            }
+        }
+        return current
     }
 
+    static func protectNumericUnitPhrases(in attributedString: NSMutableAttributedString) {
+        let fullText = attributedString.string
+        guard fullText.utf8.contains(where: { $0 >= 48 && $0 <= 57 }) else { return }
+        var plainRanges: [NSRange] = []
+        attributedString.enumerateAttributes(
+            in: NSRange(location: 0, length: attributedString.length), options: []
+        ) { attributes, range, _ in
+            guard attributes[.attachment] == nil,
+                attributes[.link] == nil,
+                attributes[.biliMentionURL] == nil,
+                attributes[.biliTimestampLeadURL] == nil
+            else { return }
+            plainRanges.append(range)
+        }
+        for range in plainRanges.reversed() {
+            let segment = (attributedString.string as NSString).substring(with: range)
+            let protected = protectNumericUnitPhrases(segment)
+            if protected != segment {
+                attributedString.replaceCharacters(in: range, with: protected)
+            }
+        }
+    }
+
+    private static func replacingMatches(
+        in text: String, regex: NSRegularExpression,
+        replacement: (NSString, NSTextCheckingResult) -> String
+    ) -> String {
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            mutable.replaceCharacters(in: match.range, with: replacement(nsText, match))
+        }
+        return mutable as String
+    }
+}
+
+nonisolated enum BiliEmoteTextRenderPathPolicy {
     /// Resolves the lightest safe rendering path for `BiliEmoteText`.
     static func resolveRenderPath(
         text: String,
@@ -402,7 +459,7 @@ struct BiliEmoteText: View {
             isLargeDynamicType: dynamicTypeSize >= .xxLarge)
         if renderPath != .attributedLabel {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let bodyText = trimmed.isEmpty ? " " : trimmed
+            let bodyText = trimmed.isEmpty ? " " : BiliTextWrappingPolicy.protectNumericUnitPhrases(trimmed)
             let fastText: Text = {
                 if renderPath == .leadingNamePlainText, let leadingName, !leadingName.isEmpty {
                     let resolvedLeadingNameFont =
@@ -1423,6 +1480,7 @@ struct BiliEmoteRenderInput: Equatable {
                     containsBigEmote: &containsBigEmote)
             }
         }
+        BiliTextWrappingPolicy.protectNumericUnitPhrases(in: result)
         result.addAttribute(
             .paragraphStyle, value: paragraphStyle(allowsBigEmoteExpansion: containsBigEmote),
             range: NSRange(location: 0, length: result.length))
@@ -1432,7 +1490,7 @@ struct BiliEmoteRenderInput: Equatable {
             attributedString: result, missingImageURLs: uniqueURLs)
     }
     private var emphasisFont: UIFont { UIFont.systemFont(ofSize: baseFont.pointSize, weight: .semibold) }
-    var lineBreakMode: NSLineBreakMode { prefersCJKCharacterWrapping ? .byCharWrapping : .byWordWrapping }
+    var lineBreakMode: NSLineBreakMode { .byWordWrapping }
     var lineBreakStrategy: NSParagraphStyle.LineBreakStrategy { prefersCJKCharacterWrapping ? [] : .standard }
     private func leadingUPBadgeAttachment(font: UIFont) -> NSAttributedString {
         let badgeSize = max(round(font.pointSize * 1.15), 13)

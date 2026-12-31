@@ -74,8 +74,8 @@ final class Dot1153TransportTests: XCTestCase {
         let gate = MPVOpenRangeHedgeGate(), stream = Dot1153Parked()
         let primary = Task { await stream.prepare(gate) }
         await fulfillment(of: [stream.enteredBody], timeout: 2)
-        let first = await gate.waitForBackup(after: {}) // controlled 150 ms timer event
-        let second = await gate.waitForBackup(after: {})
+        let first = await gate.waitForBackupWithReason(after: {}).shouldStartBackup // controlled 150 ms timer event
+        let second = await gate.waitForBackupWithReason(after: {}).shouldStartBackup
         XCTAssertTrue(first)
         XCTAssertFalse(second)
         primary.cancel()
@@ -89,7 +89,7 @@ final class Dot1153TransportTests: XCTestCase {
         stream.body.continuation.yield(Data([1, 2]))
         let result = await stream.prepare(gate)
         let lease = try XCTUnwrap(result)
-        let start = await gate.waitForBackup(after: {})
+        let start = await gate.waitForBackupWithReason(after: {}).shouldStartBackup
         XCTAssertFalse(start)
         lease.cancelUnused()
         XCTAssertEqual(stream.cancels.withLock { $0 }, 1)
@@ -99,28 +99,28 @@ final class Dot1153TransportTests: XCTestCase {
         let gate = MPVOpenRangeHedgeGate(), stream = Dot1153Parked(etag: "W/\"weak\"")
         let timerStarted = XCTestExpectation(description: "backup waiter installed")
         let timerReturned = OSAllocatedUnfairLock(initialState: false)
-        let backup = Task { await gate.waitForBackup {
+        let backup = Task { await gate.waitForBackupWithReason {
             timerStarted.fulfill()
             try await Task.sleep(for: .seconds(2))
             timerReturned.withLock { $0 = true }
-        } }
+        }.shouldStartBackup }
         await fulfillment(of: [timerStarted], timeout: 1)
         let result = await stream.prepare(gate)
         XCTAssertNil(result)
         let start = await backup.value
         XCTAssertTrue(start)
         XCTAssertFalse(timerReturned.withLock { $0 })
-        let again = await gate.waitForBackup(after: {})
+        let again = await gate.waitForBackupWithReason(after: {}).shouldStartBackup
         XCTAssertFalse(again)
     }
 
     func testCancellingWaiterDoesNotStartBackup() async {
         let gate = MPVOpenRangeHedgeGate()
         let installed = XCTestExpectation(description: "backup waiter installed")
-        let waiter = Task { await gate.waitForBackup {
+        let waiter = Task { await gate.waitForBackupWithReason {
             installed.fulfill()
             try await Task.sleep(for: .seconds(2))
-        } }
+        }.shouldStartBackup }
         await fulfillment(of: [installed], timeout: 1)
         waiter.cancel()
         gate.primaryAttemptEnded()

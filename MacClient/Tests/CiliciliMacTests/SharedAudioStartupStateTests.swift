@@ -451,15 +451,15 @@ final class SharedForegroundStartupAdmissionParityTests: XCTestCase {
 
     func testMacDesktopResumeTransportPolicySeparatesTransportFromColdProofAndHealth() {
         // Transport optimizations: allowed on resume (resume > 0) when playback is active.
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
             resumePaused: false, editingSeek: false, manualSwitchPending: false))
-        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
             resumePaused: true, editingSeek: false, manualSwitchPending: false))
-        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
             resumePaused: false, editingSeek: true, manualSwitchPending: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
+            resumePaused: false, editingSeek: false, manualSwitchPending: false, ready: true))
 
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsExperimentalAudioTransport(
-            resumePaused: false, editingSeek: false, manualSwitchPending: false))
         XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsExperimentalAudioRelayIntent(
             relayEnabled: true, hasLateHistory: false, gesturePreviewActive: false,
             ready: false, usesCompatibilityFallback: false))
@@ -473,13 +473,6 @@ final class SharedForegroundStartupAdmissionParityTests: XCTestCase {
             entryIntent: .newOpen, resumeTime: 188.0))
         XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsHistoryContinuationOpenAudioTransport(
             entryIntent: .historyContinuation, resumeTime: .nan))
-
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsCompatibleHedgeTransport(
-            editingSeek: false, usesCompatibilityFallback: false))
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsReferenceOverlapForegroundProof(
-            appActive: true, resumePaused: false))
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsEarlyTerminalAudioRecovery(
-            editingSeek: false, manualSwitchPending: false, resumePaused: false, ready: false))
 
         // Late openAudio take: allowed on resume when NOT backed by a zero-start confirmedReadyColdProof,
         // but still rejected if a confirmedReadyColdProof saw non-zero resumeTime.
@@ -502,22 +495,15 @@ final class SharedForegroundStartupAdmissionParityTests: XCTestCase {
         XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsConfirmedReadyColdProof(
             resumeTime: 0.0, entryIntent: .historyContinuation))
 
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsZeroStartColdObservation(
             resumeTime: 0.0, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsZeroStartColdObservation(
             resumeTime: 0.25, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
-        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsZeroStartColdObservation(
             resumeTime: 0.26, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
-        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsZeroStartColdObservation(
             resumeTime: 120.0, resumePaused: false, editingSeek: false, gesturePreviewActive: false))
-
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
-            resumeTime: 0.0, resumePaused: false, editingSeek: false))
-        XCTAssertTrue(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
-            resumeTime: 0.25, resumePaused: false, editingSeek: false))
-        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
-            resumeTime: 0.26, resumePaused: false, editingSeek: false))
-        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
-            resumeTime: 188.0, resumePaused: false, editingSeek: false))
+        XCTAssertFalse(MacDesktopResumeTransportPolicy.allowsZeroStartColdObservation(
+            resumeTime: 0.0, resumePaused: false, editingSeek: false, gesturePreviewActive: true))
     }
 }

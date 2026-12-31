@@ -75,7 +75,6 @@ nonisolated enum HomeSingleColumnTitlePolicy {
 }
 
 nonisolated enum HomeFeedMarkerAndPaginationPolicy {
-    static let keepsDoubleColumnGridCard = true
     static let doubleColumnCardTitle = "上次看到这里"
     static let doubleColumnCardSubtitle = "轻点获取新推荐"
     static let retryFooterMinimumHeight: CGFloat = 44

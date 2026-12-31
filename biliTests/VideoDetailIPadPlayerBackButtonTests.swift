@@ -4,7 +4,7 @@ import XCTest
 
 final class VideoDetailIPadPlayerBackButtonTests: XCTestCase {
     func testEmbeddedTopLeadingBackButtonVisibilityPolicy() {
-        XCTAssertTrue(
+        XCTAssertFalse(
             VideoDetailIPadPlayerBackButtonPolicy.showsEmbeddedTopLeadingBackButton(
                 userInterfaceIdiom: .pad,
                 isPortraitFeedChromeActive: false,

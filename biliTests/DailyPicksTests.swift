@@ -1532,8 +1532,6 @@ final class DailyPicksTests: XCTestCase {
     func testPresentationPolicyAlignsPlayerGearIconSurfaceSeparationAndHumanCopy() {
         XCTAssertEqual(DailyPicksPresentationPolicy.settingsToolbarSymbolName, "gear")
         XCTAssertEqual(DailyPicksPresentationPolicy.settingsToolbarAccessibilityLabel, "每日必看设置")
-        XCTAssertTrue(DailyPicksPresentationPolicy.showsTopBarAvatarAlongsideSettings)
-        XCTAssertTrue(DailyPicksPresentationPolicy.usesPullRefreshToRotateBatch)
         XCTAssertGreaterThanOrEqual(DailyPicksPresentationPolicy.minimumTapTargetHeight, 44)
         XCTAssertFalse(DailyPicksPresentationPolicy.usesGroupedCardSurface(for: .singleColumn))
         XCTAssertFalse(DailyPicksPresentationPolicy.usesGroupedCardSurface(for: .doubleColumn))

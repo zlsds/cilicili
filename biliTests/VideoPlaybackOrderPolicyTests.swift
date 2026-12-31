@@ -207,7 +207,6 @@ final class VideoPlaybackOrderPolicyTests: XCTestCase {
 
         let fresh7 = makeVideo(bvid: "BVFresh7", aid: 10, cid: 100)
         XCTAssertEqual(VideoDetailViewModel.relatedRecommendationsLimit, 6)
-        XCTAssertEqual(VideoDetailViewModel.minimumExpandedRelatedCount, 6)
         let selectedDefaultSix = VideoDetailRelatedSelectionPolicy.selectRecommendations(
             from: [current, watched1, fresh1, watched2, fresh2, fresh3, fresh4, fresh5, fresh6, fresh7],
             currentBVID: "BVCurrent", watchedBVIDs: ["BVWatched1", "BVWatched2"],

@@ -2861,6 +2861,57 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
     }
 
+    func testVideoRelayAbortsPass1OnFirstActivePrimaryETagMismatchAndJumpsDirectlyToPass2() async throws {
+        let payload = makeDeterministicPayload(length: 64 * 1024)
+        let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-dv-p2-a.m4s?deadline=4100000000")!
+        let cdnB = URL(string: "https://upos-sz-mirrorcoso1.bilivideo.com/video-dv-p2-b.m4s?deadline=4100000000")!
+        let cdnC = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/video-dv-p2-c.m4s?deadline=4100000000")!
+        let e1 = "\"dv-etag-v1\""
+        let e2 = "\"dv-etag-v2\""
+        let transport = ReanchorFixtureTransport { context in
+            // Initial probeAnchor: cdnA fails with 503 so cdnB anchors activeStrongETag = e1.
+            if context.rangeHeader == "bytes=0-0", context.ifRange == nil {
+                if context.url == cdnA {
+                    return ReanchorFixtureReply(statusCode: 503, totalLength: payload.count, etag: e2)
+                }
+                return reanchorStrict206(context, payload: payload, etag: e1)
+            }
+            // Subsequent GET with stale If-Range == e1: cdnB rejects with HTTP 200 mismatch.
+            if context.ifRange == e1 {
+                return ReanchorFixtureReply(
+                    statusCode: 200, totalLength: payload.count, etag: e2, chunks: [payload])
+            }
+            // Pass 2 unanchored request: succeeds immediately on cdnA with new strong ETag e2.
+            return reanchorStrict206(context, payload: payload, etag: e2)
+        }
+        let relay = try MPVStableVideoRangeRelay(
+            scope: MPVStableVideoRangeRelayScope(
+                sessionID: "dv-etag-pass2-\(UUID().uuidString)", accountScope: "fixture-account",
+                representationID: "id=126;codecs=dvh1;bw=8000000",
+                approvedURLs: [cdnA, cdnB, cdnC], isAutomaticSelection: true),
+            httpHeaders: [:], transport: transport)
+        defer { relay.stop() }
+        let localURL = try await relay.start()
+
+        let observationsBeforeGET = transport.observations.count
+        let response = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(response.statusCode, 206)
+        XCTAssertEqual(response.body, payload)
+
+        let getObservations = Array(transport.observations.dropFirst(observationsBeforeGET))
+        let pass1Attempts = getObservations.filter { $0.ifRange == e1 }
+        let pass2Attempts = getObservations.filter { $0.ifRange == nil }
+        XCTAssertEqual(pass1Attempts.count, 1, "Pass 1 must abort immediately after active primary ETag mismatch")
+        XCTAssertEqual(pass1Attempts.first?.url, cdnB)
+        XCTAssertEqual(pass2Attempts.count, 1, "Pass 2 must reanchor in one request without probing remaining Pass 1 candidates")
+        XCTAssertEqual(pass2Attempts.first?.url, cdnA)
+
+        let telemetry = relay.telemetrySnapshot
+        XCTAssertEqual(telemetry.validatorRejects, 1)
+        XCTAssertEqual(telemetry.resumes, 0)
+        XCTAssertEqual(telemetry.etagReanchors, 1)
+    }
+
     func testVideoRelayReanchorDoesNotPinHeadersFromALegWithoutBody() async throws {
         let payload = makeDeterministicPayload(length: 64 * 1024)
         let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-empty-reanchor.m4s?deadline=4100000000")!

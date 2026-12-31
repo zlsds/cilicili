@@ -112,14 +112,6 @@ final class VideoDetailLoadingOptimizationTests: XCTestCase {
             layoutWidth: layoutWidth, displayScale: 3, prefersConservativePlayback: false)
         let defaultInsetLayout = VideoDetailRelatedListLayout(layoutWidth: layoutWidth)
         XCTAssertEqual(defaultInsetSpec.coverSize, defaultInsetLayout.coverSize)
-
-        // DSF P1: transition cover candidates include bordered single-column 432x240 (#crop-180) and 4:3 (#crop-133)
-        let candidates = VideoDetailTransitionCoverResolver.candidateCoverURLs(
-            for: "https://i0.hdslb.com/bfs/archive/aspect-test.jpg",
-            prefersConservativePlayback: false, displayScale: 3
-        ).map(\.absoluteString)
-        XCTAssertTrue(candidates.contains { $0.contains("432w_240h") })
-        XCTAssertTrue(candidates.contains { $0.contains("480w_360h") })
     }
 
     func testFirstFrameGatingPolicyRunsConcurrentlyOnNormalNetworkAndProtectsConservativeNetwork() {
