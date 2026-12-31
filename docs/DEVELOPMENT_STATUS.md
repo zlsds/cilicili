@@ -1,6 +1,18 @@
 # 开发接续状态
 
-更新于 2026-12-27（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2027-01-01（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2027-01-01 · `2.2.3 (1182)` iPad 视频中继卡死修复
+
+- **已实现**。声明线路的强 ETag 变化时，新 GET 可发起一次不带旧 `If-Range` 的重锚定。仍严格校验 `206`、字节范围和总长度。首次交付验证字节后才更新 ETag。没有强 ETag 的分段断流直接结束当前响应。全部线路在无 `If-Range` 时仍有结构错误，则返回 `409`。
+- **已验证**。6 项回归全部通过，覆盖 ETag 轮换及下一次请求的 `If-Range`、断流后恢复、主路 503 切备路、无 ETag 时禁止盲拼、结构错误返回并保留 409，以及仅收到响应头就断线时由下一条线路重新取锚。
+- **MacClient**。全量 XCTest 默认配置 483/486，链接补丁版 Libmpv 的原生配置 484/487。两个配置失败的是同 3 个方法，均在 `1181` 测试基线 `a0dfe362` 复现。
+  - `MacVideoDetailTests.testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry`
+  - `SpeedBoostAndFullscreenLayerTests.testLongPressEdgeGuardAndPausedOrLiveRejection`
+  - `VerifiedStartupPrefixExperimentTests.testParkedAudioCapRejectionOpensColdOnlyOnActualClaim`
+- **iOS 模拟器**。获准使用已存在的 iPhone 18 Pro Max（iOS 27.3）。按既有测试配置使用 stock Libmpv，26 组回归通过 411/412，`HLSPlaybackTransferSchedulerTests` 105/105。唯一失败为上列音频预留上限断言，已在同一模拟器的 `1181` 基线复现。
+- **本地提交**。`refactor/1167-confirmed-ready-transport`（父提交 `ccdfd1b5`）和 `refactor/1167-confirmed-ready-transport-tests`（父提交 `a0dfe362`）各保留一个本地 checkpoint。核对 473 个生产文件及 71 个符号链接一致。
+- **待验**。iPad 真机长播、拖动与倍速场景尚未实测（`not measured`）。本轮仅做本地修复和单测，未装机、未推送。
 
 ## 下个版本待办：UI 与旧回归断言复核（2026-12-30）
 

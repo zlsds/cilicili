@@ -55,7 +55,7 @@ final class VerifiedStartupPrefixExperimentTests: XCTestCase {
         .init(expectedTotalLength: Int64(payload.count), expectedStrongETag: etag,
             currentNetworkGeneration: { owner.networkGeneration },
             isCandidateRejectedInEpoch: { url, _ in evidence?.rejected.withLock { $0.contains(url) } ?? false },
-            onDeterministicIdentityFailure: { url, _ in evidence?.rejected.withLock { $0.insert(url) }; },
+            onDeterministicIdentityFailure: { url, _, _ in evidence?.rejected.withLock { $0.insert(url) }; },
             onBeforeResumeAttempt: { _ in evidence?.resumes.withLock { $0 += 1 }; return true },
             onVerifiedLegDelivered: { url, _, _, _ in evidence?.delivered.withLock { $0.append(url) } })
     }

@@ -2819,6 +2819,293 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(snap.hedgeTelemetry.backupCancelReason, "budgetExpired")
     }
 
+    func testVideoRelayReanchorsWhenAllCandidatesRotateETagWithIdenticalTotalLength() async throws {
+        let payload = makeDeterministicPayload(length: 64 * 1024)
+        let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-etag-a.m4s?deadline=4100000000")!
+        let cdnB = URL(string: "https://upos-sz-mirrorcoso1.bilivideo.com/video-etag-a.m4s?deadline=4100000000")!
+        let e1 = "\"edge-etag-v1\""
+        let e2 = "\"edge-etag-v2\""
+        let transport = ReanchorFixtureTransport { context in
+            if context.rangeHeader == "bytes=0-0", context.ifRange == nil {
+                return reanchorStrict206(context, payload: payload, etag: e1)
+            }
+            if context.ifRange == e1 {
+                return ReanchorFixtureReply(
+                    statusCode: 200, totalLength: payload.count, etag: e2, chunks: [payload])
+            }
+            return reanchorStrict206(context, payload: payload, etag: e2)
+        }
+        let relay = try MPVStableVideoRangeRelay(
+            scope: MPVStableVideoRangeRelayScope(
+                sessionID: "etag-rotate-\(UUID().uuidString)", accountScope: "fixture-account",
+                representationID: "id=80;codecs=avc1;bw=2000000",
+                approvedURLs: [cdnA, cdnB], isAutomaticSelection: true),
+            httpHeaders: [:], transport: transport)
+        defer { relay.stop() }
+        let localURL = try await relay.start()
+
+        let first = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(first.statusCode, 206)
+        XCTAssertEqual(first.body, payload)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+        XCTAssertEqual(relay.telemetrySnapshot.httpErrorCount, 0)
+
+        let observationsBeforeSecondGET = transport.observations.count
+        let second = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(second.statusCode, 206)
+        XCTAssertEqual(second.body, payload)
+        let secondGETObservations = transport.observations.dropFirst(observationsBeforeSecondGET)
+        XCTAssertEqual(secondGETObservations.count, 1)
+        XCTAssertEqual(secondGETObservations.first?.url, cdnA)
+        XCTAssertEqual(secondGETObservations.first?.ifRange, e2)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+    }
+
+    func testVideoRelayReanchorDoesNotPinHeadersFromALegWithoutBody() async throws {
+        let payload = makeDeterministicPayload(length: 64 * 1024)
+        let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-empty-reanchor.m4s?deadline=4100000000")!
+        let cdnB = URL(string: "https://upos-sz-mirrorcoso1.bilivideo.com/video-empty-reanchor.m4s?deadline=4100000000")!
+        let e1 = "\"initial\""
+        let e2 = "\"headers-only\""
+        let e3 = "\"verified-body\""
+        let transport = ReanchorFixtureTransport { context in
+            if context.rangeHeader == "bytes=0-0" {
+                return reanchorStrict206(context, payload: payload, etag: e1)
+            }
+            if let ifRange = context.ifRange, ifRange != e3 {
+                return ReanchorFixtureReply(statusCode: 200, totalLength: payload.count, etag: e3)
+            }
+            if context.url == cdnA {
+                return ReanchorFixtureReply(
+                    statusCode: 206, totalLength: payload.count, etag: e2,
+                    terminalError: URLError(.networkConnectionLost))
+            }
+            return reanchorStrict206(context, payload: payload, etag: e3)
+        }
+        let relay = try MPVStableVideoRangeRelay(
+            scope: MPVStableVideoRangeRelayScope(
+                sessionID: "etag-empty-reanchor-\(UUID().uuidString)", accountScope: "fixture-account",
+                representationID: "id=80;codecs=avc1;bw=2000000",
+                approvedURLs: [cdnA, cdnB], isAutomaticSelection: true),
+            httpHeaders: [:], transport: transport)
+        defer { relay.stop() }
+        let localURL = try await relay.start()
+        let first = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(first.statusCode, 206)
+        XCTAssertEqual(first.body, payload)
+        XCTAssertEqual(transport.observations.last?.url, cdnB)
+        XCTAssertNil(transport.observations.last?.ifRange)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+        XCTAssertEqual(relay.telemetrySnapshot.httpErrorCount, 0)
+
+        let second = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(second.statusCode, 206)
+        XCTAssertEqual(second.body, payload)
+        XCTAssertEqual(transport.observations.last?.ifRange, e3)
+    }
+
+    func testVideoRelayRecoversAfterMidStreamAbortBlacklistExhaustsAllCandidates() async throws {
+        let payload = makeDeterministicPayload(length: 64 * 1024)
+        let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-abort-a.m4s?deadline=4100000000")!
+        let cdnB = URL(string: "https://upos-sz-mirrorcoso1.bilivideo.com/video-abort-a.m4s?deadline=4100000000")!
+        let e1 = "\"edge-etag-v1\""
+        let e2 = "\"edge-etag-v2\""
+        let phase = OSAllocatedUnfairLock(initialState: 0)
+        let transport = ReanchorFixtureTransport { context in
+            if context.rangeHeader == "bytes=0-0", context.ifRange == nil {
+                return reanchorStrict206(context, payload: payload, etag: e1)
+            }
+            if phase.withLock({ $0 }) == 0, context.url == cdnA, context.urlAttempt == 1 {
+                return reanchorPartial206(
+                    context, payload: payload, etag: e1, prefixLength: 32 * 1024,
+                    terminalError: URLError(.timedOut))
+            }
+            if phase.withLock({ $0 }) == 1, context.url == cdnA {
+                return ReanchorFixtureReply(statusCode: 503, totalLength: nil)
+            }
+            if context.ifRange == e1 {
+                return ReanchorFixtureReply(
+                    statusCode: 200, totalLength: payload.count, etag: e2, chunks: [payload])
+            }
+            return reanchorStrict206(context, payload: payload, etag: e2)
+        }
+        let relay = try MPVStableVideoRangeRelay(
+            scope: MPVStableVideoRangeRelayScope(
+                sessionID: "etag-abort-\(UUID().uuidString)", accountScope: "fixture-account",
+                representationID: "id=80;codecs=avc1;bw=2000000",
+                approvedURLs: [cdnA, cdnB], isAutomaticSelection: true),
+            httpHeaders: [:], transport: transport)
+        defer { relay.stop() }
+        let localURL = try await relay.start()
+
+        let aborted = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(aborted.statusCode, 206)
+        XCTAssertEqual(aborted.body, Data(payload.prefix(32 * 1024)))
+        XCTAssertEqual(relay.telemetrySnapshot.streamAbortCount, 1)
+
+        let recovered = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(recovered.statusCode, 206)
+        XCTAssertEqual(recovered.body, payload)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+
+        phase.withLock { $0 = 1 }
+        let observationsBeforeThirdGET = transport.observations.count
+        let fallback = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(fallback.statusCode, 206)
+        XCTAssertEqual(fallback.body, payload)
+        let thirdGETObservations = transport.observations.dropFirst(observationsBeforeThirdGET)
+        XCTAssertEqual(thirdGETObservations.map(\.url), [cdnA, cdnB])
+        XCTAssertEqual(thirdGETObservations.last?.ifRange, e2)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+    }
+
+    func testVideoRelayFallsBackToETagDivergentMirrorOnPrimaryTransientFailure() async throws {
+        let payload = makeDeterministicPayload(length: 64 * 1024)
+        let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-fallback-a.m4s?deadline=4100000000")!
+        let cdnB = URL(string: "https://upos-sz-mirrorcoso1.bilivideo.com/video-fallback-a.m4s?deadline=4100000000")!
+        let e1 = "\"edge-etag-v1\""
+        let e2 = "\"edge-etag-v2\""
+        let phase = OSAllocatedUnfairLock(initialState: 0)
+        let transport = ReanchorFixtureTransport { context in
+            if context.rangeHeader == "bytes=0-0", context.ifRange == nil {
+                return reanchorStrict206(context, payload: payload, etag: e1)
+            }
+            if phase.withLock({ $0 }) == 0 {
+                if context.url == cdnA, context.urlAttempt == 1 {
+                    return reanchorPartial206(
+                        context, payload: payload, etag: e1, prefixLength: 32 * 1024,
+                        terminalError: URLError(.timedOut))
+                }
+                if context.url == cdnA, context.urlAttempt == 2 {
+                    return reanchorPartial206(
+                        context, payload: payload, etag: e1, prefixLength: 1024,
+                        terminalError: URLError(.timedOut))
+                }
+            } else if context.url == cdnA {
+                return ReanchorFixtureReply(statusCode: 503, totalLength: nil)
+            }
+            if context.ifRange == e1 {
+                return ReanchorFixtureReply(
+                    statusCode: 200, totalLength: payload.count, etag: e2, chunks: [payload])
+            }
+            return reanchorStrict206(context, payload: payload, etag: e2)
+        }
+        let relay = try MPVStableVideoRangeRelay(
+            scope: MPVStableVideoRangeRelayScope(
+                sessionID: "etag-fallback-\(UUID().uuidString)", accountScope: "fixture-account",
+                representationID: "id=80;codecs=avc1;bw=2000000",
+                approvedURLs: [cdnA, cdnB], isAutomaticSelection: true),
+            httpHeaders: [:], transport: transport)
+        defer { relay.stop() }
+        let localURL = try await relay.start()
+
+        let setup = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(setup.statusCode, 206)
+        XCTAssertEqual(relay.telemetrySnapshot.streamAbortCount, 1)
+
+        phase.withLock { $0 = 1 }
+        let observationsBeforeGET = transport.observations.count
+        let recovered = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(recovered.statusCode, 206)
+        XCTAssertEqual(recovered.body, payload)
+        let getObservations = transport.observations.dropFirst(observationsBeforeGET)
+        XCTAssertEqual(getObservations.map(\.url), [cdnA, cdnB])
+        XCTAssertEqual(getObservations.first?.ifRange, e1)
+        XCTAssertNil(getObservations.last?.ifRange)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+    }
+
+    func testVideoRelayReanchorsToAbsentETagStrict206WhileForbiddingUnsafeMidStreamSplice() async throws {
+        let payload = makeDeterministicPayload(length: 64 * 1024)
+        let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-no-etag-a.m4s?deadline=4100000000")!
+        let cdnB = URL(string: "https://upos-sz-mirrorcoso1.bilivideo.com/video-no-etag-a.m4s?deadline=4100000000")!
+        let e1 = "\"edge-etag-v1\""
+        let phase = OSAllocatedUnfairLock(initialState: 0)
+        let transport = ReanchorFixtureTransport { context in
+            if context.rangeHeader == "bytes=0-0", context.ifRange == nil {
+                return reanchorStrict206(context, payload: payload, etag: e1)
+            }
+            if phase.withLock({ $0 }) == 1, context.url == cdnA {
+                return reanchorPartial206(
+                    context, payload: payload, etag: nil, prefixLength: 32 * 1024,
+                    terminalError: URLError(.networkConnectionLost))
+            }
+            return reanchorStrict206(context, payload: payload, etag: nil)
+        }
+        let relay = try MPVStableVideoRangeRelay(
+            scope: MPVStableVideoRangeRelayScope(
+                sessionID: "etag-absent-\(UUID().uuidString)", accountScope: "fixture-account",
+                representationID: "id=80;codecs=avc1;bw=2000000",
+                approvedURLs: [cdnA, cdnB], isAutomaticSelection: true),
+            httpHeaders: [:], transport: transport)
+        defer { relay.stop() }
+        let localURL = try await relay.start()
+
+        let freshGET = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(freshGET.statusCode, 206)
+        XCTAssertEqual(freshGET.body, payload)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+
+        phase.withLock { $0 = 1 }
+        let observationsBeforeDrop = transport.observations.count
+        let dropped = try await rawLocalGET(localURL, range: "bytes=0-65535")
+        XCTAssertEqual(dropped.statusCode, 206)
+        XCTAssertEqual(dropped.body, Data(payload.prefix(32 * 1024)))
+        XCTAssertLessThan(dropped.body.count, payload.count)
+        let dropObservations = transport.observations.dropFirst(observationsBeforeDrop)
+        XCTAssertEqual(dropObservations.count, 1)
+        XCTAssertEqual(dropObservations.first?.url, cdnA)
+        XCTAssertNil(dropObservations.first?.ifRange)
+        XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 1)
+    }
+
+    func testVideoRelayReturns409ConflictWhenAllCandidatesFailStructuralIdentityWithoutIfRange() async throws {
+        for failure in ["totalLength", "status200", "gzip"] {
+            let payload = makeDeterministicPayload(length: 64 * 1024)
+            let cdnA = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/video-structural-a.m4s?deadline=4100000000")!
+            let cdnB = URL(string: "https://upos-sz-mirrorcoso1.bilivideo.com/video-structural-a.m4s?deadline=4100000000")!
+            let e1 = "\"edge-etag-v1\""
+            let transport = ReanchorFixtureTransport { context in
+                if context.rangeHeader == "bytes=0-0", context.ifRange == nil {
+                    return reanchorStrict206(context, payload: payload, etag: e1)
+                }
+                switch failure {
+                case "totalLength":
+                    return reanchorStrict206(
+                        context, payload: payload, etag: nil, totalLength: payload.count + 1)
+                case "status200":
+                    return ReanchorFixtureReply(
+                        statusCode: 200, totalLength: payload.count, chunks: [payload])
+                default:
+                    return reanchorStrict206(
+                        context, payload: payload, etag: nil, contentEncoding: "gzip")
+                }
+            }
+            do {
+                let relay = try MPVStableVideoRangeRelay(
+                    scope: MPVStableVideoRangeRelayScope(
+                        sessionID: "etag-structural-\(failure)-\(UUID().uuidString)",
+                        accountScope: "fixture-account",
+                        representationID: "id=80;codecs=avc1;bw=2000000",
+                        approvedURLs: [cdnA, cdnB], isAutomaticSelection: true),
+                    httpHeaders: [:], transport: transport)
+                defer { relay.stop() }
+                let localURL = try await relay.start()
+
+                let first = try await rawLocalGET(localURL, range: "bytes=0-65535")
+                XCTAssertEqual(first.statusCode, 409, "structural failure \(failure) must return 409")
+                let observationsAfterFirst = transport.observations.count
+                let second = try await rawLocalGET(localURL, range: "bytes=0-65535")
+                XCTAssertEqual(second.statusCode, 409, "cached structural failure \(failure) must stay 409")
+                XCTAssertEqual(
+                    transport.observations.count, observationsAfterFirst,
+                    "second GET for \(failure) must not probe upstream again")
+                XCTAssertEqual(relay.telemetrySnapshot.etagReanchors, 0)
+                XCTAssertEqual(relay.telemetrySnapshot.httpErrorCount, 2)
+            }
+        }
+    }
+
     func testSingleOpenAudioAdmitsPermittedPartnerRedirectAndResumesPostAcceptance() async throws {
         let url=URL(string:"https://upos-sz-mirrorhw.bilivideo.com/audio.m4s?deadline=4100000000")!
         let partnerURL=URL(string:"https://edge-01.yirujs.com/audio.m4s?deadline=4100000000")!
@@ -3966,7 +4253,7 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let identity = HLSRemoteIdentityPolicy(
             expectedTotalLength: Int64(totalLength), expectedStrongETag: "\"expected\"",
             isCandidateRejectedInEpoch: { url, _ in url == cdnA && rejectedPrimary.withLock { $0 } },
-            onDeterministicIdentityFailure: { url, _ in
+            onDeterministicIdentityFailure: { url, _, _ in
                 if url == cdnA { rejectedPrimary.withLock { $0 = true } }
             })
         let result = try await HLSRemoteRangeStreamer.streamResilient(
@@ -4309,6 +4596,13 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let raw = header.replacingOccurrences(of: "bytes=", with: "")
         return HTTPByteRange(rawValue: raw)!
     }
+
+    private func rawLocalGET(_ url: URL, range: String) async throws -> RawLoopbackHTTPClient.Response {
+        let client = try RawLoopbackHTTPClient(url: url)
+        try await client.connect()
+        defer { client.close() }
+        return try await client.sendAndReceive(rangeHeader: range)
+    }
 }
 
 private final class AsyncGate: @unchecked Sendable {
@@ -4470,6 +4764,271 @@ private final class ThrowingRangeCache:HLSRangeCacheCollecting,@unchecked Sendab
 }
 
 private enum HLSRangeLocalConnectionFailure: Error { case brokenPipe }
+
+private struct ReanchorFixtureReply: Sendable {
+    let statusCode: Int
+    let totalLength: Int?
+    let etag: String?
+    let contentEncoding: String?
+    let chunks: [Data]
+    let terminalError: Error?
+
+    init(
+        statusCode: Int = 206, totalLength: Int? = nil, etag: String? = nil,
+        contentEncoding: String? = nil, chunks: [Data] = [], terminalError: Error? = nil
+    ) {
+        self.statusCode = statusCode
+        self.totalLength = totalLength
+        self.etag = etag
+        self.contentEncoding = contentEncoding
+        self.chunks = chunks
+        self.terminalError = terminalError
+    }
+}
+
+private struct ReanchorFixtureContext: Sendable {
+    let url: URL
+    let rangeHeader: String
+    let range: HTTPByteRange
+    let ifRange: String?
+    let attempt: Int
+    let urlAttempt: Int
+}
+
+private func reanchorStrict206(
+    _ context: ReanchorFixtureContext, payload: Data, etag: String?,
+    totalLength: Int? = nil, contentEncoding: String? = nil
+) -> ReanchorFixtureReply {
+    let total = totalLength ?? payload.count
+    let lastByte = Int64(max(total - 1, 0))
+    let start = max(0, min(context.range.start, lastByte))
+    let requestedEnd = context.range.endInclusive == .max
+        ? lastByte
+        : min(context.range.endInclusive, lastByte)
+    let end = max(start, requestedEnd)
+    let bodyStart = Int(start)
+    let bodyEnd = min(Int(end) + 1, payload.count)
+    let body = bodyStart < bodyEnd ? Data(payload[bodyStart..<bodyEnd]) : Data()
+    return ReanchorFixtureReply(
+        statusCode: 206, totalLength: total, etag: etag,
+        contentEncoding: contentEncoding, chunks: [body])
+}
+
+private func reanchorPartial206(
+    _ context: ReanchorFixtureContext, payload: Data, etag: String?,
+    prefixLength: Int, terminalError: Error
+) -> ReanchorFixtureReply {
+    let full = reanchorStrict206(context, payload: payload, etag: etag)
+    let partial = Data((full.chunks.first ?? Data()).prefix(prefixLength))
+    return ReanchorFixtureReply(
+        statusCode: 206, totalLength: payload.count, etag: etag,
+        chunks: [partial], terminalError: terminalError)
+}
+
+private final class ReanchorFixtureTransport: HLSRemoteRangeTransport, @unchecked Sendable {
+    private struct State {
+        var attempts = 0
+        var perURLAttempts: [URL: Int] = [:]
+        var observations: [ReanchorFixtureContext] = []
+    }
+
+    private final class Stream: HLSRemoteRangeTransportStream, @unchecked Sendable {
+        let urlResponse: URLResponse
+        let chunks: AsyncThrowingStream<Data, Error>
+        private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+        private let cancelled = OSAllocatedUnfairLock(initialState: false)
+        private var producerTask: Task<Void, Never>?
+
+        init(response: URLResponse, pieces: [Data], terminalError: Error?) {
+            self.urlResponse = response
+            var continuation: AsyncThrowingStream<Data, Error>.Continuation?
+            self.chunks = AsyncThrowingStream(Data.self) { continuation = $0 }
+            self.continuation = continuation!
+            self.producerTask = Task { [weak self] in
+                guard let self else { return }
+                for piece in pieces {
+                    if self.isCancelled { return }
+                    self.continuation.yield(piece)
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                if self.isCancelled { return }
+                if let terminalError {
+                    self.continuation.finish(throwing: terminalError)
+                } else {
+                    self.continuation.finish()
+                }
+            }
+        }
+
+        private var isCancelled: Bool { cancelled.withLock { $0 } }
+
+        func response() async throws -> URLResponse {
+            if isCancelled { throw URLError(.cancelled) }
+            return urlResponse
+        }
+
+        func cancel() {
+            let first = cancelled.withLock { state -> Bool in
+                guard !state else { return false }
+                state = true
+                return true
+            }
+            guard first else { return }
+            producerTask?.cancel()
+            continuation.finish(throwing: URLError(.cancelled))
+        }
+    }
+
+    private let handler: @Sendable (ReanchorFixtureContext) -> ReanchorFixtureReply
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var observations: [ReanchorFixtureContext] { state.withLock { $0.observations } }
+
+    init(handler: @escaping @Sendable (ReanchorFixtureContext) -> ReanchorFixtureReply) {
+        self.handler = handler
+    }
+
+    func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+        let url = request.url!
+        let rangeHeader = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-"
+        let range = HTTPByteRange(httpHeaderValue: rangeHeader) ?? HTTPByteRange(start: 0, endInclusive: .max)
+        let ifRange = request.value(forHTTPHeaderField: "If-Range")
+        let context = state.withLock { state -> ReanchorFixtureContext in
+            let urlAttempt = state.perURLAttempts[url, default: 0]
+            state.perURLAttempts[url] = urlAttempt + 1
+            let attempt = state.attempts
+            state.attempts += 1
+            let context = ReanchorFixtureContext(
+                url: url, rangeHeader: rangeHeader, range: range, ifRange: ifRange,
+                attempt: attempt, urlAttempt: urlAttempt)
+            state.observations.append(context)
+            return context
+        }
+        let reply = handler(context)
+        var headers = ["Content-Type": "video/mp4", "Accept-Ranges": "bytes"]
+        if let etag = reply.etag { headers["ETag"] = etag }
+        if let contentEncoding = reply.contentEncoding { headers["Content-Encoding"] = contentEncoding }
+        if reply.statusCode == 206 {
+            let total = Int64(reply.totalLength ?? 0)
+            let resolved = range.clamped(toLength: total) ?? range
+            headers["Content-Range"] = "bytes \(resolved.start)-\(resolved.endInclusive)/\(total)"
+            headers["Content-Length"] = "\(resolved.length)"
+        } else if reply.statusCode == 200, let totalLength = reply.totalLength {
+            headers["Content-Length"] = "\(totalLength)"
+        } else {
+            headers["Content-Length"] = "0"
+        }
+        let response = HTTPURLResponse(
+            url: url, statusCode: reply.statusCode, httpVersion: "HTTP/1.1", headerFields: headers)!
+        return Stream(response: response, pieces: reply.chunks, terminalError: reply.terminalError)
+    }
+}
+
+private final class RawLoopbackHTTPClient: @unchecked Sendable {
+    struct Response: Sendable {
+        let statusCode: Int
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private let connection: NWConnection
+    private let path: String
+    private let queue = DispatchQueue(label: "cc.bili.tests.raw-loopback-get")
+
+    init(url: URL) throws {
+        guard let port = url.port, let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
+            throw URLError(.badURL)
+        }
+        self.path = url.path.isEmpty ? "/" : url.path
+        self.connection = NWConnection(host: .ipv4(.loopback), port: nwPort, using: .tcp)
+    }
+
+    func connect() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var resumed = false
+            connection.stateUpdateHandler = { state in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !resumed else { return }
+                switch state {
+                case .ready:
+                    resumed = true
+                    continuation.resume()
+                case .failed(let error):
+                    resumed = true
+                    continuation.resume(throwing: error)
+                case .cancelled:
+                    resumed = true
+                    continuation.resume(throwing: CancellationError())
+                case .waiting(let error):
+                    resumed = true
+                    continuation.resume(throwing: error)
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+        }
+    }
+
+    func close() {
+        connection.cancel()
+    }
+
+    func sendAndReceive(rangeHeader: String) async throws -> Response {
+        let request = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: \(rangeHeader)\r\nConnection: close\r\n\r\n"
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+        var raw = Data()
+        while true {
+            let (data, isComplete, error) = await receiveChunk()
+            if let data, !data.isEmpty { raw.append(data) }
+            if let error {
+                if raw.isEmpty { throw error }
+                break
+            }
+            if isComplete { break }
+        }
+        return try Self.parse(raw)
+    }
+
+    private func receiveChunk() async -> (Data?, Bool, NWError?) {
+        await withCheckedContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, error in
+                continuation.resume(returning: (data, isComplete, error))
+            }
+        }
+    }
+
+    private static func parse(_ raw: Data) throws -> Response {
+        let delimiter = Data("\r\n\r\n".utf8)
+        guard let headerRange = raw.range(of: delimiter),
+              let headerText = String(data: raw[..<headerRange.lowerBound], encoding: .utf8)
+        else { throw URLError(.cannotParseResponse) }
+        let lines = headerText.components(separatedBy: "\r\n")
+        let statusParts = (lines.first ?? "").split(separator: " ")
+        guard statusParts.count >= 2, let statusCode = Int(statusParts[1]) else {
+            throw URLError(.cannotParseResponse)
+        }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            headers[name] = value
+        }
+        return Response(
+            statusCode: statusCode, headers: headers, body: Data(raw[headerRange.upperBound...]))
+    }
+}
 
 private final class ScriptedRangeTransport: HLSRemoteRangeTransport, @unchecked Sendable {
     enum Behavior: Sendable {

@@ -642,11 +642,13 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     /// Returns whether a candidate URL is already deterministically rejected in the given epoch.
     var isCandidateRejectedInEpoch: (@Sendable (URL, UInt64) -> Bool)? = nil
     /// Records deterministic validator mismatch strictly for this pinned object and epoch.
-    var onDeterministicIdentityFailure: (@Sendable (URL, UInt64) -> Void)? = nil
+    var onDeterministicIdentityFailure: (@Sendable (URL, UInt64, String?) -> Void)? = nil
     /// Atomically charges one recovery attempt before opening an alternate leg (returns false to stop).
     var onBeforeResumeAttempt: (@Sendable (UInt64) -> Bool)? = nil
     /// Collection is scoped to an admitted initial native GET, not a transport policy.
     var collectsInitialNativeVideoBody: Bool = false
+    /// Reports the validated strong ETag (or `nil` if absent) observed on a verified leg.
+    var onVerifiedLegStrongETag: (@Sendable (URL, UInt64, String?) -> Void)? = nil
     /// Invoked once a leg delivers strict verified bytes; optional duration is first observed positive raw body, not server TTFB.
     var onVerifiedLegDelivered: (@Sendable (URL, UInt64, UInt64, Int?) -> Void)? = nil
     /// Reports sustained verified output for bounded rolling budget replenishment (with cooldown).
@@ -1702,6 +1704,7 @@ enum HLSRemoteRangeStreamer {
         // Exact per-GET, per-epoch exclusions. Never persist speculative refusals
         // into the Relay's shared deterministic failure or route-health store.
         var prefixRejectedEpochs: [String: UInt64] = [:]
+        var identityRejectedEpochs: [URL: UInt64] = [:]
         var verifiedPrefixBytes = 0
         if let experimentalPrefix, let identityPolicy,
            cacheLimit == 0, transform == nil,
@@ -1750,11 +1753,12 @@ enum HLSRemoteRangeStreamer {
             else { break }
 
             let legEpoch = identityPolicy?.currentNetworkGeneration?() ?? 0
-            if identityPolicy?.isCandidateRejectedInEpoch != nil || admittedPrefix != nil {
+            if identityPolicy?.isCandidateRejectedInEpoch != nil || admittedPrefix != nil || !identityRejectedEpochs.isEmpty {
                 if let nextValidIdx = (0..<allURLs.count).first(where: { offset in
                     let candidateIdx = (activeURLIndex + offset) % allURLs.count
                     let candidate = allURLs[candidateIdx]
-                    return identityPolicy?.isCandidateRejectedInEpoch?(candidate, legEpoch) != true
+                    return identityRejectedEpochs[candidate] != legEpoch
+                        && identityPolicy?.isCandidateRejectedInEpoch?(candidate, legEpoch) != true
                         && prefixRejectedEpochs[candidate.absoluteString] != legEpoch
                 }) {
                     activeURLIndex = (activeURLIndex + nextValidIdx) % allURLs.count
@@ -2070,6 +2074,7 @@ enum HLSRemoteRangeStreamer {
                             if !didNotifyVerifiedLeg {
                                 didNotifyVerifiedLeg = true
                                 didDeliverAnyVerifiedBytes = true
+                                identityPolicy?.onVerifiedLegStrongETag?(currentURL, legEpoch, pinnedStrongETag)
                                 identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                             }
                             if !didNotifyFirstChunk {
@@ -2130,6 +2135,7 @@ enum HLSRemoteRangeStreamer {
                         if !didNotifyVerifiedLeg {
                             didNotifyVerifiedLeg = true
                             didDeliverAnyVerifiedBytes = true
+                            identityPolicy?.onVerifiedLegStrongETag?(currentURL, legEpoch, pinnedStrongETag)
                             identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                         }
                         if !didNotifyFirstChunk {
@@ -2213,6 +2219,7 @@ enum HLSRemoteRangeStreamer {
                     if !didNotifyVerifiedLeg {
                         didNotifyVerifiedLeg = true
                         didDeliverAnyVerifiedBytes = true
+                        identityPolicy?.onVerifiedLegStrongETag?(currentURL, legEpoch, pinnedStrongETag)
                         identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
                     }
                 } catch let localError as HLSRangeLocalConnectionError {
@@ -2230,6 +2237,7 @@ enum HLSRemoteRangeStreamer {
                 guard hasAlternateSource else { return false }
                 return allURLs.contains { candidate in
                     candidate != currentURL &&
+                        identityRejectedEpochs[candidate] != epoch &&
                         identityPolicy?.isCandidateRejectedInEpoch?(candidate, epoch) != true &&
                         prefixRejectedEpochs[candidate.absoluteString] != epoch
                 }
@@ -2243,8 +2251,9 @@ enum HLSRemoteRangeStreamer {
                 }
                 // Actual object validation failures retain the existing attribution.
                 // A valid redirected 206 was not a validator rejection or a stalled CDN.
-                if deterministicError != nil {
-                    identityPolicy?.onDeterministicIdentityFailure?(currentURL, legEpoch)
+                if deterministicError != nil, let onReject = identityPolicy?.onDeterministicIdentityFailure {
+                    identityRejectedEpochs[currentURL] = legEpoch
+                    onReject(currentURL, legEpoch, request.value(forHTTPHeaderField: "If-Range"))
                 }
                 let rejection: Error = deterministicError.map { $0.underlying as Error } ?? legError
                 let latestEpochForNext = identityPolicy?.currentNetworkGeneration?() ?? legEpoch
@@ -2292,6 +2301,8 @@ enum HLSRemoteRangeStreamer {
             let surfacedLegError: Error = (legError as? HLSRemoteCleanTransportResetError)?.underlying ?? legError
 
             if !didStartResponse {
+                // Headers from a leg that never delivered bytes cannot anchor a fresh request.
+                pinnedStrongETag = identityPolicy?.expectedStrongETag
                 let latestEpochForNext = identityPolicy?.currentNetworkGeneration?() ?? legEpoch
                 let canRetrySingleSourcePreResponse: Bool = {
                     guard identityPolicy?.allowSingleSourceTransientResume == true,
