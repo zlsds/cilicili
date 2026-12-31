@@ -24,6 +24,9 @@ func sharedPlayerChromeFixtures(_ check:(Bool,String)->Void) {
     check(PlayerClearGlassLegibilityPolicy.dimmingBackingOpacity==0.35,"shared original clear glass contrast")
     check(PlayerClearGlassLegibilityPolicy.reducedTransparencyBackingOpacity==0.82,"shared reduced transparency")
     check(PlayerClearGlassLegibilityPolicy.reducedTransparencyBorderOpacity==0.36,"shared high-contrast edge")
+    check(!PlayerShelfTabAlignmentPolicy.showsInlineCloseButton,"shelf omits trailing close chevron")
+    check(PlayerShelfTabAlignmentPolicy.resolvedPlaySlotWidth(isShelfExpanded:false,showsPlay:true,controlHeight:36,spacing:8)==44,"collapsed play slot keeps spacing")
+    check(PlayerShelfTabAlignmentPolicy.resolvedPlaySlotWidth(isShelfExpanded:true,showsPlay:true,controlHeight:36,spacing:8)==0,"expanded shelf aligns tabs flush-left")
 }
 final class SharedPlayerChromeMigrationTests:XCTestCase {
     func testEmbeddedControlsReturnToCanvasEdgesAfterWindowLayoutChanges() {

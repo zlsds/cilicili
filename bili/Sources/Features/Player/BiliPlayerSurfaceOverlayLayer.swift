@@ -236,13 +236,16 @@ struct BiliPlayerControlsOverlayLayer: View {
     let showsIdleBottomProgressBar: Bool
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
     let fullscreenSafeAreaOverride: EdgeInsets?
+    let visibilityModel: PlayerPlaybackControlsVisibilityModel?
+    let keepsChromeMounted: Bool
     private static let idleScrubState = PlayerScrubChromeState()
     init(state: BiliPlayerSurfaceChromeState, playbackControls: AnyView, usesFullscreenSafeArea: Bool = false,
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
         allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
         idleBottomProgressBar: AnyView? = nil, showsIdleBottomProgressBar: Bool = false,
         fullscreenSupplementalShelf: AnyView? = nil, fullscreenShelfMotion: FullscreenShelfMotionState = .init(),
-        fullscreenShelfLift: CGFloat = 0) {
+        fullscreenShelfLift: CGFloat = 0, visibilityModel: PlayerPlaybackControlsVisibilityModel? = nil,
+        keepsChromeMounted: Bool? = nil) {
         self.state = state
         self.playbackControls = playbackControls
         self.fullscreenSupplementalShelf = fullscreenSupplementalShelf
@@ -255,8 +258,31 @@ struct BiliPlayerControlsOverlayLayer: View {
         self._scrubState = ObservedObject(wrappedValue: scrubState ?? Self.idleScrubState)
         self.allowsProgressOnlyOverlay = allowsProgressOnlyOverlay
         self.fullscreenSafeAreaOverride = fullscreenSafeAreaOverride
+        self.visibilityModel = visibilityModel
+        self.keepsChromeMounted = keepsChromeMounted ?? allowsProgressOnlyOverlay
     }
     var body: some View {
+        if let visibilityModel {
+            PlayerControlsVisibilityObserverLayer(
+                visibility: visibilityModel,
+                render: { isVisible, opacity, allowsHitTesting in
+                    overlayBody(
+                        showsActivePlaybackControls: allowsProgressOnlyOverlay && isVisible,
+                        playbackControlsOpacity: opacity,
+                        playbackControlsAllowsHitTesting: allowsHitTesting)
+                })
+        } else {
+            overlayBody(
+                showsActivePlaybackControls: state.showsActivePlaybackControls,
+                playbackControlsOpacity: state.playbackControlsOpacity,
+                playbackControlsAllowsHitTesting: state.playbackControlsAllowsHitTesting)
+        }
+    }
+    @ViewBuilder private func overlayBody(
+        showsActivePlaybackControls: Bool,
+        playbackControlsOpacity: Double,
+        playbackControlsAllowsHitTesting: Bool
+    ) -> some View {
         let safeInsets = fullscreenSafeAreaOverride ?? currentFullscreenSafeAreaInsets(
             isFullscreenActive: state.isFullscreenActive || usesFullscreenSafeArea)
         let topInset = max(safeInsets.top, state.contentInsets.top)
@@ -273,43 +299,47 @@ struct BiliPlayerControlsOverlayLayer: View {
         let leadingPad = baseHPad + leadingInset
         let trailingPad = baseHPad + trailingInset
         let presentation = PlayerControlsOverlayPresentation.resolve(
-            showsActivePlaybackControls: state.showsActivePlaybackControls,
-            playbackControlsOpacity: state.playbackControlsOpacity,
-            playbackControlsAllowsHitTesting: state.playbackControlsAllowsHitTesting,
+            showsActivePlaybackControls: showsActivePlaybackControls,
+            playbackControlsOpacity: playbackControlsOpacity,
+            playbackControlsAllowsHitTesting: playbackControlsAllowsHitTesting,
             activeScrubSource: scrubState.activeSource, allowsProgressOnlyOverlay: allowsProgressOnlyOverlay)
         let hasTopChrome = state.topLeadingControlsAccessory != nil || state.topCenterControlsAccessory != nil
             || state.topTrailingControlsAccessory != nil
         let topPad: CGFloat = usesFullscreenChromeSpacing ? 14 : 10
-        let topGlideOffset: CGFloat = reduceMotion ? 0 : (1 - presentation.auxiliaryChromeOpacity) * -4
-        let bottomGlideOffset: CGFloat = reduceMotion ? 0 : (1 - presentation.playbackControlsContainerOpacity) * 6
-        let chromeFadeTransition: AnyTransition = reduceMotion ? .identity : .opacity
         let shelfTransition: AnyTransition = reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity)
         let shelfControlsOffset: CGFloat = fullscreenShelfMotion.controlsLifted ? -fullscreenShelfLift : 0
+        let showsIdleBar = !fullscreenShelfMotion.isActive && showsIdleBottomProgressBar
+            && !presentation.showsPlaybackControlsContainer
+        let mountAuxiliaryChrome = keepsChromeMounted || presentation.showsAuxiliaryChrome
+        let mountPlaybackControls = keepsChromeMounted || presentation.showsPlaybackControlsContainer
         ZStack(alignment: .bottom) {
+            // Keep heavy top/bottom UIKit & Liquid Glass chrome mounted across show/hide taps
+            // to avoid rebuilding UIButtons, UIMenus, and CABackdropLayers on the animation frame.
             Group {
-                if isEdgeScrimEnabled, presentation.showsAuxiliaryChrome {
+                if isEdgeScrimEnabled, mountAuxiliaryChrome {
                     PlayerControlEdgeScrimLayer(contentInsets: state.contentInsets, showsTopScrim: hasTopChrome)
-                        .transition(.opacity).zIndex(1)
+                        .zIndex(1)
                 }
-                if presentation.showsAuxiliaryChrome, let topLeading = state.topLeadingControlsAccessory {
+                if mountAuxiliaryChrome, let topLeading = state.topLeadingControlsAccessory {
                     topLeading.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .padding(.top, topPad + topInset).padding(.leading, leadingPad)
-                        .offset(y: topGlideOffset).transition(chromeFadeTransition).zIndex(8)
+                        .zIndex(8)
                 }
-                if presentation.showsAuxiliaryChrome, let topCenter = state.topCenterControlsAccessory {
+                if mountAuxiliaryChrome, let topCenter = state.topCenterControlsAccessory {
                     topCenter.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .padding(.top, topPad + topInset).padding(.leading, leadingPad)
                         .padding(.trailing, trailingPad)
-                        .offset(y: topGlideOffset).transition(chromeFadeTransition).zIndex(8)
+                        .zIndex(8)
                 }
-                if presentation.showsAuxiliaryChrome, let topTrailing = state.topTrailingControlsAccessory {
+                if mountAuxiliaryChrome, let topTrailing = state.topTrailingControlsAccessory {
                     topTrailing.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .padding(.top, topPad + topInset).padding(.trailing, trailingPad)
-                        .offset(y: topGlideOffset).transition(chromeFadeTransition).zIndex(8)
+                        .zIndex(8)
                 }
             }.opacity(presentation.auxiliaryChromeOpacity)
                 .allowsHitTesting(presentation.auxiliaryChromeAllowsHitTesting)
-            if presentation.showsPlaybackControlsContainer {
+                .accessibilityHidden(!presentation.auxiliaryChromeAllowsHitTesting)
+            if mountPlaybackControls {
                 Group {
                     if usesEdgeToEdgeBottomProgress {
                         let clearance: CGFloat = bottomInset > 0 ? 2 : (usesFullscreenChromeSpacing ? 10 : 6)
@@ -330,12 +360,14 @@ struct BiliPlayerControlsOverlayLayer: View {
                     .environment(\.playerShelfDisablesProgress, !fullscreenShelfMotion.controlsInteractive)
                     .environment(\.playerShelfFadesProgress,
                         fullscreenShelfLift > 0 ? fullscreenShelfMotion.controlsLifted : nil)
+                    .environment(\.playerReportsProgressBounds, presentation.showsPlaybackControlsContainer)
                     .opacity(presentation.playbackControlsContainerOpacity)
-                    .offset(y: bottomGlideOffset + shelfControlsOffset)
+                    .offset(y: shelfControlsOffset)
                     .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting
                         && fullscreenShelfMotion.tabsInteractive)
-                    .accessibilityHidden(!fullscreenShelfMotion.tabsInteractive)
-                    .transition(chromeFadeTransition).zIndex(7)
+                    .accessibilityHidden(!presentation.playbackControlsContainerAllowsHitTesting
+                        || !fullscreenShelfMotion.tabsInteractive)
+                    .zIndex(7)
             }
             if presentation.showsAuxiliaryChrome, fullscreenShelfMotion.shelfVisible, let fullscreenSupplementalShelf {
                 fullscreenSupplementalShelf
@@ -355,9 +387,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                     .zIndex(7)
             }
             ZStack(alignment: .bottom) {
-                if !fullscreenShelfMotion.isActive, showsIdleBottomProgressBar, let idleBottomProgressBar,
-                    !presentation.showsPlaybackControlsContainer
-                {
+                if let idleBottomProgressBar, (keepsChromeMounted && showsIdleBottomProgressBar) || showsIdleBar {
                     idleBottomProgressBar
                         .frame(maxWidth: .infinity, alignment: .bottom)
                         .padding(.horizontal, usesFullscreenChromeSpacing ? fullscreenBottomStraightEdgeInset : 0)
@@ -365,7 +395,9 @@ struct BiliPlayerControlsOverlayLayer: View {
                         // rather than moving a visual progress indicator into the picture.
                         .padding(.bottom, 0)
                         .environment(\.playerProtectsLandscapeBottomProgress, isLandscapeFullscreen)
-                        .transition(.opacity)
+                        .opacity(showsIdleBar ? 1 : 0)
+                        .allowsHitTesting(showsIdleBar)
+                        .accessibilityHidden(!showsIdleBar)
                 }
             }
             .background {
@@ -377,7 +409,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                 .allowsHitTesting(false)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showsIdleBottomProgressBar)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showsIdleBar)
             .zIndex(7.5)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).transaction { transaction in
             if reduceMotion { transaction.animation = nil }
@@ -391,6 +423,14 @@ struct BiliPlayerControlsOverlayLayer: View {
         else { return EdgeInsets() }
         return EdgeInsets(top: max(insets.top, 0), leading: max(insets.left, 0), bottom: max(insets.bottom, 0),
             trailing: max(insets.right, 0))
+    }
+}
+
+private struct PlayerControlsVisibilityObserverLayer<Content: View>: View {
+    @ObservedObject var visibility: PlayerPlaybackControlsVisibilityModel
+    @ViewBuilder let render: (Bool, Double, Bool) -> Content
+    var body: some View {
+        render(visibility.isVisible, visibility.opacity, visibility.acceptsHitTesting)
     }
 }
 

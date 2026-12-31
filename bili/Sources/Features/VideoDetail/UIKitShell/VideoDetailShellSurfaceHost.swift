@@ -2511,7 +2511,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @Environment(\.colorScheme) private var inheritedColorScheme
     let detailViewModel: VideoDetailViewModel
     @ObservedObject var state: VideoDetailShellSurfaceHost.State
-    @ObservedObject var playbackControlsVisibility: PlayerPlaybackControlsVisibilityModel
+    let playbackControlsVisibility: PlayerPlaybackControlsVisibilityModel
     @ObservedObject var rotationCoordinator: PlaybackRotationCoordinator
     @ObservedObject var overlayState: VideoDetailShellOverlayState
     let experimentState: VideoDetailPerformanceExperimentState
@@ -2644,6 +2644,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let interactionCounts: PortraitFeedInteractionCounts?
     }
     private var portraitFeedTopToolbarSyncState: PortraitFeedTopToolbarSyncState {
+        portraitFeedTopToolbarSyncState(controlsVisible: playbackControlsVisibility.acceptsHitTesting)
+    }
+    private func portraitFeedTopToolbarSyncState(controlsVisible: Bool) -> PortraitFeedTopToolbarSyncState {
         let isActive = isPortraitFeedChromeActive
             && !isBareSurfaceTransitionActive
             && !state.isFullscreenStageLoaned
@@ -2659,7 +2662,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             && !isScreenLocked
             && keepsChromeMounted
             && !isCollapsedChromeActive
-            && playbackControlsVisibility.acceptsHitTesting
+            && controlsVisible
             && !isUserProgressScrubbing
         let showsCounts = runtimeSettings.isBound
             ? runtimeSettings.showsActionCounts : libraryStore.showsVideoDetailActionCounts
@@ -3079,7 +3082,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 PortraitFeedLegibilityScrim(
                     topSafeInset: safeInsets.top, bottomSafeInset: safeInsets.bottom
                 )
-                .opacity(renderState.showsActivePlaybackControls ? playbackControlsVisibility.opacity : 0)
+                .modifier(SurfaceOnlyControlsOpacityModifier(visibility: playbackControlsVisibility, requiresHitTesting: false))
                 .zIndex(2.5)
             }
             playbackControlsChrome(
@@ -3087,7 +3090,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 chapterPlacement: chapterPlacement
             )
             if isPortraitSwipeFeedActive, portraitFeedShowsRotateControl, !isScreenLocked,
-                !isUserProgressScrubbing, renderState.showsActivePlaybackControls
+                !isUserProgressScrubbing
             {
                 let safeBottom = fullscreenSafeAreaInsets().bottom
                 let bottomBarReserve = PortraitFeedChromePolicy.swipeFeedBottomClearance(
@@ -3100,8 +3103,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     PortraitFeedLandscapeFullscreenButton(action: onRequestFullscreen)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .padding(.top, max(0, buttonTop - 5))
-                        .opacity(playbackControlsVisibility.opacity)
-                        .allowsHitTesting(playbackControlsVisibility.acceptsHitTesting)
+                        .modifier(SurfaceOnlyControlsOpacityModifier(visibility: playbackControlsVisibility, requiresHitTesting: true))
                         .zIndex(3.5)
                 }
             }
@@ -3122,14 +3124,13 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 .zIndex(4)
             }
             // The portrait player has no screen lock (per review); landscape fullscreen keeps it.
-            PlayerFullscreenScreenLockOverlay(
+            SurfaceOnlyScreenLockOverlayHost(
+                visibility: playbackControlsVisibility,
                 isFullscreenActive: isFullscreenOverlayActive && !isAudioOnlyPlayback
                     && !isPortraitFeedChromeActive,
                 isLocked: isScreenLocked,
                 isUnlockButtonVisible: screenLockModel.isUnlockButtonVisible,
-                showsPlaybackControls: renderState.showsActivePlaybackControls,
-                playbackControlsOpacity: playbackControlsVisibility.opacity,
-                playbackControlsAllowsHitTesting: playbackControlsVisibility.acceptsHitTesting,
+                showsPlaybackControlsAllowed: renderContext.configuration.showsPlaybackControls,
                 onToggleLock: toggleFullscreenScreenLock
             ).environment(\.playerNativeControlMetrics, dynamicMetrics).zIndex(4.5)
             PlayerEndedRecommendationOverlayHost(
@@ -3252,9 +3253,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let resolvedDuration = surfaceState.snapshot.clockDuration ?? viewModel.playbackClock.duration ?? 0
         let hasDuration = resolvedDuration.isFinite && resolvedDuration > 0
         let activeScrubSource = renderContext.seekPreviewModel.scrubState.activeSource
-        let isControlsContainerVisible = render.state.showsActivePlaybackControls
-            || (renderContext.configuration.showsPlaybackControls
-                && activeScrubSource != nil && activeScrubSource != .pinnedProgress)
+        let isControlsContainerVisible = renderContext.configuration.showsPlaybackControls
+            && activeScrubSource != nil && activeScrubSource != .pinnedProgress
         let isFullscreenForIdleBar = isFullscreenOverlayActive || isPortraitFullscreen
         let modeShowsIdleBottomBar = runtimeSettings.bottomProgressBarMode.showsIdleHairline(
             isFullscreen: isFullscreenForIdleBar,
@@ -3328,9 +3328,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             AnyView(fullscreenShelfContent(height: shelfHeight, render: render, selection: displayed,
                 motion: fullscreenShelfMotion, showsTabs: false))
         } else { nil }
-        // Retain the exact collapsed controls throughout the transition. The
-        // chips must not disappear/reflow before the entire bar rises/fades.
-        let shelfLeadingChips: AnyView? = offersShelf && !isUserProgressScrubbing
+        // Retain the exact collapsed controls throughout the transition and scrubbing. The
+        // chips must not disappear/rebuild before the entire bar rises/fades or releases.
+        let shelfLeadingChips: AnyView? = offersShelf
             ? AnyView(fullscreenShelfContent(
                 height: shelfHeight, render: render,
                 selection: fullscreenShelfMotion.requestedSection, motion: fullscreenShelfMotion, showsCards: false)) : nil
@@ -3357,7 +3357,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             fullscreenSafeAreaOverride: fullscreenSafeAreaOverride,
             idleBottomProgressBar: AnyView(idleProgressBar),
             showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf,
-            fullscreenShelfMotion: offersShelf ? fullscreenShelfMotion : .init(), fullscreenShelfLift: offersShelf ? shelfHeight + 10 : 0
+            fullscreenShelfMotion: offersShelf ? fullscreenShelfMotion : .init(), fullscreenShelfLift: offersShelf ? shelfHeight + 10 : 0,
+            visibilityModel: playbackControlsVisibility
         ).environment(\.playerNativeControlMetrics, dynamicMetrics)
             .environment(\.playerFullscreenToggleOverride, portraitFeedFullscreenToggleOverride)
             .environment(\.playerPortraitFeedEntry, portraitFeedEntry)
@@ -3459,8 +3460,11 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             closeFullscreenShelf(reschedule: false)
         }.onChange(of: overlaySnapshot.selectedCID) { _, _ in
             closeFullscreenShelf(reschedule: false)
-        }.onChange(of: playbackControlsVisibility.acceptsHitTesting) { _, visible in
+        }.onReceive(playbackControlsVisibility.$acceptsHitTesting.removeDuplicates()) { visible in
             if !visible { closeFullscreenShelf(reschedule: false) }
+            if isPortraitFeedChromeActive {
+                syncPortraitFeedTopToolbar(portraitFeedTopToolbarSyncState(controlsVisible: visible))
+            }
         }.onChange(of: controlsVisibilityMode, initial: true) { _, mode in
             playbackControlsVisibility.setMode(mode)
         }.onChange(of: portraitFeedTopToolbarSyncState, initial: true) { _, nextState in
@@ -4364,8 +4368,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 }
                 Spacer()
             }
-        }.opacity(isMoreControlsButtonPressed ? 1 : playbackControlsVisibility.opacity).allowsHitTesting(
-            isMoreControlsButtonPressed || playbackControlsVisibility.acceptsHitTesting
+        }.modifier(SurfaceOnlyControlsOpacityModifier(
+            visibility: playbackControlsVisibility,
+            requiresHitTesting: true,
+            forcesVisible: isMoreControlsButtonPressed)
         ).zIndex(4)
     }
     private func performanceOverlay(contentInsets: EdgeInsets, in size: CGSize) -> some View {
@@ -5819,6 +5825,36 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
 
 // MARK: - Fullscreen supplemental shelf (one immutable video viewport, independent cards)
 
+private struct SurfaceOnlyControlsOpacityModifier: ViewModifier {
+    @ObservedObject var visibility: PlayerPlaybackControlsVisibilityModel
+    let requiresHitTesting: Bool
+    var forcesVisible = false
+    func body(content: Content) -> some View {
+        content
+            .opacity(forcesVisible ? 1 : (visibility.isVisible ? visibility.opacity : 0))
+            .allowsHitTesting(requiresHitTesting ? (forcesVisible || visibility.acceptsHitTesting) : false)
+    }
+}
+
+private struct SurfaceOnlyScreenLockOverlayHost: View {
+    @ObservedObject var visibility: PlayerPlaybackControlsVisibilityModel
+    let isFullscreenActive: Bool
+    let isLocked: Bool
+    let isUnlockButtonVisible: Bool
+    let showsPlaybackControlsAllowed: Bool
+    let onToggleLock: () -> Void
+    var body: some View {
+        PlayerFullscreenScreenLockOverlay(
+            isFullscreenActive: isFullscreenActive,
+            isLocked: isLocked,
+            isUnlockButtonVisible: isUnlockButtonVisible,
+            showsPlaybackControls: showsPlaybackControlsAllowed && visibility.isVisible,
+            playbackControlsOpacity: visibility.opacity,
+            playbackControlsAllowsHitTesting: visibility.acceptsHitTesting,
+            onToggleLock: onToggleLock)
+    }
+}
+
 private struct FullscreenShelfHorizontalClip: Shape {
     func path(in rect: CGRect) -> Path {
         Path(CGRect(x: rect.minX, y: rect.minY - 8, width: rect.width, height: rect.height + 16))
@@ -5925,7 +5961,8 @@ private struct VideoDetailFullscreenShelf: View {
 
     private func shelfCards(for section: VideoDetailFullscreenShelfSection) -> some View {
         PlayerNativeShelfCards(selection: section, detail: detail, selectedCID: selectedCID,
-            pages: pages, seasonItems: seasonItems, nextItems: nextItems, pgcItems: pgcItems, height: height, onComments: onComments,
+            pages: pages, seasonItems: seasonItems, nextItems: nextItems, pgcItems: pgcItems,
+            currentChapterID: currentChapter?.id, height: height, onComments: onComments,
             onPage: onPage, onSeasonEpisode: onSeasonEpisode, onRelated: onRelated) {
                 if let chapterTimeline {
                         ForEach(chapterTimeline.chapters) { chapter in

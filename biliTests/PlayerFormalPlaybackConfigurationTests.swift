@@ -203,7 +203,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         previewModel.endScrub()
         XCTAssertNil(previewModel.scrubState.activeSource)
     }
-    @MainActor func testControlsOverlayUnmountsButtonRowAndUIKitAccessoriesWhileScrubbing() {
+    @MainActor func testControlsOverlayKeepsButtonRowMountedButHiddenAndNonInteractiveWhileScrubbing() {
         let probeID = "test.player.controls.buttonRowProbe"
         for progressStyle in [PlayerNativeProgressStyle.bottomEdgeHairline, .telegram] {
             let clock = PlayerPlaybackClock()
@@ -236,10 +236,11 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
                     BiliPlayerControlsOverlayLayer(
                         state: makeChromeState(showsControls: showsControls), playbackControls: AnyView(controls),
                         usesEdgeToEdgeBottomProgress: progressStyle.usesEdgeToEdgeBottomAlignment,
-                        scrubState: scrubState, allowsProgressOnlyOverlay: true
-                    ).frame(width: 390, height: 220))
+                        scrubState: scrubState, allowsProgressOnlyOverlay: true,
+                        fullscreenSafeAreaOverride: EdgeInsets()
+                    ).frame(width: 390, height: 220).ignoresSafeArea())
             }
-            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 400))
             let host = UIHostingController(rootView: makeRootView(showsControls: false))
             host.view.frame = window.bounds
             window.rootViewController = host
@@ -255,39 +256,80 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
                 for subview in view.subviews { if let match = findProbeButton(in: subview) { return match } }
                 return nil
             }
-            // 1. Controls hidden + reactive surface swipe (without replacing rootView) -> button row MUST NOT mount
+            func effectiveOpacity(of view: UIView) -> Float {
+                var value: Float = 1
+                var currentLayer: CALayer? = view.layer
+                while let layer = currentLayer {
+                    value *= layer.opacity
+                    currentLayer = layer.superlayer
+                }
+                return value
+            }
+            func isHitTestable(_ button: UIButton) -> (Bool, String) {
+                let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: host.view)
+                let hit = host.view.hitTest(point, with: nil)
+                let ok = hit.map { $0 === button || $0.isDescendant(of: button) } ?? false
+                return (ok, "point=\(point) hostBounds=\(host.view.bounds) bounds=\(button.bounds) hit=\(String(describing: hit))")
+            }
+            // 1. Controls hidden + reactive surface swipe -> button row stays mounted, hidden, and non-interactive
             flushLayout()
-            XCTAssertNil(findProbeButton(in: host.view))
+            let initialButton = findProbeButton(in: host.view)
+            XCTAssertNotNil(initialButton, "Style \(progressStyle): chrome stays mounted to avoid rebuild stutter")
+            if let initialButton {
+                XCTAssertEqual(effectiveOpacity(of: initialButton), 0, accuracy: 0.01)
+                let probe = isHitTestable(initialButton)
+                XCTAssertFalse(probe.0, probe.1)
+            }
             scrubState.update(source: .surfaceGesture)
             flushLayout()
-            XCTAssertNil(
-                findProbeButton(in: host.view),
-                "Style \(progressStyle): button row must remain unmounted during reactive hidden surface swipe")
-            // 2. Controls visible + idle -> button row mounts normally
+            let swipingButton = findProbeButton(in: host.view)
+            XCTAssertTrue(swipingButton === initialButton)
+            if let swipingButton {
+                XCTAssertEqual(effectiveOpacity(of: swipingButton), 0, accuracy: 0.01)
+                let probe = isHitTestable(swipingButton)
+                XCTAssertFalse(probe.0, probe.1)
+            }
+            // 2. Controls visible + idle -> same UIButton instance becomes visible and interactive
             scrubState.update(source: nil)
             host.rootView = makeRootView(showsControls: true)
             flushLayout()
-            XCTAssertNotNil(
-                findProbeButton(in: host.view),
-                "Style \(progressStyle): button row should mount when controls are visible and idle")
-            // 3. Controls visible -> reactive direct slider drag (without replacing rootView) -> button row immediately unmounts
+            let visibleButton = findProbeButton(in: host.view)
+            XCTAssertTrue(visibleButton === initialButton, "Style \(progressStyle): showing controls reuses the mounted UIButton")
+            if let visibleButton {
+                XCTAssertEqual(effectiveOpacity(of: visibleButton), 1, accuracy: 0.01)
+                let probe = isHitTestable(visibleButton)
+                XCTAssertTrue(probe.0, probe.1)
+            }
+            // 3. Controls visible -> direct slider drag -> button row stays mounted, invisible, and non-interactive
             scrubState.update(source: .nativeProgress)
             flushLayout()
-            XCTAssertNil(
-                findProbeButton(in: host.view),
-                "Style \(progressStyle): button row must unmount while dragging progress slider")
-            // 4. Release while controls stay visible -> button row remounts
+            let draggingButton = findProbeButton(in: host.view)
+            XCTAssertTrue(draggingButton === initialButton, "Style \(progressStyle): scrubbing must not tear down UIKit button row")
+            if let draggingButton {
+                XCTAssertEqual(effectiveOpacity(of: draggingButton), 0, accuracy: 0.01)
+                let probe = isHitTestable(draggingButton)
+                XCTAssertFalse(probe.0, probe.1)
+            }
+            // 4. Release while controls stay visible -> same UIButton instance becomes visible and interactive again
             scrubState.update(source: nil)
             flushLayout()
-            XCTAssertNotNil(
-                findProbeButton(in: host.view),
-                "Style \(progressStyle): button row should remount after ending direct slider drag")
-            // 5. Hide controls -> button row unmounts cleanly
+            let restoredButton = findProbeButton(in: host.view)
+            XCTAssertTrue(restoredButton === initialButton, "Style \(progressStyle): ending scrub reuses the same UIButton")
+            if let restoredButton {
+                XCTAssertEqual(effectiveOpacity(of: restoredButton), 1, accuracy: 0.01)
+                let probe = isHitTestable(restoredButton)
+                XCTAssertTrue(probe.0, probe.1)
+            }
+            // 5. Hide controls -> stays mounted, invisible, and non-interactive
             host.rootView = makeRootView(showsControls: false)
             flushLayout()
-            XCTAssertNil(
-                findProbeButton(in: host.view),
-                "Style \(progressStyle): button row must stay unmounted when controls are hidden")
+            let hiddenAgainButton = findProbeButton(in: host.view)
+            XCTAssertTrue(hiddenAgainButton === initialButton)
+            if let hiddenAgainButton {
+                XCTAssertEqual(effectiveOpacity(of: hiddenAgainButton), 0, accuracy: 0.01)
+                let probe = isHitTestable(hiddenAgainButton)
+                XCTAssertFalse(probe.0, probe.1)
+            }
             window.isHidden = true
             window.rootViewController = nil
         }
