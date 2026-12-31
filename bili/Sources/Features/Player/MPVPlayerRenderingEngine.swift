@@ -1743,6 +1743,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case audioOutputDiagnostic(String, UInt64)
     case externalAudioWaitDeadline(CFTimeInterval)
     case audioRecovery(MPVAudioRecoveryReport)
+    case acceptedLocalAudioSeekRetired(target: TimeInterval, rawURL: String, isRefreshPausedFrame: Bool)
     case audioStartupDiagnostic(String, UInt64)
     case videoReconfig
     case playbackRestart(UInt64)
@@ -2913,15 +2914,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if let local = self.mobileLocalAudio, self.acceptedMobileLocalAudioOwner == local.owner {
                         self.acceptedMobileLocalAudioSeekEpoch &+= 1
                         if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch) {
-                            let rawURL = local.raw.absoluteString
-                            local.discard()
-                            self.mobileLocalAudio = nil
-                            self.mobileLocalTokenURL = nil
-                            self.acceptedMobileLocalAudioOwner = nil
-                            self.acceptedMobileLocalAudioSeekEpoch = 0
-                            var batch: [MPVRuntimeEvent] = []
-                            self.finishAudioRecovery(handle, status: .exhausted, audioURL: rawURL, reason: "localAudioInconclusive", into: &batch)
-                            if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
+                            let target = Self.doubleProperty(handle, MPVObservedProperty.timePos.name) ?? 0
+                            let event = self.retireAcceptedLocalAudioSeek(handle, target: target,
+                                rawURL: local.raw.absoluteString, isRefreshPausedFrame: true)
+                            self.eventHandler(self.currentGeneration, [event])
                             return
                         }
                     }
@@ -3023,19 +3019,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if self.acceptedMobileLocalAudioOwner == local.owner {
                         self.acceptedMobileLocalAudioSeekEpoch &+= 1
                         if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch) {
-                            let rawURL = local.raw.absoluteString
-                            local.discard()
-                            self.mobileLocalAudio = nil
-                            self.mobileLocalTokenURL = nil
-                            self.acceptedMobileLocalAudioOwner = nil
-                            self.acceptedMobileLocalAudioSeekEpoch = 0
                             self.positionCacheLock.withLock { state in
                                 guard state.generation == self.currentGeneration else { return }
                                 state.submitted(epoch, succeeded: false)
                             }
-                            var batch: [MPVRuntimeEvent] = []
-                            self.finishAudioRecovery(handle, status: .exhausted, audioURL: rawURL, reason: "localAudioInconclusive", into: &batch)
-                            if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
+                            let event = self.retireAcceptedLocalAudioSeek(handle, target: target, rawURL: local.raw.absoluteString)
+                            self.eventHandler(self.currentGeneration, [event])
                             return
                         }
                     } else {
@@ -3811,6 +3800,17 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        private func retireAcceptedLocalAudioSeek(
+            _ handle: OpaquePointer, target: TimeInterval, rawURL: String, isRefreshPausedFrame: Bool = false
+        ) -> MPVRuntimeEvent {
+            cancelStartupTapRecheckLocked()
+            nativeStartupTap.clear()
+            exhaustedAudioRecovery = true
+            Self.setFlagProperty(handle, "pause", true)
+            cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
+            return .acceptedLocalAudioSeekRetired(target: target, rawURL: rawURL, isRefreshPausedFrame: isRefreshPausedFrame)
+        }
+
         private func executeDeferredLocalAudioSeek(
             _ deferredSeek: SharedPendingLocalAudioSeek?,
             handle: OpaquePointer,
@@ -3828,17 +3828,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if let local = mobileLocalAudio, acceptedMobileLocalAudioOwner == local.owner {
                 acceptedMobileLocalAudioSeekEpoch &+= 1
                 if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: acceptedMobileLocalAudioSeekEpoch) {
-                    let rawURL = local.raw.absoluteString
-                    local.discard()
-                    mobileLocalAudio = nil
-                    mobileLocalTokenURL = nil
-                    acceptedMobileLocalAudioOwner = nil
-                    acceptedMobileLocalAudioSeekEpoch = 0
                     positionCacheLock.withLock { state in
                         guard state.generation == currentGeneration else { return }
                         state.submitted(deferredSeek.seekEpoch, succeeded: false)
                     }
-                    finishAudioRecovery(handle, status: .exhausted, audioURL: rawURL, reason: "localAudioInconclusive", into: &batch)
+                    batch.append(retireAcceptedLocalAudioSeek(handle, target: deferredSeek.target, rawURL: local.raw.absoluteString))
                     return
                 }
             }
@@ -5922,6 +5916,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     var onLoadingProgressChange: (@MainActor (Double) -> Void)?
     var onFirstFrame: (@MainActor (TimeInterval) -> Void)?
     var onExternalPlaybackActiveChange: (@MainActor (Bool) -> Void)?
+    var onAcceptedLocalAudioSeekRetired: (@MainActor (TimeInterval, Bool) -> Bool)?
 
     #if DEBUG
         var debugPlayerIdentity: ObjectIdentifier? { ObjectIdentifier(self) }
@@ -5988,6 +5983,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             case eofReached(Bool)
             case coreIdle(Bool)
             case timePos(TimeInterval, UInt64)
+            case acceptedLocalAudioSeekRetired(target: TimeInterval, rawURL: String, isRefreshPausedFrame: Bool)
 
             fileprivate var runtimeEvent: MPVRuntimeEvent {
                 switch self {
@@ -5999,6 +5995,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 case let .eofReached(reached): .eofReached(reached)
                 case let .coreIdle(idle): .coreIdle(idle)
                 case let .timePos(seconds, epoch): .timePos(seconds, epoch)
+                case let .acceptedLocalAudioSeekRetired(target, rawURL, isRefreshPausedFrame):
+                    .acceptedLocalAudioSeekRetired(target: target, rawURL: rawURL, isRefreshPausedFrame: isRefreshPausedFrame)
                 }
             }
         }
@@ -9056,6 +9054,59 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
     #endif
 
+    private func handleAudioRecoveryExhausted(_ report: MPVAudioRecoveryReport, generation: Int) {
+        referenceRetainedAudioToken = nil
+        if let context = referencePlaybackContext, context.isCurrentScope(),
+           let receiptContext = audioReceiptContext, receiptContext.generation == generation, receiptContext.scope.isCurrent(),
+           receiptContext.seekFence.matches(generation: generation, seekEpoch: currentSeekFenceGeneration),
+           receiptContext.token == (liveAudioProbeContextTokenProvider?() ?? ""),
+           let receipt = report.attemptReceipt, receipt.isValid, receipt.matchesDeclaredStream(source?.audioStream),
+           let epoch = report.nativeSeekEpoch, acceptsPositionEvent(epoch) {
+            referenceRetainedAudioToken = report.referenceRetainedAudioToken
+        }
+        observedAudioURLHost = nil
+        recordTapAttemptFailure(reason: "audioExhausted")
+        isWaitingForExternalAudio = false
+        isWaitingForInitialExternalAudioOpen = false
+        externalAudioWaitDeadline = nil
+        disposeActiveBackupProbeLease()
+        hasFailedCurrentMedia = true
+        isMPVPaused = true
+        wantsPlayback = false
+        immediateUnpauseInFlight = nil
+        cancelPresentationWindow()
+        invalidateAudioSessionActivation()
+        deactivateAudioSessionIfPossible(immediate: true)
+        lastErrorMessage = DASHAudioRecovery.exhausted
+        // Keep layer=.local and typed .externalAudioExhausted with actual audio host (never video host)
+        // so exhausted external audio never triggers video codec/host fallback.
+        lastPlaybackFailureReason = HLSBridgeFailureReason(
+            layer: .local,
+            category: .externalAudioExhausted,
+            statusCode: nil,
+            urlHost: report.audioHost ?? source?.audioURL?.host?.lowercased(),
+            rangeDescription: nil,
+            underlyingDescription: "externalAudioExhausted",
+            audioAttemptReceipt: {
+                guard let context = audioReceiptContext, context.generation == generation, context.scope.isCurrent(),
+                      context.seekFence.matches(generation: generation, seekEpoch: currentSeekFenceGeneration),
+                      context.token == (liveAudioProbeContextTokenProvider?() ?? ""),
+                      let receipt = report.attemptReceipt, receipt.isValid, receipt.matchesDeclaredStream(source?.audioStream),
+                      let seekEpoch = report.nativeSeekEpoch, acceptsPositionEvent(seekEpoch) else { return nil }
+                return receipt
+            }())
+        emitAndClearStartupMilestones(
+            outcome: .failed,
+            at: CACurrentMediaTime(),
+            sawPlaybackRestart: hasObservedPlaybackRestart,
+            failureType: "externalAudioExhausted",
+            recoveryAction: "none")
+        // Publish `.failed` BEFORE clearing playback intent so recovery
+        // snapshots the real pre-failure autoplay intent instead of pausing.
+        publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
+        onPlaybackIntentChange?(false)
+    }
+
     private func handleRuntimeEventBatch(generation: Int, events: [MPVRuntimeEvent]) {
         guard !isStopped, isCurrentGeneration(generation) else { return }
 
@@ -9173,57 +9224,38 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                         publishPlaybackState(.ready)
                     }
                 case .exhausted:
-                    referenceRetainedAudioToken=nil
-                    if let context=referencePlaybackContext,context.isCurrentScope(),
-                       let receiptContext=audioReceiptContext,receiptContext.generation==generation,receiptContext.scope.isCurrent(),
-                       receiptContext.seekFence.matches(generation:generation,seekEpoch:currentSeekFenceGeneration),
-                       receiptContext.token==(liveAudioProbeContextTokenProvider?() ?? ""),
-                       let receipt=report.attemptReceipt,receipt.isValid,receipt.matchesDeclaredStream(source?.audioStream),
-                       let epoch=report.nativeSeekEpoch,acceptsPositionEvent(epoch) {
-                        referenceRetainedAudioToken=report.referenceRetainedAudioToken
-                    }
+                    handleAudioRecoveryExhausted(report, generation: generation)
+                }
+            case let .acceptedLocalAudioSeekRetired(target, rawURL, isRefreshPausedFrame):
+                let safeTarget = target.isFinite ? max(target, 0) : 0
+                let shouldPlay = isRefreshPausedFrame ? false : wantsPlayback
+                let hostLabel = MPVDeclaredAutoRoutePlan.hostOnlyLabel(rawURL)
+                if let source {
+                    PlayerMetricsLog.record(
+                        .manifestStage,
+                        metricsID: source.metricsID,
+                        title: source.title,
+                        message: "mpvAudioRecovery=acceptedLocalSeekRetired host=\(hostLabel) target=\(String(format: "%.2f", safeTarget)) shouldPlay=\(shouldPlay ? 1 : 0) generation=\(generation)")
+                }
+                if onAcceptedLocalAudioSeekRetired?(safeTarget, shouldPlay) == true {
                     observedAudioURLHost = nil
-                    recordTapAttemptFailure(reason: "audioExhausted")
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
                     externalAudioWaitDeadline = nil
-                    disposeActiveBackupProbeLease()
-                    hasFailedCurrentMedia = true
                     isMPVPaused = true
-                    wantsPlayback = false
                     immediateUnpauseInFlight = nil
                     cancelPresentationWindow()
-                    invalidateAudioSessionActivation()
-                    deactivateAudioSessionIfPossible(immediate: true)
-                    lastErrorMessage = DASHAudioRecovery.exhausted
-                    // Keep layer=.local and typed .externalAudioExhausted with actual audio host (never video host)
-                    // so exhausted external audio never triggers video codec/host fallback.
-                    lastPlaybackFailureReason = HLSBridgeFailureReason(
-                        layer: .local,
-                        category: .externalAudioExhausted,
-                        statusCode: nil,
-                        urlHost: report.audioHost ?? source?.audioURL?.host?.lowercased(),
-                        rangeDescription: nil,
-                        underlyingDescription: "externalAudioExhausted",
-                        audioAttemptReceipt: {
-                            guard let context=audioReceiptContext,context.generation==generation,context.scope.isCurrent(),
-                                  context.seekFence.matches(generation:generation,seekEpoch:currentSeekFenceGeneration),
-                                  context.token==(liveAudioProbeContextTokenProvider?() ?? ""),
-                                  let receipt=report.attemptReceipt,receipt.isValid,receipt.matchesDeclaredStream(source?.audioStream),
-                                  let seekEpoch=report.nativeSeekEpoch,acceptsPositionEvent(seekEpoch) else{return nil}
-                            return receipt
-                        }())
-                    emitAndClearStartupMilestones(
-                        outcome: .failed,
-                        at: CACurrentMediaTime(),
-                        sawPlaybackRestart: hasObservedPlaybackRestart,
-                        failureType: "externalAudioExhausted",
-                        recoveryAction: "none")
-                    // Publish `.failed` BEFORE clearing playback intent so recovery
-                    // snapshots the real pre-failure autoplay intent instead of pausing.
-                    publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
-                    onPlaybackIntentChange?(false)
+                    return
                 }
+                let fallbackReport = MPVAudioRecoveryReport(.exhausted, url: rawURL, reason: "localAudioInconclusive")
+                if let source {
+                    PlayerMetricsLog.record(
+                        .manifestStage,
+                        metricsID: source.metricsID,
+                        title: source.title,
+                        message: "mpvAudioRecovery=exhausted host=\(fallbackReport.host) reason=localAudioInconclusive generation=\(generation) audioTerminalCorrelation=unavailable nativeTransportEvidence=unobserved")
+                }
+                handleAudioRecoveryExhausted(fallbackReport, generation: generation)
             case .fileLoaded:
                 syncCachedPositionsFromRuntime()
                 startupMilestones?.record(.fileLoaded, at: CACurrentMediaTime())

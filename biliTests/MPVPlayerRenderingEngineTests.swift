@@ -67,6 +67,45 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
     }
 
     #if DEBUG && canImport(Libmpv)
+    @MainActor func testAcceptedLocalAudioSeekRetirementHandsOffIntentOrFailsWhenUnclaimed() {
+        let cases: [(Bool?, Bool)] = [(true, false), (true, true), (false, false), (nil, false)]
+        for (hostAccepts, refreshPausedFrame) in cases {
+            let engine = MPVPlayerRenderingEngine(audioSession: PlaybackAudioSession(deactivate: { true }, activate: { true }))
+            let player = PlayerStateViewModel(videoURL: nil, audioURL: nil, title: "Fixture",
+                referer: "", engine: engine)
+            ActivePlaybackCoordinator.shared.activate(player)
+            defer { player.stop() }
+            engine.debugPrepareExternalAudioWait(wantsPlayback: true)
+            var received: (TimeInterval, Bool)?
+            var failures: [String?] = []
+            engine.onPlaybackStateChange = { state in
+                if case let .failed(message) = state { failures.append(message) }
+            }
+            if let hostAccepts {
+                player.onAcceptedLocalAudioSeekRetired = { target, shouldPlay in
+                    received = (target, shouldPlay)
+                    return hostAccepts
+                }
+            }
+            engine.debugTriggerRuntimeEvents([.acceptedLocalAudioSeekRetired(
+                target: 20.71, rawURL: "https://upos-sz-mirrorcos.bilivideo.com/audio.m4s",
+                isRefreshPausedFrame: refreshPausedFrame)])
+            if hostAccepts != nil {
+                XCTAssertEqual(received?.0, 20.71)
+                XCTAssertEqual(received?.1, !refreshPausedFrame)
+            } else {
+                XCTAssertNil(received)
+            }
+            if hostAccepts == true {
+                XCTAssertTrue(failures.isEmpty)
+                XCTAssertNil(engine.playbackErrorMessage)
+            } else {
+                XCTAssertEqual(failures, [DASHAudioRecovery.exhausted])
+                XCTAssertEqual(engine.lastFailureReason?.category, .externalAudioExhausted)
+            }
+        }
+    }
+
     @MainActor func testMPVBoundedActivationRetryCoalescesPlayAndRespectsOwnerPauseAndRouteLoss() async throws {
         enum Intervention: CaseIterable { case none, pause, routeLoss, interruption, ownerLost }
         for intervention in Intervention.allCases {

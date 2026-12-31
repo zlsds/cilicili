@@ -1075,6 +1075,32 @@ extension VideoDetailViewModel {
             }
             return true
         }
+        playerViewModel.onAcceptedLocalAudioSeekRetired = { [weak self, weak playerViewModel] target, shouldPlay in
+            guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
+                  self.isMacReferenceRoute,
+                  !self.isPlaybackInvalidatedForNavigation, !self.isPlaybackTerminatedForNavigation,
+                  !self.state.isLoading, !self.playURLState.isLoading, self.referenceContentSwitchTask == nil,
+                  self.referenceRetryAllowed, self.isRouteVisibleForPlaybackReturn?() != false,
+                  target.isFinite, target >= 0
+            else { return false }
+            let expectedBVID = self.detail.bvid
+            let expectedCID = self.selectedCID
+            let rate = playerViewModel.playbackRate
+            let pauseGeneration = playerViewModel.explicitPauseGeneration
+            Task { @MainActor [weak self, weak playerViewModel] in
+                guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
+                      self.detail.bvid == expectedBVID, self.selectedCID == expectedCID,
+                      !self.isPlaybackInvalidatedForNavigation, !self.isPlaybackTerminatedForNavigation
+                else { return }
+                let wantsPlay = shouldPlay && (playerViewModel.explicitPauseGeneration == pauseGeneration)
+                await self.reloadMacReferencePlayback(
+                    entry: .recovery,
+                    target: target,
+                    wantsPlaybackOverride: wantsPlay,
+                    rateOverride: rate)
+            }
+            return true
+        }
         playerViewModel.onExplicitRetryRequested = { [weak self, weak playerViewModel] in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
             self.resetPlaybackRecoveryBudgetsForExplicitUserRetry()
@@ -1551,11 +1577,31 @@ extension VideoDetailViewModel {
             isRouteVisibleForPlaybackReturn?() != false,
             (isRouteVisibleForPlaybackReturn?() == true || isRouteRemovedFromNavigationStack?() != true),
             isPlaybackInvalidatedForNavigation || isPlaybackTerminatedForNavigation else { return }
-        // Do not revive a retained signed rendition from a changed account/network scope.
-        if stablePlayerViewModel != nil, selectedPlayVariant?.videoURL?.isFileURL != true,
-            let scope = currentPlayURLContextScope, scope != currentPlaybackSourceContextScope(),
-            isAwaitingRelatedVideoReturnPlayback {
-            evictSuspendedPlayerForDeepNavigationStack()
+        // Do not revive a retained signed rendition from a changed account/network scope,
+        // or a Mac-reference player whose foreground owner authority was retired while covered
+        // (e.g. a pushed related video took ownership of MobileMacReferenceCoordinator).
+        if let player = stablePlayerViewModel, selectedPlayVariant?.videoURL?.isFileURL != true {
+            let scopeChanged = isAwaitingRelatedVideoReturnPlayback
+                && currentPlayURLContextScope.map { $0 != currentPlaybackSourceContextScope() } == true
+            let referenceOwnershipLost = player.referencePlaybackContext.map {
+                !$0.owns(ownerID: player.referencePlaybackOwnerID)
+            } ?? false
+            if scopeChanged || referenceOwnershipLost {
+                if isAwaitingRelatedVideoReturnPlayback {
+                    evictSuspendedPlayerForDeepNavigationStack()
+                } else {
+                    if pendingNavigationResumeTime == nil {
+                        let resumeTime = currentPlaybackResumeTime()
+                        if resumeTime > 0.25 { pendingNavigationResumeTime = resumeTime }
+                    }
+                    stopAndClearStablePlayer()
+                    currentPlayURLData = nil
+                    clearVideoListenAudioVariants()
+                    selectedPlayVariant = nil
+                    playVariants = []
+                    playURLState = .idle
+                }
+            }
         }
         navigationLifecycleGeneration &+= 1
         RelatedVideoSuspendedPlaybackRegistry.shared.unregister(self)

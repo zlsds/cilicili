@@ -3097,6 +3097,94 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             }
         }
 
+        let markCandidateRejected: @Sendable (URL, UInt64, String?) -> Void = { [weak self] rejectedURL, legEpoch, ifRange in
+            guard let self, approvedSet.contains(rejectedURL) else { return }
+            let isStructuralFailure = ifRange == nil
+            let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
+            self.stateLock.withLock { state in
+                guard !state.isClosed, legEpoch >= latestEpoch,
+                      isStructuralFailure || ifRange == state.activeVideoStrongETag else { return }
+                if isStructuralFailure {
+                    if let existing = state.structurallyInvalidCandidateEpochs[rejectedURL], legEpoch < existing { return }
+                    state.structurallyInvalidCandidateEpochs[rejectedURL] = legEpoch
+                }
+                if let existing = state.invalidCandidateEpochs[rejectedURL], legEpoch < existing {
+                    if !isStructuralFailure { return }
+                } else {
+                    state.invalidCandidateEpochs[rejectedURL] = legEpoch
+                }
+                state.telemetry.validatorRejects += 1
+                if state.stickyURL == rejectedURL && state.stickyEpoch == legEpoch {
+                    state.stickyURL = nil
+                    state.telemetry.verifiedTransferHost = nil
+                }
+            }
+        }
+
+        @Sendable func recordStickyDelivery(_ verifiedURL: URL, epoch legEpoch: UInt64, sequence legSequence: UInt64) {
+            let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
+            stateLock.withLock { state in
+                guard !state.isClosed,
+                      legEpoch == latestEpoch,
+                      legSequence >= state.stickySequence,
+                      state.invalidCandidateEpochs[verifiedURL] != legEpoch
+                else { return }
+                if let previous = state.stickyURL, previous != verifiedURL {
+                    state.telemetry.stickySwitches += 1
+                }
+                state.stickyURL = verifiedURL
+                state.stickyEpoch = legEpoch
+                state.stickySequence = legSequence
+                state.telemetry.selectedCDN = Self.strictCDNHostLabel(for: verifiedURL.host)
+                state.telemetry.verifiedTransferHost = verifiedURL.host?.lowercased()
+            }
+        }
+
+        func makeVideoIdentityPolicy(
+            expectedStrongETag: String?,
+            isCandidateRejected: @escaping @Sendable (URL, UInt64) -> Bool,
+            collectsInitialNativeVideoBody: Bool = false,
+            onVerifiedLegStrongETag: (@Sendable (URL, UInt64, String?) -> Void)? = nil,
+            onVerifiedLegDelivered: @escaping @Sendable (URL, UInt64, UInt64, Int?) -> Void
+        ) -> HLSRemoteIdentityPolicy {
+            HLSRemoteIdentityPolicy(
+                expectedTotalLength: descriptor.totalLength,
+                expectedStrongETag: expectedStrongETag,
+                requireStrongETagForResume: true,
+                requireStrict206: true,
+                downstreamSilentDeadlineSeconds: MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
+                disableProgressSlowdown: true,
+                recordGlobalPaceMetrics: false,
+                flushEachValidatedChunk: true,
+                maxResumes: HLSMidStreamResumePolicy.maxMidStreamResumes,
+                stableProgressResetBytes: MPVStableVideoRangeRelayPolicy.stableProgressResetBytes,
+                stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
+                stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
+                requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
+                currentNetworkGeneration: { NetworkPathSnapshot.shared.networkGeneration },
+                nextAttemptSequence: nextSequence,
+                isCandidateRejectedInEpoch: isCandidateRejected,
+                onDeterministicIdentityFailure: markCandidateRejected,
+                onBeforeResumeAttempt: chargeResume,
+                collectsInitialNativeVideoBody: collectsInitialNativeVideoBody,
+                onVerifiedLegStrongETag: onVerifiedLegStrongETag,
+                onVerifiedLegDelivered: onVerifiedLegDelivered,
+                onSustainedVerifiedDelivery: recordSustained)
+        }
+
+        func sendPreResponseError() async {
+            sample?.emit(phase: "failedBeforeResponse", fields: [:])
+            let liveEpoch = NetworkPathSnapshot.shared.networkGeneration
+            let allStructurallyInvalid = stateLock.withLock { state in
+                scope.approvedURLs.allSatisfy { state.structurallyInvalidCandidateEpochs[$0] == liveEpoch }
+            }
+            if allStructurallyInvalid {
+                await sendError(409, reason: "Conflict", to: connection)
+            } else {
+                await sendError(502, reason: "Bad Gateway", to: connection)
+            }
+        }
+
         var reanchorCandidateList: [URL] = []
         if !eligibleURLs.isEmpty {
             let preferredPrimary = snapshot.1.flatMap { eligibleURLs.contains($0) ? $0 : nil } ?? eligibleURLs[0]
@@ -3126,71 +3214,17 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     }
                 }
                 healthTransport.verifiedDelivery(url:verifiedURL,epoch:legEpoch,nativeBodyScope:bodyScope,nativeBodyMilliseconds:nativeBodyMs)
-                let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
-                self.stateLock.withLock { state in
-                    guard !state.isClosed,
-                          legEpoch == latestEpoch,
-                          legSequence >= state.stickySequence,
-                          state.invalidCandidateEpochs[verifiedURL] != legEpoch
-                    else { return }
-                    if let previous = state.stickyURL, previous != verifiedURL {
-                        state.telemetry.stickySwitches += 1
-                    }
-                    state.stickyURL = verifiedURL
-                    state.stickyEpoch = legEpoch
-                    state.stickySequence = legSequence
-                    state.telemetry.selectedCDN = Self.strictCDNHostLabel(for: verifiedURL.host)
-                    state.telemetry.verifiedTransferHost = verifiedURL.host?.lowercased()
-                }
-            }
-            let markCandidateRejected: @Sendable (URL, UInt64, String?) -> Void = { [weak self] rejectedURL, legEpoch, ifRange in
-                guard let self, approvedSet.contains(rejectedURL) else { return }
-                let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
-                self.stateLock.withLock { state in
-                    guard !state.isClosed, legEpoch >= latestEpoch,
-                          ifRange == nil || ifRange == state.activeVideoStrongETag else { return }
-                    if let existing = state.invalidCandidateEpochs[rejectedURL], legEpoch < existing { return }
-                    state.invalidCandidateEpochs[rejectedURL] = legEpoch
-                    if ifRange == nil {
-                        if let existing = state.structurallyInvalidCandidateEpochs[rejectedURL], legEpoch < existing {
-                            // Preserve newer structural rejection epoch.
-                        } else {
-                            state.structurallyInvalidCandidateEpochs[rejectedURL] = legEpoch
-                        }
-                    }
-                    state.telemetry.validatorRejects += 1
-                    if state.stickyURL == rejectedURL && state.stickyEpoch == legEpoch {
-                        state.stickyURL = nil
-                        state.telemetry.verifiedTransferHost = nil
-                    }
-                }
+                recordStickyDelivery(verifiedURL, epoch: legEpoch, sequence: legSequence)
             }
             let isCandidateRejected: @Sendable (URL, UInt64) -> Bool = { [weak self] url, legEpoch in
                 guard let self else { return false }
                 return self.stateLock.withLock { $0.invalidCandidateEpochs[url] == legEpoch }
             }
-            let policy = HLSRemoteIdentityPolicy(
-                expectedTotalLength: descriptor.totalLength,
+            let policy = makeVideoIdentityPolicy(
                 expectedStrongETag: activeStrongETag,
-                requireStrongETagForResume: true,
-                requireStrict206: true,
-                downstreamSilentDeadlineSeconds: MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
-                disableProgressSlowdown: true,
-                recordGlobalPaceMetrics: false,
-                flushEachValidatedChunk: true,
-                maxResumes: HLSMidStreamResumePolicy.maxMidStreamResumes,
-                stableProgressResetBytes: MPVStableVideoRangeRelayPolicy.stableProgressResetBytes,
-                stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
-                stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
-                requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
-                currentNetworkGeneration: { NetworkPathSnapshot.shared.networkGeneration },
-                nextAttemptSequence: nextSequence,
-                isCandidateRejectedInEpoch: isCandidateRejected,
-                onDeterministicIdentityFailure: markCandidateRejected,
-                onBeforeResumeAttempt: chargeResume,
+                isCandidateRejected: isCandidateRejected,
                 collectsInitialNativeVideoBody: bodyAdmission != nil && handoff == nil,
-                onVerifiedLegDelivered: markSticky,
-                onSustainedVerifiedDelivery: recordSustained)
+                onVerifiedLegDelivered: markSticky)
             do {
                 // Cache intentionally omitted (cacheLimit: 0): VideoRangeCache.shared keys by URL path only.
                 let result = try await HLSRemoteRangeStreamer.streamResilient(
@@ -3242,16 +3276,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     }
                 }
                 if reanchorCandidateList.isEmpty {
-                    sample?.emit(phase: "failedBeforeResponse", fields: [:])
-                    let liveEpoch = NetworkPathSnapshot.shared.networkGeneration
-                    let allStructurallyInvalid = stateLock.withLock { state in
-                        scope.approvedURLs.allSatisfy { state.structurallyInvalidCandidateEpochs[$0] == liveEpoch }
-                    }
-                    if allStructurallyInvalid {
-                        await sendError(409, reason: "Conflict", to: connection)
-                    } else {
-                        await sendError(502, reason: "Bad Gateway", to: connection)
-                    }
+                    await sendPreResponseError()
                     return
                 }
             }
@@ -3283,29 +3308,6 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 didReanchor
                     ? $0.invalidCandidateEpochs[url] == legEpoch
                     : $0.structurallyInvalidCandidateEpochs[url] == legEpoch
-            }
-        }
-        let markStructuralCandidateRejected: @Sendable (URL, UInt64, String?) -> Void = { [weak self] rejectedURL, legEpoch, ifRange in
-            guard let self, approvedSet.contains(rejectedURL) else { return }
-            let isStructuralFailure = ifRange == nil
-            let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
-            self.stateLock.withLock { state in
-                guard !state.isClosed, legEpoch >= latestEpoch,
-                      isStructuralFailure || ifRange == state.activeVideoStrongETag else { return }
-                if isStructuralFailure {
-                    if let existing = state.structurallyInvalidCandidateEpochs[rejectedURL], legEpoch < existing { return }
-                    state.structurallyInvalidCandidateEpochs[rejectedURL] = legEpoch
-                }
-                if let existing = state.invalidCandidateEpochs[rejectedURL], legEpoch < existing {
-                    if !isStructuralFailure { return }
-                } else {
-                    state.invalidCandidateEpochs[rejectedURL] = legEpoch
-                }
-                state.telemetry.validatorRejects += 1
-                if state.stickyURL == rejectedURL && state.stickyEpoch == legEpoch {
-                    state.stickyURL = nil
-                    state.telemetry.verifiedTransferHost = nil
-                }
             }
         }
         let recordReanchoredETag: @Sendable (URL, UInt64, String?) -> Void = { [weak self] verifiedURL, legEpoch, observedStrongETag in
@@ -3340,49 +3342,16 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 }
             }
         }
-        let markStickyAfterReanchor: @Sendable (URL, UInt64, UInt64, Int?) -> Void = { [weak self] verifiedURL, legEpoch, legSequence, _ in
-            guard let self, approvedSet.contains(verifiedURL) else { return }
-            reanchorHealthTransport.verifiedDelivery(url: verifiedURL, epoch: legEpoch, nativeBodyScope: nil, nativeBodyMilliseconds: nil)
-            let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
-            self.stateLock.withLock { state in
-                guard !state.isClosed,
-                      legEpoch == latestEpoch,
-                      legSequence >= state.stickySequence,
-                      state.invalidCandidateEpochs[verifiedURL] != legEpoch
-                else { return }
-                if let previous = state.stickyURL, previous != verifiedURL {
-                    state.telemetry.stickySwitches += 1
-                }
-                state.stickyURL = verifiedURL
-                state.stickyEpoch = legEpoch
-                state.stickySequence = legSequence
-                state.telemetry.selectedCDN = Self.strictCDNHostLabel(for: verifiedURL.host)
-                state.telemetry.verifiedTransferHost = verifiedURL.host?.lowercased()
-            }
+        let markStickyAfterReanchor: @Sendable (URL, UInt64, UInt64, Int?) -> Void = { url, epoch, sequence, _ in
+            guard approvedSet.contains(url) else { return }
+            reanchorHealthTransport.verifiedDelivery(url: url, epoch: epoch, nativeBodyScope: nil, nativeBodyMilliseconds: nil)
+            recordStickyDelivery(url, epoch: epoch, sequence: sequence)
         }
-        let reanchorPolicy = HLSRemoteIdentityPolicy(
-            expectedTotalLength: descriptor.totalLength,
+        let reanchorPolicy = makeVideoIdentityPolicy(
             expectedStrongETag: nil,
-            requireStrongETagForResume: true,
-            requireStrict206: true,
-            downstreamSilentDeadlineSeconds: MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
-            disableProgressSlowdown: true,
-            recordGlobalPaceMetrics: false,
-            flushEachValidatedChunk: true,
-            maxResumes: HLSMidStreamResumePolicy.maxMidStreamResumes,
-            stableProgressResetBytes: MPVStableVideoRangeRelayPolicy.stableProgressResetBytes,
-            stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
-            stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
-            requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
-            currentNetworkGeneration: { NetworkPathSnapshot.shared.networkGeneration },
-            nextAttemptSequence: nextSequence,
-            isCandidateRejectedInEpoch: isCandidateStructurallyRejected,
-            onDeterministicIdentityFailure: markStructuralCandidateRejected,
-            onBeforeResumeAttempt: chargeResume,
-            collectsInitialNativeVideoBody: false,
+            isCandidateRejected: isCandidateStructurallyRejected,
             onVerifiedLegStrongETag: recordReanchoredETag,
-            onVerifiedLegDelivered: markStickyAfterReanchor,
-            onSustainedVerifiedDelivery: recordSustained)
+            onVerifiedLegDelivered: markStickyAfterReanchor)
         do {
             let result = try await HLSRemoteRangeStreamer.streamResilient(
                 range: resolved,
@@ -3409,16 +3378,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             stateLock.withLock { $0.telemetry.streamAbortCount += 1 }
             sink.close()
         } catch {
-            sample?.emit(phase: "failedBeforeResponse", fields: [:])
-            let liveEpoch = NetworkPathSnapshot.shared.networkGeneration
-            let allStructurallyInvalid = stateLock.withLock { state in
-                scope.approvedURLs.allSatisfy { state.structurallyInvalidCandidateEpochs[$0] == liveEpoch }
-            }
-            if allStructurallyInvalid {
-                await sendError(409, reason: "Conflict", to: connection)
-            } else {
-                await sendError(502, reason: "Bad Gateway", to: connection)
-            }
+            await sendPreResponseError()
         }
     }
 

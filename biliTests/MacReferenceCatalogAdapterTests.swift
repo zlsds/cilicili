@@ -27,11 +27,12 @@ import os
         var authority:SharedReferenceOwnerAuthority?=nil
     }
 
+    private enum CoveredReturnCase { case retired, live, offline }
     private enum PendingCase:Equatable {case dropUnclaimed,supersedeHeld,retryFailure}
     private enum OrdinaryMode:Equatable {case paused,guestRecommendation,guest,manualBase,avPlayerPaused}
     private enum AdvertisedAVFixture:Equatable {case autoCodec,forcedHEVC,progressive}
     private func run(knownCID:Bool,pendingCase:PendingCase?=nil,additionalRoutes:Bool=false,
-        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false,verifyNativeProgressive:Bool=false,verifyHistoryMini:Bool=false,historySystemMini:Bool=false,verifyConfirmedReadyProof:Bool=false,readyRequestedQuality:Int=80) async throws {
+        ordinaryMode:OrdinaryMode?=nil,declaredRefreshFixture:Bool=false,retireExplicitView:Bool=false,verifySpeculativeAdapter:Bool=false,verifyExplicitReady:Bool=false,advertisedAVFixture:AdvertisedAVFixture?=nil,deferredReconnectFixture:Bool=false,verifyProgressiveRelay:Bool=false,verifyNativeProgressive:Bool=false,verifyHistoryMini:Bool=false,historySystemMini:Bool=false,verifyConfirmedReadyProof:Bool=false,readyRequestedQuality:Int=80,coveredReturn:CoveredReturnCase?=nil) async throws {
         let namespace="cc.bili.tests.mac-reference.\(UUID().uuidString)"
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
         defer{defaults.removePersistentDomain(forName:namespace)}
@@ -131,6 +132,65 @@ import os
             subKey:"abcdef0123456789abcdef0123456789"),storedAt:Date(),
             accountScopeKey:MacPersistedWBIKeyStore.accountScopeKey(isLoggedIn:auth.isLoggedIn,accountMID:auth.accountMID),
             userDefaults:defaults)
+
+        #if os(iOS)
+        if let coveredReturn {
+            let pending = try coordinator.beginPart(video: oldSeed, cid: Self.cid)
+            let receipt = try await pending.resolve()
+            let plan = try XCTUnwrap(receipt.take(bvid: Self.bvid, cid: Self.cid))
+            let context = try XCTUnwrap(ReferencePlaybackContext(
+                receipt: receipt, plan: plan, securityOwner: receipt.makeNativeSecurityOwner(api: api)))
+            var options = VideoDetailPlaybackOptions.performanceTest
+            options.macReferenceReceipt = receipt
+            let vm = VideoDetailViewModel(seedVideo: receipt.video, api: api, libraryStore: library,
+                sessionStore: account, sponsorBlockService: SponsorBlockService(session: .init(configuration: configuration)),
+                playbackOptions: options)
+            defer { vm.stopPlaybackForDeallocation() }
+            let offline = coveredReturn == .offline
+            let variant = offline
+                ? PlayVariant(quality: 80, title: "Fixture", videoURL: URL(fileURLWithPath: "/fixture.mp4"),
+                    audioURL: nil, videoStream: nil, audioStream: nil, codec: nil, resolution: nil,
+                    frameRate: nil, bandwidth: nil, isHDR: false, badge: nil)
+                : plan.variant
+            let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+            engine.snapshotTime = 20.71
+            let player = PlayerStateViewModel(videoURL: variant.videoURL, audioURL: variant.audioURL,
+                title: "Fixture", referer: "", engine: engine)
+            XCTAssertTrue(context.bind(ownerID: player.referencePlaybackOwnerID))
+            player.referencePlaybackContext = context
+            player.setPlaybackRate(.x20)
+            vm.stablePlayerViewModel = player
+            vm.selectedPlayVariant = variant
+            vm.markRelatedVideoNavigation()
+            vm.stopPlaybackForNavigation()
+            vm.finishPlaybackStopAfterNavigationTransition()
+            XCTAssertEqual(vm.pendingNavigationResumeTime, 20.71)
+            XCTAssertTrue(vm.shouldResumePlaybackAfterCancelledNavigation)
+            XCTAssertEqual(engine.stopCallCount, 0)
+            XCTAssertTrue(context.owns(ownerID: player.referencePlaybackOwnerID))
+
+            if coveredReturn != .live { receipt.referenceOwnerAuthority.retire() }
+            XCTAssertEqual(context.owns(ownerID: player.referencePlaybackOwnerID), coveredReturn == .live)
+            let eventsBeforeReturn = MacReferenceHTTPFixture.events()
+            await vm.resumePlaybackAfterCoveredNavigationIfNeeded()
+
+            if coveredReturn == .retired {
+                XCTAssertEqual(engine.stopCallCount, 1)
+                XCTAssertFalse(vm.stablePlayerViewModel === player)
+                let replacement = try XCTUnwrap(vm.macReferenceReceipt)
+                XCTAssertNotEqual(replacement.id, receipt.id)
+                XCTAssertEqual(replacement.entryIntent, .evictedReturn)
+                XCTAssertEqual(replacement.initialResumeTarget, 20.71)
+                XCTAssertTrue(replacement.initialWantsPlayback)
+                XCTAssertEqual(vm.stablePlayerViewModel?.playbackRate, .x20)
+            } else {
+                XCTAssertTrue(vm.stablePlayerViewModel === player)
+                XCTAssertEqual(engine.stopCallCount, 0)
+                XCTAssertEqual(MacReferenceHTTPFixture.events(), eventsBeforeReturn)
+            }
+            return
+        }
+        #endif
 
         if verifySpeculativeAdapter {
             guard catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:false,isFocusedOtherPlayback:false)
@@ -1420,6 +1480,17 @@ import os
         XCTAssertEqual(MacReferenceLegacyTrap.requestCount,0)
         #endif
     }
+
+    #if os(iOS)
+    func testCoveredReferenceReturnRebuildsRetiredOwnerAtSavedPositionAndIntent() async throws {
+        try await run(knownCID: false, coveredReturn: .retired)
+    }
+
+    func testCoveredReferenceReturnKeepsLiveOwnerAndOfflinePlayerWithoutReload() async throws {
+        try await run(knownCID: false, coveredReturn: .live)
+        try await run(knownCID: false, coveredReturn: .offline)
+    }
+    #endif
 
     func testSharedStartupDetailSidecarGateRejectsStaleOwnerRelease() {
         let old=UUID(),current=UUID()
