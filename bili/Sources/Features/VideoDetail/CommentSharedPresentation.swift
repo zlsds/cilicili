@@ -354,6 +354,8 @@ struct CommentLikeButton: View {
         guard likeStore.beginMutation(for: key) else { return }
         Haptics.light()
         let requestedRPID = comment.rpid
+        let snapshotState = CommentLikeDisplayState(
+            isLiked: comment.likeState == 1, likeCount: max(0, comment.like ?? 0))
         let previousState = effectiveState
         let targetState = previousState.toggled()
         activeRPID = requestedRPID
@@ -374,7 +376,11 @@ struct CommentLikeButton: View {
                     referer: target.referer)
                 Haptics.success()
             } catch {
-                likeStore.removeOverride(for: key, fallbackState: previousState)
+                if previousState == snapshotState {
+                    likeStore.removeOverride(for: key, fallbackState: previousState)
+                } else {
+                    likeStore.setOverride(previousState, for: key)
+                }
                 if activeRPID == requestedRPID && activeEntryKey == key {
                     applyStateChange(previousState)
                 }

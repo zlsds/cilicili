@@ -1185,6 +1185,7 @@ private struct VideoDetailCommentRowHostView: View {
             guard let dataSource else { return }
             let visibleIndexPaths = tableView.indexPathsForVisibleRows ?? []
             let threshold = props.cellEnvironment.commentInlineReplyExpandThreshold
+            var pendingComments: [Comment] = []
             for indexPath in visibleIndexPaths {
                 guard case .comment(let id) = dataSource.itemIdentifier(for: indexPath),
                     let displayItem = itemsByID[id],
@@ -1193,7 +1194,12 @@ private struct VideoDetailCommentRowHostView: View {
                         visibleReplyCount: displayItem.display.visibleReplyCount,
                         threshold: threshold)
                 else { continue }
-                props.actions.hydrateReplyPreviews?(displayItem.comment)
+                pendingComments.append(displayItem.comment)
+            }
+            guard !pendingComments.isEmpty else { return }
+            let hydrate = props.actions.hydrateReplyPreviews
+            Task { @MainActor in
+                for comment in pendingComments { hydrate?(comment) }
             }
         }
         private static func makeItemsByID(_ commentItems: [VideoDetailCommentDisplayItem]) -> [Int:
