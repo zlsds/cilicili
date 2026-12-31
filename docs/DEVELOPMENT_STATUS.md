@@ -2,6 +2,25 @@
 
 更新于 2027-01-01（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2027-01-01 · `2.2.3 (1184)` 播放器控制栏显隐流畅度与全屏下方抽屉体验修复
+
+- **已实现**。
+  - **播放器 UI 显隐与拖动后流畅度**：
+    - `BiliPlayerControlsOverlayLayer` 改为常驻挂载顶底栏、`PlayerControlEdgeScrimLayer` 与 `idleBottomProgressBar`，显隐仅切换 `opacity`、`allowsHitTesting` 与 `accessibilityHidden`，不再在每次点屏时拆建 UIKit 按钮、`UIMenu` 与 Liquid Glass `CABackdropLayer`；移除显隐时的垂直 `offset` 位移以减少玻璃模糊重采样；新增 `playerReportsProgressBounds` 环境键，保证控制栏隐藏时 `playerOfflineNotice` 仍贴合底栏细线。
+    - `SurfaceOnlyPlayerOverlayRoot` 不再直接 `@ObservedObject` 订阅 `playbackControlsVisibility`，改为由 `BiliPlayerControlsOverlayLayer` 内的 `PlayerControlsVisibilityObserverLayer` 及轻量子视图 `SurfaceOnlyControlsOpacityModifier`/`SurfaceOnlyScreenLockOverlayHost` 局部监听，点击显隐不再重算整棵播放器覆盖层树。
+    - `PlayerNativePlaybackControls` 在进度条拖动期间保持 `buttonRow` 常驻挂载（仅切换 `opacity`/`allowsHitTesting`），`VideoDetailShellSurfaceHost` 不再因 `isUserProgressScrubbing` 拆建 `shelfLeadingChips`，`PlayerNativeProgressTrackBackdrop` 固定 `interactive: true` 避免拖动/松手反复切换玻璃层状态。
+  - **全屏下方抽屉 4 项修复**（同步覆盖共享组件 `MacClient`）：
+    - 取消右侧多余 `chevron.down`（`↓`）收起按钮（`PlayerShelfTabAlignmentPolicy.showsInlineCloseButton = false`），保留点当前标签/点空白画面/拖动进度条/锁定/旋转等既有收起路径。
+    - 标签栏改为统一 Liquid Glass 胶囊底座（`GlassEffectContainer` + `.biliPlayerLegibleClearGlass`）与滑动选中胶囊（`matchedGeometryEffect` + iOS/macOS 26 `.glassEffect(.regular.interactive(), in: Capsule())` + `.glassEffectID`），固定字重避免切换抖动，遵循 Reduce Motion/Transparency 与高对比度。
+    - 展开抽屉时，左侧圆形播放键在固定原尺寸下等比淡出缩放，同时其布局槽宽度随同一 `0.24s` 事务从 `controlHeight + spacing` 平滑收至 `0`（`PlayerEmbeddedTransportEdgeLayout` 展开态释放右侧隐身按钮占用宽度），标签栏顺势左滑至 `x = 0` 与下方卡片严格左对齐，收起时原路对称复位。
+    - `PlayerNativeShelfCards` 与 `PlayerNativeShelfChapterCard` 自动滚动补齐 `selectedCID ?? detail.cid` 回退、章节 `currentChapterID` 支持及双阶段 `scrollTo(..., anchor: .center)`（首帧直达 + `80ms` settle），选中卡片升级为主题强调色淡底 + `2.2pt` 描边 + 「正在播放」胶囊角标。
+  - **版本号**：`CURRENT_PROJECT_VERSION` 统一升至 `1184`（`MARKETING_VERSION = 2.2.3`，`bili.xcodeproj/project.pbxproj` 6 处配置 + `MacClient/Info.plist`）。
+- **已验证**。
+  - **MacClient**：`swift test --scratch-path /private/tmp/cili-mac-native-cache -j 1 --filter SharedPlayerChromeMigrationTests` 通过 **2/2**（含新增无 `↓` 与播放槽折叠断言）。
+  - **iOS 模拟器**（iPhone 18 Pro Max，iOS 27.3，stock Libmpv）：新增 `PlayerFullscreenShelfAndChromePerfTests` **5/5** 通过；`PlayerPlaybackControlsVisibilityModelTests`、`PlayerBottomProgressBarTests`、`PlayerControlsLayoutRedesignTests`、`VideoDetailIPadPlayerBackButtonTests`、`PlayerDoubleTapGesturePolicyTests`、`PlayerSeekPreviewTests`、`PlayerSeekUndoStateTests`、`AppleHIGPartThreePlayerAndSheetsTests`、`VideoDetailCompactPageSelectorTests` 全部通过（首批 11 套件 **192/197**）；更新 `PlayerFormalPlaybackConfigurationTests.testControlsOverlayKeepsButtonRowMountedButHiddenAndNonInteractiveWhileScrubbing` 后单独复测通过（验证同一 `UIButton` 实例在隐藏/手势/拖动/恢复/再隐藏全周期零重建且 `opacity`/`hitTest` 精确切换）。首批其余 4 项失败均为未改动的既有 `PlayerFormalPlaybackConfigurationTests` 字体/尺寸基线（`36.0 != 40.0` 及 3 项 `17.0 != 16.0`）。
+  - **双树一致性与红线**：`source` 与 `test-source` 全部生产文件及符号链接逐字节 0 差异；无 `.toolbarVisibility(.hidden, for: .tabBar)` 违规；4 个 MPV `@_silgen_name` hooks 完整保留。
+- **待验（`not measured`）**。真机横屏全屏实测拖动进度条后点屏显隐帧率、抽屉展开/收起及标签胶囊滑动观感、长列表分P/分集自动居中滚动与 Liquid Glass 对比度；本轮未构建装机、未 `git push`。
+
 ## 2027-01-01 · `2.2.3 (1183)` 后台音频/杜比 ETag、评论与简介体验、全屏与架构瘦身合入
 
 - **已实现**。

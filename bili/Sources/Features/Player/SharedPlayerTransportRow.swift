@@ -26,17 +26,18 @@ nonisolated struct PlayerEmbeddedTransportPlacement: Equatable {
 
 private struct PlayerEmbeddedTransportEdgeLayout: Layout {
     let width, height, spacing: CGFloat
+    var isShelfExpanded = false
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         CGSize(width: width, height: height)
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count == 3 else { return }
         let intrinsic = ProposedViewSize(width: nil, height: height)
-        let leadingIdeal = subviews[0].sizeThatFits(intrinsic).width
-        let trailingIdeal = subviews[2].sizeThatFits(intrinsic).width
+        let leadingIdeal = isShelfExpanded ? bounds.width : subviews[0].sizeThatFits(intrinsic).width
+        let trailingIdeal = isShelfExpanded ? 0 : subviews[2].sizeThatFits(intrinsic).width
         let placement = PlayerEmbeddedTransportPlacement.resolve(width: bounds.width,
             leadingIdeal: leadingIdeal, trailingIdeal: trailingIdeal,
-            minimumLeading: max(44, height), spacing: spacing)
+            minimumLeading: isShelfExpanded ? 0 : max(44, height), spacing: isShelfExpanded ? 0 : spacing)
         subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
             proposal: ProposedViewSize(width: placement.leadingWidth, height: height))
         subviews[1].place(at: CGPoint(x: bounds.minX + placement.gapLeading, y: bounds.midY), anchor: .leading,
@@ -53,6 +54,7 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
     var yieldsWidth = false
     var usesContainerWidth = false
     var explicitContainerWidth: CGFloat? = nil
+    var isShelfExpanded = false
     var gapAccessory: AnyView? = nil
     var gapAccessoryMinimumWidth: CGFloat = 0
     var onGapWidthChanged: ((CGFloat) -> Void)? = nil
@@ -62,7 +64,7 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
 
     private var row: some View {
         ZStack {
-            HStack(spacing: spacing) {
+            HStack(spacing: isShelfExpanded ? 0 : spacing) {
                 leading()
                 Spacer(minLength: 0).layoutPriority(yieldsWidth ? -2 : 0)
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
@@ -114,14 +116,16 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
         if usesContainerWidth {
             if let explicitContainerWidth {
                 ZStack {
-                    PlayerEmbeddedTransportEdgeLayout(width: explicitContainerWidth, height: height, spacing: spacing) {
-                        HStack(spacing: spacing) { leading() }
+                    PlayerEmbeddedTransportEdgeLayout(
+                    width: explicitContainerWidth, height: height, spacing: spacing, isShelfExpanded: isShelfExpanded
+                ) {
+                        HStack(spacing: isShelfExpanded ? 0 : spacing) { leading() }
                             // Report the allocated proposal even when the native glass
                             // accessory has a larger intrinsic width. Its own scroll
                             // viewport clips overflow; the fixed right controls keep
                             // their measured width and independent interaction region.
                             .frame(minWidth: yieldsWidth ? 0 : nil,
-                                maxWidth: yieldsWidth ? .infinity : nil, alignment: .leading)
+                                maxWidth: (yieldsWidth || isShelfExpanded) ? .infinity : nil, alignment: .leading)
                         Color.clear
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { onGapWidthChanged?($0) }
                             .overlay {
@@ -170,18 +174,35 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let center: () -> Center
     var body: some View {
+        let playSlotWidth = PlayerShelfTabAlignmentPolicy.resolvedPlaySlotWidth(
+            isShelfExpanded: shelfHidesOtherActions,
+            showsPlay: showsPlay,
+            controlHeight: metrics.controlHeight,
+            spacing: spacing)
         SharedPlayerTransportRow(spacing: spacing, height: metrics.controlHeight, yieldsWidth: yieldsWidth,
             usesContainerWidth: metrics.alignsEmbeddedTransportToContainer,
             explicitContainerWidth: metrics.embeddedTransportContentWidth,
+            isShelfExpanded: shelfHidesOtherActions,
             gapAccessory: gapAccessory, gapAccessoryMinimumWidth: gapAccessoryMinimumWidth,
             onGapWidthChanged: onGapWidthChanged) {
-            if showsPlay {
-                PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
-                    accessibilityLabel: isPlaying ? "暂停" : "播放", accessibilityIdentifier: "ui.player.playback.toggle",
-                    usesSymbolReplaceTransition: true, metrics: metrics, action: togglePlay).disabled(!allowsPlay)
-                    .opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions)
+            HStack(spacing: 0) {
+                if showsPlay {
+                    // Keep the circular play control mounted at its true size while its
+                    // layout slot smoothly collapses so shelf tabs glide flush-left.
+                    Color.clear
+                        .frame(width: playSlotWidth, height: metrics.controlHeight)
+                        .overlay(alignment: .leading) {
+                            PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
+                                accessibilityLabel: isPlaying ? "暂停" : "播放", accessibilityIdentifier: "ui.player.playback.toggle",
+                                usesSymbolReplaceTransition: true, metrics: metrics, action: togglePlay).disabled(!allowsPlay)
+                                .scaleEffect(shelfHidesOtherActions ? 0.85 : 1.0)
+                                .opacity(shelfHidesOtherActions ? 0 : 1)
+                                .allowsHitTesting(!shelfHidesOtherActions)
+                                .accessibilityHidden(shelfHidesOtherActions)
+                        }
+                }
+                HStack(spacing: spacing) { leading() }
             }
-            leading()
         } trailing: {
             trailing()
             if showsFullscreen {
