@@ -6574,8 +6574,9 @@ struct BrowserWindow: View {
 
 #if canImport(Libmpv)
     private func playerTopBar(fullscreen:Bool,metrics:PlayerNativeControlMetrics)->some View {
-        let diameter = fullscreen ? max(metrics.controlHeight,44) : max(metrics.controlHeight-4,32)
-        let iconSize=min(max((diameter*0.42).rounded(.toNearestOrEven),13),max(metrics.iconSize,14))
+        let diameter = PlayerFullscreenChromeMetricsPolicy.topBarControlHeight(metrics: metrics, isFullscreen: fullscreen)
+        let iconSize = PlayerFullscreenChromeMetricsPolicy.topBarIconSize(
+            diameter: diameter, metrics: metrics, usesIndependentGlass: fullscreen)
         let hitInset=max((44-diameter)/2,0)
         let title=state.currentDetail?.title ?? state.current?.title ?? state.fileTitle ?? ""
         return PlayerNativeTopBar(title:title,metrics:metrics) {
@@ -6799,14 +6800,12 @@ struct BrowserWindow: View {
 
     private var desktopShelfSections: [VideoDetailFullscreenShelfSection] {
         guard state.current != nil, let detail = state.currentDetail else { return [] }
-        var sections: [VideoDetailFullscreenShelfSection] = [.info]
-        if state.related.contains(where: { $0.id != state.current?.id }) { sections.append(.watching) }
-        if state.chapterTimeline?.chapters.isEmpty == false { sections.append(.chapters) }
-        if detail.pgcEpisodes.count > 1 || !MacEpisodeListSelection.multiPageItems(from: detail.pages).isEmpty ||
-            (detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).count } ?? 0) > 1 {
-            sections.append(.episodes)
-        }
-        return sections
+        return PlayerShelfTabAlignmentPolicy.orderedSections(
+            hasWatching: state.related.contains(where: { $0.id != state.current?.id }),
+            hasChapters: state.chapterTimeline?.chapters.isEmpty == false,
+            hasEpisodes: detail.pgcEpisodes.count > 1
+                || !MacEpisodeListSelection.multiPageItems(from: detail.pages).isEmpty
+                || (detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).count } ?? 0) > 1)
     }
     @ViewBuilder private func desktopShelfContent(_ section: VideoDetailFullscreenShelfSection) -> some View {
         if let movie = state.current, let detail = state.currentDetail {
@@ -6819,10 +6818,21 @@ struct BrowserWindow: View {
                 VideoItem(bvid: $0.bvid, aid: $0.aid, title: $0.title, pic: $0.pic, desc: nil, duration: $0.duration,
                     pubdate: nil, owner: nil, stat: nil, cid: nil, pages: nil, dimension: nil)
             }
+            let activeChapterID = state.chapterTimeline?.current(at: state.position)?.id
             PlayerNativeShelfCards(selection: section, detail: model, selectedCID: state.currentCID,
                 pages: MacEpisodeListSelection.multiPageItems(from: detail.pages), seasonItems: items,
-                nextItems: next, pgcItems: detail.pgcEpisodes, height: 94, onComments: {
+                nextItems: next, pgcItems: detail.pgcEpisodes,
+                currentChapterID: activeChapterID, chapterCount: state.chapterTimeline?.chapters.count ?? 0,
+                activePlayVariant: state.activePlan?.variant,
+                hasSubtitles: state.subtitleContextIsCurrent && !state.subtitleStore.tracks.isEmpty,
+                height: 112, onComments: {
                     playerShelf = nil; state.rightInspector.returnToComments(); state.exitPlayerFullscreen(); state.setPanel(.comments)
+                }, onRestartPlayback: {
+                    playerShelf = nil; state.seekAbsolute(0)
+                    if state.playbackPaused { state.togglePlayback() }
+                    playerChrome.activity()
+                }, onOpenDetail: {
+                    playerShelf = nil; state.exitPlayerFullscreen(); playerChrome.activity()
                 }, onPage: { page in
                     playerShelf = nil
                     if page.cid != state.currentCID { state.open(movie, preferredCID: page.cid, preservingPlayerFullscreen: true) }
@@ -6839,8 +6849,8 @@ struct BrowserWindow: View {
                         let mediaID=state.generation
                         ForEach(timeline.chapters){ chapter in
                             PlayerNativeShelfChapterCard(chapter:chapter,
-                                isCurrent:timeline.current(at:state.position)?.id==chapter.id,
-                                height:94,showsThumbnail:true,action:{
+                                isCurrent:activeChapterID==chapter.id,
+                                height:112,showsThumbnail:true,action:{
                                     guard state.generation==mediaID,state.ready,let current=state.chapterTimeline,
                                           current.cid==timeline.cid,let progress=current.progress(for:chapter),
                                           let scope=state.seekUndoScope else{return}
@@ -6857,15 +6867,17 @@ struct BrowserWindow: View {
                                         store: state.videoShotPreview
                                     )
                                 })
+                                .id(PlayerShelfChapterIdentity.id(for: chapter))
                         }
                     }
                 }, artwork: { raw, avatar in
                     let url = raw.flatMap { URL(string: $0.normalizedBiliURL()) }.flatMap { $0.scheme == "https" ? $0 : nil }
-                    MacPublicMediaImage(url: url, pixelLimit: avatar ? 160 : 320) { phase in
+                    MacPublicMediaImage(url: url, pixelLimit: avatar ? 160 : 480) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
                         else { Image(systemName: avatar ? "person.crop.circle.fill" : "play.rectangle").resizable().scaledToFit() }
                     }
                 })
+                .padding(.top, 6)
         }
     }
 #endif

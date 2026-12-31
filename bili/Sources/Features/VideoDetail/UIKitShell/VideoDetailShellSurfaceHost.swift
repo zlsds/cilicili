@@ -3322,7 +3322,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 isIdleBottomBarDragging = dragging
             })
         let offersShelf = canOfferFullscreenShelf
-        let shelfHeight = min(max(layout.playerSize.height * 0.30, 104), 156)
+        let shelfHeight = min(max(layout.playerSize.height * 0.30, 112), 160)
         let shelf: AnyView? = if offersShelf, !isUserProgressScrubbing,
             let displayed = fullscreenShelfMotion.displayedSection {
             AnyView(fullscreenShelfContent(height: shelfHeight, render: render, selection: displayed,
@@ -3357,7 +3357,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             fullscreenSafeAreaOverride: fullscreenSafeAreaOverride,
             idleBottomProgressBar: AnyView(idleProgressBar),
             showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf,
-            fullscreenShelfMotion: offersShelf ? fullscreenShelfMotion : .init(), fullscreenShelfLift: offersShelf ? shelfHeight + 10 : 0,
+            fullscreenShelfMotion: offersShelf ? fullscreenShelfMotion : .init(),
+            fullscreenShelfLift: offersShelf ? shelfHeight + PlayerShelfTabAlignmentPolicy.tabToContentSpacing : 0,
             visibilityModel: playbackControlsVisibility
         ).environment(\.playerNativeControlMetrics, dynamicMetrics)
             .environment(\.playerFullscreenToggleOverride, portraitFeedFullscreenToggleOverride)
@@ -3998,7 +3999,14 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             relatedStore: detailViewModel.relatedRenderStore, selection: selection, motion: motion,
             height: height,
             chapterTimeline: timeline, clock: viewModel.playbackClock,
-            previewContext: previewContext, pgcItems: fullscreenPgcItems, showsCards: showsCards, showsTabs: showsTabs, onSelect: selectFullscreenShelf,
+            previewContext: previewContext, pgcItems: fullscreenPgcItems,
+            activePlayVariant: detailViewModel.playbackRenderStore.selectedPlayVariant,
+            streamInfo: PlayerShelfStreamInfo(
+                dynamicRange: viewModel.engineDiagnostics.dynamicRange,
+                frameRate: viewModel.engineDiagnostics.frameRate,
+                audioCodecIdentifier: viewModel.engineDiagnostics.audioCodecIdentifier),
+            hasSubtitles: hasSelectableSubtitleTracks,
+            showsCards: showsCards, showsTabs: showsTabs, onSelect: selectFullscreenShelf,
             onChapter: { chapter in
                 guard let timeline, let picker = render.picker else { return }
                 selectShelfChapter(from: timeline, picker: picker, sourceBVID: sourceBVID, chapter: chapter)
@@ -4015,6 +4023,20 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             onComments: onOpenFullscreenComments == nil ? nil : {
                 closeFullscreenShelf(reschedule: false)
                 onOpenFullscreenComments?()
+            },
+            onRestartPlayback: {
+                closeFullscreenShelf()
+                Haptics.light()
+                seekPreviewModel.endScrub()
+                prepareUserSeekWarmupIfNeeded(0, force: true)
+                holdCurrentFrameForSeek()
+                viewModel.seekAfterSliderCommit(to: 0)
+                viewModel.playFromUserInteraction()
+                lastPreparedScrubProgress = -1
+            },
+            onOpenDetail: {
+                closeFullscreenShelf(reschedule: false)
+                onExitFullscreen()
             },
             onPage: { page in closeFullscreenShelf(); if page.cid != detailViewModel.selectedCID { detailViewModel.selectPage(page) } },
             onSeasonEpisode: { video in
@@ -4977,8 +4999,8 @@ private struct VideoDetailTopTrailingActionCluster: View {
     let onMoreAction: (() -> Void)?
     private var resolvedDiameter: CGFloat { diameter ?? metrics.controlHeight }
     private var iconSize: CGFloat {
-        usesIndependentGlass ? metrics.iconSize
-            : min(max((resolvedDiameter * 0.41).rounded(.toNearestOrEven), 13), max(metrics.iconSize, 14))
+        PlayerFullscreenChromeMetricsPolicy.topBarIconSize(
+            diameter: resolvedDiameter, metrics: metrics, usesIndependentGlass: usesIndependentGlass)
     }
     private var divider: some View {
         Color.white.opacity(0.24).frame(width: 0.5, height: resolvedDiameter * 0.44)
@@ -5076,7 +5098,8 @@ private struct VideoDetailTopChromeBar: View {
     var onExitFullscreen: (() -> Void)? = nil
     var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
-        let controlHeight = isFullscreen ? max(metrics.controlHeight, 44) : max(metrics.controlHeight - 4, 32)
+        let controlHeight = PlayerFullscreenChromeMetricsPolicy.topBarControlHeight(
+            metrics: metrics, isFullscreen: isFullscreen)
         PlayerNativeTopBar(title: title, metrics: metrics) {
             if isFullscreen {
                 if VideoDetailIPadPlayerBackButtonPolicy.showsFullscreenStatusBarBackButton(
@@ -5085,12 +5108,14 @@ private struct VideoDetailTopChromeBar: View {
                 ) {
                     VideoDetailIPadPlayerBackButton(
                         diameter: controlHeight,
+                        iconSizeOverride: metrics.iconSize,
                         isFullscreenActive: true,
                         onBack: onNavigateBack ?? {},
                         onExitFullscreen: onExitFullscreen ?? onNavigateBack ?? {},
                         onReturnToOrigin: onReturnToOrigin)
                 } else if let onExitFullscreen {
-                    VideoDetailFullscreenCloseButton(diameter: controlHeight, action: onExitFullscreen)
+                    VideoDetailFullscreenCloseButton(
+                        diameter: controlHeight, iconSizeOverride: metrics.iconSize, action: onExitFullscreen)
                 }
             }
         } trailing: {
@@ -5111,9 +5136,10 @@ private struct VideoDetailTopChromeBar: View {
 
 private struct VideoDetailFullscreenCloseButton: View {
     let diameter: CGFloat
+    var iconSizeOverride: CGFloat? = nil
     let action: () -> Void
     var body: some View {
-        let iconSize = min(max((diameter * 0.40).rounded(.toNearestOrEven), 13), 16)
+        let iconSize = iconSizeOverride ?? min(max((diameter * 0.40).rounded(.toNearestOrEven), 13), 16)
         let hitInset = max((44 - diameter) / 2, 0)
         Button {
             Haptics.light()
@@ -5164,6 +5190,7 @@ nonisolated enum VideoDetailIPadPlayerBackButtonPolicy {
 struct VideoDetailIPadPlayerBackButton: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
     var diameter: CGFloat? = nil
+    var iconSizeOverride: CGFloat? = nil
     let isFullscreenActive: Bool
     let onBack: () -> Void
     let onExitFullscreen: () -> Void
@@ -5174,7 +5201,7 @@ struct VideoDetailIPadPlayerBackButton: View {
     }
 
     private var iconSize: CGFloat {
-        min(max((resolvedDiameter * 0.42).rounded(.toNearestOrEven), 13), max(metrics.iconSize, 14))
+        iconSizeOverride ?? min(max((resolvedDiameter * 0.42).rounded(.toNearestOrEven), 13), max(metrics.iconSize, 14))
     }
 
     private func performShortTap() {
@@ -5874,6 +5901,9 @@ private struct VideoDetailFullscreenShelf: View {
     @State private var currentChapterID: TimeInterval? = nil
     @Environment(\.layoutDirection) private var layoutDirection
     var pgcItems: [VideoItem] = []
+    var activePlayVariant: PlayVariant? = nil
+    var streamInfo: PlayerShelfStreamInfo? = nil
+    var hasSubtitles: Bool = false
     var showsCards: Bool = true
     var showsTabs: Bool = true
     let onSelect: (VideoDetailFullscreenShelfSection) -> Void
@@ -5881,6 +5911,8 @@ private struct VideoDetailFullscreenShelf: View {
     let loadChapterFrame: @MainActor (PlayerSeekPreviewContext, TimeInterval) async -> UIImage?
     let onClose: () -> Void
     let onComments: (() -> Void)?
+    var onRestartPlayback: (() -> Void)? = nil
+    var onOpenDetail: (() -> Void)? = nil
     let onPage: (VideoPage) -> Void
     let onSeasonEpisode: (VideoItem) -> Void
     let onRelated: (VideoItem) -> Void
@@ -5900,11 +5932,10 @@ private struct VideoDetailFullscreenShelf: View {
         return Array(relatedStore.related.filter { $0.bvid != detail.bvid && seen.insert($0.bvid).inserted }.prefix(12))
     }
     private var availableSections: [VideoDetailFullscreenShelfSection] {
-        var result: [VideoDetailFullscreenShelfSection] = [.info]
-        if !nextItems.isEmpty { result.append(.watching) }
-        if chapterTimeline?.chapters.isEmpty == false { result.append(.chapters) }
-        if pages.count > 1 || seasonItems.count > 1 || pgcItems.count > 1 { result.append(.episodes) }
-        return result
+        PlayerShelfTabAlignmentPolicy.orderedSections(
+            hasWatching: !nextItems.isEmpty,
+            hasChapters: chapterTimeline?.chapters.isEmpty == false,
+            hasEpisodes: pages.count > 1 || seasonItems.count > 1 || pgcItems.count > 1)
     }
     private var currentChapter: VideoChapterTimeline.Chapter? {
         guard let chapterTimeline else { return nil }
@@ -5912,7 +5943,7 @@ private struct VideoDetailFullscreenShelf: View {
         return chapterTimeline.chapters.first { $0.id == id }
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: PlayerShelfTabAlignmentPolicy.tabToContentSpacing) {
             if showsTabs {
                 PlayerNativeShelfTabs(availableSections: availableSections, selection: selection,
                     chapterTitle: currentChapter?.title, showsCards: motion.isActive, onSelect: onSelect, onClose: onClose)
@@ -5957,23 +5988,30 @@ private struct VideoDetailFullscreenShelf: View {
         .onReceive(clock.$currentTime.map { time in chapterTimeline?.current(at: time)?.id }.removeDuplicates()) { id in
             if currentChapterID != id { currentChapterID = id }
         }
+        .onChange(of: chapterTimeline?.cid) { _, _ in
+            currentChapterID = chapterTimeline?.current(at: clock.currentTime)?.id
+        }
     }
 
     private func shelfCards(for section: VideoDetailFullscreenShelfSection) -> some View {
         PlayerNativeShelfCards(selection: section, detail: detail, selectedCID: selectedCID,
             pages: pages, seasonItems: seasonItems, nextItems: nextItems, pgcItems: pgcItems,
-            currentChapterID: currentChapter?.id, height: height, onComments: onComments,
+            currentChapterID: currentChapter?.id, chapterCount: chapterTimeline?.chapters.count ?? 0,
+            activePlayVariant: activePlayVariant, streamInfo: streamInfo,
+            hasSubtitles: hasSubtitles, height: height, onComments: onComments,
+            onRestartPlayback: onRestartPlayback, onOpenDetail: onOpenDetail,
             onPage: onPage, onSeasonEpisode: onSeasonEpisode, onRelated: onRelated) {
                 if let chapterTimeline {
                         ForEach(chapterTimeline.chapters) { chapter in
                             chapterCard(chapter, isCurrent: currentChapter?.id == chapter.id)
+                                .id(PlayerShelfChapterIdentity.id(for: chapter))
                         }
                     }
             } artwork: { raw, avatar in
                 CachedRemoteImage(url: raw.flatMap { value in
                     let normalized = value.normalizedBiliURL()
                     return normalized.isEmpty ? nil : URL(string: normalized)
-                }, targetPixelSize: avatar ? 160 : 320, animatesAppearance: false) { image in
+                }, targetPixelSize: avatar ? 160 : 480, animatesAppearance: false) { image in
                     image.resizable().scaledToFill()
                 } placeholder: {
                     if avatar { Image(systemName: "person.crop.circle.fill").resizable().scaledToFit().foregroundStyle(.white.opacity(0.85)) }

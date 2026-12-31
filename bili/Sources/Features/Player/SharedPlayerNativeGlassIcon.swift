@@ -76,7 +76,7 @@ struct PlayerNativeControlMetrics: Equatable {
         timeFont: .caption.monospacedDigit(), stackSpacing: 7, groupSpacing: 12, controlSpacing: 8, timeLabelWidth: 104,
         qualityButtonMaxWidth: 112, qualityHorizontalPadding: 9)
     static let landscape = PlayerNativeControlMetrics(
-        controlHeight: 40, progressControlHeight: 28, sliderVisualScale: 0.96, iconSize: 17,
+        controlHeight: 44, progressControlHeight: 28, sliderVisualScale: 0.96, iconSize: 17,
         timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 14, controlSpacing: 10, timeLabelWidth: 96,
         qualityButtonMaxWidth: 112, qualityHorizontalPadding: 11, horizontalEdgeInset: 28)
     private static let mediumFullscreenFallback = PlayerNativeControlMetrics(
@@ -121,17 +121,19 @@ struct PlayerNativeControlMetrics: Equatable {
         }
         if (width >= 1120 && (isFullscreen || isLandscapeFullscreen)) || (!isFullscreen && width >= 960) {
             return PlayerNativeControlMetrics(
-                controlHeight: isLandscapeFullscreen && !isLive ? 36 : 44,
+                controlHeight: PlayerFullscreenChromeMetricsPolicy.unifiedControlHeight,
                 progressControlHeight: 30, sliderVisualScale: 1.0,
-                iconSize: isLandscapeFullscreen && !isLive ? 16 : 18,
+                iconSize: isLandscapeFullscreen && !isLive ? PlayerFullscreenChromeMetricsPolicy.unifiedIconSize : 18,
                 timeFont: .footnote.monospacedDigit(), stackSpacing: 10, groupSpacing: 12, controlSpacing: 8,
                 timeLabelWidth: 104, qualityButtonMaxWidth: 96, qualityHorizontalPadding: 10,
                 horizontalEdgeInset: max(adaptiveInset, 32))
         }
         if isLandscapeFullscreen || verticalCompact {
+            let usesUnifiedFullscreen = isLandscapeFullscreen && !isLive
             return PlayerNativeControlMetrics(
-                controlHeight: isLandscapeFullscreen && !isLive ? 36 : 40, progressControlHeight: 28,
-                sliderVisualScale: 0.96, iconSize: isLandscapeFullscreen && !isLive ? 15 : 17,
+                controlHeight: usesUnifiedFullscreen ? PlayerFullscreenChromeMetricsPolicy.unifiedControlHeight : 40,
+                progressControlHeight: 28, sliderVisualScale: 0.96,
+                iconSize: PlayerFullscreenChromeMetricsPolicy.unifiedIconSize,
                 timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 10, controlSpacing: 8,
                 timeLabelWidth: 96, qualityButtonMaxWidth: 96, qualityHorizontalPadding: 9,
                 horizontalEdgeInset: width >= 840 ? 28 : max(adaptiveInset, 20))
@@ -318,6 +320,20 @@ private struct BiliPlayerClearGlassModifier<GlassShape: Shape>: ViewModifier {
             content.background(.regularMaterial, in: shape)
                 .overlay { shape.stroke(.white.opacity(0.24), lineWidth: 0.75) }
         }
+    }
+}
+
+nonisolated enum PlayerFullscreenChromeMetricsPolicy {
+    static let unifiedControlHeight: CGFloat = 44
+    static let unifiedIconSize: CGFloat = 17
+    static func topBarControlHeight(metrics: PlayerNativeControlMetrics, isFullscreen: Bool) -> CGFloat {
+        isFullscreen ? metrics.controlHeight : max(metrics.controlHeight - 4, 32)
+    }
+    static func topBarIconSize(
+        diameter: CGFloat, metrics: PlayerNativeControlMetrics, usesIndependentGlass: Bool
+    ) -> CGFloat {
+        if usesIndependentGlass { return metrics.iconSize }
+        return min(max((diameter * 0.41).rounded(.toNearestOrEven), 13), max(metrics.iconSize, 14))
     }
 }
 
