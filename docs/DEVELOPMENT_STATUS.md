@@ -2,6 +2,27 @@
 
 更新于 2027-01-01（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2027-01-01 · `2.2.3 (1185)` Apple TV 风格全屏抽屉、等大按钮、选集排序、横屏简介与章节自动定位
+
+- **已实现**。
+  - **独立胶囊标签栏与全出血 16:9 玻璃卡片**（对标 Apple TV `IMG_8876.jpg`，保留玻璃边框）：
+    - 移除 `PlayerNativeShelfTabs` 的外层大胶囊底板与嵌套 `PlayerShelfTabSelectedGlassCapsule`，每个标签均为间距 `10pt` 的独立交互式 Liquid Glass 胶囊（高 `38pt`、水平内边距 `16pt`、固定 `.subheadline.weight(.semibold)` 字重）；选中态通过 `PlayerShelfTabGlassModifier` 在 `.glassEffect(.regular.tint(.white).interactive(true), in: Capsule())` 上直接切为纯白实体底 + 黑字，无双层玻璃重影；标签行与下方内容保持 `16pt` 间距（`fullscreenShelfLift = shelfHeight + 16`，Mac 端补充 `6pt` 顶距对齐），无右侧 `↓` 按钮。
+    - `PlayerNativeShelfCards` 与 `PlayerNativeShelfChapterCard` 升级为 `16:9` 全出血圆角封面（`cornerRadius: 14pt`，卡片间距 `14pt`，`shelfHeight` `112–160pt`，`targetPixelSize: 480`），保留玻璃包裹边框、底部渐变遮罩、当前项 `2.2pt` 高亮描边与「正在播放」角标。
+  - **全屏上下按钮统一尺寸**（iOS + Mac 共享）：
+    - 新增 `PlayerFullscreenChromeMetricsPolicy`，将横屏全屏 `PlayerNativeControlMetrics`（`landscape` 与 `adaptiveCore` 的 `>=1120` 和 `<1120` 两档）统一为 `controlHeight = 44pt`、`iconSize = 17pt`；`VideoDetailTopChromeBar`、`VideoDetailFullscreenCloseButton`、`VideoDetailIPadPlayerBackButton`、`VideoDetailTopTrailingActionCluster` 及 Mac `playerTopBar` 全部改读该策略，解决此前顶栏 `44pt` 而底栏 `36pt` 的 8pt 失配。
+  - **「选集/分集」固定最右与折叠态防裁切**：
+    - `PlayerShelfTabAlignmentPolicy.orderedSections` 作为唯一排序源供 `VideoDetailFullscreenShelf` 与 `Desktop.desktopShelfSections` 共用，确保展开/收起均保持 `[简介, 继续观看, 章节, 选集]` 且 `.episodes` 始终最右；章节标签文字限宽 `132pt` 尾部截断，避免长章节名把选集挤出横滑视口。
+  - **横屏「简介」三列重构**（对标 Apple TV `IMG_8875.jpg`）：
+    - `PlayerNativeShelfCards` 的 `.info` 改为全宽三列横排：左侧圆角 16:9 封面（`cornerRadius: 12pt`）左对齐 `[简介]` 标签；中间自适应列含粗体标题、可轻滑约 3 行简介正文、元数据（`UP主 · 时长 · 观看 · 日期`）及基于 `PlayerShelfInfoPresentationPolicy` 与跨平台 `PlayerShelfStreamInfo` 真实计算的紧凑规格徽标（`8K`/`4K`/`1080P`/`杜比视界`/`HDR Vivid`/`HLG`/`HDR`/`60fps`/`120fps`/`杜比全景声`/`Hi-Res`/`CC`）；右侧 2 枚等宽 `44pt` Liquid Glass 行动胶囊接入真实回调（`从头播放` + `完整详情`）。
+  - **章节自动居中定位修复**（iOS + Mac）：
+    - 新增强类型 `PlayerShelfChapterIdentity`，在 `VideoDetailFullscreenShelf` 与 `Desktop.swift` 的 `ForEach` 中显式绑定 `.id(PlayerShelfChapterIdentity.id(for: chapter))` 并统一 `scrollTo` 类型；补齐 `Desktop.swift` 此前漏传的 `currentChapterID` 与双端 `chapterCount`（修复异步加载与初开即在章节 tab 时的触发）；监听 `chapterTimeline?.cid` 变更即时刷新当前章节。
+  - **版本号**：`CURRENT_PROJECT_VERSION` 从 `1184` 升至 `1185`（`MARKETING_VERSION = 2.2.3`，`pbxproj` 6 处配置 + `MacClient/Info.plist`）。
+- **已验证**。
+  - **MacClient**：`swift test --scratch-path /private/tmp/cili-mac-native-cache -j 1 --filter SharedPlayerChromeMigrationTests` 通过 **1/1**（0 错误）。
+  - **iOS 模拟器**（iPhone 18 Pro Max，iOS 27.3，`CILICILI_STOCK_LIBMPV`）：9 组播放/全屏/抽屉回归套件 **188/191** 通过（`PlayerFullscreenShelfAndChromePerfTests` **9/9** 全过，含新增上下按钮等大、选集最右、章节 ID 匹配与简介徽标策略单测）；其余 3 项失败均为未改动的既有 `PlayerFormalPlaybackConfigurationTests` 字体基线（`17.0 != 16.0`）。
+  - **双树一致性与红线**：`source` 与 `test-source` 283 个生产文件与 69 个符号链接逐字节 0 差异；无 `.toolbarVisibility(.hidden, for: .tabBar)` 违规；4 个 MPV `@_silgen_name` hooks 完整保留。
+- **待验（`not measured`）**。真机横屏全屏实测独立白胶囊按压观感、上下按钮视觉等大、长章节名下选集可见性、章节 tab 初开/切换自动居中滚动与横屏简介三列布局；本轮未构建装机、未 `git push`。
+
 ## 2027-01-01 · `2.2.3 (1184)` 播放器控制栏显隐流畅度与全屏下方抽屉体验修复
 
 - **已实现**。

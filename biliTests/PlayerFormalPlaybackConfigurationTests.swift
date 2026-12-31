@@ -103,13 +103,15 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         let landscapeFullscreen = PlayerNativeControlMetrics.adaptive(
             for: CGSize(width: 956, height: 440), horizontalSizeClass: .compact, verticalSizeClass: .compact,
             isFullscreen: true, isLandscapeFullscreen: true)
-        XCTAssertEqual(landscapeFullscreen.controlHeight, 40)
+        XCTAssertEqual(landscapeFullscreen.controlHeight, 44)
+        XCTAssertEqual(landscapeFullscreen.iconSize, 17)
         XCTAssertEqual(landscapeFullscreen.horizontalEdgeInset, 28)
         XCTAssertNil(landscapeFullscreen.maxChromeWidth)
         let iPadWideFullscreen = PlayerNativeControlMetrics.adaptive(
             for: CGSize(width: 1366, height: 1024), horizontalSizeClass: .regular, verticalSizeClass: .regular,
             isFullscreen: true, isLandscapeFullscreen: true)
         XCTAssertEqual(iPadWideFullscreen.controlHeight, 44)
+        XCTAssertEqual(iPadWideFullscreen.iconSize, 17)
         XCTAssertEqual(iPadWideFullscreen.horizontalEdgeInset, 32)
         XCTAssertNil(iPadWideFullscreen.maxChromeWidth)
     }

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import bili
 
@@ -137,5 +138,118 @@ final class PlayerFullscreenShelfAndChromePerfTests: XCTestCase {
         XCTAssertFalse(model.isVisible)
         XCTAssertEqual(model.opacity, 0)
         XCTAssertFalse(model.acceptsHitTesting)
+    }
+
+    func testFullscreenTopAndBottomChromeMetricsMatchAcrossDevices() {
+        let phoneLandscape = PlayerNativeControlMetrics.adaptive(
+            for: CGSize(width: 956, height: 440), horizontalSizeClass: .compact, verticalSizeClass: .compact,
+            isFullscreen: true, isLandscapeFullscreen: true)
+        let iPadLandscape = PlayerNativeControlMetrics.adaptive(
+            for: CGSize(width: 1366, height: 1024), horizontalSizeClass: .regular, verticalSizeClass: .regular,
+            isFullscreen: true, isLandscapeFullscreen: true)
+        for metrics in [phoneLandscape, iPadLandscape, PlayerNativeControlMetrics.landscape] {
+            XCTAssertEqual(metrics.controlHeight, PlayerFullscreenChromeMetricsPolicy.unifiedControlHeight)
+            XCTAssertEqual(metrics.iconSize, PlayerFullscreenChromeMetricsPolicy.unifiedIconSize)
+            XCTAssertEqual(
+                PlayerFullscreenChromeMetricsPolicy.topBarControlHeight(metrics: metrics, isFullscreen: true),
+                metrics.controlHeight)
+            XCTAssertEqual(
+                PlayerFullscreenChromeMetricsPolicy.topBarIconSize(
+                    diameter: metrics.controlHeight, metrics: metrics, usesIndependentGlass: true),
+                metrics.iconSize)
+        }
+    }
+
+    func testShelfTabOrderKeepsEpisodesRightmostAndUsesIndependentWhiteActivePill() {
+        XCTAssertFalse(PlayerShelfTabAlignmentPolicy.showsInlineCloseButton)
+        XCTAssertFalse(PlayerShelfTabAlignmentPolicy.usesOuterTabWrapper)
+        XCTAssertTrue(PlayerShelfTabAlignmentPolicy.usesSolidWhiteSelectionPill(isSelected: true))
+        XCTAssertFalse(PlayerShelfTabAlignmentPolicy.usesSolidWhiteSelectionPill(isSelected: false))
+        XCTAssertEqual(PlayerShelfTabAlignmentPolicy.tabSpacing, 10)
+        XCTAssertEqual(PlayerShelfTabAlignmentPolicy.tabToContentSpacing, 16)
+        XCTAssertEqual(PlayerShelfTabAlignmentPolicy.cardSpacing, 14)
+        XCTAssertEqual(PlayerShelfTabAlignmentPolicy.cardCornerRadius, 14)
+        XCTAssertEqual(PlayerShelfTabAlignmentPolicy.cardWidth(for: 126), 224)
+
+        XCTAssertEqual(
+            PlayerShelfTabAlignmentPolicy.orderedSections(hasWatching: true, hasChapters: true, hasEpisodes: true),
+            [.info, .watching, .chapters, .episodes])
+        XCTAssertEqual(
+            PlayerShelfTabAlignmentPolicy.orderedSections(hasWatching: false, hasChapters: true, hasEpisodes: true),
+            [.info, .chapters, .episodes])
+        XCTAssertEqual(
+            PlayerShelfTabAlignmentPolicy.orderedSections(hasWatching: true, hasChapters: false, hasEpisodes: true),
+            [.info, .watching, .episodes])
+        XCTAssertEqual(
+            PlayerShelfTabAlignmentPolicy.orderedSections(hasWatching: false, hasChapters: false, hasEpisodes: true),
+            [.info, .episodes])
+        XCTAssertEqual(
+            PlayerShelfTabAlignmentPolicy.orderedSections(hasWatching: true, hasChapters: true, hasEpisodes: false),
+            [.info, .watching, .chapters])
+        XCTAssertEqual(
+            VideoDetailFullscreenShelfSection.allCases.last,
+            .episodes)
+    }
+
+    @MainActor func testChapterScrollIdentityMatchesTimelineCurrentChapterAndCardID() throws {
+        let payload = try JSONDecoder().decode(VideoPlayerSubtitlePayload.self, from: Data(#"""
+            {"view_points":[
+                {"type":2,"from":0,"to":30,"content":"开场"},
+                {"type":2,"from":30,"to":90,"content":"核心内容"},
+                {"type":2,"from":90,"to":150,"content":"总结"}
+            ]}
+            """#.utf8))
+        let store = VideoChapterStore()
+        store.replace(with: try XCTUnwrap(payload.viewPoints), forCID: 777)
+        let timeline = try XCTUnwrap(store.timeline(forCID: 777, duration: 150))
+        XCTAssertEqual(timeline.chapters.count, 3)
+        let first = timeline.chapters[0]
+        let second = timeline.chapters[1]
+        let third = timeline.chapters[2]
+
+        XCTAssertEqual(
+            PlayerShelfChapterIdentity.current(in: timeline, at: 0),
+            PlayerShelfChapterIdentity.id(for: first))
+        XCTAssertEqual(
+            PlayerShelfChapterIdentity.current(in: timeline, at: 45),
+            PlayerShelfChapterIdentity.id(for: second))
+        XCTAssertEqual(
+            PlayerShelfChapterIdentity.current(in: timeline, at: 120),
+            PlayerShelfChapterIdentity.id(for: third))
+        XCTAssertNil(PlayerShelfChapterIdentity.current(in: nil, at: 45))
+    }
+
+    func testInfoPresentationPolicyBuildsMetadataAndDynamicSpecBadges() {
+        let metadata = PlayerShelfInfoPresentationPolicy.metadataLine(
+            ownerName: "影视飓风", duration: 605, viewCount: 125_000, pubdate: nil)
+        XCTAssertTrue(metadata.contains("影视飓风"))
+        XCTAssertTrue(metadata.contains("10:05"))
+        XCTAssertTrue(metadata.contains("12.5万观看"))
+
+        let flacAudio = DASHStream(
+            id: 30251, url: URL(string: "https://example.invalid/a.m4s")!, backupURLs: [],
+            bandwidth: 1_000_000, codecs: "fLaC", codecid: nil,
+            width: nil, height: nil, frameRate: nil, mimeType: "audio/mp4", segmentBase: nil)
+        let dvVideo = DASHStream(
+            id: 126, url: URL(string: "https://example.invalid/v.m4s")!, backupURLs: [],
+            bandwidth: 12_000_000, codecs: "dvh1.05.06", codecid: 12,
+            width: 3840, height: 2160, frameRate: "60", mimeType: "video/mp4", segmentBase: nil)
+        let variant = PlayVariant(
+            quality: 126, title: "杜比视界", videoURL: URL(string: "https://example.invalid/v.m4s"),
+            audioURL: URL(string: "https://example.invalid/a.m4s"),
+            videoStream: dvVideo, audioStream: flacAudio,
+            codec: "DV", resolution: "3840x2160", frameRate: "60",
+            bandwidth: 12_000_000, isHDR: true, badge: "杜比", dynamicRangeOverride: .dolbyVision)
+        let badges = PlayerShelfInfoPresentationPolicy.specBadges(variant: variant, hasSubtitles: true)
+        XCTAssertEqual(badges.map(\.label), ["4K", "杜比视界", "60fps", "Hi-Res", "CC"])
+        XCTAssertEqual(badges.first?.filled, true)
+        XCTAssertEqual(badges.dropFirst().allSatisfy { !$0.filled }, true)
+
+        XCTAssertTrue(PlayerShelfInfoPresentationPolicy.specBadges(variant: nil, hasSubtitles: false).isEmpty)
+        XCTAssertEqual(
+            PlayerShelfInfoPresentationPolicy.specBadges(variant: nil, hasSubtitles: true).map(\.label),
+            ["CC"])
+        XCTAssertEqual(PlayerShelfInfoPresentationPolicy.resolvedActionPillWidth(containerWidth: 900), 188)
+        XCTAssertEqual(PlayerShelfInfoPresentationPolicy.resolvedActionPillWidth(containerWidth: 500), 136)
     }
 }

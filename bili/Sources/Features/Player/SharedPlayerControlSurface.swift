@@ -1239,6 +1239,28 @@ enum VideoDetailFullscreenShelfSection: String, CaseIterable, Identifiable {
 
 nonisolated enum PlayerShelfTabAlignmentPolicy {
     static let showsInlineCloseButton = false
+    static let tabSpacing: CGFloat = 10
+    static let tabHeight: CGFloat = 38
+    static let tabHorizontalPadding: CGFloat = 16
+    static let tabToContentSpacing: CGFloat = 16
+    static let chapterTabMaxTitleWidth: CGFloat = 132
+    static let cardSpacing: CGFloat = 14
+    static let cardCornerRadius: CGFloat = 14
+    static let cardAspectRatio: CGFloat = 16.0 / 9.0
+    static let usesOuterTabWrapper = false
+    static func cardWidth(for height: CGFloat) -> CGFloat {
+        (max(0, height) * cardAspectRatio).rounded()
+    }
+    static func orderedSections(
+        hasWatching: Bool, hasChapters: Bool, hasEpisodes: Bool
+    ) -> [VideoDetailFullscreenShelfSection] {
+        var result: [VideoDetailFullscreenShelfSection] = [.info]
+        if hasWatching { result.append(.watching) }
+        if hasChapters { result.append(.chapters) }
+        if hasEpisodes { result.append(.episodes) }
+        return result
+    }
+    static func usesSolidWhiteSelectionPill(isSelected: Bool) -> Bool { isSelected }
     static func collapsedPlaySlotWidth(showsPlay: Bool, controlHeight: CGFloat, spacing: CGFloat) -> CGFloat {
         guard showsPlay else { return 0 }
         return max(0, controlHeight) + max(0, spacing)
@@ -1255,9 +1277,132 @@ nonisolated enum PlayerShelfTabAlignmentPolicy {
     }
 }
 
-private struct PlayerShelfTabSelectedGlassCapsule: View {
-    let namespace: Namespace.ID
-    let transitionID: String
+nonisolated struct PlayerShelfStreamInfo: Equatable, Sendable {
+    let dynamicRange: BiliVideoDynamicRange
+    let frameRate: String?
+    let audioCodecIdentifier: String?
+    init(dynamicRange: BiliVideoDynamicRange = .sdr, frameRate: String? = nil, audioCodecIdentifier: String? = nil) {
+        self.dynamicRange = dynamicRange
+        self.frameRate = frameRate
+        self.audioCodecIdentifier = audioCodecIdentifier
+    }
+}
+
+nonisolated enum PlayerShelfInfoPresentationPolicy {
+    struct SpecBadge: Identifiable, Equatable, Sendable {
+        let label: String
+        let filled: Bool
+        var id: String { label }
+    }
+    static let coverCornerRadius: CGFloat = 12
+    static let columnSpacing: CGFloat = 18
+    static let actionPillWidth: CGFloat = 188
+    static let actionPillHeight: CGFloat = 44
+    static let actionPillSpacing: CGFloat = 10
+    static func coverWidth(for height: CGFloat) -> CGFloat {
+        (max(0, height) * (16.0 / 9.0)).rounded()
+    }
+    static func resolvedActionPillWidth(containerWidth: CGFloat) -> CGFloat {
+        guard containerWidth.isFinite, containerWidth > 0 else { return actionPillWidth }
+        if containerWidth >= 720 { return actionPillWidth }
+        return min(actionPillWidth, max(136, (containerWidth * 0.27).rounded()))
+    }
+    static func resolvedCoverSize(containerWidth: CGFloat, shelfHeight: CGFloat) -> CGSize {
+        let maxHeight = max(72, min(shelfHeight, 126))
+        let naturalWidth = coverWidth(for: maxHeight)
+        if !containerWidth.isFinite || containerWidth <= 0 || containerWidth >= 700 {
+            return CGSize(width: naturalWidth, height: maxHeight)
+        }
+        let maxWidth = max(108, (containerWidth * 0.24).rounded())
+        let width = min(naturalWidth, maxWidth)
+        return CGSize(width: width, height: (width * 9.0 / 16.0).rounded())
+    }
+    static func metadataLine(
+        ownerName: String?, duration: Int?, viewCount: Int?, pubdate: Int?
+    ) -> String {
+        var parts: [String] = []
+        if let owner = ownerName?.trimmingCharacters(in: .whitespacesAndNewlines), !owner.isEmpty {
+            parts.append(owner)
+        }
+        if let duration, duration > 0 {
+            parts.append(BiliFormatters.duration(duration))
+        }
+        if let viewCount, viewCount > 0 {
+            parts.append("\(BiliFormatters.compactCount(viewCount))观看")
+        }
+        if let pubdate, pubdate > 0 {
+            let date = BiliFormatters.publishDate(pubdate)
+            if !date.isEmpty, date != "-" { parts.append(date) }
+        }
+        return parts.joined(separator: " · ")
+    }
+    static func specBadges(
+        variant: PlayVariant?, streamInfo: PlayerShelfStreamInfo? = nil, hasSubtitles: Bool = false
+    ) -> [SpecBadge] {
+        var badges: [SpecBadge] = []
+        func appendUnique(_ label: String, filled: Bool = false) {
+            if !badges.contains(where: { $0.label == label }) {
+                badges.append(SpecBadge(label: label, filled: filled))
+            }
+        }
+        if let variant {
+            let width = variant.videoStream?.width ?? 0
+            let height = variant.videoStream?.height ?? 0
+            let maxEdge = max(width, height)
+            let upperTitle = variant.title.uppercased()
+            if variant.quality == 127 || maxEdge >= 7600 || upperTitle.contains("8K") {
+                appendUnique("8K", filled: true)
+            } else if variant.quality >= 120 || maxEdge >= 3800 || upperTitle.contains("4K") {
+                appendUnique("4K", filled: true)
+            } else if variant.quality >= 80 || maxEdge >= 1900 || upperTitle.contains("1080") {
+                appendUnique("1080P", filled: true)
+            }
+            switch variant.dynamicRange {
+            case .dolbyVision:
+                appendUnique("杜比视界")
+            case .hlg:
+                appendUnique("HLG")
+            case .hdr10:
+                appendUnique(variant.quality == 129 || upperTitle.contains("VIVID") ? "HDR Vivid" : "HDR")
+            case .sdr:
+                if variant.quality == 129 || upperTitle.contains("VIVID") {
+                    appendUnique("HDR Vivid")
+                }
+            }
+            if let fps = DASHStream.numericFrameRate(from: variant.frameRate ?? streamInfo?.frameRate), fps >= 50 {
+                let rounded = fps >= 100 ? "120fps" : "60fps"
+                appendUnique(rounded)
+            }
+            if variant.audioStream?.id == 30250
+                || variant.audioStream?.codecs?.lowercased().contains("ec-3") == true {
+                appendUnique("杜比全景声")
+            } else if variant.audioStream?.id == 30251
+                || variant.audioStream?.codecs?.lowercased().contains("flac") == true {
+                appendUnique("Hi-Res")
+            }
+        } else if let streamInfo {
+            switch streamInfo.dynamicRange {
+            case .dolbyVision: appendUnique("杜比视界")
+            case .hlg: appendUnique("HLG")
+            case .hdr10: appendUnique("HDR")
+            case .sdr: break
+            }
+            if let fps = DASHStream.numericFrameRate(from: streamInfo.frameRate), fps >= 50 {
+                appendUnique(fps >= 100 ? "120fps" : "60fps")
+            }
+            if streamInfo.audioCodecIdentifier?.lowercased().contains("flac") == true {
+                appendUnique("Hi-Res")
+            }
+        }
+        if hasSubtitles {
+            appendUnique("CC")
+        }
+        return badges
+    }
+}
+
+private struct PlayerShelfTabGlassModifier: ViewModifier {
+    let isSelected: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 #if os(iOS)
@@ -1270,88 +1415,89 @@ private struct PlayerShelfTabSelectedGlassCapsule: View {
         false
 #endif
     }
-    @ViewBuilder var body: some View {
+    @ViewBuilder func body(content: Content) -> some View {
+        let shape = Capsule()
         if prefersOpaqueGlass || reduceTransparency || colorSchemeContrast == .increased {
-            Capsule()
-                .fill(Color.white.opacity(0.28))
-                .overlay { Capsule().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.75) }
-                .matchedGeometryEffect(id: transitionID, in: namespace)
+            content
+                .background(
+                    isSelected
+                        ? Color.white
+                        : Color.black.opacity(PlayerClearGlassLegibilityPolicy.reducedTransparencyBackingOpacity),
+                    in: shape)
+                .overlay {
+                    if !isSelected {
+                        shape.stroke(
+                            Color.white.opacity(PlayerClearGlassLegibilityPolicy.reducedTransparencyBorderOpacity),
+                            lineWidth: 0.75)
+                    }
+                }
         } else if #available(macOS 26, iOS 26, *) {
-            Capsule()
-                .fill(Color.white.opacity(0.16))
-                .overlay { Capsule().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.5) }
-                .glassEffect(.regular.interactive(), in: Capsule())
-                .glassEffectID(transitionID, in: namespace)
-                .matchedGeometryEffect(id: transitionID, in: namespace)
+            content
+                .background(
+                    isSelected
+                        ? Color.white
+                        : Color.black.opacity(PlayerClearGlassLegibilityPolicy.dimmingBackingOpacity),
+                    in: shape)
+                .glassEffect(
+                    isSelected ? .regular.tint(.white).interactive(true) : .clear.interactive(true),
+                    in: shape)
         } else {
-            Capsule()
-                .fill(Color.white.opacity(0.26))
-                .overlay { Capsule().strokeBorder(Color.white.opacity(0.38), lineWidth: 0.5) }
-                .matchedGeometryEffect(id: transitionID, in: namespace)
+            if isSelected {
+                content.background(Color.white, in: shape)
+            } else {
+                content
+                    .background(.regularMaterial, in: shape)
+                    .overlay { shape.stroke(.white.opacity(0.24), lineWidth: 0.75) }
+            }
         }
     }
 }
 
 struct PlayerNativeShelfTabs: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var selectionNamespace
     let availableSections: [VideoDetailFullscreenShelfSection]
     let selection: VideoDetailFullscreenShelfSection?
     let chapterTitle: String?
     let showsCards: Bool
     let onSelect: (VideoDetailFullscreenShelfSection) -> Void
     var onClose: () -> Void = {}
-    private static let selectionIndicatorID = "shelfTabSelection"
-    private var indicatorAnimation: Animation? {
-        reduceMotion ? nil : .snappy(duration: 0.26, extraBounce: 0.04)
+    private var tabAnimation: Animation? {
+        reduceMotion ? nil : .snappy(duration: 0.22)
     }
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            NativePlayerGlassGroup(spacing: 2) {
-                HStack(spacing: 2) {
-                    ForEach(availableSections) { section in
-                        let isSelected = section == selection
-                        let title = section == .chapters ? (chapterTitle ?? section.rawValue) : section.rawValue
-                        Button { onSelect(section) } label: {
-                            // Fixed font weight keeps tab widths stable so neighbors never jitter during switches.
-                            Text(title)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.white.opacity(isSelected ? 1.0 : 0.84))
-                                .padding(.horizontal, 12)
-                                .frame(minWidth: 36, minHeight: 30)
-                                .background {
-                                    if isSelected {
-                                        PlayerShelfTabSelectedGlassCapsule(
-                                            namespace: selectionNamespace,
-                                            transitionID: Self.selectionIndicatorID
-                                        )
-                                        .transition(
-                                            reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92))
-                                        )
-                                    }
-                                }
-                                .contentShape(Capsule().inset(by: -4))
-                        }
-                        .buttonStyle(.plain)
-                        .biliLiquidGlassForeground(shadowOpacity: isSelected ? 0.12 : 0.32)
-                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                        .accessibilityLabel(section == .chapters ? "查看章节，\(title)" : title)
-                        .accessibilityIdentifier(section == .chapters ? "ui.player.chapters.show"
-                            : "ui.player.shelf." + section.rawValue)
+            HStack(spacing: PlayerShelfTabAlignmentPolicy.tabSpacing) {
+                ForEach(availableSections) { section in
+                    let isSelected = PlayerShelfTabAlignmentPolicy.usesSolidWhiteSelectionPill(
+                        isSelected: section == selection)
+                    let title = section == .chapters ? (chapterTitle ?? section.rawValue) : section.rawValue
+                    Button { onSelect(section) } label: {
+                        // Fixed font weight keeps tab widths stable so neighbors never jitter during switches.
+                        Text(title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: section == .chapters ? PlayerShelfTabAlignmentPolicy.chapterTabMaxTitleWidth : nil)
+                            .fixedSize(horizontal: section != .chapters, vertical: false)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.92))
+                            .padding(.horizontal, PlayerShelfTabAlignmentPolicy.tabHorizontalPadding)
+                            .frame(minWidth: 44, minHeight: PlayerShelfTabAlignmentPolicy.tabHeight)
+                            .contentShape(Capsule().inset(by: -3))
                     }
+                    .buttonStyle(.plain)
+                    .modifier(PlayerShelfTabGlassModifier(isSelected: isSelected))
+                    .biliLiquidGlassForeground(shadowOpacity: isSelected ? 0 : 0.26)
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                    .accessibilityLabel(section == .chapters ? "查看章节，\(title)" : title)
+                    .accessibilityIdentifier(section == .chapters ? "ui.player.chapters.show"
+                        : "ui.player.shelf." + section.rawValue)
                 }
-                .padding(3)
-                .frame(minHeight: 36)
-                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
-                .animation(indicatorAnimation, value: selection)
             }
-            // Keep the 44pt press area inside the scroll viewport. The
-            // horizontal clipping must remain enabled so offscreen tabs
-            // and their glass cannot cover neighboring transport buttons.
-            .padding(.vertical, 4)
+            .animation(tabAnimation, value: selection)
+            // Keep the 44pt press area inside the scroll viewport.
+            .padding(.vertical, 3)
         }
+        .defaultScrollAnchor(.leading)
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .clipped()
     }
@@ -1378,6 +1524,17 @@ nonisolated enum PlayerShelfEpisodeIdentity: Hashable, Sendable {
     }
 }
 
+/// Strongly-typed chapter scroll identity so ForEach `.id(...)` and
+/// ScrollViewProxy `scrollTo(...)` always share the exact same Hashable type.
+nonisolated enum PlayerShelfChapterIdentity: Hashable, Sendable {
+    case chapter(TimeInterval)
+    static func id(for chapter: VideoChapterTimeline.Chapter) -> Self { .chapter(chapter.id) }
+    static func current(in timeline: VideoChapterTimeline?, at time: TimeInterval) -> Self? {
+        guard let chapter = timeline?.current(at: time) else { return nil }
+        return .chapter(chapter.id)
+    }
+}
+
 struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -1400,8 +1557,14 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
     let seasonItems, nextItems: [VideoItem]
     var pgcItems: [VideoItem] = []
     var currentChapterID: TimeInterval? = nil
+    var chapterCount: Int = 0
+    var activePlayVariant: PlayVariant? = nil
+    var streamInfo: PlayerShelfStreamInfo? = nil
+    var hasSubtitles: Bool = false
     let height: CGFloat
     let onComments: (() -> Void)?
+    var onRestartPlayback: (() -> Void)? = nil
+    var onOpenDetail: (() -> Void)? = nil
     let onPage: (VideoPage) -> Void
     let onSeasonEpisode, onRelated: (VideoItem) -> Void
     @ViewBuilder let chapters: () -> Chapters
@@ -1413,6 +1576,10 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
         return PlayerShelfEpisodeIdentity.current(detail: detail, selectedCID: resolvedCID,
             pages: pages, seasonItems: seasonItems, pgcItems: pgcItems)
     }
+    private var currentChapterTarget: PlayerShelfChapterIdentity? {
+        guard selection == .chapters, let currentChapterID else { return nil }
+        return .chapter(currentChapterID)
+    }
     private var scrollItemCount: Int {
         switch selection {
         case .episodes:
@@ -1420,7 +1587,7 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
             let secondary = (pages.count > 1 || (seasonItems.count <= 1 && pgcItems.count <= 1)) ? pages.count : 0
             return primary + secondary
         case .chapters:
-            return currentChapterID == nil ? 0 : 1
+            return max(chapterCount, currentChapterID == nil ? 0 : 1)
         case .info, .watching:
             return 0
         }
@@ -1435,47 +1602,157 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
     private var activeHighlightColor: Color {
         (reduceTransparency || colorSchemeContrast == .increased) ? .white : appTintColor
     }
+    private var cardWidth: CGFloat {
+        PlayerShelfTabAlignmentPolicy.cardWidth(for: height)
+    }
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 12) {
-                    switch selection {
-                    case .info:
-                        if let owner = detail.owner {
-                            staticCard(width: height) {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    artwork(owner.face, true)
-                                        .frame(width: 44, height: 44)
-                                        .clipShape(Circle())
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                                    Text(owner.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    Text("UP 主").font(.caption).foregroundStyle(.white.opacity(0.85))
-                                }
+        Group {
+            if selection == .info {
+                infoLayout
+            } else {
+                cardsCarousel
+            }
+        }
+        .id(selection)
+    }
+    private var infoLayout: some View {
+        GeometryReader { geometry in
+            let containerWidth = max(0, geometry.size.width)
+            let coverSize = PlayerShelfInfoPresentationPolicy.resolvedCoverSize(
+                containerWidth: containerWidth, shelfHeight: height)
+            let actionWidth = PlayerShelfInfoPresentationPolicy.resolvedActionPillWidth(
+                containerWidth: containerWidth)
+            let hasPrimaryAction = onRestartPlayback != nil
+            let hasSecondaryAction = onOpenDetail != nil || onComments != nil
+            let showsRightColumn = hasPrimaryAction || hasSecondaryAction
+            let coverShape = RoundedRectangle(
+                cornerRadius: PlayerShelfInfoPresentationPolicy.coverCornerRadius, style: .continuous)
+            let trimmedDesc = detail.desc?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let metadata = PlayerShelfInfoPresentationPolicy.metadataLine(
+                ownerName: detail.owner?.name,
+                duration: detail.duration,
+                viewCount: detail.stat?.view,
+                pubdate: detail.pubdate)
+            let badges = PlayerShelfInfoPresentationPolicy.specBadges(
+                variant: activePlayVariant, streamInfo: streamInfo, hasSubtitles: hasSubtitles)
+            HStack(alignment: .center, spacing: PlayerShelfInfoPresentationPolicy.columnSpacing) {
+                artwork(detail.pic, false)
+                    .frame(width: coverSize.width, height: coverSize.height)
+                    .clipped()
+                    .clipShape(coverShape)
+                    .overlay {
+                        coverShape.strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75)
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(detail.title)
+                        .font(height >= 136 ? .title3.weight(.bold) : .headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(height >= 136 ? 2 : 1)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        Text(trimmedDesc.isEmpty ? "暂无简介" : trimmedDesc)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(trimmedDesc.isEmpty ? 0.56 : 0.85))
+                            .lineSpacing(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    if !metadata.isEmpty || !badges.isEmpty {
+                        HStack(spacing: 6) {
+                            if !metadata.isEmpty {
+                                Text(metadata)
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.76))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            ForEach(badges) { badge in
+                                infoSpecBadge(badge)
                             }
                         }
-                        staticCard(width: height * 2.35) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("简介").font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.85))
-                                Text(detail.title).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                                let trimmedDesc = detail.desc?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                Text(trimmedDesc.isEmpty ? "暂无简介" : trimmedDesc)
-                                    .font(.footnote)
-                                    .foregroundStyle(trimmedDesc.isEmpty ? .secondary : .primary)
-                                    .lineLimit(4)
-                            }.frame(maxHeight: .infinity, alignment: .topLeading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .biliLiquidGlassForeground(shadowOpacity: 0.32)
+                .frame(maxWidth: .infinity, maxHeight: height, alignment: .topLeading)
+                if showsRightColumn {
+                    VStack(spacing: PlayerShelfInfoPresentationPolicy.actionPillSpacing) {
+                        if let onRestartPlayback {
+                            infoActionPill(
+                                title: "从头播放", systemImage: "play.fill",
+                                width: actionWidth, action: onRestartPlayback
+                            )
+                            .accessibilityIdentifier("ui.player.shelf.restart")
                         }
-                        if let onComments {
-                            card(width: height, action: onComments) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Image(systemName: "bubble.left.and.bubble.right")
-                                        .font(.system(size: 27, weight: .medium))
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    Text((detail.stat?.reply).map { "评论 \($0)" } ?? "评论")
-                                        .font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    Text("退出全屏查看").font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                                }
-                            }.accessibilityIdentifier("ui.player.shelf.comments")
+                        if let onOpenDetail {
+                            infoActionPill(
+                                title: "完整详情", systemImage: "info.circle",
+                                width: actionWidth, action: onOpenDetail
+                            )
+                            .accessibilityIdentifier("ui.player.shelf.detail")
+                        } else if let onComments {
+                            infoActionPill(
+                                title: (detail.stat?.reply).map { "评论 \($0)" } ?? "评论",
+                                systemImage: "bubble.left",
+                                width: actionWidth, action: onComments
+                            )
+                            .accessibilityIdentifier("ui.player.shelf.comments")
                         }
+                    }
+                    .frame(width: actionWidth, alignment: .trailing)
+                }
+            }
+            .frame(width: containerWidth, height: height, alignment: .leading)
+        }
+        .frame(height: height)
+    }
+    private func infoSpecBadge(_ badge: PlayerShelfInfoPresentationPolicy.SpecBadge) -> some View {
+        Text(badge.label)
+            .font(.system(size: 10, weight: .bold))
+            .monospacedDigit()
+            .foregroundStyle(badge.filled ? Color.black.opacity(0.88) : Color.white.opacity(0.88))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background {
+                if badge.filled {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.white.opacity(0.76))
+                } else {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8)
+                }
+            }
+    }
+    private func infoActionPill(
+        title: String, systemImage: String, width: CGFloat, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 14, weight: .semibold))
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .frame(width: width, height: PlayerShelfInfoPresentationPolicy.actionPillHeight)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
+        .biliLiquidGlassForeground(shadowOpacity: 0.24)
+    }
+    private var cardsCarousel: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: PlayerShelfTabAlignmentPolicy.cardSpacing) {
+                    switch selection {
+                    case .info:
+                        EmptyView()
                     case .watching:
                         ForEach(nextItems) { video in
                             previewCard(video: video, subtitle: "继续观看") { onRelated(video) }
@@ -1505,77 +1782,97 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                                 let selected = PlayerShelfTabAlignmentPolicy.isPageSelected(
                                     pageCID: page.cid, selectedCID: selectedCID, detailCID: detail.cid)
                                 let coverURL = page.normalizedFirstFrameURL ?? detail.pic
-                                card(width: height * 1.50, selected: selected, action: { onPage(page) }) {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        artwork(coverURL, false)
-                                            .frame(width: height * 1.50 - 20, height: max(28, height - 62))
-                                            .clipped()
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        Text(page.part ?? "P\(page.page ?? 1)")
-                                            .font(.subheadline.weight(.semibold))
-                                            .lineLimit(1)
-                                        episodeStatus(selected ? "正在播放" : BiliFormatters.duration(page.duration ?? 0),
-                                            selected: selected)
-                                    }
-                                }.accessibilityIdentifier("ui.player.shelf.page.\(page.cid)")
-                                    .id(PlayerShelfEpisodeIdentity.part(page.cid))
+                                mediaCard(
+                                    coverURL: coverURL,
+                                    title: page.part ?? "P\(page.page ?? 1)",
+                                    subtitle: selected ? "正在播放" : BiliFormatters.duration(page.duration ?? 0),
+                                    selected: selected,
+                                    action: { onPage(page) }
+                                )
+                                .accessibilityIdentifier("ui.player.shelf.page.\(page.cid)")
+                                .id(PlayerShelfEpisodeIdentity.part(page.cid))
                             }
                         }
                     }
                 }.frame(height: height)
             }.frame(height: height)
             .task(id: scrollTrigger) {
-                let target: AnyHashable? = switch selection {
-                case .episodes: currentEpisode.map { AnyHashable($0) }
-                case .chapters: currentChapterID.map { AnyHashable($0) }
-                case .info, .watching: nil
+                let episodeTarget = selection == .episodes ? currentEpisode : nil
+                let chapterTarget = selection == .chapters ? currentChapterTarget : nil
+                let targetKey: AnyHashable? = episodeTarget.map { AnyHashable($0) }
+                    ?? chapterTarget.map { AnyHashable($0) }
+                guard let targetKey else { return }
+                let shouldAnimate = lastScrolledTarget != nil && lastScrolledTarget != targetKey && !reduceMotion
+                let scrollNow = {
+                    if let episodeTarget {
+                        proxy.scrollTo(episodeTarget, anchor: .center)
+                    } else if let chapterTarget {
+                        proxy.scrollTo(chapterTarget, anchor: .center)
+                    }
                 }
-                guard let target else { return }
-                let shouldAnimate = lastScrolledTarget != nil && lastScrolledTarget != target && !reduceMotion
                 // First turn lands directly once children register; follow-up settle handles
                 // opening/switching LazyHStack geometry when the target sits far offscreen.
                 await Task.yield()
                 guard !Task.isCancelled else { return }
                 if shouldAnimate {
-                    withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+                    withAnimation(.snappy(duration: 0.25)) { scrollNow() }
                 } else {
-                    proxy.scrollTo(target, anchor: .center)
+                    scrollNow()
                 }
                 if lastScrolledTarget == nil {
                     try? await Task.sleep(for: .milliseconds(80))
                     guard !Task.isCancelled else { return }
-                    proxy.scrollTo(target, anchor: .center)
+                    scrollNow()
                 }
-                lastScrolledTarget = target
+                lastScrolledTarget = targetKey
             }
-        }.id(selection)
+        }
     }
-    private func staticCard<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        content().biliLiquidGlassForeground(shadowOpacity: 0.40)
-            .padding(10).frame(width: width, height: height, alignment: .bottomLeading)
-            .biliPlayerLegibleClearGlass(interactive: false,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-    private func card<Content: View>(width: CGFloat, selected: Bool = false, action: @escaping () -> Void,
-                                      @ViewBuilder content: () -> Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+    private func mediaCard(
+        coverURL: String?, title: String, subtitle: String, selected: Bool = false, action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: PlayerShelfTabAlignmentPolicy.cardCornerRadius, style: .continuous)
         return Button(action: action) {
-            content().biliLiquidGlassForeground(shadowOpacity: 0.40)
-                .padding(10).frame(width: width, height: height, alignment: .bottomLeading)
-                .background {
-                    if selected {
-                        shape.fill(activeHighlightColor.opacity(0.18))
-                    }
-                }
-                .contentShape(shape)
-        }.buttonStyle(.plain).biliPlayerLegibleClearGlass(interactive: true, in: shape)
-            .overlay {
+            ZStack(alignment: .bottomLeading) {
+                artwork(coverURL, false)
+                    .frame(width: cardWidth, height: height)
+                    .clipped()
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.34),
+                        .init(color: .black.opacity(0.42), location: 0.66),
+                        .init(color: .black.opacity(0.84), location: 1.0),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
                 if selected {
-                    shape.strokeBorder(activeHighlightColor.opacity(0.95), lineWidth: 2.2)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    shape.fill(activeHighlightColor.opacity(0.14))
                 }
-            }.accessibilityAddTraits(selected ? .isSelected : [])
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+                    episodeStatus(subtitle, selected: selected)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: cardWidth, height: height)
+            .clipShape(shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .biliPlayerLegibleClearGlass(interactive: true, in: shape)
+        .overlay {
+            if selected {
+                shape.strokeBorder(activeHighlightColor.opacity(0.95), lineWidth: 2.2)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
     @ViewBuilder private func episodeStatus(_ text: String, selected: Bool) -> some View {
         if selected {
@@ -1585,18 +1882,18 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                 .lineLimit(1).padding(.horizontal, 7).padding(.vertical, 2)
                 .background(usesWhiteBadge ? Color.white : appTintColor.opacity(0.92), in: Capsule())
         } else {
-            Text(text).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+            HStack(spacing: 4) {
+                Image(systemName: "play.fill").font(.system(size: 8.5, weight: .bold))
+                Text(text).font(.caption.weight(.medium).monospacedDigit())
+            }
+            .foregroundStyle(.white.opacity(0.86))
+            .lineLimit(1)
+            .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
         }
     }
     private func previewCard(video: VideoItem, subtitle: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
-        card(width: height * 1.50, selected: selected, action: action) {
-            VStack(alignment: .leading, spacing: 5) {
-                artwork(video.pic, false).frame(width: height * 1.50 - 20, height: max(28, height - 62))
-                    .clipped().clipShape(RoundedRectangle(cornerRadius: 8))
-                Text(video.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                episodeStatus(subtitle, selected: selected)
-            }
-        }.accessibilityIdentifier("ui.player.shelf.video.\(video.bvid)")
+        mediaCard(coverURL: video.pic, title: video.title, subtitle: subtitle, selected: selected, action: action)
+            .accessibilityIdentifier("ui.player.shelf.video.\(video.bvid)")
     }
 }
 
@@ -1909,32 +2206,42 @@ struct PlayerNativeShelfChapterCard<Thumbnail:View>:View{
         (reduceTransparency || colorSchemeContrast == .increased) ? .white : appTintColor
     }
     var body:some View{
-        let shape = RoundedRectangle(cornerRadius:16,style:.continuous)
+        let cardWidth = PlayerShelfTabAlignmentPolicy.cardWidth(for: height)
+        let shape = RoundedRectangle(cornerRadius:PlayerShelfTabAlignmentPolicy.cardCornerRadius,style:.continuous)
         let usesWhiteBadge = reduceTransparency || colorSchemeContrast == .increased
         Button(action:action){
-            VStack(alignment:.leading,spacing:5){
+            ZStack(alignment:.bottomLeading){
                 if showsThumbnail{
-                    thumbnail().frame(width:height*1.50-20,height:max(28,height-62))
-                        .clipped().clipShape(RoundedRectangle(cornerRadius:8))
+                    thumbnail().frame(width:cardWidth,height:height).clipped()
+                    LinearGradient(
+                        stops:[
+                            .init(color:.clear,location:0.34),
+                            .init(color:.black.opacity(0.42),location:0.66),
+                            .init(color:.black.opacity(0.84),location:1.0),
+                        ],
+                        startPoint:.top,endPoint:.bottom)
                 }
-                Text(chapter.title).font(.subheadline.weight(.semibold)).lineLimit(showsThumbnail ? 1 : 2)
-                HStack(spacing:5){
-                    Text(BiliFormatters.duration(Int(chapter.start))).monospacedDigit()
-                        .font(.caption).foregroundStyle(.white.opacity(0.85))
-                    if isCurrent{
-                        Label("正在播放",systemImage:"play.fill").font(.caption.weight(.semibold))
-                            .foregroundStyle(usesWhiteBadge ? Color.black : Color.white)
-                            .padding(.horizontal,6).padding(.vertical,1.5)
-                            .background(usesWhiteBadge ? Color.white : appTintColor.opacity(0.92),in:Capsule())
-                    }
-                }.lineLimit(1)
-            }.biliLiquidGlassForeground(shadowOpacity:0.40)
-                .padding(10).frame(width:height*1.50,height:height,alignment:.bottomLeading)
-                .background {
-                    if isCurrent {
-                        shape.fill(activeHighlightColor.opacity(0.18))
-                    }
+                if isCurrent{
+                    shape.fill(activeHighlightColor.opacity(0.14))
                 }
+                VStack(alignment:.leading,spacing:3){
+                    Text(chapter.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                        .lineLimit(showsThumbnail ? 1 : 2)
+                        .shadow(color:.black.opacity(0.55),radius:2,y:1)
+                    HStack(spacing:5){
+                        Text(BiliFormatters.duration(Int(chapter.start))).monospacedDigit()
+                            .font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.86))
+                        if isCurrent{
+                            Label("正在播放",systemImage:"play.fill").font(.caption.weight(.semibold))
+                                .foregroundStyle(usesWhiteBadge ? Color.black : Color.white)
+                                .padding(.horizontal,6).padding(.vertical,1.5)
+                                .background(usesWhiteBadge ? Color.white : appTintColor.opacity(0.92),in:Capsule())
+                        }
+                    }.lineLimit(1)
+                }.padding(.horizontal,10).padding(.bottom,9)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+            }.frame(width:cardWidth,height:height)
+                .clipShape(shape)
                 .contentShape(shape)
         }.buttonStyle(.plain).biliPlayerLegibleClearGlass(interactive:true,in:shape)
             .overlay {
