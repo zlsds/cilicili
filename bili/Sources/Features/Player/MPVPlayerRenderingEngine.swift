@@ -625,13 +625,6 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
             presentation.withLockUnchecked { $0.windowTracker?.handler }
         }
 
-        @discardableResult
-        func debugInvokeWindowPresentationHandler(presentedTime: Double, at now: Double) -> Bool {
-            guard let handler = debugWindowPresentationHandler() else { return false }
-            handler(presentedTime, now)
-            return true
-        }
-
         func debugStartupTapPresentationHandler() -> (@Sendable (Double) -> Void)? {
             presentation.withLockUnchecked { $0.startupTap?.handler }
         }
@@ -2157,11 +2150,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
             for (key,value) in MPVDemuxerBufferPolicy.startupOptions(configuration:demuxerBuffer) {
                 Self.setOptionString(handle,key,value)
             }
-            Self.setOptionString(handle, "network-timeout", MPVPlayerRenderingEngine.networkTimeoutOption)
+            Self.setOptionString(handle, "network-timeout", MPVSharedHTTPPolicy.networkTimeoutOption)
             Self.setStringMap(
                 handle,
                 name: "stream-lavf-o",
-                entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs(),
+                entries: MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs(),
                 asOption: true)
             self.lastAppliedCacheSecs = demuxerBuffer.cacheSecs
             self.lastAppliedHysteresisSecs = demuxerBuffer.hysteresisSecs
@@ -2596,7 +2589,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setStringMap(
                     handle,
                     name: "stream-lavf-o",
-                    entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs())
+                    entries: MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs())
                 Self.setPropertyString(handle, "referrer", request.headers.referrer ?? "")
                 Self.setPropertyString(handle, "user-agent", request.headers.userAgent ?? "")
                 let headerFieldsStatus = Self.setStringArray(handle, name: "http-header-fields", values: request.headers.headerFields)
@@ -4011,7 +4004,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             Self.setStringMap(
                 newHandle,
                 name: "stream-lavf-o",
-                entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs())
+                entries: MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs())
             Self.setPropertyString(newHandle, "referrer", baseRequest.headers.referrer ?? "")
             Self.setPropertyString(newHandle, "user-agent", baseRequest.headers.userAgent ?? "")
             let headerFieldsStatus = Self.setStringArray(newHandle, name: "http-header-fields", values: baseRequest.headers.headerFields)
@@ -5143,7 +5136,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
         var hasStandbyEntry: Bool { entry != nil }
         var pendingDeferredWarmRefill: Bool { needsDeferredWarmRefill }
-        var pendingDeferredWarmRefillReason: String? { deferredWarmRefillReason }
         var currentPendingStandbyShutdownCount: Int { pendingStandbyShutdownCount }
         var currentLastEmptyReason: String { lastEmptyReason }
 
@@ -5465,7 +5457,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
     nonisolated static let audioBufferOption = "0.2"
     nonisolated static let initialTargetColorspaceHintOption = "yes"
-    nonisolated static let networkTimeoutOption = MPVSharedHTTPPolicy.networkTimeoutOption
 
     nonisolated static func requiresAudioTimeStretchFilter(for rate: Double) -> Bool {
         rate.isFinite && abs(rate - 1.0) >= 0.001
@@ -5473,20 +5464,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     nonisolated static func audioFilterValue(for rate: Double) -> String {
         requiresAudioTimeStretchFilter(for: rate) ? audioFilterOption : ""
-    }
-
-    nonisolated static func weakNetworkStreamLavfOptionPairs() -> [(String, String)] {
-        MPVSharedHTTPPolicy.weakNetworkStreamLavfOptionPairs()
-    }
-
-    nonisolated static func classifyEndFileError(
-        code: Int32,
-        message: String,
-        hasFileLoaded: Bool,
-        didReportFirstFrame: Bool
-    ) -> HLSBridgeFailureReason {
-        MPVEndFileErrorCode.classifyEndFileError(
-            code: code, message: message, hasFileLoaded: hasFileLoaded, didReportFirstFrame: didReportFirstFrame)
     }
 
     private let audioSession: PlaybackAudioSession
@@ -5631,7 +5608,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         lease?.dispose();return false
         #endif
     }
-    var usesReferenceDASHPreparation:Bool {referenceBackendRequired}
     func configureReferenceDASHPlan(_ plan:MacDeclaredPlaybackPlan?,isCurrent:(()->Bool)?=nil) {
         referenceDASHPlan=plan;referenceDASHCurrent=isCurrent
         referenceBackendRequired=true
@@ -5928,12 +5904,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         private(set) var lastEmittedPresentationWindowOwner: MPVPresentationWindowOwnerContext?
         var debugPresentationWindowSummarySink: (@MainActor (MPVPresentationWindowSummary) -> Void)?
         var debugPresentationWindowEmissionSink: (@MainActor (MPVPresentationWindowSummary, MPVPresentationWindowOwnerContext?) -> Void)?
-        var debugCurrentSeekFenceGeneration: UInt64 { currentSeekFenceGeneration }
-        var debugCurrentPlaybackGeneration: Int { playbackGeneration }
-        var debugIsPresentationWindowTimerActive: Bool { presentationWindowTask != nil }
-        var debugPendingPresentationWindowTrigger: MPVPresentationWindowTracker.WindowTrigger? {
-            pendingPresentationWindowTrigger
-        }
         var debugAcceptsPositionEventForTests = false
 
         func debugConfigurePresentationPlaybackState(
@@ -5957,10 +5927,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             self.isCoreIdle = isCoreIdle
             self.isEOFReached = isEOFReached
             self.didReportFirstFrame = didReportFirstFrame
-        }
-
-        func debugTriggerPlaybackRateChange(_ rate: Double) {
-            applyPlaybackRate(rate, isTemporary: false)
         }
 
         func debugTriggerStartMPVPlaybackNow() {
@@ -6002,10 +5968,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
 
         #if canImport(Libmpv)
-            var debugIsWaitingForExternalAudio: Bool { isWaitingForExternalAudio }
-            var debugWantsPlayback: Bool { wantsPlayback }
-            var debugLastPlaybackState: PlayerEnginePlaybackState { lastPlaybackState }
-
             func debugPrepareExternalAudioWait(wantsPlayback: Bool, hasFileLoaded: Bool = true) {
                 isStopped = false
                 hasLoadedOrLoadingMedia = true
@@ -6018,12 +5980,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 self.wantsPlayback = wantsPlayback
                 isAwaitingAudioSessionActivation = false
                 lastPlaybackState = wantsPlayback ? .buffering : .paused
-            }
-
-            func debugDeliverAudioRecoveryPrimaryReady() {
-                handleRuntimeEventBatch(
-                    generation: playbackGeneration,
-                    events: [.audioRecovery(MPVAudioRecoveryReport(.primaryReady))])
             }
         #endif
     #endif
@@ -6713,37 +6669,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         attemptedDirectVideoURL = nil
         registerAppLifecycleObserversIfNeeded()
 
-        isStopped = false
+        resetPlaybackState(isStopped: false, expectsExternalAudio: expectsExternalAudio)
         hostView.isHidden = false
-        hasLoadedOrLoadingMedia = true
-        hasFileLoaded = false
-        isWaitingForExternalAudio = expectsExternalAudio
-        isWaitingForInitialExternalAudioOpen = false
-        externalAudioWaitDeadline = nil
-        disposeActiveBackupProbeLease()
-        hasObservedPlaybackRestart = false
-        observedRouteGeneration = nil
-        observedVideoURLHost = nil
-        observedAudioURLHost = nil
-        audioReadyTelemetryGeneration = nil
-        audioReadyTelemetryAt = nil
-        didReportFirstFrame = false
         startupMilestones = nil
-        hasFailedCurrentMedia = false
-        lastErrorMessage = nil
-        lastPlaybackFailureReason = nil
-        wantsPlayback = false
-        immediateUnpauseInFlight = nil
-        isMPVPaused = true
-        isPausedForCache = false
-        isCoreIdle = true
-        isEOFReached = false
-        usesAlternateResizeCrop = false
         if UIApplication.shared.applicationState == .background {
             isVideoSurfaceSuspendedForBackgroundPlayback = true
         }
-        cancelLiveScrubPreview()
-        invalidateAudioSessionActivation()
 
         self.source = source
         // Pre-arm EDR on the main actor before the first HDR frame presents so MoltenVK has the right headroom.
@@ -6861,6 +6792,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 isWaitingForExternalAudio=false;isWaitingForInitialExternalAudioOpen=false;externalAudioWaitDeadline=nil
                 throw CancellationError()
             }
+            func ensureOwnerCurrent() throws -> Bool {
+                switch preparationOwnerDisposition() {
+                case .current: return true
+                case .superseded: return false
+                case .staleScope: try failRetiredPreparationOwner()
+                }
+            }
             let relayRouteSummary = resolvedAutoPlan.map {
                 MPVStableVideoRangeRelayScope.RouteSummary(
                     preferredHostMissing: $0.preferredHostMissing,
@@ -6870,9 +6808,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     hintAgeSeconds: $0.hintAgeSeconds,
                     scopeSummary: $0.scopeSummary)
             }
-            let approvedRescueURLs: [URL] = (resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue == true)
-                ? (resolvedAutoPlan?.approvedRescueURLs ?? [])
-                : []
             var admittedVideoSeed:MPVMobileVideoStartupAuthorizationSeed?
             var constructorDeclaredDirectFallback:URL?
             func validateAdmittedVideoSource(_ url:URL?) throws {
@@ -6916,8 +6851,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 guard measuredTap != nil || seed.foregroundGrant?.permits(bvid:actualKey.bvid,cid:actualKey.cid)==true
                 else{return reject(seed.foregroundGrant == nil ? "tapMismatch" : "foregroundOwnerMismatch")}
                 guard !isAudioOnly,!source.isLiveStream,source.resumeTime<=0.25,source.usesAutomaticCDNSelection,
-                      !primaryURL.isFileURL,!primaryURL.isPCDNOrMCDNURL,confirmedFailedDirectVideoURLs.isEmpty,
-                      resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue != true else{return reject("mediaOrRouteIneligible")}
+                      !primaryURL.isFileURL,!primaryURL.isPCDNOrMCDNURL,confirmedFailedDirectVideoURLs.isEmpty
+                else{return reject("mediaOrRouteIneligible")}
                 guard let viewModel,!viewModel.isStandbyPrewarm,!viewModel.isPictureInPictureActive,
                       viewModel.wantsAutoplay,ActivePlaybackCoordinator.shared.isActive(viewModel),
                       UIApplication.shared.applicationState == .active else{return reject("playerInactive")}
@@ -6951,7 +6886,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     sessionID: "\(source.metricsID)-\(generation)",
                     accountScope:authorizedVideoSeed?.accountScope ?? videoStartupSeed?.accountScope,
                     approvedDeclaredOrder: resolvedAutoPlan?.orderedURLs,
-                    approvedUPOSAllDeclaredFailedRescueURLs: approvedRescueURLs,
                     routeSummary: relayRouteSummary,
                     excludedFailedURLs: source.usesAutomaticCDNSelection ? confirmedFailedDirectVideoURLs : [])
                 : .failure(.disabled)
@@ -7576,20 +7510,12 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             guard let result=await referenceRound.awaitOwnedAudio(ownerCurrent:{preparationOwnerDisposition() == .current})
                             else{try failRetiredPreparationOwner()}
                             referenceAudioResult=result;preloadedAudioOutcome=result.outcome;precheckLease=result.outcome.backupProbeLease
-                            switch preparationOwnerDisposition(){
-                            case .current:break
-                            case .superseded:return
-                            case .staleScope:try failRetiredPreparationOwner()
-                            }
+                            guard try ensureOwnerCurrent() else { return }
                         }
                         if openAudioReservation != nil,preloadedAudioOutcome==nil,let ownedAudio=audioPrecheckTask {
                             let outcome=await withTaskCancellationHandler{await ownedAudio.value}onCancel:{ownedAudio.cancel()}
                             preloadedAudioOutcome=outcome;precheckLease=outcome.backupProbeLease
-                            switch preparationOwnerDisposition(){
-                            case .current:break
-                            case .superseded:return
-                            case .staleScope:try failRetiredPreparationOwner()
-                            }
+                            guard try ensureOwnerCurrent() else { return }
                         }
                         relay.stop()
                         if self.videoRangeRelay === relay {self.videoRangeRelay=nil}
@@ -7747,11 +7673,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     }
                 }else{throw CancellationError()}
                 precheckLease = outcome.backupProbeLease
-                switch preparationOwnerDisposition(){
-                case .current:break
-                case .superseded:return
-                case .staleScope:try failRetiredPreparationOwner()
-                }
+                guard try ensureOwnerCurrent() else { return }
                 guard try revalidateLocalVideoBeforeAudioAdmission() else{return}
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID, title: source.title,
@@ -7779,11 +7701,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     guard !Task.isCancelled,isCurrentGeneration(generation) else{return}
                     try failRetiredPreparationOwner()
                 }
-                switch preparationOwnerDisposition(){
-                case .superseded:return
-                case .staleScope:try failRetiredPreparationOwner()
-                case .current:break
-                }
+                guard try ensureOwnerCurrent() else { return }
                 if audioCandidatePlan != nil,!audioRecoveryScope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true {
                     for redirected in outcome.confirmedRedirectFailures {
                         MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:audioRecoveryScope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
@@ -7829,11 +7747,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
             } else {
                 if admittedLocalVideo != nil {
-                    switch preparationOwnerDisposition(){
-                    case .current:break
-                    case .superseded:return
-                    case .staleScope:try failRetiredPreparationOwner()
-                    }
+                    guard try ensureOwnerCurrent() else { return }
                     guard try revalidateLocalVideoBeforeAudioAdmission() else{return}
                 }
                 // Manual CDN, local/offline file://, or non-eligible audio URL:
@@ -7861,13 +7775,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 resolvedPrimaryURLString=selected.video.absoluteString
                 resolvedAudioFiles=selected.audioFiles.map(\.absoluteString)
                 fallbackAudioURLStrings=selected.fallbackAudio?.map(\.absoluteString)
-            }
-            if startedRelay != nil || constructorDeclaredDirectFallback != nil || audioPrecheckTask != nil || referenceRound != nil {
-                switch preparationOwnerDisposition(){
-                case .current:break
-                case .superseded:return
-                case .staleScope:try failRetiredPreparationOwner()
-                }
             }
             // Final URL admission: a policy change while awaiting precheck must not start blocked routes.
             let submittedURLs=[resolvedPrimaryURLString]+resolvedAudioFiles+(fallbackAudioURLStrings ?? [])+[deferredInitialPrimary].compactMap{$0}
@@ -7976,13 +7883,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     standbyMissReason: standbyMissReason)
             }
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
-                        if startedRelay != nil || constructorDeclaredDirectFallback != nil || audioPrecheckTask != nil || referenceRound != nil {
-                switch preparationOwnerDisposition(){
-                case .current:break
-                case .superseded:return
-                case .staleScope:try failRetiredPreparationOwner()
-                }
-            }
             // Native request is already built. A listener that died again
             // cannot be changed underneath it or submitted as dead localhost.
             if let local=admittedLocalVideo,let relay=startedRelay,
@@ -8123,7 +8023,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                UIApplication.shared.applicationState == .active,
                let relay=startedRelay,self.videoRangeRelay===relay,let localURL=URL(string:resolvedPrimaryURLString) {
                 relay.admitNativeBodyHealthSample(sessionID:"\(source.metricsID)-\(generation)",planScope:audioRecoveryScope,
-                    playbackURL:localURL,usedRescue:resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue==true)
+                    playbackURL:localURL,usedRescue:false)
             }
             syncImmediateUnpauseAllowed()
             if let referenceRound,referenceAudioAdmission != nil {
@@ -8426,30 +8326,36 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #endif
     }
 
-    nonisolated static func postFileLoadedAudioMinimumGrace(hasBackup: Bool) -> TimeInterval {
-        MPVAudioRecoveryTiming.minimumPostFileLoadedGrace(hasBackup:hasBackup)
-    }
-
-    /// Selects the next unfailed direct URL from `approvedURLs` when `primaryURL` was
-    /// confirmed unplayable during this start's relay preflight.
-    /// Keeps `.validatorIncompatible`, `.timedOut`, and `.cancelled` candidates eligible,
-    /// prefers clean non-MCDN UPOS mirrors before unprobed MCDN, and never rewrites URLs.
-    nonisolated static func selectDirectFallbackURL(
-        primaryURL: URL,
-        approvedURLs: [URL],
-        evidence: [URL: MPVStableVideoRangeRelay.RelayStartCandidateEvidence],
-        excludedURLs: Set<URL> = [],
-        isAutomaticSelection: Bool = true
-    ) -> URL? {
-        MPVStableVideoRangeRelay.selectDirectFallbackURL(
-            primaryURL: primaryURL,
-            approvedURLs: approvedURLs,
-            evidence: evidence,
-            excludedURLs: excludedURLs,
-            isAutomaticSelection: isAutomaticSelection)
-    }
-
     // MARK: - Transport & Audio Controls
+
+    private func resetPlaybackState(isStopped: Bool, expectsExternalAudio: Bool) {
+        self.isStopped = isStopped
+        hasLoadedOrLoadingMedia = !isStopped
+        hasFileLoaded = false
+        isWaitingForExternalAudio = expectsExternalAudio
+        isWaitingForInitialExternalAudioOpen = false
+        externalAudioWaitDeadline = nil
+        disposeActiveBackupProbeLease()
+        hasObservedPlaybackRestart = false
+        observedRouteGeneration = nil
+        observedVideoURLHost = nil
+        observedAudioURLHost = nil
+        audioReadyTelemetryGeneration = nil
+        audioReadyTelemetryAt = nil
+        didReportFirstFrame = false
+        hasFailedCurrentMedia = false
+        lastErrorMessage = nil
+        lastPlaybackFailureReason = nil
+        wantsPlayback = false
+        immediateUnpauseInFlight = nil
+        isMPVPaused = true
+        isPausedForCache = false
+        isCoreIdle = true
+        isEOFReached = false
+        usesAlternateResizeCrop = false
+        cancelLiveScrubPreview()
+        invalidateAudioSessionActivation()
+    }
 
     private func audioSessionEligibility(
         allowsStartupFirstFrameSuppression: Bool,
@@ -8573,36 +8479,13 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         currentSeekFenceGeneration &+= 1
         videoRangeRelay?.stop()
         videoRangeRelay = nil
-        isStopped = true
-        hasLoadedOrLoadingMedia = false
-        hasFileLoaded = false
-        isWaitingForExternalAudio = false
-        isWaitingForInitialExternalAudioOpen = false
-        externalAudioWaitDeadline = nil
-        disposeActiveBackupProbeLease()
-        hasObservedPlaybackRestart = false
-        observedRouteGeneration = nil
-        observedVideoURLHost = nil
-        observedAudioURLHost = nil
-        audioReadyTelemetryGeneration = nil
-        audioReadyTelemetryAt = nil
         didReportFirstFrame = false
+        hasObservedPlaybackRestart = false
         emitAndClearStartupMilestones(outcome: .cancelled, at: CACurrentMediaTime(), sawPlaybackRestart: false)
-        hasFailedCurrentMedia = false
-        lastErrorMessage = nil
-        lastPlaybackFailureReason = nil
-        wantsPlayback = false
-        immediateUnpauseInFlight = nil
-        isMPVPaused = true
-        isPausedForCache = false
-        isCoreIdle = true
-        isEOFReached = false
+        resetPlaybackState(isStopped: true, expectsExternalAudio: false)
         isVideoSurfaceSuspendedForBackgroundPlayback = false
         lastReconfiguredDrawableSize = .zero
-        usesAlternateResizeCrop = false
         pendingSurfaceResizeReconfig = false
-        cancelLiveScrubPreview()
-        invalidateAudioSessionActivation()
 
         source = nil
         firstReferenceAudioSurfaceReadyAt = nil
@@ -8630,7 +8513,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         // calls `engine.setViewModel(nil)` and `unregister(self)`).
         let wasActiveOwner = viewModel.map { ActivePlaybackCoordinator.shared.isActive($0) } ?? false
         if wasActiveOwner {
-            deactivateAudioSessionIfPossible(immediate: true)
+            deactivateAudioSessionIfPossible(immediate: synchronousVideoSuspend)
         }
 
         #if canImport(Libmpv)
@@ -8870,8 +8753,17 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         guard resolvedDuration > 0 else { return }
         let target = min(max(progress, 0), 1) * resolvedDuration
         pendingLiveScrubTarget = target
+        resetForUserSeek(target: target, generation: playbackGeneration)
+        guard !isLiveScrubInFlight else { return }
+        dispatchNextLiveScrub()
+    }
+
+    private func resetForUserSeek(target: TimeInterval, generation: Int, setsSeekPresentationWindow: Bool = false) {
         currentSeekFenceGeneration &+= 1
         cancelPresentationWindow()
+        if setsSeekPresentationWindow, source?.playbackContentMode != .audioOnly {
+            pendingPresentationWindowTrigger = .seek
+        }
         cancelAnomalyTelemetryWindow()
         stallSummaryTracker.reset()
         clearCachedDemuxerObservation()
@@ -8881,10 +8773,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         audioReadyTelemetryGeneration = nil
         audioReadyTelemetryAt = nil
         #if canImport(Libmpv)
-            runtime?.recordSeekTarget(target, generation: playbackGeneration)
+            runtime?.recordSeekTarget(target, generation: generation)
         #endif
-        guard !isLiveScrubInFlight else { return }
-        dispatchNextLiveScrub()
     }
 
     func seekAfterUserScrub(toProgress progress: Double, duration: TimeInterval?) async -> TimeInterval? {
@@ -8900,22 +8790,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         let generation = playbackGeneration
         wantsPlayback = false
         isEOFReached = false
-        currentSeekFenceGeneration &+= 1
-        cancelPresentationWindow()
-        if source?.playbackContentMode != .audioOnly {
-            pendingPresentationWindowTrigger = .seek
-        }
-        cancelAnomalyTelemetryWindow()
-        stallSummaryTracker.reset()
-        clearCachedDemuxerObservation()
-        cachedCurrentTime = target
-        cachedRenderedVideoTime = nil
-        hasObservedPlaybackRestart = false
-        audioReadyTelemetryGeneration = nil
-        audioReadyTelemetryAt = nil
-        #if canImport(Libmpv)
-            runtime?.recordSeekTarget(target, generation: generation)
-        #endif
+        resetForUserSeek(target: target, generation: generation, setsSeekPresentationWindow: true)
         publishPlaybackState(.buffering)
 
         #if canImport(Libmpv)
@@ -9021,12 +8896,18 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     #if canImport(Libmpv)
         private func installAudioRouteObserverIfNeeded() {
             guard audioRouteObserver == nil else { return }
-            lastAudioRouteSignature = Self.audioRouteSignature()
             audioRouteObserver = NotificationCenter.default.addObserver(
                 forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
             ) { [weak self] notification in
                 Task { @MainActor [weak self] in
                     self?.handleAudioRouteChangeNotification(notification)
+                }
+            }
+            Task.detached(priority: .utility) { [weak self] in
+                let signature = Self.audioRouteSignature()
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isStopped, self.lastAudioRouteSignature == nil else { return }
+                    self.lastAudioRouteSignature = signature
                 }
             }
         }
@@ -9044,13 +8925,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             guard !isStopped, runtime != nil else { return }
             guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
-            let signature = Self.audioRouteSignature()
-            let shouldRevalidate = MPVAudioRouteChangePolicy.shouldRevalidate(
-                reason: reason, previousSignature: lastAudioRouteSignature,
-                currentSignature: signature)
-            lastAudioRouteSignature = signature
-            guard shouldRevalidate else { return }
-            runtime?.revalidateAudioRoute()
+            guard MPVAudioRouteChangePolicy.isRouteChangingReason(reason) else { return }
+            Task.detached(priority: .utility) { [weak self] in
+                let signature = Self.audioRouteSignature()
+                await MainActor.run { [weak self] in
+                    guard let self, !self.isStopped, self.runtime != nil else { return }
+                    let shouldRevalidate = MPVAudioRouteChangePolicy.shouldRevalidate(
+                        reason: reason, previousSignature: self.lastAudioRouteSignature,
+                        currentSignature: signature)
+                    self.lastAudioRouteSignature = signature
+                    guard shouldRevalidate else { return }
+                    self.runtime?.revalidateAudioRoute()
+                }
+            }
         }
     #endif
 
@@ -9347,7 +9234,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     disposeActiveBackupProbeLease()
                     wantsPlayback = false
                     cancelPresentationWindow()
-                    let classified = Self.classifyEndFileError(
+                    let classified = MPVEndFileErrorCode.classifyEndFileError(
                         code: code,
                         message: redactedMessage,
                         hasFileLoaded: hasFileLoaded,
@@ -9394,7 +9281,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 wantsPlayback = false
                 immediateUnpauseInFlight = nil
                 cancelPresentationWindow()
-                var classifiedReason = Self.classifyEndFileError(
+                var classifiedReason = MPVEndFileErrorCode.classifyEndFileError(
                     code: code,
                     message: redactedMessage,
                     hasFileLoaded: hasFileLoaded,
@@ -9951,13 +9838,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         self.tapAttempt = attempt
         recordTapAttemptFailure(reason: reason)
     }
-    func debugRecordTapLaunchFailureForTest(
-        source: PlayerStreamSource,
-        attempt: UUID,
-        reason: String
-    ) {
-        debugRecordTapAttemptFailureForTest(source: source, attempt: attempt, reason: reason)
-    }
     var debugHasActiveTapAttemptForTest: Bool { tapAttempt != nil }
     #endif
     private func isTapSurfaceEligible()->Bool{
@@ -10506,38 +10386,28 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         syncPresentationWindowActivityAndPending(at: now)
     }
 
-    @discardableResult
-    func finishPresentationWindow(at now: Double = CACurrentMediaTime()) -> MPVPresentationWindowSummary? {
-        finishPresentationWindowWithOwner(at: now)?.summary
+    private func tearDownPresentationWindowTimerAndHandler() {
+        presentationWindowTask?.cancel()
+        presentationWindowTask = nil
+        let token = activePresentationWindowToken
+        activePresentationWindowToken = nil
+        pendingPresentationWindowTrigger = nil
+        if let token {
+            hostView.metalLayer.clearWindowPresentationHandler(owner: ObjectIdentifier(self), token: token)
+        } else {
+            hostView.metalLayer.setWindowPresentationHandler(owner: ObjectIdentifier(self), handler: nil)
+        }
     }
 
     private func finishPresentationWindowWithOwner(
         at now: Double = CACurrentMediaTime()
     ) -> (summary: MPVPresentationWindowSummary, ownerContext: MPVPresentationWindowOwnerContext?)? {
-        presentationWindowTask?.cancel()
-        presentationWindowTask = nil
-        let token = activePresentationWindowToken
-        activePresentationWindowToken = nil
-        pendingPresentationWindowTrigger = nil
-        if let token {
-            hostView.metalLayer.clearWindowPresentationHandler(owner: ObjectIdentifier(self), token: token)
-        } else {
-            hostView.metalLayer.setWindowPresentationHandler(owner: ObjectIdentifier(self), handler: nil)
-        }
+        tearDownPresentationWindowTimerAndHandler()
         return presentationWindowLock.withLockUnchecked { $0.finish(at: now) }
     }
 
     func cancelPresentationWindow() {
-        presentationWindowTask?.cancel()
-        presentationWindowTask = nil
-        let token = activePresentationWindowToken
-        activePresentationWindowToken = nil
-        pendingPresentationWindowTrigger = nil
-        if let token {
-            hostView.metalLayer.clearWindowPresentationHandler(owner: ObjectIdentifier(self), token: token)
-        } else {
-            hostView.metalLayer.setWindowPresentationHandler(owner: ObjectIdentifier(self), handler: nil)
-        }
+        tearDownPresentationWindowTimerAndHandler()
         presentationWindowLock.withLockUnchecked { $0.cancel() }
     }
 

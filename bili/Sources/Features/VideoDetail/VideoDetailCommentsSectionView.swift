@@ -213,12 +213,6 @@ struct CommentErrorView: View {
     }
 }
 
-enum CommentSectionStyle: Equatable {
-    case grouped, plain
-    var horizontalPadding: CGFloat { self == .grouped ? 11 : 13 }
-    var showsReplyPreviewContainer: Bool { true }
-}
-
 enum CommentsSectionContentState: Equatable {
     case loading
     case failed(String)
@@ -305,7 +299,6 @@ struct VideoDetailCommentsSectionActions {
 struct CommentRow: View, Equatable {
     @Environment(\.commentInlineReplyExpandThreshold) private var inlineReplyExpandThreshold
     let item: VideoDetailCommentDisplayItem
-    let style: CommentSectionStyle
     var likeButtonTrailingPadding: CGFloat = 0
     var longPressActionsEnabled = false
     let showReplies: () -> Void
@@ -315,7 +308,7 @@ struct CommentRow: View, Equatable {
     private var comment: Comment { item.comment }
     private var display: VideoDetailCommentDisplayModel { item.display }
     static func == (lhs: CommentRow, rhs: CommentRow) -> Bool {
-        lhs.item == rhs.item && lhs.style == rhs.style
+        lhs.item == rhs.item
             && lhs.likeButtonTrailingPadding == rhs.likeButtonTrailingPadding
             && lhs.longPressActionsEnabled == rhs.longPressActionsEnabled
             && (lhs.showReplyInThread != nil) == (rhs.showReplyInThread != nil)
@@ -373,7 +366,7 @@ struct CommentRow: View, Equatable {
                                 if let showReplyInThread { showReplyInThread(reply) } else { showReplies() }
                             })
                     }
-                }.disabled(!style.showsReplyPreviewContainer)
+                }
             }
         }.commentActionsMenu(
             longPressEnabled: longPressActionsEnabled, text: comment.content?.message, copyTitle: "复制评论",
@@ -384,11 +377,11 @@ struct CommentRow: View, Equatable {
 private struct CommentsSectionView: View {
     @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
         false
+    @Environment(\.commentInlineReplyExpandThreshold) private var inlineReplyExpandThreshold
     @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     @Environment(\.videoDetailCommentsTrailingInset) private var commentsTrailingInset
     @Environment(\.videoDetailCommentsEmptyStateMinimumHeight) private var emptyStateMinimumHeight
     @ObservedObject var store: VideoDetailCommentsRenderStore
-    let style: CommentSectionStyle
     let actions: VideoDetailCommentsSectionActions
     @State private var measuredContainerWidth: CGFloat = 0
     var body: some View {
@@ -435,19 +428,28 @@ private struct CommentsSectionView: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(store.commentItems) { item in
                         CommentRow(
-                            item: item, style: style, likeButtonTrailingPadding: likeButtonTrailingPad,
+                            item: item, likeButtonTrailingPadding: likeButtonTrailingPad,
                             longPressActionsEnabled: longPressCommentActionsEnabled,
                             showReplies: { actions.showReplies(item.comment) },
                             showReplyInThread: { actions.showReply(item.comment, targetReply: $0) },
                             replyToComment: actions.replyToComment
                         ).equatable().padding(.horizontal, pad)
+                            .task(id: "\(item.id)-\(store.commentRefreshGeneration)-\(inlineReplyExpandThreshold)") {
+                                if CommentInlineReplyExpandPolicy.needsPreviewHydration(
+                                    embeddedReplyCount: item.display.replyPreviews.count,
+                                    visibleReplyCount: item.display.visibleReplyCount,
+                                    threshold: inlineReplyExpandThreshold)
+                                {
+                                    actions.hydrateReplyPreviews?(item.comment)
+                                }
+                            }
                         Divider().padding(.leading, pad + CommentRowMetrics.contentLeadingOffset).padding(
                             .trailing, pad)
                     }
                     loadMoreFooter.padding(.horizontal, pad).padding(.top, 8)
                 }
             }
-        }.background(style == .grouped ? VideoDetailTheme.surface : Color.clear).onGeometryChange(
+        }.onGeometryChange(
             for: CGFloat.self
         ) { proxy in
             proxy.size.width
@@ -532,7 +534,7 @@ struct VideoDetailLoadedCommentsContentPage: View {
     var onOpenCommentComposer: (() -> Void)? = nil
     var body: some View {
         CommentsSectionView(
-            store: viewModel.commentsRenderStore, style: .plain,
+            store: viewModel.commentsRenderStore,
             actions: .embedded(
                 viewModel: viewModel, onReply: onReply, onReplyInThread: onReplyInThread,
                 onComposeReply: onComposeReply, onOpenCommentComposer: onOpenCommentComposer)
@@ -584,7 +586,7 @@ struct VideoDetailLoadedCommentsContentPage: View {
             for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled)
         let interactionAccountScope = interactionAccount.accountMID.map(String.init) ?? "guest"
         VideoDetailCommentsTableViewHost(
-            store: store, actions: actions, style: .plain, horizontalPadding: context.standardHorizontalInset,
+            store: store, actions: actions, horizontalPadding: context.standardHorizontalInset,
             trailingPadding: context.effectiveTrailingHorizontalInset,
             ownerMID: viewModel.detail.owner?.mid, diagnosticsMetricsID: viewModel.detail.bvid,
             cellEnvironment: VideoDetailCommentsCellEnvironment(

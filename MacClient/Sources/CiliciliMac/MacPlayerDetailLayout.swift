@@ -20,7 +20,6 @@ struct MacPlayerDetailGeometry: Equatable {
     let split: Bool
 
     static let spacing: CGFloat = 16
-    static let backRowHeight = MacPlayerChromeMetrics.rowHeight + 8
 
     func separatorFrame(displayScale: CGFloat) -> CGRect {
         guard split, !comments.isEmpty else { return .zero }
@@ -61,10 +60,8 @@ enum MacPlayerChromeMetrics {
     // enclosing an already large 36-point label in another bordered button.
     static let rowHeight: CGFloat = PlayerNativeControlMetrics.desktop.controlHeight
     static let iconSize: CGFloat = PlayerNativeControlMetrics.desktop.iconSize
-    static let iconLabelSize: CGFloat = 18
     static let spacing: CGFloat = PlayerNativeControlMetrics.desktop.controlSpacing
     static let cornerRadius: CGFloat = 12
-    static let overlayMaxWidth: CGFloat = 860
 }
 
 @MainActor final class MacPlayerChromeVisibility: ObservableObject {
@@ -314,32 +311,8 @@ private struct MacDetailBackSwipeSurface: NSViewRepresentable {
     }
 }
 
-struct MacPlayerNativeGlassControl: ViewModifier {
-    var circle = true
-    var usesCircularFallback = false
-    var reduceTransparency = false
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(macOS 26, *), !reduceTransparency {
-            if circle {
-                content.controlSize(.regular).buttonStyle(.glass).buttonBorderShape(.circle)
-            } else {
-                content.controlSize(.regular).buttonStyle(.glass).buttonBorderShape(.capsule)
-            }
-        } else {
-            if circle && usesCircularFallback {
-                content.controlSize(.regular).buttonStyle(.bordered).buttonBorderShape(.circle)
-            } else {
-                content.controlSize(.regular).buttonStyle(.bordered).buttonBorderShape(.capsule)
-            }
-        }
-    }
-}
-
 struct MacPlayerGlassIcon: View {
     let symbol, title: String
-    var respectsReducedTransparency = false
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let action: () -> Void
     var body: some View {
         PlayerNativeGlassIconButton(systemName: symbol, accessibilityLabel: title,

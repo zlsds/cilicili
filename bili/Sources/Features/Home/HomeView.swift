@@ -88,16 +88,6 @@ nonisolated enum HomePageOption: String, CaseIterable, Hashable, Identifiable, C
         return allowsPortraitStream ? normalized : normalized.filter { $0 != .portraitStream }
     }
 
-    static func pagerFeedModes(from visibleOptions: [Self]) -> [HomeFeedMode] {
-        visibleOptions.compactMap { option in
-            switch option {
-            case .recommend: .recommend
-            case .popular: .popular
-            case .dailyPicks, .live, .portraitStream: nil
-            }
-        }
-    }
-
     static func pagerPages(from visibleOptions: [Self]) -> [HomePagerPage] {
         visibleOptions.compactMap { option in
             switch option {
@@ -343,12 +333,6 @@ struct HomeFeedLaunchConfiguration {
             await operation()
         }
     }
-    func cancelActiveSwitch() {
-        switchTask?.cancel()
-        switchTask = nil
-        switchToken &+= 1
-        isSwitchInFlight = false
-    }
     func openDetail(for video: VideoItem, onVideoSelect: ((VideoItem) -> Void)?, appendDetailPath: (VideoItem) -> Void)
     { if let onVideoSelect { onVideoSelect(video) } else { appendDetailPath(video) } }
     func openFirstDetailIfNeeded(
@@ -498,8 +482,7 @@ struct HomeView: View {
                                 actionStore: screenActionStore(for: mode),
                                 launchConfiguration: launchConfiguration,
                                 onSelectPage: nil,
-                                isAtHomeRoot: { detailPath.isEmpty && activeSelection == .feed(mode) },
-                                showsFloatingRefreshButton: false
+                                isAtHomeRoot: { detailPath.isEmpty && activeSelection == .feed(mode) }
                             )
                             .environment(\.feedChromeTitleState, chromeTitleState(for: mode))
                         case .dailyPicks:
@@ -528,8 +511,7 @@ struct HomeView: View {
                         HomeFeedScreenContent(
                             viewModel: activeViewModel, detailPath: $detailPath, actionStore: activeActionStore,
                             launchConfiguration: launchConfiguration, onSelectPage: selectPage,
-                            isAtHomeRoot: { isFeedPage && detailPath.isEmpty },
-                            showsFloatingRefreshButton: false
+                            isAtHomeRoot: { isFeedPage && detailPath.isEmpty }
                         )
                         .environment(\.feedChromeTitleState, activeTitleState)
                     }
@@ -639,7 +621,6 @@ struct HomeFeedScreenContent: View {
     let launchConfiguration: HomeFeedLaunchConfiguration
     var onSelectPage: ((HomePageSelection) -> Void)? = nil
     var isAtHomeRoot: () -> Bool = { true }
-    var showsFloatingRefreshButton = true
     @State private var viewportState = HomeFeedViewportState()
     private var effectiveLayout: HomeFeedLayout {
         let configuredLayout = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).homeFeedLayout
@@ -770,20 +751,7 @@ struct HomeFeedScreenContent: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity).onChange(of: prefetchIdentity, initial: true) { _, _ in
             viewModel.updateImagePrefetchProfile(prefetchProfile)
         }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }
-            .overlay(alignment: .bottomTrailing) {
-                if showsFloatingRefreshButton
-                    && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(
-                        userInterfaceIdiom: idiom, placement: HomePadRefreshButtonPlacement.stored())
-                {
-                    let isCompactWidth = horizontalSizeClass == .compact
-                    HomeFloatingRefreshOverlayButton(
-                        viewModel: viewModel,
-                        scrollActions: actionStore.scroll
-                    )
-                    .padding(.trailing, isCompactWidth ? 16 : 24)
-                    .padding(.bottom, isCompactWidth ? 16 : 24)
-                }
-            }.task(id: isPagerPagePrepared) {
+            .task(id: isPagerPagePrepared) {
                 guard isPagerPagePrepared else { return }
                 runtimeSettings.bind(dependencies.libraryStore)
                 await viewModel.loadInitial()
@@ -799,39 +767,27 @@ struct HomeFeedScreenContent: View {
                     launch: launchConfiguration, detailPathIsEmpty: detailPath.isEmpty, videos: viewModel.videos,
                     appendDetailPath: { detailPath.append($0) })
             }.navigationBarTitleDisplayMode(.inline).onAppear {
-                if isPagerPageActive {
-                    StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
-                    if detailPath.isEmpty {
-                        actionStore.preload.resumeVisiblePreloadIfNeeded(
-                            context: HomeFeedPreloadContext.current(from: dependencies))
-                    } else {
-                        actionStore.preload.pauseVisiblePreload()
-                    }
-                } else {
-                    actionStore.preload.pauseVisiblePreload()
-                }
+                syncVisiblePreload(isActive: isPagerPageActive, marksInteractive: true)
             }.onDisappear {
                 actionStore.preload.pauseVisiblePreload()
             }.onChange(of: isPagerPageActive) { _, isActive in
-                if isActive {
-                    StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
-                    if detailPath.isEmpty {
-                        actionStore.preload.resumeVisiblePreloadIfNeeded(
-                            context: HomeFeedPreloadContext.current(from: dependencies))
-                    } else {
-                        actionStore.preload.pauseVisiblePreload()
-                    }
-                } else {
-                    actionStore.preload.pauseVisiblePreload()
-                }
-            }.onChange(of: detailPath.isEmpty) { _, isEmpty in
-                if isEmpty && isPagerPageActive {
-                    actionStore.preload.resumeVisiblePreloadIfNeeded(
-                        context: HomeFeedPreloadContext.current(from: dependencies))
-                } else {
-                    actionStore.preload.pauseVisiblePreload()
-                }
+                syncVisiblePreload(isActive: isActive, marksInteractive: true)
+            }.onChange(of: detailPath.isEmpty) { _, _ in
+                syncVisiblePreload(isActive: isPagerPageActive, marksInteractive: false)
             }
+    }
+    private func syncVisiblePreload(isActive: Bool, marksInteractive: Bool) {
+        if isActive {
+            if marksInteractive { StageOneBaselineMetricsStore.shared.markHomeFirstInteractive() }
+            if detailPath.isEmpty {
+                actionStore.preload.resumeVisiblePreloadIfNeeded(
+                    context: HomeFeedPreloadContext.current(from: dependencies))
+            } else {
+                actionStore.preload.pauseVisiblePreload()
+            }
+        } else {
+            actionStore.preload.pauseVisiblePreload()
+        }
     }
     private var topBannerOverlay: some View {
         let bannerTransition: AnyTransition =
@@ -903,7 +859,6 @@ struct HomeRecommendationFeedbackNoticeView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.appThemeTintColor) private var appTintColor
-    @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     let notice: HomeRecommendationFeedbackNotice
     var isUndoing = false
     var onUndo: (() -> Void)? = nil
@@ -938,17 +893,6 @@ struct HomeRecommendationFeedbackNoticeView: View {
                     }
                 }.padding(.leading, 14).padding(.trailing, onUndo == nil ? 14 : 6)
                     .frame(minHeight: HomeTopBannerPresentationPolicy.minimumHitHeight)
-                    .background {
-                        if forcesOpaqueSurface {
-                            Capsule().fill(Color(.secondarySystemGroupedBackground))
-                        }
-                    }
-                    .biliGlassEffect(interactive: true, in: Capsule())
-                    .overlay {
-                        if forcesOpaqueSurface {
-                            Capsule().strokeBorder(Color(.separator).opacity(0.5), lineWidth: 1)
-                        }
-                    }
                     .accessibilityElement(children: .contain).accessibilityLabel(message)
                     .accessibilityAction(named: Text("关闭提示")) { onDismiss?() }
             case .failure(let message):
@@ -963,22 +907,23 @@ struct HomeRecommendationFeedbackNoticeView: View {
                             .accessibilityHidden(true)
                     }.padding(.horizontal, 14).padding(.vertical, 10)
                         .frame(minHeight: HomeTopBannerPresentationPolicy.minimumHitHeight)
-                        .background {
-                            if forcesOpaqueSurface {
-                                Capsule().fill(Color(.secondarySystemGroupedBackground))
-                            }
-                        }
-                        .biliGlassEffect(interactive: true, in: Capsule())
-                        .overlay {
-                            if forcesOpaqueSurface {
-                                Capsule().strokeBorder(Color(.separator).opacity(0.5), lineWidth: 1)
-                            }
-                        }
                         .contentShape(Capsule())
                 }.buttonStyle(.plain).accessibilityLabel(message).accessibilityHint("轻点关闭提示")
                     .accessibilityAction(named: Text("关闭提示")) { onDismiss?() }
             }
-        }.padding(.top, 10).padding(.horizontal, 16)
+        }
+        .background {
+            if forcesOpaqueSurface {
+                Capsule().fill(Color(.secondarySystemGroupedBackground))
+            }
+        }
+        .biliGlassEffect(interactive: true, in: Capsule())
+        .overlay {
+            if forcesOpaqueSurface {
+                Capsule().strokeBorder(Color(.separator).opacity(0.5), lineWidth: 1)
+            }
+        }
+        .padding(.top, 10).padding(.horizontal, 16)
     }
 }
 

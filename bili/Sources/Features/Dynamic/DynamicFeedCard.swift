@@ -428,18 +428,10 @@ private struct DynamicDetailView: View {
                 ).padding(.bottom, 10)
                 detailMetaFooter.padding(.horizontal, inset).padding(.bottom, 14)
                 CommentSheetSectionBand()
-                DynamicCommentsSheetContent(
-                    viewModel: commentsViewModel, highlightedCommentID: nil,
-                    selectSort: { sort in Task { await commentsViewModel.selectSort(sort) } },
-                    showReplies: {
-                        replySheetPresentation = DynamicCommentRepliesSheetPresentation(
-                            rootComment: $0, initialReplyID: nil)
-                    },
-                    showReplyInThread: { root, reply in
-                        replySheetPresentation = DynamicCommentRepliesSheetPresentation.thread(root: root, reply: reply)
-                    }, contentHorizontalPadding: inset, showsInlineComposer: false,
-                    openCommentComposer: { richCommentComposerTarget = .dynamic },
-                    replyToComment: { root, parent in richCommentComposerTarget = .reply(root: root, parent: parent) }
+                DynamicInlineCommentsSectionView(
+                    viewModel: commentsViewModel, contentHorizontalPadding: inset,
+                    replySheetPresentation: $replySheetPresentation,
+                    richCommentComposerTarget: $richCommentComposerTarget
                 ).padding(.top, 10).accessibilityIdentifier("dynamic.detail.inlineComments")
             }.adaptiveReadableWidth().padding(.trailing, viewportGeometry?.trailingChromeClearance ?? 0)
         }.duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().accessibilityIdentifier("dynamic.detail.scroll").scrollIndicators(
@@ -1194,5 +1186,27 @@ struct DynamicFeedActionBar: View {
         } else {
             withAnimation(.snappy(duration: 0.18)) { actionMessage = nil }
         }
+    }
+}
+
+struct DynamicInlineCommentsSectionView: View {
+    @ObservedObject var viewModel: DynamicCommentsViewModel
+    let contentHorizontalPadding: CGFloat
+    @Binding var replySheetPresentation: DynamicCommentRepliesSheetPresentation?
+    @Binding var richCommentComposerTarget: DynamicCommentComposerTarget?
+    var body: some View {
+        DynamicCommentsSheetContent(
+            viewModel: viewModel, highlightedCommentID: nil,
+            selectSort: { sort in Task { await viewModel.selectSort(sort) } },
+            showReplies: {
+                replySheetPresentation = DynamicCommentRepliesSheetPresentation(
+                    rootComment: $0, initialReplyID: nil)
+            },
+            showReplyInThread: { root, reply in
+                replySheetPresentation = DynamicCommentRepliesSheetPresentation.thread(root: root, reply: reply)
+            },
+            contentHorizontalPadding: contentHorizontalPadding, showsInlineComposer: false,
+            openCommentComposer: { richCommentComposerTarget = .dynamic },
+            replyToComment: { root, parent in richCommentComposerTarget = .reply(root: root, parent: parent) })
     }
 }

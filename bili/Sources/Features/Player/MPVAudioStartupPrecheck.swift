@@ -111,22 +111,12 @@ nonisolated enum MPVAudioStartupPrecheck {
     static var strictReadyAudioHandoffEnabled:Bool {
         productionReadyAudioHandoffEnabled || experimentalSingleOpenAudioEnabled
     }
-    static func readyAudioHandoffPolicy(production:Bool,debugOptIn:Bool)->Bool {
-        production || debugOptIn
-    }
     static var readyAudioHandoffEnabled:Bool {
-        readyAudioHandoffPolicy(production:productionReadyAudioHandoffEnabled,
-            debugOptIn:experimentalAudioLateReadyHandoffEnabled || experimentalSingleOpenAudioEnabled)
+        productionReadyAudioHandoffEnabled || experimentalAudioLateReadyHandoffEnabled || experimentalSingleOpenAudioEnabled
     }
 
-    /// Proof producer only. Disabled when single-open audio owns the route.
-    static var experimentalPrefixRetentionEnabled:Bool {
-        #if DEBUG
-        return !experimentalSingleOpenAudioEnabled && (readyAudioHandoffEnabled || UserDefaults.standard.bool(forKey:"experimentalAudioPrefixRetention"))
-        #else
-        return !experimentalSingleOpenAudioEnabled && productionReadyAudioHandoffEnabled
-        #endif
-    }
+    /// Retired prefix-retention flag kept as false for Mac debug telemetry compatibility.
+    static var experimentalPrefixRetentionEnabled:Bool { false }
 
     /// C1: explicit proof-only experiment; native still gets original direct
     /// audio. Two independent flags prevent accidental live integration.
@@ -258,9 +248,6 @@ nonisolated enum MPVAudioStartupPrecheck {
                 guard complete[payload.source] != nil else{return(nil,.missingCompletion)}
                 return(payload,.verifiedWinner)
             }
-        }
-        func takeVerifiedPrefix(winner:String?,scopeIsCurrent:Bool)->SharedBoundedPrefixProbe.VerifiedPayload? {
-            takeVerifiedPrefixResult(winner:winner,scopeIsCurrent:scopeIsCurrent).payload
         }
         func record(_ url: URL, at: ContinuousClock.Instant = ContinuousClock.now) {
             guard !Task.isCancelled else { return }
@@ -990,10 +977,9 @@ nonisolated enum MPVAudioStartupPrecheck {
                     let cont = continuation
                     continuation = nil
 
-                    if let evidence = firstByteEvidence,
+                    if firstByteEvidence != nil,
                        sameTrackBackupURLs.contains(url)
                     {
-                        _ = evidence
                         let existingBackup = verifiedBackupCandidateLocked(excluding: index, winnerURL: url)
                         let eligibleInFlight = Set(inFlightURLs.compactMap { offset, candidate -> Int? in
                             guard offset != index,

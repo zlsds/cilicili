@@ -1334,11 +1334,6 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         }
         liveDanmakuRenderStore.prependHistoryItems(items, retainingLimit: 240)
     }
-    func handleLiveDanmakuDiagnosticEvent(_ event: LiveDanmakuDiagnosticEvent) {
-        liveDanmakuDiagnosticsDraft.apply(event)
-        liveDanmakuRenderStore.updateConnectionState(
-            phase: liveDanmakuDiagnosticsDraft.phase, error: liveDanmakuDiagnosticsDraft.lastError)
-    }
     func handleLiveDanmakuDiagnosticEvents(_ events: [LiveDanmakuDiagnosticEvent]) {
         guard !events.isEmpty else { return }
         for event in events { liveDanmakuDiagnosticsDraft.apply(event) }

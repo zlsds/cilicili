@@ -258,9 +258,11 @@ nonisolated final class BiliFirstPartyZoneLookup:@unchecked Sendable {
             return decode(payload)
         }catch{return .transient}
     }
+    #if DEBUG
     /// Read-only lifecycle evidence, useful for deterministic offline tests.
     var refreshInFlight:Bool {lock.withLock{flight != nil}}
     var refreshDeniedForProcess:Bool {lock.withLock{deniedForProcess}}
+    #endif
     /// No stale or untrusted old generation may be used as a geographic hint.
     func cachedProfile(scope:PlaybackCDNRouteHealthScope)->BiliFirstPartyZoneProfile? {
         guard scopeProvider()==scope else{return nil}
@@ -396,11 +398,6 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             try container.decodeIfPresent([String: String].self, forKey: .stickyPrimaryByScope) ?? [:]
     }
 
-    mutating func record(_ sample: PlaybackCDNRouteHealthSample, now: Date = Date()) {
-        record(
-            sample, scope: PlaybackCDNRouteHealthScope(networkClass: sample.networkClass), now: now)
-    }
-
     mutating func record(
         _ sample: PlaybackCDNRouteHealthSample, scope: PlaybackCDNRouteHealthScope, now: Date = Date(),
         cleanRegionalProofURL:URL?=nil
@@ -475,10 +472,6 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             carrier:carriers.count==1 ? carriers.first:nil))
     }
 
-    func summary(host rawHost: String?, networkClass: String, now: Date = Date()) -> PlaybackCDNRouteHealthSummary {
-        summary(host: rawHost, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
-    }
-
     func summary(host rawHost: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date())
         -> PlaybackCDNRouteHealthSummary
     {
@@ -524,14 +517,6 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             slowStartups: slowStartups, bufferingEvents: bufferingEvents, recentBufferingEvents: recentBuffering,
             averageStartupMilliseconds: averageStartup, score: score, isDegraded: isDegraded,
             isTrustedCandidate: recentCandidates.count >= Self.minimumCandidateSamples,totalFailures: failures)
-    }
-
-    mutating func orderedURLs(
-        _ candidates: [URL], fallbackOrder: [URL]? = nil, networkClass: String, now: Date = Date()
-    ) -> [URL] {
-        orderedURLs(
-            candidates, fallbackOrder: fallbackOrder,
-            scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
     }
 
     mutating func orderedURLs(
@@ -590,10 +575,6 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             stickyPrimaryByScope.removeValue(forKey: scope.key)
         }
         return base
-    }
-
-    func hasTrustedEvidence(_ candidates: [URL], networkClass: String, now: Date = Date()) -> Bool {
-        hasTrustedEvidence(candidates, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
     }
 
     func hasTrustedEvidence(_ candidates: [URL], scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
@@ -675,10 +656,6 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         }
         .prefix(limit)
         .compactMap { URL(string: "https://\($0.host)/") }
-    }
-
-    func hasRecovered(host rawHost: String?, networkClass: String, now: Date = Date()) -> Bool {
-        hasRecovered(host: rawHost, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
     }
 
     func hasRecovered(host rawHost: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
@@ -857,16 +834,6 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
     }
 
     func record(
-        url: URL?, networkClass: String, succeeded: Bool, isStartup: Bool = false, slowStartup: Bool = false,
-        buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
-    ) {
-        record(
-            url: url, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), succeeded: succeeded,
-            isStartup: isStartup, slowStartup: slowStartup, buffered: buffered,
-            startupMilliseconds: startupMilliseconds, now: now)
-    }
-
-    func record(
         url: URL?, scope: PlaybackCDNRouteHealthScope, succeeded: Bool, isStartup: Bool = false,
         slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil,
         nativeVideoLegToFirstObservedBodyMilliseconds: Int? = nil, now: Date = Date()
@@ -877,16 +844,6 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
             buffered: buffered, startupMilliseconds: startupMilliseconds,
             nativeVideoLegToFirstObservedBodyMilliseconds: nativeVideoLegToFirstObservedBodyMilliseconds, now: now,
             cleanRegionalProofURL:url)
-    }
-
-    func record(
-        host: String?, networkClass: String, succeeded: Bool, isStartup: Bool = false, slowStartup: Bool = false,
-        buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
-    ) {
-        record(
-            host: host, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), succeeded: succeeded,
-            isStartup: isStartup, slowStartup: slowStartup, buffered: buffered,
-            startupMilliseconds: startupMilliseconds, now: now)
     }
 
     func record(
@@ -927,23 +884,11 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         }
     }
 
-    func summary(host: String?, networkClass: String, now: Date = Date()) -> PlaybackCDNRouteHealthSummary {
-        summary(host: host, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
-    }
-
     func summary(host: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date())
         -> PlaybackCDNRouteHealthSummary
     {
         loadStoreIfNeeded()
         return lock.withLock { model.summary(host: host, scope: scope, now: now) }
-    }
-
-    func orderedURLs(
-        _ candidates: [URL], fallbackOrder: [URL]? = nil, networkClass: String, now: Date = Date()
-    ) -> [URL] {
-        orderedURLs(
-            candidates, fallbackOrder: fallbackOrder,
-            scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
     }
 
     func orderedURLs(
@@ -953,10 +898,6 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         return lock.withLock {
             model.orderedURLs(candidates, fallbackOrder: fallbackOrder, scope: scope, now: now)
         }
-    }
-
-    func hasTrustedEvidence(_ candidates: [URL], networkClass: String, now: Date = Date()) -> Bool {
-        hasTrustedEvidence(candidates, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
     }
 
     func hasTrustedEvidence(_ candidates: [URL], scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
@@ -1235,54 +1176,43 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
         }
     }
 
-    func avoidedHosts(
-        scope: PlaybackCDNRouteHealthScope = .current(),
-        now: Date = Date()
+    private func hosts(
+        scope: PlaybackCDNRouteHealthScope,
+        now: Date,
+        where predicate: (Entry) -> Bool
     ) -> Set<String> {
         guard !scope.isUnknown else { return [] }
         return lock.withLock {
             guard scope.networkGeneration >= highestGeneration else { return [] }
             var result = Set<String>()
             for (key, entry) in entries
-            where entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration && entry.expiresAt > now {
+            where entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration
+                && entry.expiresAt > now && predicate(entry) {
                 result.insert(key.host)
             }
             return result
         }
+    }
+
+    func avoidedHosts(
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        now: Date = Date()
+    ) -> Set<String> {
+        hosts(scope: scope, now: now) { _ in true }
     }
 
     func confirmedTransportFailedHosts(
         scope: PlaybackCDNRouteHealthScope = .current(),
         now: Date = Date()
     ) -> Set<String> {
-        guard !scope.isUnknown else { return [] }
-        return lock.withLock {
-            guard scope.networkGeneration >= highestGeneration else { return [] }
-            var result = Set<String>()
-            for (key, entry) in entries
-            where entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration
-                && entry.expiresAt > now && (entry.confirmedExpiresAt.map { $0 > now } ?? false) {
-                result.insert(key.host)
-            }
-            return result
-        }
+        hosts(scope: scope, now: now) { $0.confirmedExpiresAt.map { $0 > now } ?? false }
     }
 
     func softAvoidedHosts(
         scope: PlaybackCDNRouteHealthScope = .current(),
         now: Date = Date()
     ) -> Set<String> {
-        guard !scope.isUnknown else { return [] }
-        return lock.withLock {
-            guard scope.networkGeneration >= highestGeneration else { return [] }
-            var result = Set<String>()
-            for (key, entry) in entries
-            where entry.scope == scope && entry.scope.networkGeneration == scope.networkGeneration
-                && entry.expiresAt > now && !(entry.confirmedExpiresAt.map { $0 > now } ?? false) {
-                result.insert(key.host)
-            }
-            return result
-        }
+        hosts(scope: scope, now: now) { !($0.confirmedExpiresAt.map { $0 > now } ?? false) }
     }
 
     func resetForTesting() {

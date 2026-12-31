@@ -992,9 +992,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
             if requestRevision == loadRequestRevision { cachedInitialRefreshTask = nil }
         }
     }
-    func loadTopUploaderStripIfNeeded() {
-        if topUploaderStripItems.isEmpty, !isTopUploaderStripLoading { refreshTopUploaderStrip() }
-    }
     func refreshTopUploaderStrip() {
         guard feedKind == .all, (query.hostMID ?? 0) <= 0, lifecycleCoordinator.isLoggedIn else { return }
         isTopUploaderStripLoading = true

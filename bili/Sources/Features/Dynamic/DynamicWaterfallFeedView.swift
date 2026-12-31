@@ -8,7 +8,6 @@ nonisolated enum DynamicWaterfallCardPresentationPolicy {
     /// Invisible vertical hit-area expansion around compact footer controls so tapping remains effortless
     /// while keeping visual spacing identical to Home's bordered adaptive card (`5pt` gap + `10pt` bottom inset).
     static let footerTapVerticalExpansion: CGFloat = 10
-    static let usesMicroCapsuleCoverBadges = true
     static let usesDotAndTextLiveBadge = true
 
     static func cardAccessibilityLabel(

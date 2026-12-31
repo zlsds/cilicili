@@ -276,7 +276,6 @@ extension UIApplication {
 @MainActor final class VideoDetailViewModel: ObservableObject {
     static let danmakuSegmentDuration: TimeInterval = 6 * 60
     nonisolated static let relatedRecommendationsLimit = 6
-    nonisolated static let minimumExpandedRelatedCount = relatedRecommendationsLimit
     static let qualitySwitchWarmupTimeout: TimeInterval = 1.15
     static let hlsRenditionPrebuildDelayNanoseconds: UInt64 = 850_000_000
     static let hlsRenditionPrebuildStepNanoseconds: UInt64 = 360_000_000
@@ -285,7 +284,6 @@ extension UIApplication {
     static let playbackTransitionFadeDurationNanoseconds: UInt64 = 280_000_000
     static let playbackTransitionMaximumRetainNanoseconds: UInt64 = 6_000_000_000
     static let playbackRecoveryReloadAttemptLimit = SharedPlaybackRefreshPolicy.playURLAttemptLimit
-    static let renderStoreSyncCoalescingDelayNanoseconds: UInt64 = 16_000_000
     @Published var detail: VideoItem {
         didSet {
             if oldValue.bvid != detail.bvid {
@@ -1031,14 +1029,18 @@ extension UIApplication {
                     guard let context = player.referencePlaybackContext, context.receipt === macReferenceReceipt else { return false }
                     return context.owns(ownerID: player.referencePlaybackOwnerID)
                 } == true
-            if !didRelinquishReferenceToMini && !keepsSuspendedReference {
-                macReferenceReceipt?.retire()
-                activeMacReferencePending?.retire()
-                playbackOptions.macReferencePending?.retire()
+            if !keepsSuspendedReference {
+                retireReferenceOwnershipIfNotRelinquished()
             }
             referenceContentSwitchTask?.cancel()
             clearPendingReferencePortraitStandby()
         } }
+    }
+    func retireReferenceOwnershipIfNotRelinquished() {
+        guard !didRelinquishReferenceToMini else { return }
+        macReferenceReceipt?.retire()
+        activeMacReferencePending?.retire()
+        playbackOptions.macReferencePending?.retire()
     }
     var isPlaybackTerminatedForNavigation = false
     var isPlaybackStopPending = false
@@ -1214,11 +1216,7 @@ extension UIApplication {
         danmakuSegmentTasks.values.forEach { $0.cancel() }
         Self.cancelMediaWarmupsPreservingCache()
     }
-    var playURLLoadTimeoutNanoseconds: UInt64 {
-        PlaybackEnvironment.current.shouldPreferConservativePlayback ? 3_800_000_000 : 4_800_000_000
-    }
     var hasMoreComments: Bool { !commentsEnd }
-    var shouldUseCompactRelatedArtwork: Bool { PlaybackEnvironment.current.shouldPreferConservativePlayback }
     var shouldShowEmptyCommentsState: Bool {
         guard didCompleteInitialCommentLoad, comments.isEmpty, commentState == .loaded else { return false }
         return detail.stat?.reply.map { $0 == 0 && commentsEnd } ?? commentsEnd

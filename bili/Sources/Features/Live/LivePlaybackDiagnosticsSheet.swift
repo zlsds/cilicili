@@ -1182,40 +1182,6 @@ nonisolated enum LiveStreamCandidateFastProber {
         }
     }
 
-    static func verifyCandidatePrefix(
-        _ candidate: LiveStreamURLCandidate,
-        headers: [String: String],
-        session: URLSession,
-        budgetNanoseconds: UInt64 = LivePlaybackPolicy.cachedWinnerVerificationBudgetNanoseconds,
-        requestTimeout: TimeInterval = LivePlaybackPolicy.cachedWinnerVerificationTimeoutSeconds
-    ) async -> CachedWinnerVerificationStatus {
-        let coordinator = ProbeRaceCoordinator(probeCount: 1)
-        let race = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                coordinator.install(continuation)
-                let task = Task.detached(priority: .userInitiated) {
-                    let event = await probePrefixEvent(
-                        index: 0, candidate: candidate, headers: headers,
-                        session: session, requestTimeout: requestTimeout)
-                    coordinator.record(event)
-                }
-                coordinator.register(task)
-                let budgetTask = Task.detached(priority: .userInitiated) {
-                    do {
-                        try await Task.sleep(nanoseconds: budgetNanoseconds)
-                        coordinator.record(.budgetExpired)
-                    } catch {}
-                }
-                coordinator.register(budgetTask)
-            }
-        } onCancel: {
-            coordinator.cancelAll()
-        }
-        if race.winnerIndex == 0 { return .healthy }
-        if race.failedIndices.contains(0) { return .failed }
-        return .timedOut
-    }
-
     static func selectFastestCandidates(
         _ candidates: [LiveStreamURLCandidate],
         headers: [String: String],

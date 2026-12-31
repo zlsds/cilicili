@@ -136,11 +136,9 @@ import UIKit
         contentHost.view.backgroundColor = .clear
         loadingHost.view.backgroundColor = .clear
         loadingHost.view.isOpaque = false
-        if #available(iOS 16.4, *) {
-            backdropHost.safeAreaRegions = []
-            contentHost.safeAreaRegions = []
-            loadingHost.safeAreaRegions = []
-        }
+        backdropHost.safeAreaRegions = []
+        contentHost.safeAreaRegions = []
+        loadingHost.safeAreaRegions = []
         mountChildHost(backdropHost, in: view)
         view.addSubview(statusBarBackdropView)
         mountChildHost(contentHost, in: view)
@@ -788,10 +786,8 @@ import UIKit
         pendingRotationGeneration = generation
         rotationRecoveryNotBefore = CACurrentMediaTime() + PlaybackDetailRotationTiming.recoverySettleDelay
         let displayLink = CADisplayLink(target: self, selector: #selector(runPendingRotationRecovery(_:)))
-        if #available(iOS 15.0, *) {
-            let maxFPS = Float(max(view.window?.windowScene?.screen.maximumFramesPerSecond ?? 60, 60))
-            displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: maxFPS, preferred: maxFPS)
-        }
+        let maxFPS = Float(max(view.window?.windowScene?.screen.maximumFramesPerSecond ?? 60, 60))
+        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: maxFPS, preferred: maxFPS)
         displayLink.add(to: .main, forMode: .common)
         rotationRecoveryDisplayLink = displayLink
     }

@@ -169,10 +169,6 @@ nonisolated struct VideoDetailRotationRequestCoalescer {
 
 nonisolated struct VideoDetailRotationPolicy: Equatable {
     func hidesContentHost(duringTransitionToLandscape _: Bool) -> Bool { false }
-    var publishesContentLayoutDuringSystemTransition: Bool { false }
-    var hidesPlaybackControlsDuringSystemTransition: Bool { true }
-    func usesPrewarmedFastRecovery(hasPrewarmedRotationChrome: Bool) -> Bool { hasPrewarmedRotationChrome }
-    func restoresPortraitAfterResolvingPortraitVideo(isCurrentlyLandscape: Bool) -> Bool { isCurrentlyLandscape }
     func preferredLandscapeInterfaceOrientation(
         currentInterfaceOrientation: UIInterfaceOrientation?, deviceOrientation: UIDeviceOrientation
     ) -> UIInterfaceOrientationMask {
@@ -554,7 +550,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
     @Published private(set) var videoAspectRatio: CGFloat
     @Published private(set) var currentPlayerHeight: CGFloat?
     private(set) var lastScrollOffset: CGFloat = 0
-    @Published private(set) var isCollapsedChromeActive = false
     @Published private(set) var isPlaybackActiveSnapshot = false
     @Published private(set) var isBareSurfaceTransitionActive = false
     @Published private(set) var retainsChromeDuringBareSurfaceTransition = false
@@ -840,7 +835,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             targetMode == .compactStacked && !isFullscreenLayoutActive
             && needsInitialPortraitStandardAspectCollapse && prefersPortraitStandardAspectByDefault
         if targetMode == .compactStacked {
-            if isPlaybackActiveForLayout {
+            if isPlaybackActiveSnapshot {
                 if isInteractiveScrollCollapseActive {
                     let resolvedOffset: CGFloat
                     if appliesPendingInitialPortraitCollapse {
@@ -869,7 +864,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         let layout = VideoDetailShellLayout.resolve(
             bounds: CGRect(origin: .zero, size: size), safeAreaTop: safeAreaTop, safeAreaBottom: safeAreaBottom,
             safeAreaLeading: safeAreaLeading, safeAreaTrailing: safeAreaTrailing, videoAspectRatio: videoAspectRatio,
-            currentPlayerHeight: effectivePlayerHeight, isPlaybackActive: isPlaybackActiveForLayout,
+            currentPlayerHeight: effectivePlayerHeight, isPlaybackActive: isPlaybackActiveSnapshot,
             isLandscape: effectiveIsLandscape,
             isPortraitFullscreen: effectiveIsPortraitFullscreen,
             fullscreenContentFrameSize: lastEmbeddedContentSize, horizontalSizeClass: horizontalSizeClass)
@@ -1069,7 +1064,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 pendingInteractiveTabOffset = 0
                 visitedContentTabs.insert(tab)
                 lastScrollOffset = max(scrollOffsets[tab] ?? 0, 0)
-                updateCollapsedChrome(bounds: bounds)
                 return
             }
             let targetOffset: CGFloat
@@ -1085,7 +1079,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             visitedContentTabs.insert(tab)
             let preservedOffset = max(scrollOffsets[tab] ?? 0, 0)
             lastScrollOffset = preservedOffset
-            updateCollapsedChrome(bounds: bounds)
             return
         }
         if visitedContentTabs.contains(tab) {
@@ -1097,7 +1090,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     applyPlayerHeight(forOffset: preservedOffset, bounds: bounds)
                 }
                 contentState.requestScrollAdjustment(tab: tab, offset: preservedOffset)
-                updateCollapsedChrome(bounds: bounds)
             }
             return
         }
@@ -1142,7 +1134,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         pendingInteractiveTab = tab
         pendingInteractiveTabOffset = targetOffset
         setInteractiveScrollOffset(targetOffset, for: tab)
-        updateCollapsedChrome(bounds: bounds)
         return targetOffset
     }
     func recordContentScrollOffset(
@@ -1170,9 +1161,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             lastScrollOffset = normalizedOffset
         }
     }
-    func recordInteractiveScrollOffset(
-        tab: VideoDetailContentTab, offset: CGFloat, selectedTab: VideoDetailContentTab, bounds: CGSize
-    ) { recordContentScrollOffset(tab: tab, offset: offset, selectedTab: selectedTab, bounds: bounds) }
     private func applyInteractiveScrollOffset(
         tab: VideoDetailContentTab, offset: CGFloat, selectedTab: VideoDetailContentTab, bounds: CGSize
     ) {
@@ -1192,7 +1180,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         setInteractiveScrollOffset(
             normalizedOffset, for: tab,
             updatesLayout: isInteractiveScrollCollapseActive && abs(previousHeight - nextHeight) > 0.5)
-        updateCollapsedChrome(bounds: bounds)
     }
     func handleInteractiveScrollPhase(
         tab: VideoDetailContentTab, phase: ScrollPhase, selectedTab: VideoDetailContentTab
@@ -1204,9 +1191,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             pendingInteractiveTabOffset = 0
         }
     }
-    func updateCollapsedChrome(bounds _: CGSize) { if isCollapsedChromeActive { isCollapsedChromeActive = false } }
-    private var isPlaybackActive: Bool { isPlaybackActiveSnapshot }
-    private var isPlaybackActiveForLayout: Bool { isPlaybackActive }
     private func bind() {
         viewModel.$detail.dropFirst().receive(on: RunLoop.main).sink { [weak self] detail in
             guard let self else { return }
@@ -1446,12 +1430,12 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     private func minimumPlayerHeight(forWidth width: CGFloat) -> CGFloat {
         VideoDetailShellLayout.minimumPlayerHeight(
-            forWidth: width, isPlaybackActive: isPlaybackActiveForLayout, videoAspectRatio: videoAspectRatio)
+            forWidth: width, isPlaybackActive: isPlaybackActiveSnapshot, videoAspectRatio: videoAspectRatio)
     }
     private func resolvedPlayerHeight(bounds: CGSize) -> CGFloat {
         VideoDetailShellLayout.resolvedPlayerHeight(
             bounds: bounds, videoAspectRatio: videoAspectRatio, currentPlayerHeight: currentPlayerHeight,
-            isPlaybackActive: isPlaybackActiveForLayout)
+            isPlaybackActive: isPlaybackActiveSnapshot)
     }
     func interactiveScrollContentMinimumPlayerHeight(forWidth _: CGFloat) -> CGFloat { 0 }
     private func bindSheetDriver() {
@@ -1516,7 +1500,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             let nextHeight = interactivePlayerHeight(forOffset: outerOffset, bounds: bounds)
             setInteractiveScrollOffset(
                 outerOffset, for: activeContentTab, updatesLayout: abs(previousHeight - nextHeight) > 0.5)
-            updateCollapsedChrome(bounds: bounds)
         }
     }
     private func commitPausedToolbarStateIfNeeded(
@@ -1623,7 +1606,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if updatesLayout { objectWillChange.send() }
         interactiveScrollOffset = normalizedOffset
     }
+    #if DEBUG
     func updatePlaybackActivityForTesting(_ isActive: Bool) { updatePlaybackActivity(isActive) }
+    #endif
     private func updatePlaybackActivity(_ isActive: Bool) {
         let wasInteractive = isInteractiveScrollCollapseActive
         guard isPlaybackActiveSnapshot != isActive else { return }
@@ -1975,7 +1960,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.appContentColorScheme) private var appContentColorScheme
     @Environment(\.colorScheme) private var inheritedColorScheme
-    @Environment(\.appThemeTintColor) private var appTintColor
     let viewModel: VideoDetailViewModel
     @ObservedObject var model: VideoDetailSwiftUIContainerModel
     @ObservedObject var runtimeSettings: VideoDetailRuntimeSettingsStore
@@ -2190,9 +2174,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             }.frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading).onAppear {
                 if layout.contentFrame.height > 0 || layout.playerFrame.height > 0 {
                     model.scheduleLayoutSynchronization(layout)
-                }
-                DispatchQueue.main.async {
-                    model.updateCollapsedChrome(bounds: stageBounds)
                 }
             }
         }.environment(
@@ -2774,7 +2755,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     @objc private func handleKeyboardTogglePlayPause() {
         guard canExecuteHardwareKeyboardShortcut(), let player = viewModel.stablePlayerViewModel else { return }
-        if player.isPlaying { player.pause() } else { player.play() }
+        if player.isPlaying { player.pause(source: "keyboard") } else { player.play() }
     }
     @objc private func handleKeyboardSeekBackward() {
         guard canExecuteHardwareKeyboardShortcut(), let player = viewModel.stablePlayerViewModel else { return }

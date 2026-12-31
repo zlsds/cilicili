@@ -180,10 +180,6 @@ nonisolated extension DynamicPortalData {
         Task { await loadInitialIfNeeded() }
     }
 
-    func triggerRefresh() {
-        Task { await refresh() }
-    }
-
     func triggerLoadMore() {
         Task { await loadMore() }
     }

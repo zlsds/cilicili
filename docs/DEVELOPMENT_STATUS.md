@@ -2,6 +2,19 @@
 
 更新于 2027-01-01（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2027-01-01 · `2.2.3 (1183)` 后台音频/杜比 ETag、评论与简介体验、全屏与架构瘦身合入
+
+- **已实现**。
+  - **播放稳定性与后台蓝牙音频**：`PlaybackAudioSession` 支持 400ms 宽限期复用与停用在途排队预热，MPV 非同步停止改走宽限停用，路由监听脱主线程初始化；杜比/强 ETag 主源首字节失配时直接中止 Pass 1 并进入 Pass 2 重锚定；`MPVStandbyPictureInPictureAnchor` 占位 `AVPlayer` 设为静音，并为 `PlayerStateViewModel.pause`/`togglePlayback` 全部前台入口补充调用来源日志；补齐覆盖返回后真退出、析构与深栈驱逐的 `retireReferenceOwnershipIfNotRelinquished()`。
+  - **评论与简介体验**：双端评论刷新重置 `replyPreviewHydrator`（默认队列容量 32）并递增刷新代数以重补水可见行，`CommentLikeStateStore.removeOverride` 广播回滚且不再锁死旧计数，`CommentLikeButton` 复用隔离，`DynamicCommentsViewModel` 修复空结果/全过滤刷新残留；iOS/Mac 简介支持在默认展开下手动收起、扩大点击热区并修正 Mac 第 3 行提前截断；新增 `BiliTextWrappingPolicy` 保护 `600+页`/`12.5 MB` 等数字+单位短语且不改写复制原文。
+  - **播放器与页面布局**：取消普通全屏 `960pt` 限宽并支持 iPad 9:16 竖屏全屏贴边；非全屏左上角返回键统一归底栏；字幕菜单补齐 `onMenuDidClose` 回调以恢复 auto-hide；「我的」页保留原生 `.searchable` 并隐藏聚焦大标题；修复 `FeedHorizontalSwipeCoordinatorSupport.attach` 的 Swift 独占访问崩溃。
+  - **架构瘦身**：移除 5 个零调用死模块、退役 `prefixRetention` 旧实验链及冗余策略假开关，生产树净减约 3,823 行（110 文件，+3,413 / -7,236），版本号统一升至 `2.2.3 (1183)`（`pbxproj` 6 处配置 + `MacClient/Info.plist`）。
+- **已验证**。
+  - **MacClient**：默认配置全量 `swift test` 通过 **456/458**；新增 `Build1183MacCommentRegressionTests` 4/4 与 ETag Pass 2 回归全过；仅余 2 个 `1181`/`1182` 既有历史基线失败（`MacVideoDetailTests.testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry`、`SpeedBoostAndFullscreenLayerTests.testLongPressEdgeGuardAndPausedOrLiveRejection`）。
+  - **iOS 模拟器**（iPhone 18 Pro Max，iOS 27.3，stock Libmpv）：`bili` + `biliTests` + `biliUITests` 编译 0 错误；34 组核心回归套件全部通过 **605/605**（含新增 `Build1183RegressionTests` 10/10、`PlaybackAudioSessionTests` 14/14、`HLSPlaybackTransferSchedulerTests` 106/106、`MPVPlayerRenderingEngineTests` 32/32、`MacReferenceCatalogAdapterTests` 36/36、`PlaybackDetailSharedLayoutTests` 67/67、`HomeFeedSwipeNavigationTests` 互斥修复验证及 `DynamicFollowingSwipeNavigationTests` 3/3）；全量 `biliTests` 运行通过 **3,136/3,230**（其余为模拟器不支持 PiP、iOS 27.3 既有系统行为及历史基线项）。
+  - **双树一致性与红线**：生产树与测试树 468 个生产文件 + 70 个符号链接逐字节 0 差异；无 `.toolbarVisibility(.hidden, for: .tabBar)` 违规，`hr-seek`、4 个 MPV `@_silgen_name` hooks、`MPVDemuxerBufferPolicy`、`StartupDrawableQualification.acceptsDrawable` 均完整保留。
+- **待验（`not measured`）**。iPhone / iPad 真机锁屏蓝牙听视频、点开视频 0.4–0.5s 自动暂停验证、杜比视界长播、评论下拉刷新楼中楼与 iPad 竖屏全屏贴边；本轮未推送、未真机装机。
+
 ## 2027-01-01 · `2.2.3 (1182)` 合入移动端音频线路失权修复
 
 - **已实现**。覆盖返回时，失权的网络播放器按原进度、播放意图和倍速走 `.evictedReturn` 重建。挂起时仍有有效归属的播放器和离线文件可原样恢复。已接受的本地音频线路无法续接 seek 时，原生端清理旧线路并暂停，交给详情页按当前意图恢复。暂停帧刷新保持暂停，宿主拒绝时沿用原音频失败提示。

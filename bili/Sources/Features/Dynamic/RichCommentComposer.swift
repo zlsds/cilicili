@@ -185,27 +185,14 @@ nonisolated enum RichCommentEmoteGridPolicy {
 private struct RichCommentEmotePanelShapeModifier: ViewModifier {
     let bottomSafeAreaInset: CGFloat
 
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            let shape = ConcentricRectangle(
-                uniformTopCorners: .fixed(24),
-                uniformBottomCorners: bottomSafeAreaInset > 0 ? .concentric : .fixed(24)
-            )
-            content
-                .background(.regularMaterial, in: shape)
-                .clipShape(shape)
-        } else {
-            let shape = UnevenRoundedRectangle(
-                topLeadingRadius: 24,
-                bottomLeadingRadius: bottomSafeAreaInset > 0 ? 0 : 24,
-                bottomTrailingRadius: bottomSafeAreaInset > 0 ? 0 : 24,
-                topTrailingRadius: 24,
-                style: .continuous
-            )
-            content
-                .background(.regularMaterial, in: shape)
-                .clipShape(shape)
-        }
+    func body(content: Content) -> some View {
+        let shape = ConcentricRectangle(
+            uniformTopCorners: .fixed(24),
+            uniformBottomCorners: bottomSafeAreaInset > 0 ? .concentric : .fixed(24)
+        )
+        content
+            .background(.regularMaterial, in: shape)
+            .clipShape(shape)
     }
 }
 

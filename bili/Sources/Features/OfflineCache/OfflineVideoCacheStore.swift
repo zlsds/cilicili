@@ -474,41 +474,13 @@ private actor OfflineManifestWriter {
         scheduleManifestWrite()
     }
 
-    func reconcileDiskState() {
-        loadAndReconcileFromDisk()
-        guard hasLoadedManifest else { return }
-        var didMutate = false
-        let fm = FileManager.default
-        for idx in entries.indices where entries[idx].status == .completed {
-            guard let videoURL = localVideoURL(for: entries[idx]), fm.fileExists(atPath: videoURL.path) else {
-                entries[idx].status = .failed
-                entries[idx].errorMessage = "本地缓存文件缺失，请重新缓存"
-                entries[idx].updatedAt = Date()
-                didMutate = true
-                continue
-            }
-            if let audioTrack = entries[idx].audioTrack {
-                let audioURL = entryDirectory(for: entries[idx])
-                    .appendingPathComponent(audioTrack.relativeFileName, isDirectory: false)
-                if !fm.fileExists(atPath: audioURL.path) {
-                    entries[idx].status = .failed
-                    entries[idx].errorMessage = "本地音轨文件缺失，请重新缓存"
-                    entries[idx].updatedAt = Date()
-                    didMutate = true
-                }
-            }
-        }
-        if didMutate {
-            rebuildIndexes()
-            scheduleManifestWrite(writeBackup: true)
-        }
-    }
-
     // MARK: - Storage Accounting
 
+    #if DEBUG
     func totalStorageBytes() -> Int64 {
         Self.computeTotalStorageBytes(at: rootDirectory)
     }
+    #endif
 
     func totalStorageBytesAsync() async -> Int64 {
         let directory = rootDirectory

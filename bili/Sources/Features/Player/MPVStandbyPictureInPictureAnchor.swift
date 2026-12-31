@@ -57,9 +57,6 @@ nonisolated enum StandbyPictureInPictureClipCache {
                 return try await existing.value
             }
             let task = Task.detached(priority: .utility) { () async throws -> URL in
-                if StandbyPictureInPictureClipCache.isValidCachedClip(at: targetURL) {
-                    return targetURL
-                }
                 let directory = targetURL.deletingLastPathComponent()
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let tempURL = directory.appendingPathComponent("mpv-pip-standby-v1-\(UUID().uuidString).mp4")
@@ -188,7 +185,7 @@ nonisolated enum StandbyPictureInPictureClipCache {
 
     init() {
         let player = AVPlayer()
-        player.isMuted = false
+        player.isMuted = true
         player.allowsExternalPlayback = false
         player.preventsDisplaySleepDuringVideoPlayback = false
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible

@@ -41,20 +41,13 @@ nonisolated final class MacCloseDrainReceipt:@unchecked Sendable {
 /// telemetry so resume opens benefit from fast transport without polluting cold
 /// proofs or telemetry.
 nonisolated enum MacDesktopResumeTransportPolicy {
-    static func allowsOpenAudioPreflight(
+    static func allowsActiveAudioTransport(
         resumePaused: Bool,
         editingSeek: Bool,
-        manualSwitchPending: Bool
+        manualSwitchPending: Bool,
+        ready: Bool = false
     ) -> Bool {
-        !resumePaused && !editingSeek && !manualSwitchPending
-    }
-
-    static func allowsExperimentalAudioTransport(
-        resumePaused: Bool,
-        editingSeek: Bool,
-        manualSwitchPending: Bool
-    ) -> Bool {
-        !resumePaused && !editingSeek && !manualSwitchPending
+        !resumePaused && !editingSeek && !manualSwitchPending && !ready
     }
 
     static func allowsExperimentalAudioRelayIntent(
@@ -72,29 +65,6 @@ nonisolated enum MacDesktopResumeTransportPolicy {
         resumeTime: TimeInterval
     ) -> Bool {
         entryIntent == .historyContinuation && resumeTime.isFinite && resumeTime >= 0
-    }
-
-    static func allowsCompatibleHedgeTransport(
-        editingSeek: Bool,
-        usesCompatibilityFallback: Bool
-    ) -> Bool {
-        !editingSeek && !usesCompatibilityFallback
-    }
-
-    static func allowsReferenceOverlapForegroundProof(
-        appActive: Bool,
-        resumePaused: Bool
-    ) -> Bool {
-        appActive && !resumePaused
-    }
-
-    static func allowsEarlyTerminalAudioRecovery(
-        editingSeek: Bool,
-        manualSwitchPending: Bool,
-        resumePaused: Bool,
-        ready: Bool = false
-    ) -> Bool {
-        !editingSeek && !manualSwitchPending && !resumePaused && !ready
     }
 
     static func allowsAdmittingLateOpenAudioTake(
@@ -119,21 +89,13 @@ nonisolated enum MacDesktopResumeTransportPolicy {
         resumeTime == 0 && entryIntent == .newOpen
     }
 
-    static func allowsColdRawDrawableObservation(
+    static func allowsZeroStartColdObservation(
         resumeTime: TimeInterval,
         resumePaused: Bool,
         editingSeek: Bool,
-        gesturePreviewActive: Bool
+        gesturePreviewActive: Bool = false
     ) -> Bool {
         resumeTime.isFinite && resumeTime <= 0.25 && !resumePaused && !editingSeek && !gesturePreviewActive
-    }
-
-    static func allowsNativeBodyHealthSample(
-        resumeTime: TimeInterval,
-        resumePaused: Bool,
-        editingSeek: Bool
-    ) -> Bool {
-        resumeTime.isFinite && resumeTime <= 0.25 && !resumePaused && !editingSeek
     }
 }
 
@@ -363,6 +325,7 @@ nonisolated struct MacRelatedReturnStack {
     private let previewHydrator = CommentReplyPreviewHydrator()
     private var commentCursor:String?
     private var commentsFetched=false
+    @Published private(set) var commentsRefreshRevision = 0
     private var relatedFetched=false
     @Published var selectedRoute: PlaybackCDNRouteEndpoint?
     @Published var current: Movie?
@@ -545,7 +508,7 @@ nonisolated struct MacRelatedReturnStack {
         return MacReadyAudioHandoffPolicy.permitsReferenceOpenPreflight(confirmed:true,
             ownerCurrent:nativeSession.ownsPreparation(origin.attempt) && catalog.isCurrentSelection(plan),
             appActive:NSApp.isActive,
-            wantsPlayback:MacDesktopResumeTransportPolicy.allowsOpenAudioPreflight(
+            wantsPlayback:MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
                 resumePaused:nativeResumePaused,editingSeek:editingSeek,manualSwitchPending:manualSwitchPending))
     }
     private var pendingNativeURL:URL?
@@ -804,7 +767,7 @@ nonisolated struct MacRelatedReturnStack {
         }
         guard plan.audioProbePrefixBytes>1,audioRecoveryRefreshAttempts==0,audioRecoveryCompatibilityAttempts==0,
               recoveryAttemptCount==0,
-              MacDesktopResumeTransportPolicy.allowsExperimentalAudioTransport(
+              MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
                 resumePaused:nativeResumePaused,editingSeek:editingSeek,manualSwitchPending:manualSwitchPending) else{
             record("audioOrRecoveryIneligible");return nil
         }
@@ -1203,8 +1166,7 @@ nonisolated struct MacRelatedReturnStack {
         guard MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled,
               generation==mediaID,nativeGeneration==attempt,audioRefreshHadGenuineExhaustion,
               audioRecoveryRefreshAttempts==1,audioRecoveryCompatibilityAttempts==0,!compatibilityPrecheckSpent,
-              MacDesktopResumeTransportPolicy.allowsCompatibleHedgeTransport(
-                editingSeek:editingSeek,usesCompatibilityFallback:plan.usesAudioCompatibilityFallback),
+              !editingSeek,!plan.usesAudioCompatibilityFallback,
               plan.networkSelection.isAutomatic,plan.scope.networkClass=="wifi",!plan.scope.isUnknown,
               !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
               NetworkPathSnapshot.shared.networkUnavailable != true,
@@ -1669,8 +1631,7 @@ nonisolated struct MacRelatedReturnStack {
                     initialExcludedVideo:self.confirmedUnplayableVideoURLs,relaySessionID:attempt.uuidString,metricsID:attempt.uuidString,
                     deadline:deadline,ownerCurrent:ownerCurrent,foregroundProof:{
                         self.startupTapIntent.map{!$0.measurementOnly && $0.matches(bvid:recovery.movie.bvid,cid:recovery.cid,now:CACurrentMediaTime())}==true
-                            && MacDesktopResumeTransportPolicy.allowsReferenceOverlapForegroundProof(
-                                appActive:NSApp.isActive,resumePaused:self.nativeResumePaused)
+                            && NSApp.isActive && !self.nativeResumePaused
                     },securityOwner:securityOwner,nativeOwner:{relay in
                         self.preNativeAudioRoundOwner(mediaID:mediaID,attempt:attempt,relay:relay)
                     },onPlanCommit:{old,next in
@@ -1785,8 +1746,8 @@ nonisolated struct MacRelatedReturnStack {
               plan.networkSelection.isAutomatic,plan.networkSelection.excludeBiliMCDN,
               plan.scope.networkClass=="wifi",!plan.scope.isUnknown,!NetworkPathSnapshot.shared.usesCellular,
               !NetworkPathSnapshot.shared.isLowDataModeEnabled,NetworkPathSnapshot.shared.networkUnavailable != true,
-              MacDesktopResumeTransportPolicy.allowsEarlyTerminalAudioRecovery(
-                editingSeek:editingSeek,manualSwitchPending:manualSwitchPending,resumePaused:nativeResumePaused),
+              MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
+                resumePaused:nativeResumePaused,editingSeek:editingSeek,manualSwitchPending:manualSwitchPending),
               let movie=current,!movie.isPGC,let cid=currentCID,let tap=startupTapIntent,!tap.measurementOnly,
               tap.matches(bvid:movie.bvid,cid:cid,now:CACurrentMediaTime()),
               let manifest=plan.manualManifest,manifest.bvid==movie.bvid,manifest.cid==cid,
@@ -1806,9 +1767,9 @@ nonisolated struct MacRelatedReturnStack {
                   self.current?.bvid==movie.bvid,self.currentCID==cid,
                   self.audioRecoveryRefreshAttempts==0,self.audioRecoveryCompatibilityAttempts==0,self.recoveryAttemptCount==0,
                   self.audioRecoveryRefreshTask==nil,
-                  MacDesktopResumeTransportPolicy.allowsEarlyTerminalAudioRecovery(
-                    editingSeek:self.editingSeek,manualSwitchPending:self.manualSwitchPending,
-                    resumePaused:self.nativeResumePaused,ready:self.ready),
+                  MacDesktopResumeTransportPolicy.allowsActiveAudioTransport(
+                    resumePaused:self.nativeResumePaused,editingSeek:self.editingSeek,
+                    manualSwitchPending:self.manualSwitchPending,ready:self.ready),
                   self.activePlan.map({MacEarlyAudioRefreshOwnership.matchesPreparedPlan(plan,$0)})==true,
                   self.catalog.isCurrentSelection(plan),plan.scope.isCurrent(),
                   !NetworkPathSnapshot.shared.usesCellular,!NetworkPathSnapshot.shared.isLowDataModeEnabled,
@@ -2021,34 +1982,10 @@ nonisolated struct MacRelatedReturnStack {
         }
         var singleOpenDiagPayload: [String: Any]?
         if let reservation=result.openAudioReservation {
-            var published=false
-            if let proof=result.openAudioProof,let relay,self.nativeRelay===relay,
-               self.experimentalAudioOwner != nil,
-               reservation.slots.contains(where:{$0.owner==proof.owner}),
-               let life=self.experimentalAudioLease,life.isLive,
-               self.experimentalAudioOrigin(plan:plan,mediaID:mediaID,attempt:attempt)==life.origin,
-               MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL:url,relay:relay,in:plan.videoCandidates),
-               let raw=preparation.selection?.deferredInitialPrimary,
-               !audioReceipt.exactFailedURLs.contains(raw) {
-                published=relay.publishOpenAudioInitialization(reservation,proof:proof,winner:raw,receipt:audioReceipt)
-                if published { self.experimentalAudioOwner=proof.owner }
-            }
-            if !published {
-                result.openAudioProof?.discard()
-                // Owner changed/expired is not evidence of a failed
-                // CDN. Existing current ordinary raw admission remains
-                // possible, but never use an expired signed manifest.
-                self.cancelExperimentalAudioProof()
-                if preparedRound?.anchor == nil, let relay, self.nativeRelay === relay,
-                   relay.pinnedDeclaredVideoURL(for: url) == nil {
-                    relay.stop(); self.nativeRelay = nil
-                }
-
-            }else{
-                self.experimentalAudioProofObservation?.winnerAt=CACurrentMediaTime()
-                self.experimentalAudioProofObservation?.boundAt=CACurrentMediaTime()
-                self.experimentalAudioProofObservation?.phase = .openInitializerPublished
-            }
+            let published = publishOpenAudioIfEligible(
+                result: result, videoURL: url, relay: relay, plan: plan, mediaID: mediaID, attempt: attempt,
+                deferredPrimary: preparation.selection?.deferredInitialPrimary, audioReceipt: audioReceipt,
+                stopsRelayOnFailure: preparedRound?.anchor == nil, checksPinnedVideoURL: true)
             let winningIndex=result.openAudioProof.flatMap{reservation.candidateIndex(for:$0.source)} ?? -1
             singleOpenDiagPayload=["event":"audioSingleOpenInitializerV1","mediaGeneration":mediaID.uuidString,
                 "nativeAttemptID":attempt.uuidString,"winnerProof":result.openAudioProof != nil,
@@ -2084,53 +2021,27 @@ nonisolated struct MacRelatedReturnStack {
             fields["preparationAdmission"]=preparation.diagnosticLabel
             MacPlaybackDiagLogger.write(fields)
         }
-        if self.referencePreparation==nil,!plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
-            for (host,reason) in result.transportFailures{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason,isConfirmedTransportFailure:true)}
-            for redirected in audioReceipt.confirmedRedirectFailures {
-                MPVExternalAudioHostAvoidance.shared.markAvoided(host:redirected.host,scope:plan.scope,reason:"redirectDenied302",isConfirmedTransportFailure:false,ttl:180)
-            }
+        if self.referencePreparation==nil {
+            recordAudioAvoidance(plan: plan, result: result, audioReceipt: audioReceipt)
         }
         guard case .submit(let selected)=preparation else {
             emitAudioPrecheckDiags()
             result.outcome.backupProbeLease?.dispose()
-            let failureSource:String
-            switch preparation {
-            case .recoverAudio(.transientUnavailable):failureSource="precheckTransientUnavailable"
-            case .recoverAudio(.noAdmissibleCandidate):failureSource="precheckNoAdmissibleCandidate"
-            default:failureSource="precheck"
-            }
-            self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:failureSource,receipt:audioReceipt,
-                hedgePreparation:result.compatiblePrepared)
+            self.handleExternalAudioExhaustion(
+                plan: plan, mediaID: mediaID, attempt: attempt,
+                source: audioRecoveryFailureSource(for: preparation), receipt: audioReceipt,
+                hedgePreparation: result.compatiblePrepared)
             return
         }
         let deferredPrimary=selected.deferredInitialPrimary
         let audio=selected.audioFiles.first
         let fallback=selected.fallbackAudio ?? []
         let openRawAuthorization:(@Sendable ()->Bool)?
-        if let reservation=result.openAudioReservation {
-            let owner=reservation.slot.owner
-            let submitted=[audio,deferredPrimary].compactMap{$0}+fallback
-            guard let manifest=plan.manualManifest,
-                  owner.mediaBVID==manifest.bvid,owner.cid==manifest.cid,
-                  owner.reusableUntil==manifest.expiresAt,
-                  owner.selectedAudio==plan.variant.audioStream,
-                  owner.sourceScope.networkGeneration==plan.scope.networkGeneration,
-                  owner.sourceScope.accountScope==(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
-                  self.catalog.isCurrentSelection(plan) else{
-                emitAudioPrecheckDiags()
-                result.outcome.backupProbeLease?.dispose();self.stopRelay(next:.terminal)
-                self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return
-            }
-            let account=self.catalog.account
-            let authorization:@Sendable ()->Bool={
-                guard plan.scope.isCurrent(),plan.networkSelection == .current(),plan.streamSource == .stored() else{return false}
-                let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
-                return auth.accountMID==plan.accountMID && auth.version==plan.credentialVersion &&
-                    auth.isLoggedIn && auth.isPurposeEnabled &&
-                    MacReadyAudioHandoffPolicy.permitsOpenRawCandidates(submitted:submitted,receipt:audioReceipt,
-                        stream:plan.variant.audioStream,selection:plan.networkSelection,manifestExpiry:manifest.expiresAt)
-            }
-            guard authorization() else{
+        if result.openAudioReservation != nil {
+            guard let authorization = makeOpenRawAuthorization(
+                result: result, plan: plan, submitted: [audio, deferredPrimary].compactMap { $0 } + fallback,
+                audioReceipt: audioReceipt)
+            else {
                 emitAudioPrecheckDiags()
                 result.outcome.backupProbeLease?.dispose();self.stopRelay(next:.terminal)
                 self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return
@@ -2145,6 +2056,101 @@ nonisolated struct MacRelatedReturnStack {
             openRawAuthorization:openRawAuthorization)
         emitAudioPrecheckDiags()
     }
+    private func recordAudioAvoidance(
+        plan: MacDeclaredPlaybackPlan, result: MacAudioPrecheckResult, audioReceipt: SharedAudioAttemptReceipt
+    ) {
+        guard !plan.scope.isUnknown, NetworkPathSnapshot.shared.networkUnavailable != true else { return }
+        for (host, reason) in result.transportFailures {
+            MPVExternalAudioHostAvoidance.shared.markAvoided(
+                host: host, scope: plan.scope, reason: reason, isConfirmedTransportFailure: true)
+        }
+        for redirected in audioReceipt.confirmedRedirectFailures {
+            MPVExternalAudioHostAvoidance.shared.markAvoided(
+                host: redirected.host, scope: plan.scope, reason: "redirectDenied302",
+                isConfirmedTransportFailure: false, ttl: 180)
+        }
+    }
+    private func audioRecoveryFailureSource(
+        for preparation: SharedRelayStartupExecution.PreparationAdmission
+    ) -> String {
+        switch preparation {
+        case .recoverAudio(.transientUnavailable): "precheckTransientUnavailable"
+        case .recoverAudio(.noAdmissibleCandidate): "precheckNoAdmissibleCandidate"
+        default: "precheck"
+        }
+    }
+    private func makeOpenRawAuthorization(
+        result: MacAudioPrecheckResult, plan: MacDeclaredPlaybackPlan,
+        submitted: [URL], audioReceipt: SharedAudioAttemptReceipt
+    ) -> (@Sendable () -> Bool)? {
+        guard let reservation = result.openAudioReservation else { return nil }
+        let owner = reservation.slot.owner
+        guard let manifest = plan.manualManifest,
+              owner.mediaBVID == manifest.bvid, owner.cid == manifest.cid,
+              owner.reusableUntil == manifest.expiresAt,
+              owner.selectedAudio == plan.variant.audioStream,
+              owner.sourceScope.networkGeneration == plan.scope.networkGeneration,
+              owner.sourceScope.accountScope == (plan.accountMID.map(String.init) ?? "guest") + "|" + String(plan.credentialVersion),
+              self.catalog.isCurrentSelection(plan)
+        else { return nil }
+        let account = self.catalog.account
+        let auth: @Sendable () -> Bool = {
+            guard plan.scope.isCurrent(), plan.networkSelection == .current(), plan.streamSource == .stored() else { return false }
+            let cred = account.requestAccountScope(for: .playback, multiAccountEnabled: true, guestModeEnabled: false).credential
+            return cred.accountMID == plan.accountMID && cred.version == plan.credentialVersion
+                && cred.isLoggedIn && cred.isPurposeEnabled
+                && MacReadyAudioHandoffPolicy.permitsOpenRawCandidates(
+                    submitted: submitted, receipt: audioReceipt, stream: plan.variant.audioStream,
+                    selection: plan.networkSelection, manifestExpiry: manifest.expiresAt)
+        }
+        return auth() ? auth : nil
+    }
+    @discardableResult private func publishOpenAudioIfEligible(
+        result: MacAudioPrecheckResult, videoURL: URL, relay: MPVStableVideoRangeRelay?,
+        plan: MacDeclaredPlaybackPlan, mediaID: UUID, attempt: UUID,
+        deferredPrimary: URL?, audioReceipt: SharedAudioAttemptReceipt,
+        stopsRelayOnFailure: Bool, checksPinnedVideoURL: Bool
+    ) -> Bool {
+        var published = false
+        if let reservation = result.openAudioReservation, let proof = result.openAudioProof,
+           let relay, self.nativeRelay === relay,
+           self.experimentalAudioOwner != nil,
+           reservation.slots.contains(where: { $0.owner == proof.owner }),
+           let life = self.experimentalAudioLease, life.isLive,
+           self.experimentalAudioOrigin(plan: plan, mediaID: mediaID, attempt: attempt) == life.origin,
+           MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL: videoURL, relay: relay, in: plan.videoCandidates),
+           let raw = deferredPrimary, !audioReceipt.exactFailedURLs.contains(raw)
+        {
+            published = relay.publishOpenAudioInitialization(reservation, proof: proof, winner: raw, receipt: audioReceipt)
+            if published { self.experimentalAudioOwner = proof.owner }
+        }
+        if !published {
+            result.openAudioProof?.discard()
+            self.cancelExperimentalAudioProof()
+            if stopsRelayOnFailure, let relay, self.nativeRelay === relay,
+               (!checksPinnedVideoURL || relay.pinnedDeclaredVideoURL(for: videoURL) == nil)
+            {
+                relay.stop(); self.nativeRelay = nil
+            }
+        } else {
+            self.experimentalAudioProofObservation?.winnerAt = CACurrentMediaTime()
+            self.experimentalAudioProofObservation?.boundAt = CACurrentMediaTime()
+            self.experimentalAudioProofObservation?.phase = .openInitializerPublished
+        }
+        return published
+    }
+    private func retireVideoReadyRound(
+        _ videoReady: SharedReferenceDASHPreparation.VideoReadyRound,
+        result: MacAudioPrecheckResult, attempt: UUID
+    ) {
+        result.outcome.backupProbeLease?.dispose()
+        result.openAudioProof?.discard()
+        videoReady.owner.retire()
+        if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
+            relay.stop(); self.nativeRelay = nil
+        }
+        self.native.cancelOverlappedAudioPrecheck(expected: attempt)
+    }
     private func deliverOverlappedAudioToNative(
         videoReady: SharedReferenceDASHPreparation.VideoReadyRound,
         plan: MacDeclaredPlaybackPlan,
@@ -2154,14 +2160,7 @@ nonisolated struct MacRelatedReturnStack {
         result: MacAudioPrecheckResult
     ) async {
         let audioReceipt = SharedReferenceDASHPreparation.audioReceipt(plan, result)
-        if !plan.scope.isUnknown, NetworkPathSnapshot.shared.networkUnavailable != true {
-            for (host, reason) in result.transportFailures {
-                MPVExternalAudioHostAvoidance.shared.markAvoided(host: host, scope: plan.scope, reason: reason, isConfirmedTransportFailure: true)
-            }
-            for redirected in audioReceipt.confirmedRedirectFailures {
-                MPVExternalAudioHostAvoidance.shared.markAvoided(host: redirected.host, scope: plan.scope, reason: "redirectDenied302", isConfirmedTransportFailure: false, ttl: 180)
-            }
-        }
+        recordAudioAvoidance(plan: plan, result: result, audioReceipt: audioReceipt)
         let ownerCurrent = !Task.isCancelled && self.generation == mediaID && self.nativeGeneration == attempt
             && self.preNativeAudioRound == round && self.nativeSession.submittedAttempt == attempt
             && self.catalog.isCurrentSelection(plan)
@@ -2170,41 +2169,22 @@ nonisolated struct MacRelatedReturnStack {
         audioPrecheckMilliseconds = result.outcome.elapsedMs
         switch preparation {
         case .stale:
-            result.outcome.backupProbeLease?.dispose(); result.openAudioProof?.discard()
-            videoReady.owner.retire()
-            if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
-                relay.stop(); self.nativeRelay = nil
-            }
-            self.native.cancelOverlappedAudioPrecheck(expected: attempt)
+            retireVideoReadyRound(videoReady, result: result, attempt: attempt)
             if self.generation == mediaID && self.nativeGeneration == attempt && self.nativeSession.submittedAttempt == attempt {
                 self.stopRelay(next: .terminal); self.loadingPlayback = false
                 self.playbackIssue = CatalogError.changedScope.localizedDescription
             }
             return
-        case .recoverAudio(let reason):
-            result.outcome.backupProbeLease?.dispose(); result.openAudioProof?.discard()
-            videoReady.owner.retire()
-            if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
-                relay.stop(); self.nativeRelay = nil
-            }
-            self.native.cancelOverlappedAudioPrecheck(expected: attempt)
-            let failureSource: String
-            switch reason {
-            case .transientUnavailable: failureSource = "precheckTransientUnavailable"
-            case .noAdmissibleCandidate: failureSource = "precheckNoAdmissibleCandidate"
-            case .confirmedExhausted: failureSource = "precheck"
-            }
-            self.handleExternalAudioExhaustion(plan: plan, mediaID: mediaID, attempt: attempt,
-                source: failureSource, receipt: audioReceipt, hedgePreparation: result.compatiblePrepared)
+        case .recoverAudio:
+            retireVideoReadyRound(videoReady, result: result, attempt: attempt)
+            self.handleExternalAudioExhaustion(
+                plan: plan, mediaID: mediaID, attempt: attempt,
+                source: audioRecoveryFailureSource(for: preparation), receipt: audioReceipt,
+                hedgePreparation: result.compatiblePrepared)
             return
         case .submit(let selected):
             guard videoReady.owner.take(selection: selected, ownerCurrent: ownerCurrent, actualRelay: self.nativeRelay) else {
-                result.outcome.backupProbeLease?.dispose(); result.openAudioProof?.discard()
-                videoReady.owner.retire()
-                if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
-                    relay.stop(); self.nativeRelay = nil
-                }
-                self.native.cancelOverlappedAudioPrecheck(expected: attempt)
+                retireVideoReadyRound(videoReady, result: result, attempt: attempt)
                 if self.generation == mediaID && self.nativeGeneration == attempt && self.nativeSession.submittedAttempt == attempt {
                     self.stopRelay(next: .terminal); self.loadingPlayback = false
                     self.playbackIssue = CatalogError.changedScope.localizedDescription
@@ -2216,34 +2196,11 @@ nonisolated struct MacRelatedReturnStack {
             let audio = selected.audioFiles.first
             let fallback = selected.fallbackAudio ?? []
             var openRawAuthorization: (@Sendable () -> Bool)?
-            if let reservation = result.openAudioReservation {
-                let owner = reservation.slot.owner
-                let submitted = [audio, deferredPrimary].compactMap { $0 } + fallback
-                guard let manifest = plan.manualManifest,
-                      owner.mediaBVID == manifest.bvid, owner.cid == manifest.cid,
-                      owner.reusableUntil == manifest.expiresAt,
-                      owner.selectedAudio == plan.variant.audioStream,
-                      owner.sourceScope.networkGeneration == plan.scope.networkGeneration,
-                      owner.sourceScope.accountScope == (plan.accountMID.map(String.init) ?? "guest") + "|" + String(plan.credentialVersion),
-                      self.catalog.isCurrentSelection(plan)
+            if result.openAudioReservation != nil {
+                guard let auth = makeOpenRawAuthorization(
+                    result: result, plan: plan, submitted: [audio, deferredPrimary].compactMap { $0 } + fallback,
+                    audioReceipt: audioReceipt)
                 else {
-                    result.outcome.backupProbeLease?.dispose(); result.openAudioProof?.discard()
-                    self.native.cancelOverlappedAudioPrecheck(expected: attempt)
-                    self.stopRelay(next: .terminal); self.loadingPlayback = false
-                    self.playbackIssue = CatalogError.changedScope.localizedDescription
-                    return
-                }
-                let account = self.catalog.account
-                let auth: @Sendable () -> Bool = {
-                    guard plan.scope.isCurrent(), plan.networkSelection == .current(), plan.streamSource == .stored() else { return false }
-                    let cred = account.requestAccountScope(for: .playback, multiAccountEnabled: true, guestModeEnabled: false).credential
-                    return cred.accountMID == plan.accountMID && cred.version == plan.credentialVersion
-                        && cred.isLoggedIn && cred.isPurposeEnabled
-                        && MacReadyAudioHandoffPolicy.permitsOpenRawCandidates(
-                            submitted: submitted, receipt: audioReceipt, stream: plan.variant.audioStream,
-                            selection: plan.networkSelection, manifestExpiry: manifest.expiresAt)
-                }
-                guard auth() else {
                     result.outcome.backupProbeLease?.dispose(); result.openAudioProof?.discard()
                     self.native.cancelOverlappedAudioPrecheck(expected: attempt)
                     self.stopRelay(next: .terminal); self.loadingPlayback = false
@@ -2252,30 +2209,10 @@ nonisolated struct MacRelatedReturnStack {
                 }
                 openRawAuthorization = auth
             }
-            var published = false
-            if let reservation = result.openAudioReservation, let proof = result.openAudioProof,
-               let relay = videoReady.relay, self.nativeRelay === relay,
-               self.experimentalAudioOwner != nil,
-               reservation.slots.contains(where: { $0.owner == proof.owner }),
-               let life = self.experimentalAudioLease, life.isLive,
-               self.experimentalAudioOrigin(plan: plan, mediaID: mediaID, attempt: attempt) == life.origin,
-               MacReadyAudioHandoffPolicy.permitsVideoForAudioRelay(videoURL: videoReady.video, relay: relay, in: plan.videoCandidates),
-               let raw = deferredPrimary, !audioReceipt.exactFailedURLs.contains(raw)
-            {
-                published = relay.publishOpenAudioInitialization(reservation, proof: proof, winner: raw, receipt: audioReceipt)
-                if published { self.experimentalAudioOwner = proof.owner }
-            }
-            if !published {
-                result.openAudioProof?.discard()
-                self.cancelExperimentalAudioProof()
-                if videoReady.anchor == nil, let relay = videoReady.relay, self.nativeRelay === relay {
-                    relay.stop(); self.nativeRelay = nil
-                }
-            } else {
-                self.experimentalAudioProofObservation?.winnerAt = CACurrentMediaTime()
-                self.experimentalAudioProofObservation?.boundAt = CACurrentMediaTime()
-                self.experimentalAudioProofObservation?.phase = .openInitializerPublished
-            }
+            publishOpenAudioIfEligible(
+                result: result, videoURL: videoReady.video, relay: videoReady.relay, plan: plan,
+                mediaID: mediaID, attempt: attempt, deferredPrimary: deferredPrimary, audioReceipt: audioReceipt,
+                stopsRelayOnFailure: videoReady.anchor == nil, checksPinnedVideoURL: false)
             let syntheticLaunch = PreparedNativeLaunch(
                 url: videoReady.video, relay: videoReady.relay, mediaID: mediaID, attempt: attempt,
                 audio: audio, fallback: fallback, deferredPrimary: deferredPrimary,
@@ -3498,7 +3435,7 @@ nonisolated struct MacRelatedReturnStack {
            let measuredPlan=activePlan,let bvid=current?.bvid,let cid=currentCID,
            let rawWindow=view.window,NSApp.isActive,rawWindow.isVisible,
            rawWindow.occlusionState.contains(.visible),!view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
-           MacDesktopResumeTransportPolicy.allowsColdRawDrawableObservation(
+           MacDesktopResumeTransportPolicy.allowsZeroStartColdObservation(
                resumeTime:nativeResumeTime,resumePaused:nativeResumePaused,
                editingSeek:editingSeek,gesturePreviewActive:gesturePreviewSeconds != nil),
            intent.matches(bvid:bvid,cid:cid,now:CACurrentMediaTime()),catalog.isCurrentSelection(measuredPlan) {
@@ -3575,7 +3512,7 @@ nonisolated struct MacRelatedReturnStack {
         }()
         if let relay,nativeRelay===relay,let plan=launchPlan,let intent=startupTapIntent,!intent.measurementOnly,let measurementID=startupTapAttempt,
            StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
-           MacDesktopResumeTransportPolicy.allowsNativeBodyHealthSample(
+           MacDesktopResumeTransportPolicy.allowsZeroStartColdObservation(
                resumeTime:nativeResumeTime,resumePaused:nativeResumePaused,editingSeek:editingSeek) {
             relay.admitNativeBodyHealthSample(sessionID:attempt.uuidString,planScope:plan.scope,playbackURL:url)
         }
@@ -4872,9 +4809,13 @@ nonisolated struct MacRelatedReturnStack {
         requestComments(append:false,force:force)
     }
     func hydratePreview(_ row: MacCommentPreview, threshold: Int) {
+        let visibleCount = CommentInlineReplyExpandPolicy.effectiveReplyCount(
+            reportedReplyCount: row.rcount, embeddedReplyCount: row.replies.count)
         guard let context = detailInteractionContext,
-              CommentInlineReplyExpandPolicy.needsPreviewHydration(embeddedReplyCount: row.replies.count,
-                visibleReplyCount: row.rcount ?? row.replies.count, threshold: threshold) else { return }
+              CommentInlineReplyExpandPolicy.needsPreviewHydration(
+                embeddedReplyCount: row.replies.count,
+                visibleReplyCount: visibleCount,
+                threshold: threshold) else { return }
         let playbackGeneration = generation, sort = selectedCommentSort
         let replySort = CommentSort.readDefaultReply()
         previewHydrator.enqueue(rootID: row.id) { [weak self] in
@@ -4933,7 +4874,11 @@ nonisolated struct MacRelatedReturnStack {
                 try Task.checkCancellation()
                 guard self.generation==id,self.commentRequestID==request,self.catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)==auth else{return}
                 self.comments = existing + result.items
-                if !append { self.commentInputDisabled = result.inputDisabled; self.commentsClosed = false }
+                if !append {
+                    self.commentInputDisabled = result.inputDisabled
+                    self.commentsClosed = false
+                    self.commentsRefreshRevision &+= 1
+                }
                 self.commentCursor = result.next
                 self.canLoadMoreComments = self.commentCursor != nil
                 if result.needsContinue { self.commentsIssue = "暂未加载到更多评论，轻点继续" }
@@ -6226,26 +6171,19 @@ struct BrowserWindow: View {
         return true
     }
     @ViewBuilder private var browseRoot: some View {
-        if state.section == .favorites {
-            MacAccountLibraryPane(destination: .favorites, state: state, refreshTrigger: state.libraryRefreshTrigger)
-                .toolbar {
-                    if !isShowingDetail {
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            MacFeedDensityMenu(density: $density)
-                            MacRefreshButton(isRefreshing: false) { state.libraryRefreshTrigger &+= 1 }
-                        }
+        if state.section == .favorites || state.section == .watchLater {
+            MacAccountLibraryPane(
+                destination: state.section == .favorites ? .favorites : .watchLater,
+                state: state, refreshTrigger: state.libraryRefreshTrigger
+            )
+            .toolbar {
+                if !isShowingDetail {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        MacFeedDensityMenu(density: $density)
+                        MacRefreshButton(isRefreshing: false) { state.libraryRefreshTrigger &+= 1 }
                     }
                 }
-        } else if state.section == .watchLater {
-            MacAccountLibraryPane(destination: .watchLater, state: state, refreshTrigger: state.libraryRefreshTrigger)
-                .toolbar {
-                    if !isShowingDetail {
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            MacFeedDensityMenu(density: $density)
-                            MacRefreshButton(isRefreshing: false) { state.libraryRefreshTrigger &+= 1 }
-                        }
-                    }
-                }
+            }
         } else {
             browse
         }
@@ -6664,6 +6602,27 @@ struct BrowserWindow: View {
             }
         }
     }
+    private func updateSeekPreview(_ progress: Double, isStart: Bool) {
+        if isStart {
+            state.videoShotPreview.beginScrub(
+                bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                duration: state.duration, catalog: state.catalog)
+        } else {
+            state.videoShotPreview.updateScrub(
+                bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                duration: state.duration, catalog: state.catalog)
+        }
+    }
+    private func updateHoverPreview(_ progress: Double?, isCurrent: Bool) {
+        guard isCurrent else { state.videoShotPreview.endHover(); return }
+        if let progress {
+            state.videoShotPreview.updateHover(
+                bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
+                duration: state.duration, catalog: state.catalog)
+        } else {
+            state.videoShotPreview.endHover()
+        }
+    }
     private func idleBottomProgressBar(fullscreen:Bool) -> some View {
         let mediaID=state.generation
         let owns={state.generation==mediaID && state.ready}
@@ -6674,15 +6633,11 @@ struct BrowserWindow: View {
                 state.seekUndo.begin(time:state.position,scope:scope)
                 state.editingSeek=true
                 state.sliderValue=progress*state.duration
-                state.videoShotPreview.beginScrub(
-                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
-                    duration: state.duration, catalog: state.catalog)
+                updateSeekPreview(progress, isStart: true)
             },onScrubChanged:{progress in
                 guard owns(),state.editingSeek,let scope=idleBottomScope,scope==state.seekUndoScope else{return}
                 state.sliderValue=progress*state.duration
-                state.videoShotPreview.updateScrub(
-                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
-                    duration: state.duration, catalog: state.catalog)
+                updateSeekPreview(progress, isStart: false)
             },onScrubEnded:{progress in
                 state.videoShotPreview.endScrub()
                 guard owns(),state.editingSeek else{idleBottomScope=nil;return}
@@ -6704,14 +6659,7 @@ struct BrowserWindow: View {
                 guard state.generation==mediaID else{return}
                 idleBottomDragging=dragging
             },onHoverProgressChanged:{progress in
-                guard owns() else { state.videoShotPreview.endHover(); return }
-                if let progress {
-                    state.videoShotPreview.updateHover(
-                        bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
-                        duration: state.duration, catalog: state.catalog)
-                } else {
-                    state.videoShotPreview.endHover()
-                }
+                updateHoverPreview(progress, isCurrent: owns())
             })
             .environment(\.playerProtectsLandscapeBottomProgress,true)
             .environment(\.colorScheme,.dark)
@@ -6813,15 +6761,11 @@ struct BrowserWindow: View {
                 guard isCurrent() else { return }
                 state.gesturePreviewSeconds = nil; state.sliderValue = progress * state.duration
                 state.editingSeek = true; playerChrome.activity()
-                state.videoShotPreview.beginScrub(
-                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
-                    duration: state.duration, catalog: state.catalog)
+                updateSeekPreview(progress, isStart: true)
             }, onScrubChanged: { progress in
                 guard isCurrent(), state.editingSeek else { return }
                 state.sliderValue = progress * state.duration
-                state.videoShotPreview.updateScrub(
-                    bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
-                    duration: state.duration, catalog: state.catalog)
+                updateSeekPreview(progress, isStart: false)
             }, onScrubEnded: { progress in
                 state.videoShotPreview.endScrub()
                 guard isCurrent(), state.editingSeek else { return }
@@ -6831,18 +6775,11 @@ struct BrowserWindow: View {
                 guard state.generation == attempt else { return }
                 state.editingSeek = false; playerChrome.activity()
             }, onHoverProgressChanged: { progress in
-                guard isCurrent() else { state.videoShotPreview.endHover(); return }
-                if let progress {
-                    state.videoShotPreview.updateHover(
-                        bvid: state.current?.bvid, cid: state.currentCID, progress: progress,
-                        duration: state.duration, catalog: state.catalog)
-                } else {
-                    state.videoShotPreview.endHover()
-                }
+                updateHoverPreview(progress, isCurrent: isCurrent())
             }, onTogglePlayback: { if isCurrent() { state.togglePlayback(); playerChrome.activity() } },
             onToggleDanmaku: {}, onToggleFullscreen: { state.togglePlayerFullscreen(); playerChrome.activity() },
             seekUndoScope: { isCurrent() ? state.seekUndoScope : nil }, onUndoSeek: { progress in
-                guard isCurrent(), state.seekUndoScope != nil, !state.editingSeek else { return }
+                guard isCurrent(), !state.editingSeek else { return }
                 state.seekAbsolute(progress * state.duration); playerChrome.activity()
             }, onSeekUndoVisibilityChanged: { playerChrome.setSeekUndoHold($0) }))
             .environment(\.playerControlsBottomAccessory, presentedPlayerShelf.map { section in
@@ -7007,20 +6944,12 @@ struct BrowserWindow: View {
                 }
             }
             .onChange(of: state.currentCID) { _, _ in
-                playerShelf = nil; manualMenu=false; choices=[]
-                speedPopover = false; volumePopover = false
-                isDiagnosticsSheetPresented = false
-                state.videoShotPreview.reset()
-                playerChrome.activity()
+                resetDetailOverlays()
             }
             .task(id: state.current?.id) {
-                playerShelf = nil; manualMenu=false; choices=[]
-                speedPopover = false; volumePopover = false
-                isDiagnosticsSheetPresented = false
+                resetDetailOverlays()
                 state.rightInspector.resetForNewVideo()
-                state.videoShotPreview.reset()
                 isDescriptionExpanded = UserDefaults.standard.bool(forKey: CiliDetailPreferenceStorage.expandDescription)
-                playerChrome.activity()
                 detailTab = .overview
                 guard state.current != nil else { return }
                 state.ensureDetailContentLoaded()
@@ -7190,10 +7119,18 @@ struct BrowserWindow: View {
         }.accessibilityIdentifier("ui.mac.player.related")
     }
 
+    private func resetDetailOverlays() {
+        playerShelf = nil; manualMenu = false; choices = []
+        speedPopover = false; volumePopover = false
+        isDiagnosticsSheetPresented = false
+        state.videoShotPreview.reset()
+        playerChrome.activity()
+    }
+
     private func commentsPane(split: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !split, state.current != nil { detailTabs }
-            MacRightInspectorView(state: state, inspectorState: $state.rightInspector, split: split) {
+            MacRightInspectorView(state: state, inspectorState: $state.rightInspector) {
                 MacVideoComments(state: state, context: state.detailInteractionContext)
                     .id(MacDetailInteractionIdentity(bvid: state.current?.bvid, aid: state.detailAID,
                         accountEpoch: state.detailInteractionEpoch))
@@ -7630,7 +7567,6 @@ struct MacEpisodeListSelection {
 }
 
 private struct MacCollapsibleDescription: View {
-    private static let toggleURL = URL(string: "cilicili://description-toggle")!
     private static let maxCollapsedLines = 3
     let text: String
     @Binding var isExpanded: Bool
@@ -7646,16 +7582,9 @@ private struct MacCollapsibleDescription: View {
         let length = attr.length
         var startIndex = 0
         var lineIndex = 0
-        let suffixReserve: CGFloat = {
-            let suffix = NSAttributedString(
-                string: "… 展开",
-                attributes: [.font: NSFont.systemFont(ofSize: font.pointSize, weight: .medium)])
-            return ceil(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(suffix), nil, nil, nil)) + 6
-        }()
         while startIndex < length && lineIndex < Self.maxCollapsedLines {
             let isLastLine = (lineIndex == Self.maxCollapsedLines - 1)
-            let available = isLastLine ? max(40, width - suffixReserve) : width
-            let count = CTTypesetterSuggestLineBreak(typesetter, startIndex, Double(available))
+            let count = CTTypesetterSuggestLineBreak(typesetter, startIndex, Double(width))
             if count <= 0 { break }
             if isLastLine && startIndex + count < length {
                 let ns = text as NSString
@@ -7674,67 +7603,62 @@ private struct MacCollapsibleDescription: View {
         return (text, false)
     }
 
-    private func inlineText(body: String, toggleLabel: String?) -> AttributedString {
-        var result = AttributedString(body)
-        result.font = typography.font(.videoDetailBody)
-        result.foregroundColor = .primary
-        if let toggleLabel {
-            var toggle = AttributedString(toggleLabel)
-            toggle.link = Self.toggleURL
-            toggle.font = typography.font(.videoDetailBody, weight: .medium)
-            toggle.foregroundColor = .secondary
-            result.append(toggle)
-        }
-        return result
-    }
-
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let preview = alwaysExpanded ? (text: text, isTruncated: false) : collapsedSnippet
+        let preview = collapsedSnippet
         let accentColor = Color.macDetailAccent(for: colorScheme)
         VStack(alignment: .leading, spacing: 6) {
-            if alwaysExpanded || !preview.isTruncated {
-                Text(text)
-                    .font(typography.font(.videoDetailBody))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if !preview.isTruncated {
+                descriptionText(text)
             } else if isExpanded {
-                Text(text)
-                    .font(typography.font(.videoDetailBody))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                descriptionText(text)
                 Button {
                     isExpanded = false
                 } label: {
                     Label("收起简介", systemImage: "chevron.up")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(accentColor)
+                        .frame(minHeight: 28, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("ui.mac.player.detail.description.collapse")
             } else {
-                Text(preview.text + "…")
-                    .font(typography.font(.videoDetailBody))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                descriptionText(preview.text + "…")
                 Button {
                     isExpanded = true
                 } label: {
                     Label("展开简介", systemImage: "chevron.down")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(accentColor)
+                        .frame(minHeight: 28, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("ui.mac.player.detail.description.expand")
             }
         }
+        .onChange(of: alwaysExpanded) { _, expanded in
+            isExpanded = expanded
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, width in
             if abs(containerWidth - width) > 1 { containerWidth = width }
         }
+    }
+
+    private func descriptionText(_ content: String) -> some View {
+        Text(content)
+            .font(typography.font(.videoDetailBody))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contextMenu {
+                Button("复制简介") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            }
     }
 }
 

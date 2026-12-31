@@ -340,7 +340,6 @@ actor DynamicAuthorFirstPagePrefetchCache {
     }
 
     func inFlightCount() -> Int { inFlight.count }
-    func cachedCount() -> Int { entries.count }
 
     private func evictOverflowIfNeeded() {
         while entries.count > maximumEntryCount {

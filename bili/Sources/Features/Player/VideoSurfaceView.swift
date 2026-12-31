@@ -1030,7 +1030,7 @@ extension UIView {
             PlayerDoubleTapGesturePolicy.shouldTogglePlayback(
                 locationX: gesture.location(in: view).x, width: view.bounds.width) else { return }
         hudModel.cancelDelayedDismissal()
-        viewModel.togglePlayback()
+        viewModel.togglePlayback(source: "surfaceDoubleTap")
     }
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         guard let view = gesture.view, let viewModel, !viewModel.isTerminated else {

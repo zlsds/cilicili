@@ -129,10 +129,6 @@ nonisolated enum HomeTopBarAvatarLayoutPolicy {
     static let glassDiameter: CGFloat = 44
     static let avatarDiameter: CGFloat = 34
     static let avatarPixelSize: Int = 108
-    static let usesSystemLiquidGlassPlatter = true
-    static let usesNativeBarButtonItemBadge = true
-    static let opensMessagesDirectly = false
-    static let opensProfileDirectly = true
 
     static func normalizedUnreadBadgeText(_ rawText: String?, isLoggedIn: Bool) -> String? {
         guard isLoggedIn, let trimmed = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
@@ -160,7 +156,6 @@ nonisolated enum RootTitleSwitcherPolicy {
     static let restingChevronPointSize: CGFloat = 13
     static let compactChevronPointSize: CGFloat = 12
     static let toolbarOpticalLeadingOffsetX: CGFloat = -6
-    static let usesSystemGlassWhenScrolled = true
 
     static func restingOpacity(for progress: CGFloat) -> Double {
         let clamped = min(max(progress, 0), 1)
@@ -651,6 +646,15 @@ nonisolated enum RootFloatingFeedTitleLayout {
                 usesInlineTopChrome: true, titleOffsetY: inlineTitleOffsetY,
                 extraTopSafeAreaPadding: inlineTopSafeAreaPadding)
         }
+        if hasAttachedTopSearchBar, let windowSafeAreaInsets {
+            let windowTopInset = max(windowSafeAreaInsets.top, 0)
+            let navigationBarHeight = max(safeAreaInsets.top - windowTopInset, 0)
+            if navigationBarHeight > -navigationBarTitleOffsetY + minimumTopEdgeMargin {
+                let titleOffsetY = -(navigationBarHeight - minimumTopEdgeMargin)
+                return RootFloatingFeedTitlePlacement(
+                    usesInlineTopChrome: false, titleOffsetY: titleOffsetY, extraTopSafeAreaPadding: 0)
+            }
+        }
         let effectiveTopSafeArea = max(safeAreaInsets.top, windowSafeAreaInsets?.top ?? 0)
         let titleOffsetY =
             (effectiveTopSafeArea > 0 && effectiveTopSafeArea < minimumNavigationBarTopSafeArea)
@@ -726,8 +730,11 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
                 hasAttachedTopSearchBar: attachedTopSearchBar)
         } action: { next in
             if next != placement {
+                let changedChromeMode = next.usesInlineTopChrome != placement.usesInlineTopChrome
                 placement = next
-                state.resetBaseline()
+                if changedChromeMode || !attachedTopSearchBar {
+                    state.resetBaseline()
+                }
             }
         }.onChange(of: disablesDuoVerticalBar) { _, _ in
             state.resetBaseline()

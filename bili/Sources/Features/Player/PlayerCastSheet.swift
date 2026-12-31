@@ -1093,7 +1093,7 @@ struct PlayerCastMediaRequest {
             isExternalPlaybackActive: { viewModel.isExternalPlaybackActive },
             currentPlaybackTime: { viewModel.playbackClock.currentTime },
             resolveMedia: resolveVOD,
-            pauseLocalPlayback: { viewModel.pause() },
+            pauseLocalPlayback: { viewModel.pause(source: "cast") },
             resumeLocalPlayback: { viewModel.play() },
             seekLocalPlayback: { seconds in
                 let duration = viewModel.playbackClock.duration ?? viewModel.displayDuration ?? 0
@@ -1150,7 +1150,7 @@ struct PlayerCastMediaRequest {
             isExternalPlaybackActive: { viewModel.playerViewModel?.isExternalPlaybackActive ?? false },
             currentPlaybackTime: { 0 },
             resolveMedia: resolveLive,
-            pauseLocalPlayback: { viewModel.playerViewModel?.pause() },
+            pauseLocalPlayback: { viewModel.playerViewModel?.pause(source: "cast") },
             resumeLocalPlayback: { viewModel.playerViewModel?.play() },
             seekLocalPlayback: { _ in },
             exitAirPlayExternalPlayback: { viewModel.playerViewModel?.exitAirPlayExternalPlaybackToLocal() },
@@ -3618,7 +3618,7 @@ struct PlayerCastSheet: View {
             Task { await castManager.togglePlayPause() }
         } else {
             let wasPlaying = request.isLocalPlaying()
-            _ = request.localPlayer?.togglePlayback()
+            _ = request.localPlayer?.togglePlayback(source: "cast")
             userManuallyPausedInCastPage = wasPlaying
             if !wasPlaying {
                 pausedLocallyForCastEntry = false

@@ -33,7 +33,6 @@
     "MacClient/Sources/CiliciliMac/SharedBiliVideoLink.swift": "bili/Sources/Models/SharedBiliVideoLink.swift",
     "MacClient/Sources/CiliciliMac/SharedCommentReplyTree.swift": "bili/Sources/DesignSystem/SharedCommentReplyTree.swift",
     "MacClient/Sources/CiliciliMac/SharedCommentViews.swift": "bili/Sources/DesignSystem/SharedCommentViews.swift",
-    "MacClient/Sources/CiliciliMac/SharedContentLayout.swift": "bili/Sources/DesignSystem/SharedContentLayout.swift",
     "MacClient/Sources/CiliciliMac/SharedFeedHeaderLayout.swift": "bili/Sources/DesignSystem/SharedFeedHeaderLayout.swift",
     "MacClient/Sources/CiliciliMac/SharedHomeFeedSnapshotStorage.swift": "bili/Sources/Utilities/SharedHomeFeedSnapshotStorage.swift",
     "MacClient/Sources/CiliciliMac/SharedPlaybackEnvironment.swift": "bili/Sources/Utilities/SharedPlaybackEnvironment.swift",

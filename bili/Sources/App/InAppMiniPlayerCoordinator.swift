@@ -526,7 +526,7 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
 
     func togglePlayPause() {
         guard let player = activeSession?.playerViewModel, !player.isTerminated else { return }
-        player.togglePlayback()
+        player.togglePlayback(source: "miniPlayer")
     }
 
     func replayFromStart() {
@@ -552,7 +552,7 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         } else {
             let didPause = player.pauseForAppBackground(pausesActivePictureInPicture: false)
             if !didPause && player.isPlaying {
-                player.pause()
+                player.pause(source: "miniPlayer")
             }
         }
     }

@@ -200,8 +200,8 @@ nonisolated struct SharedAudioStartupState {
     private(set) var attemptReceipt: SharedAudioAttemptReceipt?
     private var outerBudget: TimeInterval = 6.7
     private(set) var lastFailure: String?
-    // C2 queue-owned, disabled/no native caller. The logical expectedURL and
-    // receipt stay upstream; local token commands never enter the raw reducer.
+    // Queue-owned experimental local audio relay binding (active on iOS and Mac).
+    // Logical expectedURL and receipt stay upstream; local token commands never enter the raw reducer.
     private var experimentalRelay:MPVAudioRelayBindingExperiment?
     /// Retained until the native handle is actually retired. Success does not
     /// make the ongoing local token disappear from playback ownership.
@@ -348,9 +348,6 @@ nonisolated struct SharedAudioStartupState {
     var experimentalRelayCommandID:UInt64? {experimentalRelay?.commandID}
     var experimentalOriginalDeadline:DispatchTime? {experimentalHardDeadline}
     var hasInFlightExperimentalRelay:Bool {experimentalRelay != nil && acceptedExperimentalRelay == nil}
-    var hasUnacceptedExperimentalRelayActivity:Bool {
-        (experimentalRelay != nil || experimentalDirectRetryCommand != nil) && acceptedExperimentalRelay == nil
-    }
     struct ExperimentalRawFallbackPlan:Equatable,Sendable {
         let primaryRawURL:String
         let fallbackRawURLs:[String]

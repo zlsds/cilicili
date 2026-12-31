@@ -32,6 +32,7 @@ struct MacDynamicCommentSubject: Identifiable {
     @Published private(set) var commentsClosed = false
     @Published private(set) var commentInputDisabled = false
     @Published private(set) var canLoadMoreComments = false
+    @Published private(set) var commentsRefreshRevision = 0
     var commentFeedHasSubject: Bool { true }
     // Do not allow writes before the server's initial input/closed policy is known.
     var commentFeedAllowsInteraction: Bool { isCurrent && fetched && !commentsLoading }
@@ -105,7 +106,11 @@ struct MacDynamicCommentSubject: Identifiable {
                 try Task.checkCancellation()
                 guard self.requestGate.isCurrent(id), self.isCurrent, self.selectedCommentSort == sort else { return }
                 self.comments = existing + result.items
-                if !append { self.commentInputDisabled = result.inputDisabled; self.commentsClosed = false }
+                if !append {
+                    self.commentInputDisabled = result.inputDisabled
+                    self.commentsClosed = false
+                    self.commentsRefreshRevision &+= 1
+                }
                 self.cursor = result.next
                 self.canLoadMoreComments = self.cursor != nil
                 self.fetched = true
@@ -123,8 +128,10 @@ struct MacDynamicCommentSubject: Identifiable {
         }
     }
     func hydratePreview(_ row: MacCommentPreview, threshold: Int) {
+        let visibleCount = CommentInlineReplyExpandPolicy.effectiveReplyCount(
+            reportedReplyCount: row.rcount, embeddedReplyCount: row.replies.count)
         guard isCurrent, CommentInlineReplyExpandPolicy.needsPreviewHydration(
-            embeddedReplyCount: row.replies.count, visibleReplyCount: row.rcount ?? row.replies.count,
+            embeddedReplyCount: row.replies.count, visibleReplyCount: visibleCount,
             threshold: threshold) else { return }
         let generation = previewGeneration, sort = selectedCommentSort
         let replySort = CommentSort.readDefaultReply()
@@ -149,6 +156,7 @@ struct MacDynamicCommentSubject: Identifiable {
 @MainActor struct MacDynamicCommentsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var feed: MacDynamicCommentFeed
+    private var typography = MacReadingTypography()
 
     init(subject: MacDynamicCommentSubject, catalog: DesktopCatalog) {
         _feed = StateObject(wrappedValue: MacDynamicCommentFeed(subject: subject, catalog: catalog))
@@ -158,7 +166,7 @@ struct MacDynamicCommentSubject: Identifiable {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(feed.subject.ownerName.map { "\($0) 的动态" } ?? "动态")
-                    .font(MacDetailType.font(.sectionTitle, weight: .semibold)).lineLimit(1)
+                    .font(typography.font(.sectionTitle, weight: .semibold)).lineLimit(1)
                 Spacer()
                 Button("完成") { dismiss() }
                     .modifier(DesktopGlassControls()).buttonBorderShape(.capsule).keyboardShortcut(.cancelAction)

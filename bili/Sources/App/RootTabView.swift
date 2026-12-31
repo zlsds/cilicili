@@ -1323,9 +1323,6 @@ struct RootTabView: View {
             traceSource: allowsVerticalPaging ? "openPortraitSwipeFeed" : "openPortraitSingleVideo",
             suppressTransitionAnimation: suppressTransitionAnimation)
     }
-    func openVideoComment(_ route: VideoCommentRoute) {
-        openVideoPayload(video: route.video, route: .comment(route), traceSource: "openVideoComment")
-    }
     func openOfflineVideo(_ video:VideoItem,_ cid:Int) {
         guard OfflineVideoCacheStore.shared.verifiedExplicitLocalPlayback(bvid:video.bvid,cid:cid) != nil else {
             playbackLinkIssue="本地缓存文件已失效，请重新下载。";return
@@ -1337,6 +1334,23 @@ struct RootTabView: View {
         if SystemMiniPlayerCoordinator.shared.activeSession != nil {SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()}
         openVideoPayload(video:video,route:.offline(video,cid),traceSource:"explicitOfflineLocal",
             prewarmsStartup:false,acceptsAction:false)
+    }
+    private func openWithReferencePending(
+        video: VideoItem, traceSource: String, suppressTransitionAnimation: Bool, acceptsAction: Bool,
+        beginPending: () throws -> MobileMacReferencePending,
+        makeRoute: (MobileMacReferencePending) -> StartupMeasuredVideoPayload
+    ) {
+        cancelPlaybackLinkResolution()
+        recentPlaybackPreloadGate.cancelAdmission()
+        do {
+            let pending = try beginPending()
+            openVideoPayload(
+                video: video, route: makeRoute(pending), traceSource: traceSource,
+                suppressTransitionAnimation: suppressTransitionAnimation, prewarmsStartup: false,
+                acceptsAction: acceptsAction, confirmedAdmissionOverride: pending.confirmedAt)
+        } catch {
+            playbackLinkIssue = "Mac 参考后端请求失败：\(error.localizedDescription)"
+        }
     }
     private func openVideoPayload(
         video: VideoItem, route: StartupMeasuredVideoPayload, traceSource: String, suppressTransitionAnimation: Bool = false,
@@ -1354,18 +1368,11 @@ struct RootTabView: View {
                       SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:seed) {
                 // No fresh Catalog owner is minted for a retained player.
             }else if case .video(let seed)=route {
-                cancelPlaybackLinkResolution()
-                recentPlaybackPreloadGate.cancelAdmission()
-                do {
-                    let pending=try dependencies.api.macReferenceCoordinator.beginCard(video:seed)
-                    // Push now, as in ordinary playback. The VM awaits the
-                    // same owner while the side-window transition runs.
-                    openVideoPayload(video:seed,route:.referenceCard(seed,pending,nil),traceSource:"macReferenceShared",
-                        suppressTransitionAnimation:suppressTransitionAnimation,prewarmsStartup:false,
-                        acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
-                }catch{
-                    playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"
-                }
+                openWithReferencePending(
+                    video: seed, traceSource: "macReferenceShared",
+                    suppressTransitionAnimation: suppressTransitionAnimation, acceptsAction: acceptsAction,
+                    beginPending: { try dependencies.api.macReferenceCoordinator.beginCard(video: seed) },
+                    makeRoute: { .referenceCard(seed, $0, nil) })
                 return
             }else if case .offline=route {
                 // Explicit completed-download route; the VM revalidates the file.
@@ -1375,39 +1382,35 @@ struct RootTabView: View {
                 // The explicit target, when present, belongs to the shared pending receipt.
             }else if case .portraitFeed(let portrait)=route {
                 if !SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:portrait.startVideo) {
-                    cancelPlaybackLinkResolution();recentPlaybackPreloadGate.cancelAdmission()
-                    do {
-                        let pending=try dependencies.api.macReferenceCoordinator.beginCard(video:portrait.startVideo)
-                        openVideoPayload(video:portrait.startVideo,route:.referencePortraitFeed(portrait,pending),
-                            traceSource:traceSource,suppressTransitionAnimation:suppressTransitionAnimation,
-                            prewarmsStartup:false,acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
-                    }catch{playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"}
+                    openWithReferencePending(
+                        video: portrait.startVideo, traceSource: traceSource,
+                        suppressTransitionAnimation: suppressTransitionAnimation, acceptsAction: acceptsAction,
+                        beginPending: { try dependencies.api.macReferenceCoordinator.beginCard(video: portrait.startVideo) },
+                        makeRoute: { .referencePortraitFeed(portrait, $0) })
                     return
                 }
             }else if case .portraitDetail(let portrait)=route {
                 if !SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:portrait.video) {
-                    cancelPlaybackLinkResolution();recentPlaybackPreloadGate.cancelAdmission()
-                    do {
-                        let pending:MobileMacReferencePending
-                        if let target=portrait.initialResumeTime,target.isFinite,target>0.25,
-                           let cid=VideoDetailViewModel.portraitPlaybackCID(for:portrait.video) {
-                            pending=try dependencies.api.macReferenceCoordinator.beginExplicitResume(video:portrait.video,target:target,cid:cid)
-                        }else{pending=try dependencies.api.macReferenceCoordinator.beginCard(video:portrait.video)}
-                        openVideoPayload(video:portrait.video,route:.referencePortraitDetail(portrait,pending),
-                            traceSource:traceSource,suppressTransitionAnimation:suppressTransitionAnimation,
-                            prewarmsStartup:false,acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
-                    }catch{playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"}
+                    openWithReferencePending(
+                        video: portrait.video, traceSource: traceSource,
+                        suppressTransitionAnimation: suppressTransitionAnimation, acceptsAction: acceptsAction,
+                        beginPending: {
+                            if let target=portrait.initialResumeTime,target.isFinite,target>0.25,
+                               let cid=VideoDetailViewModel.portraitPlaybackCID(for:portrait.video) {
+                                return try dependencies.api.macReferenceCoordinator.beginExplicitResume(video:portrait.video,target:target,cid:cid)
+                            }
+                            return try dependencies.api.macReferenceCoordinator.beginCard(video:portrait.video)
+                        },
+                        makeRoute: { .referencePortraitDetail(portrait, $0) })
                     return
                 }
             }else if case .comment(let comment)=route {
                 if !SystemMiniPlayerCoordinator.hasCurrentReferenceSession(for:comment.video) {
-                    cancelPlaybackLinkResolution();recentPlaybackPreloadGate.cancelAdmission()
-                    do {
-                        let pending=try dependencies.api.macReferenceCoordinator.beginCard(video:comment.video)
-                        openVideoPayload(video:comment.video,route:.referenceCard(comment.video,pending,comment.anchor),
-                            traceSource:traceSource,suppressTransitionAnimation:suppressTransitionAnimation,
-                            prewarmsStartup:false,acceptsAction:acceptsAction,confirmedAdmissionOverride:pending.confirmedAt)
-                    }catch{playbackLinkIssue="Mac 参考后端请求失败：\(error.localizedDescription)"}
+                    openWithReferencePending(
+                        video: comment.video, traceSource: traceSource,
+                        suppressTransitionAnimation: suppressTransitionAnimation, acceptsAction: acceptsAction,
+                        beginPending: { try dependencies.api.macReferenceCoordinator.beginCard(video: comment.video) },
+                        makeRoute: { .referenceCard(comment.video, $0, comment.anchor) })
                     return
                 }
             }else{
@@ -1693,10 +1696,6 @@ struct RootTabView: View {
 @MainActor final class RecentPlaybackPreloadGate {
     private let fence = RootPlaybackDemandFence()
     private var pending: Task<Void, Never>?
-    // Existing standalone gate call used by fixtures: same identity only within debounce.
-    func shouldBeginPreload(for bvid: String, now: Date = Date()) -> Bool {
-        fence.begin(.init(bvid: bvid, cid: nil, accountScope: "", quality: nil, cdnKey: ""), now: now).isNew
-    }
     func admit(identity: RootPlaybackDemandFence.Identity,
         operation: @escaping @Sendable (RootPlaybackDemandFence.Lease) async -> Void) -> Task<Void, Never>? {
         let admission = fence.begin(identity)

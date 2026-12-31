@@ -268,71 +268,78 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         }
         emit("result",row)
     }
+    private static func coreRedirectFields(
+        original: URL, response: HTTPURLResponse, target: URL?
+    ) -> (row: [String: String], parsed: URL?) {
+        let raw = response.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = raw.flatMap { !$0.isEmpty ? URL(string: $0, relativeTo: response.url ?? original)?.absoluteURL : nil }
+        let resolvedTarget = target ?? parsed
+        let scheme: String
+        switch resolvedTarget?.scheme?.lowercased() {
+        case "https": scheme = "https"
+        case "http": scheme = "http"
+        case nil: scheme = "unknown"
+        default: scheme = "other"
+        }
+        let strictLocation = raw.flatMap { !$0.isEmpty ? URL(string: $0, encodingInvalidCharacters: false) : nil }
+        var row: [String: String] = [
+            "targetScheme": scheme,
+            "targetHostKind": hostKind(resolvedTarget?.host),
+            "targetPortClass": portKind(resolvedTarget),
+            "targetPortBucket": portBucket(resolvedTarget),
+            "locationParse": raw == nil ? "missing" : (raw?.isEmpty == true ? "empty" : (parsed == nil ? "malformed" : (strictLocation == nil ? "normalizedByParser" : "parsed"))),
+            "sourcePublicFamily": redirectPublicFamily(original.host),
+            "targetPublicFamily": redirectPublicFamily(resolvedTarget?.host),
+            "targetOSMCDNQuery": osMCDNQueryDiagnostic(resolvedTarget),
+        ]
+        if let resolvedTarget {
+            let targetParts = URLComponents(url: resolvedTarget, resolvingAgainstBaseURL: true)
+            let sourceParts = URLComponents(url: original, resolvingAgainstBaseURL: true)
+            if let targetParts, let sourceParts {
+                row["samePathBytes"] = String(targetParts.percentEncodedPath == sourceParts.percentEncodedPath)
+                row["sameQueryBytes"] = String(targetParts.percentEncodedQuery == sourceParts.percentEncodedQuery)
+                row["targetQueryPresent"] = String(targetParts.percentEncodedQuery != nil)
+            }
+            row["targetUserinfoPresent"] = String(resolvedTarget.user != nil || resolvedTarget.password != nil)
+            row["targetFragmentPresent"] = String(resolvedTarget.fragment != nil)
+        }
+        return (row, parsed)
+    }
     static func redirectFields(original:URL,declared:Set<URL>,response:HTTPURLResponse,newURL:URL?,
         allowed:Bool,denial:String,verdict:SharedMediaProbeRedirectFence.RedirectVerdict?=nil)->[String:String] {
-        let raw=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines)
-        let parsed=raw.flatMap{!$0.isEmpty ? URL(string:$0,relativeTo:response.url ?? original)?.absoluteURL:nil}
         // The delegate target is what the fence actually inspected. Keep it
         // separate from the Location parse, which may fail or normalize bytes.
-        let target=newURL ?? parsed
-        let scheme:String
-        switch target?.scheme?.lowercased(){case "https":scheme="https";case "http":scheme="http";case nil:scheme="unknown";default:scheme="other"}
-        let targetClass:String
-        if let target{
-            let sameOrigin=target.scheme?.lowercased()==original.scheme?.lowercased() &&
-                target.host?.lowercased()==original.host?.lowercased() &&
-                (target.port ?? 443)==(original.port ?? 443)
-            targetClass=sameOrigin ? "sameOrigin":(BiliDeclaredMediaPolicy.acceptsRelay(target) ? "biliMedia":"other")
-        }else{targetClass="missingOrInvalid"}
-        let strictLocation=raw.flatMap{!$0.isEmpty ? URL(string:$0,encodingInvalidCharacters:false):nil}
-        var row=["status":String(response.statusCode),"targetClass":targetClass,"targetScheme":scheme,
-            "targetHostKind":hostKind(target?.host),"targetPortClass":portKind(target),"targetPortBucket":portBucket(target),
-            "locationParse":raw==nil ? "missing":(raw?.isEmpty==true ? "empty":(parsed==nil ? "malformed":(strictLocation==nil ? "normalizedByParser":"parsed"))),
-            "parsedMatchesFoundation":parsed.map{String($0==newURL)} ?? "unknown",
-            "exactDeclaredTarget":"unknown",
-            "allowedByFence":String(allowed),"denial":denial,
-            "fenceReason":(verdict ?? SharedMediaProbeRedirectFence.redirectVerdict(original:original,target:newURL)).rawValue]
-        row["sourcePublicFamily"]=redirectPublicFamily(original.host)
-        row["targetPublicFamily"]=redirectPublicFamily(target?.host)
-        row["targetOSMCDNQuery"]=osMCDNQueryDiagnostic(target)
+        var (row, parsed) = coreRedirectFields(original: original, response: response, target: newURL)
+        let target = newURL ?? parsed
+        let targetClass: String
         if let target {
-            // Equality here is only diagnostic. Equal path/query bytes do not
-            // authorize another origin, signature or representation.
-            row["exactDeclaredTarget"]=String(declared.contains{$0.absoluteString==target.absoluteString})
-            let targetParts=URLComponents(url:target,resolvingAgainstBaseURL:true)
-            let sourceParts=URLComponents(url:original,resolvingAgainstBaseURL:true)
-            if let targetParts,let sourceParts {
-                row["samePathBytes"]=String(targetParts.percentEncodedPath==sourceParts.percentEncodedPath)
-                row["sameQueryBytes"]=String(targetParts.percentEncodedQuery==sourceParts.percentEncodedQuery)
-                row["targetQueryPresent"]=String(targetParts.percentEncodedQuery != nil)
-            }
-            row["targetUserinfoPresent"]=String(target.user != nil || target.password != nil)
-            row["targetFragmentPresent"]=String(target.fragment != nil)
-        }
+            let sameOrigin = target.scheme?.lowercased() == original.scheme?.lowercased() &&
+                target.host?.lowercased() == original.host?.lowercased() &&
+                (target.port ?? 443) == (original.port ?? 443)
+            targetClass = sameOrigin ? "sameOrigin" : (BiliDeclaredMediaPolicy.acceptsRelay(target) ? "biliMedia" : "other")
+        } else { targetClass = "missingOrInvalid" }
+        row["status"] = String(response.statusCode)
+        row["targetClass"] = targetClass
+        row["parsedMatchesFoundation"] = parsed.map { String($0 == newURL) } ?? "unknown"
+        row["exactDeclaredTarget"] = target.map { t in String(declared.contains { $0.absoluteString == t.absoluteString }) } ?? "unknown"
+        row["allowedByFence"] = String(allowed)
+        row["denial"] = denial
+        row["fenceReason"] = (verdict ?? SharedMediaProbeRedirectFence.redirectVerdict(original: original, target: newURL)).rawValue
         return row
     }
     /// Strict Relay's existing rejected response is a Location observation,
     /// not a delegate target receipt. Keep the two provenance types distinct.
     static func strictRelayRedirectFields(original:URL,approved:Set<URL>?,response:HTTPURLResponse)->[String:String] {
-        let raw=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines)
-        let target=raw.flatMap{!$0.isEmpty ? URL(string:$0,relativeTo:response.url ?? original)?.absoluteURL:nil}
-        let row=redirectFields(original:original,declared:approved ?? [],response:response,newURL:target,
-            allowed:false,denial:"policy")
-        // No generic media-probe verdict or parsedMatchesFoundation: strict
-        // Relay has its own suffix/HTTPS gate and this is not its delegate URL.
-        let keys=["sourcePublicFamily","targetPublicFamily","targetHostKind","targetScheme",
-                  "targetPortClass","targetPortBucket","locationParse","samePathBytes","sameQueryBytes",
-                  "targetQueryPresent","targetUserinfoPresent","targetFragmentPresent","targetOSMCDNQuery"]
-        var result=row.filter{keys.contains($0.key)}
-        result["redirectEvidenceSource"]="responseLocation"
-        result["exactApprovedTarget"]=target.flatMap{url in approved.map{set in String(set.contains(where:{$0.absoluteString==url.absoluteString}))}} ?? "unknown"
+        var (result, target) = coreRedirectFields(original: original, response: response, target: nil)
+        result["redirectEvidenceSource"] = "responseLocation"
+        result["exactApprovedTarget"] = target.flatMap { url in approved.map { set in String(set.contains(where: { $0.absoluteString == url.absoluteString })) } } ?? "unknown"
         if let target {
-            if !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target) {result["strictLocationPolicyReason"]="excludedBiliMCDN"}
-            else if target.scheme?.lowercased() != "https" {result["strictLocationPolicyReason"]="nonHTTPS"}
-            else if target.user != nil || target.password != nil {result["strictLocationPolicyReason"]="userinfo"}
-            else if !BiliDeclaredMediaPolicy.acceptsSignedRedirectTarget(target, from: original) {result["strictLocationPolicyReason"]="outsideMediaAllowlist"}
-            else {result["strictLocationPolicyReason"]="unknown"}
-        }else{result["strictLocationPolicyReason"]="missingOrInvalid"}
+            if !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target) { result["strictLocationPolicyReason"] = "excludedBiliMCDN" }
+            else if target.scheme?.lowercased() != "https" { result["strictLocationPolicyReason"] = "nonHTTPS" }
+            else if target.user != nil || target.password != nil { result["strictLocationPolicyReason"] = "userinfo" }
+            else if !BiliDeclaredMediaPolicy.acceptsSignedRedirectTarget(target, from: original) { result["strictLocationPolicyReason"] = "outsideMediaAllowlist" }
+            else { result["strictLocationPolicyReason"] = "unknown" }
+        } else { result["strictLocationPolicyReason"] = "missingOrInvalid" }
         return result
     }
     func redirect(taskID:Int,response:HTTPURLResponse,newURL:URL?,allowed:Bool,denial:String,
@@ -529,7 +536,9 @@ nonisolated final class SharedPlaybackFlightAuthority: @unchecked Sendable {
     private var consumers=Set<UUID>()
     init(id:UUID=UUID()){self.id=id}
     var permitsConsumption:Bool{lock.withLock{phase != .retired}}
+    #if DEBUG
     var consumerCount:Int{lock.withLock{consumers.count}}
+    #endif
     func beginConsumer()->UUID?{
         lock.withLock{guard phase != .retired else{return nil};let token=UUID();consumers.insert(token);return token}
     }
@@ -572,18 +581,15 @@ nonisolated final class SharedPlaybackTransportFlight<Value:Sendable,Failure:Err
         guard authority.permitsConsumption else{throw CancellationError()}
         return value
     }
-    /// Existing desktop exclusive ownership: cancel the actual task and drain
-    /// its completion. The caller still checks its captured scope afterwards.
-    func exclusiveResult() async->Result<Value,Failure>{
-        let consumer=authority.beginConsumer()
-        defer{if let consumer{authority.endConsumer(consumer)}}
-        return await withTaskCancellationHandler{await task.result}onCancel:{self.retire()}
-    }
 }
 
 nonisolated extension SharedPlaybackTransportFlight where Failure == Never {
+    /// Existing desktop exclusive ownership: cancel the actual task and drain
+    /// its completion. The caller still checks its captured scope afterwards.
     func exclusiveValue() async->Value {
-        switch await exclusiveResult(){case .success(let value):return value;case .failure(let impossible):switch impossible{}}
+        let consumer=authority.beginConsumer()
+        defer{if let consumer{authority.endConsumer(consumer)}}
+        return await withTaskCancellationHandler{await task.value}onCancel:{self.retire()}
     }
 }
 
@@ -1902,8 +1908,6 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
     }
     func cacheOutcomeSnapshot() -> StartupQualifiedCacheOutcomes { qualifiedCacheOutcomes }
     func resetCacheOutcomeSnapshot() { qualifiedCacheOutcomes = .init() }
-    var retainedSnapshotOwnerCount: Int { latestSnapshotsByOwner.count }
-    var hasPendingCoalescedSnapshotNotification: Bool { hasPendingSnapshotNotification }
 
     private func scheduleSnapshotDidChangeNotification(for ownerID: UUID) {
         guard ownerID != legacyOwner, effectiveNotificationCenter != nil else { return }
@@ -2332,11 +2336,12 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         }
         return true
     }
-    func recordDetailReady(
+    private func mutateClaimedRecord(
         _ intent: StartupTapIntent,
-        bvid: String? = nil,
-        cid: Int? = nil,
-        at: Double = CACurrentMediaTime()
+        bvid: String?,
+        cid: Int?,
+        at: Double,
+        mutate: (inout Record) -> Bool
     ) {
         guard var record = records[intent.id], record.claimed else { return }
         if isExpired(record, at: at) {
@@ -2344,12 +2349,23 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
             return
         }
         guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
-        if record.detailReadyMs == nil {
+        if mutate(&record) {
+            records[intent.id] = record
+            storeSnapshot(for: record)
+        }
+    }
+    func recordDetailReady(
+        _ intent: StartupTapIntent,
+        bvid: String? = nil,
+        cid: Int? = nil,
+        at: Double = CACurrentMediaTime()
+    ) {
+        mutateClaimedRecord(intent, bvid: bvid, cid: cid, at: at) { record in
+            guard record.detailReadyMs == nil else { return false }
             let ms = (at - record.intent.at) * 1000
             record.detailReadyMs = ms
             record.data["detailReadyMs"] = String(format: "%.1f", ms)
-            records[intent.id] = record
-            storeSnapshot(for: record)
+            return true
         }
     }
     func recordAPIAdmitted(
@@ -2358,18 +2374,12 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         cid: Int? = nil,
         at: Double = CACurrentMediaTime()
     ) {
-        guard var record = records[intent.id], record.claimed else { return }
-        if isExpired(record, at: at) {
-            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
-            return
-        }
-        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
-        if record.apiAdmittedMs == nil {
+        mutateClaimedRecord(intent, bvid: bvid, cid: cid, at: at) { record in
+            guard record.apiAdmittedMs == nil else { return false }
             let ms = (at - record.intent.at) * 1000
             record.apiAdmittedMs = ms
             record.data["apiAdmittedMs"] = String(format: "%.1f", ms)
-            records[intent.id] = record
-            storeSnapshot(for: record)
+            return true
         }
     }
     func recordAPIReady(
@@ -2381,40 +2391,35 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         at: Double = CACurrentMediaTime()
     ) {
         if playURLSource == "offline" { return }
-        guard var record = records[intent.id], record.claimed else { return }
-        if isExpired(record, at: at) {
-            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
-            return
-        }
-        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
-        // Keep the first authoritative API-ready timestamp + source + cache sealed on the tap;
-        // on subsequent retries, record separate retry provenance without overwriting first-route fields.
-        let ms = (at - record.intent.at) * 1000
-        if record.apiReadyMs == nil || record.apiReadyUsesReceiveFallback {
-            record.apiReadyMs = ms
-            record.apiReadyUsesReceiveFallback = false
-            record.data["apiReadyMs"] = String(format: "%.1f", ms)
-            if let cacheDisposition, !cacheDisposition.isEmpty {
-                record.rawCacheDisposition = cacheDisposition
-                record.data["cache"] = cacheDisposition
-            }
-            if let playURLSource, !playURLSource.isEmpty {
-                record.playURLSource = playURLSource
-                record.data["playURLSource"] = playURLSource
-            }
-        } else {
-            record.latestRetryAPIReadyMs = ms
-            record.data["latestRetryAPIReadyMs"] = String(format: "%.1f", ms)
-            if let playURLSource, !playURLSource.isEmpty {
-                record.latestRetryPlayURLSource = playURLSource
-                record.data["latestRetryPlayURLSource"] = playURLSource
+        mutateClaimedRecord(intent, bvid: bvid, cid: cid, at: at) { record in
+            // Keep the first authoritative API-ready timestamp + source + cache sealed on the tap;
+            // on subsequent retries, record separate retry provenance without overwriting first-route fields.
+            let ms = (at - record.intent.at) * 1000
+            if record.apiReadyMs == nil || record.apiReadyUsesReceiveFallback {
+                record.apiReadyMs = ms
+                record.apiReadyUsesReceiveFallback = false
+                record.data["apiReadyMs"] = String(format: "%.1f", ms)
+                if let cacheDisposition, !cacheDisposition.isEmpty {
+                    record.rawCacheDisposition = cacheDisposition
+                    record.data["cache"] = cacheDisposition
+                }
+                if let playURLSource, !playURLSource.isEmpty {
+                    record.playURLSource = playURLSource
+                    record.data["playURLSource"] = playURLSource
+                }
             } else {
-                record.latestRetryPlayURLSource = nil
-                record.data["latestRetryPlayURLSource"] = nil
+                record.latestRetryAPIReadyMs = ms
+                record.data["latestRetryAPIReadyMs"] = String(format: "%.1f", ms)
+                if let playURLSource, !playURLSource.isEmpty {
+                    record.latestRetryPlayURLSource = playURLSource
+                    record.data["latestRetryPlayURLSource"] = playURLSource
+                } else {
+                    record.latestRetryPlayURLSource = nil
+                    record.data["latestRetryPlayURLSource"] = nil
+                }
             }
+            return true
         }
-        records[intent.id] = record
-        storeSnapshot(for: record)
     }
     func recordViewModelInit(
         _ intent: StartupTapIntent,
@@ -2423,27 +2428,20 @@ nonisolated struct StartupDiagnosticsPresentation: Equatable, Sendable {
         engine: StartupLaunchEngineMarker? = nil,
         at: Double = CACurrentMediaTime()
     ) {
-        guard var record = records[intent.id], record.claimed else { return }
-        if isExpired(record, at: at) {
-            if at.isFinite, at - record.intent.at > 30 { retire(record, reason: "measurementExpired") }
-            return
-        }
-        guard recordMatchesIdentity(record, bvid: bvid, cid: cid) else { return }
-        var changed = false
-        if record.viewModelInitMs == nil {
-            let ms = (at - record.intent.at) * 1000
-            record.viewModelInitMs = ms
-            record.data["viewModelInitMs"] = String(format: "%.1f", ms)
-            changed = true
-        }
-        if let engine, engine != .unknown {
-            record.engineMarker = engine
-            record.data["engine"] = engine.rawValue
-            changed = true
-        }
-        if changed {
-            records[intent.id] = record
-            storeSnapshot(for: record)
+        mutateClaimedRecord(intent, bvid: bvid, cid: cid, at: at) { record in
+            var changed = false
+            if record.viewModelInitMs == nil {
+                let ms = (at - record.intent.at) * 1000
+                record.viewModelInitMs = ms
+                record.data["viewModelInitMs"] = String(format: "%.1f", ms)
+                changed = true
+            }
+            if let engine, engine != .unknown {
+                record.engineMarker = engine
+                record.data["engine"] = engine.rawValue
+                changed = true
+            }
+            return changed
         }
     }
     func recordEngine(_ intent: StartupTapIntent, engine: StartupLaunchEngineMarker) {

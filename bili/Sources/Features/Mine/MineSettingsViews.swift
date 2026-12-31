@@ -207,7 +207,7 @@ struct MineInterfaceSettingsView: View {
     @ObservedObject var libraryStore: LibraryStore
     var body: some View {
         Form { MineDisplaySettingsSection(libraryStore: libraryStore) }.mineSettingsFormChrome(
-            title: "显示与界面", tint: libraryStore.appTintColor)
+            title: CiliSettingsDestination.interfaceSettings.title, tint: libraryStore.appTintColor)
     }
 }
 
@@ -220,7 +220,8 @@ struct MineHomeAndSearchSettingsView: View {
                 MineSettingsToggle(
                     "显示热门搜索", get: { libraryStore.showsHotSearches }, set: { libraryStore.setShowsHotSearches($0) })
             }
-        }.mineSettingsFormChrome(title: "首页与搜索", tint: libraryStore.appTintColor)
+        }.mineSettingsFormChrome(
+            title: CiliSettingsDestination.homeAndSearchSettings.title, tint: libraryStore.appTintColor)
     }
 }
 
@@ -228,7 +229,7 @@ struct MineDetailAndCommentSettingsView: View {
     @ObservedObject var libraryStore: LibraryStore
     var body: some View {
         Form { MineDetailAndCommentSettingsSection(libraryStore: libraryStore) }.mineSettingsFormChrome(
-            title: "详情页与评论", tint: libraryStore.appTintColor)
+            title: CiliSettingsDestination.detailAndCommentSettings.title, tint: libraryStore.appTintColor)
     }
 }
 

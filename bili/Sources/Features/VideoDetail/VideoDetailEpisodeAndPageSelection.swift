@@ -428,11 +428,30 @@ struct VideoDetailCompactEntryButton: View {
     }
 }
 
+extension View {
+    func videoSelectionCardSurface(
+        isSelected: Bool, isHighlighted: Bool, showsUnselectedBorder: Bool,
+        cardShape: RoundedRectangle, appTintColor: Color, selectedOpacity: Double,
+        unselectedFill: Color
+    ) -> some View {
+        background(isSelected ? appTintColor.opacity(selectedOpacity) : unselectedFill, in: cardShape)
+            .overlay {
+                if isHighlighted || isSelected || showsUnselectedBorder {
+                    cardShape.strokeBorder(
+                        isHighlighted
+                            ? appTintColor
+                            : (isSelected ? appTintColor.opacity(0.36) : Color.primary.opacity(0.06)),
+                        lineWidth: isHighlighted ? 1.5 : (isSelected ? 1 : 0.5)
+                    )
+                }
+            }
+            .contentShape(cardShape)
+    }
+}
+
 struct VideoDetailCompactSelectionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.videoDetailSplitSheetDismiss) private var splitSheetDismiss
-    @Environment(\.videoDetailBelowPlayerSheetMaxHeight) private var belowPlayerMaxHeight
-    @Environment(\.videoDetailSplitColumnOverlay) private var splitColumnOverlay
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     @Environment(\.colorScheme) private var colorScheme
@@ -718,21 +737,11 @@ struct VideoDetailCompactSelectionSheet: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-            .background(
-                item.isSelected
-                    ? appTintColor.opacity(0.13)
-                    : Color(uiColor: .secondarySystemFill).opacity(0.55),
-                in: cardShape
-            )
-            .overlay {
-                cardShape.strokeBorder(
-                    isHighlighted
-                        ? appTintColor
-                        : (item.isSelected ? appTintColor.opacity(0.36) : Color.primary.opacity(0.06)),
-                    lineWidth: isHighlighted ? 1.5 : (item.isSelected ? 1 : 0.5)
-                )
-            }
-            .contentShape(cardShape)
+            .videoSelectionCardSurface(
+                isSelected: item.isSelected, isHighlighted: isHighlighted,
+                showsUnselectedBorder: true, cardShape: cardShape,
+                appTintColor: appTintColor, selectedOpacity: 0.13,
+                unselectedFill: Color(uiColor: .secondarySystemFill).opacity(0.55))
         }
         .buttonStyle(.plain)
         .opacity(item.isSelectable ? 1 : 0.55)

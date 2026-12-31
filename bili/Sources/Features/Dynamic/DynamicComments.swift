@@ -400,6 +400,7 @@ struct DynamicCommentsHeader: View {
 
 struct DynamicCommentsListContent: View {
     @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.commentInlineReplyExpandThreshold) private var inlineReplyExpandThreshold
     @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
         false
     @ObservedObject var viewModel: DynamicCommentsViewModel
@@ -447,7 +448,9 @@ struct DynamicCommentsListContent: View {
                     ).padding(.horizontal, contentHorizontalPadding).frame(maxWidth: .infinity, alignment: .leading)
                         .background(item.id == highlightedCommentID ? appTintColor.opacity(0.10) : Color.clear).id(
                             item.id
-                        ).onAppear { viewModel.hydrateReplyPreviewsIfNeeded(for: item.comment) }
+                        ).task(id: "\(item.id)-\(viewModel.commentRefreshGeneration)-\(inlineReplyExpandThreshold)") {
+                            viewModel.hydrateReplyPreviewsIfNeeded(for: item.comment)
+                        }
                     Divider().padding(.leading, contentHorizontalPadding + CommentRowMetrics.contentLeadingOffset)
                         .padding(.trailing, dividerHorizontalPadding)
                 }

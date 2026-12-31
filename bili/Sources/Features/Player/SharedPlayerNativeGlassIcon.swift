@@ -45,8 +45,9 @@ struct PlayerNativeControlMetrics: Equatable {
         alignsEmbeddedTransportToContainer ? nil : maxChromeWidth
     }
     nonisolated static func shouldAlignWideLandscapeFullscreen(containerWidth: CGFloat,
-        isLandscapeFullscreen: Bool, isRegularWidth: Bool, isPad: Bool) -> Bool {
-        guard isLandscapeFullscreen, isRegularWidth || isPad else { return false }
+        isLandscapeFullscreen: Bool, isRegularWidth: Bool, isPad: Bool,
+        isPortraitFullscreen: Bool = false) -> Bool {
+        guard (isLandscapeFullscreen || isPortraitFullscreen), isRegularWidth || isPad else { return false }
         // A transient invalid/zero canvas keeps the explicit-width path; the
         // shared row waits for real geometry rather than flashing centered.
         return !containerWidth.isFinite || containerWidth <= 0 || containerWidth >= 560
@@ -77,7 +78,7 @@ struct PlayerNativeControlMetrics: Equatable {
     static let landscape = PlayerNativeControlMetrics(
         controlHeight: 40, progressControlHeight: 28, sliderVisualScale: 0.96, iconSize: 17,
         timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 14, controlSpacing: 10, timeLabelWidth: 96,
-        qualityButtonMaxWidth: 112, qualityHorizontalPadding: 11, horizontalEdgeInset: 28, maxChromeWidth: 960)
+        qualityButtonMaxWidth: 112, qualityHorizontalPadding: 11, horizontalEdgeInset: 28)
     private static let mediumFullscreenFallback = PlayerNativeControlMetrics(
         controlHeight: 38, progressControlHeight: 28, sliderVisualScale: 0.94, iconSize: 16,
         timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 14, controlSpacing: 8, timeLabelWidth: 112,
@@ -86,7 +87,7 @@ struct PlayerNativeControlMetrics: Equatable {
     static let desktop = PlayerNativeControlMetrics(
         controlHeight: 36, progressControlHeight: 28, sliderVisualScale: 0.96, iconSize: 15,
         timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 10, controlSpacing: 6,
-        timeLabelWidth: 96, qualityButtonMaxWidth: 112, qualityHorizontalPadding: 9, horizontalEdgeInset: 20, maxChromeWidth: 960)
+        timeLabelWidth: 96, qualityButtonMaxWidth: 112, qualityHorizontalPadding: 9, horizontalEdgeInset: 20)
     nonisolated static func adaptiveDesktop(for containerSize: CGSize, isFullscreen: Bool) -> Self {
         let inset: CGFloat = containerSize.width >= 960 ? 32 : containerSize.width >= 840 ? 28 : 20
         var metrics = adaptiveCore(for: containerSize, verticalCompact: false, adaptiveInset: inset,
@@ -125,7 +126,7 @@ struct PlayerNativeControlMetrics: Equatable {
                 iconSize: isLandscapeFullscreen && !isLive ? 16 : 18,
                 timeFont: .footnote.monospacedDigit(), stackSpacing: 10, groupSpacing: 12, controlSpacing: 8,
                 timeLabelWidth: 104, qualityButtonMaxWidth: 96, qualityHorizontalPadding: 10,
-                horizontalEdgeInset: max(adaptiveInset, 32), maxChromeWidth: 960)
+                horizontalEdgeInset: max(adaptiveInset, 32))
         }
         if isLandscapeFullscreen || verticalCompact {
             return PlayerNativeControlMetrics(
@@ -133,14 +134,14 @@ struct PlayerNativeControlMetrics: Equatable {
                 sliderVisualScale: 0.96, iconSize: isLandscapeFullscreen && !isLive ? 15 : 17,
                 timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 10, controlSpacing: 8,
                 timeLabelWidth: 96, qualityButtonMaxWidth: 96, qualityHorizontalPadding: 9,
-                horizontalEdgeInset: width >= 840 ? 28 : max(adaptiveInset, 20), maxChromeWidth: 960)
+                horizontalEdgeInset: width >= 840 ? 28 : max(adaptiveInset, 20))
         }
         if isFullscreen || width >= 560 {
             return PlayerNativeControlMetrics(
                 controlHeight: 38, progressControlHeight: 28, sliderVisualScale: 0.94, iconSize: 16,
                 timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 14, controlSpacing: 8,
                 timeLabelWidth: 112, qualityButtonMaxWidth: 104, qualityHorizontalPadding: 10,
-                horizontalEdgeInset: adaptiveInset, maxChromeWidth: width >= 720 ? 880 : nil)
+                horizontalEdgeInset: adaptiveInset)
         }
         if width >= 414 {
             return PlayerNativeControlMetrics(
@@ -338,7 +339,6 @@ struct PlayerNativeTopBar<Leading: View, Trailing: View>: View {
             Spacer(minLength: 8)
             trailing()
         }
-        .frame(maxWidth: metrics.maxChromeWidth ?? .infinity)
         .frame(maxWidth: .infinity, alignment: .center)
         .biliLiquidGlassForeground(shadowOpacity: 0.20)
     }

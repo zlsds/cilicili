@@ -51,7 +51,6 @@ nonisolated enum CommentShortPullRefreshPolicy {
 @MainActor struct VideoDetailCommentsTableViewHost: UIViewRepresentable {
     let store: VideoDetailCommentsRenderStore
     let actions: VideoDetailCommentsSectionActions
-    let style: CommentSectionStyle
     let horizontalPadding: CGFloat
     var trailingPadding: CGFloat? = nil
     let ownerMID: Int?
@@ -77,7 +76,7 @@ nonisolated enum CommentShortPullRefreshPolicy {
     private var coordinatorProps: Coordinator.Props {
         let effectiveTrailing = trailingPadding ?? horizontalPadding
         return Coordinator.Props(
-            store: store, actions: actions, style: style, horizontalPadding: horizontalPadding,
+            store: store, actions: actions, horizontalPadding: horizontalPadding,
             likeButtonTrailingPadding: max(effectiveTrailing - horizontalPadding, 0), ownerMID: ownerMID,
             diagnosticsMetricsID: diagnosticsMetricsID, cellEnvironment: cellEnvironment, tab: context.tab,
             topInset: context.topInset, bottomInset: context.bottomInset,
@@ -226,7 +225,6 @@ private typealias VideoDetailCommentRowCell = VideoDetailHostingTableViewCell<Vi
 
 private struct VideoDetailCommentRowHostView: View {
     let displayItem: VideoDetailCommentDisplayItem
-    let style: CommentSectionStyle
     let horizontalPadding: CGFloat
     let likeButtonTrailingPadding: CGFloat
     let ownerMID: Int?
@@ -240,7 +238,7 @@ private struct VideoDetailCommentRowHostView: View {
     var body: some View {
         VStack(spacing: 0) {
             CommentRow(
-                item: displayItem, style: style, likeButtonTrailingPadding: likeButtonTrailingPadding,
+                item: displayItem, likeButtonTrailingPadding: likeButtonTrailingPadding,
                 longPressActionsEnabled: cellEnvironment.longPressCommentActionsEnabled,
                 showReplies: showReplies, showReplyInThread: showReplyInThread,
                 replyToComment: replyToComment, onExpandText: onExpandText
@@ -274,7 +272,6 @@ private struct VideoDetailCommentRowHostView: View {
         struct Props {
             let store: VideoDetailCommentsRenderStore
             let actions: VideoDetailCommentsSectionActions
-            let style: CommentSectionStyle
             let horizontalPadding: CGFloat
             let likeButtonTrailingPadding: CGFloat
             let ownerMID: Int?
@@ -358,6 +355,7 @@ private struct VideoDetailCommentRowHostView: View {
         private var cachedRowHeights: [Item: CGFloat] = [:]
         private var seededHeights: [Item: CGFloat] = [:]
         private var appliedCommentCount = 0
+        private var lastHydrationRefreshGeneration = -1
         private var lastAppliedNonAppendRevision = -1
         private var lastCachedWidth: CGFloat = 0
         private var lastWidthChangeTimestamp: CFTimeInterval = 0
@@ -516,7 +514,7 @@ private struct VideoDetailCommentRowHostView: View {
                 self.props.cellEnvironment.interactionAccountScope
                 != props.cellEnvironment.interactionAccountScope
             let fullReloadLayoutChanged =
-                self.props.style != props.style || paddingChanged || collapseLineLimitChanged
+                paddingChanged || collapseLineLimitChanged
                 || longPressChanged || accountScopeChanged
             let showsInlineHeaderChanged = self.props.showsInlineHeader != props.showsInlineHeader
             let activeChanged = self.props.isActive != props.isActive
@@ -544,6 +542,7 @@ private struct VideoDetailCommentRowHostView: View {
             if storeChanged {
                 cancelActiveRefreshControlTask(endRefreshing: true)
                 expandedCommentIDs.removeAll()
+                lastHydrationRefreshGeneration = -1
                 if Self.logsHeightDebug { NSLog("CILICILI-HEIGHT clearAll storeChanged") }
                 deferredSeedTask?.cancel()
                 deferredSeedTask = nil
@@ -965,6 +964,12 @@ private struct VideoDetailCommentRowHostView: View {
             let reloadData = effectiveReloadData
             let store = props.store
             let sortChanged = lastSelectedSort != nil && lastSelectedSort != store.selectedSort
+            let refreshGenerationChanged = lastHydrationRefreshGeneration != store.commentRefreshGeneration
+            if (sortChanged || (refreshGenerationChanged && lastHydrationRefreshGeneration >= 0)),
+                !expandedCommentIDs.isEmpty
+            {
+                expandedCommentIDs.removeAll()
+            }
             let headerSignature = HeaderSignature(
                 replyCountText: store.replyCountText, selectedSort: store.selectedSort,
                 inputDisable: store.inputDisable, inputDisableText: store.inputDisableText)
@@ -1169,6 +1174,27 @@ private struct VideoDetailCommentRowHostView: View {
             lastFooterSignature = footerSignature
             if sortChanged { scheduleLayoutAdjustment() }
             lastSelectedSort = store.selectedSort
+            if refreshGenerationChanged || reloadData || sortChanged || !reconfiguredTargets.isEmpty {
+                lastHydrationRefreshGeneration = store.commentRefreshGeneration
+                if let tableView {
+                    hydrateVisibleCommentReplyPreviews(in: tableView)
+                }
+            }
+        }
+        private func hydrateVisibleCommentReplyPreviews(in tableView: UITableView) {
+            guard let dataSource else { return }
+            let visibleIndexPaths = tableView.indexPathsForVisibleRows ?? []
+            let threshold = props.cellEnvironment.commentInlineReplyExpandThreshold
+            for indexPath in visibleIndexPaths {
+                guard case .comment(let id) = dataSource.itemIdentifier(for: indexPath),
+                    let displayItem = itemsByID[id],
+                    CommentInlineReplyExpandPolicy.needsPreviewHydration(
+                        embeddedReplyCount: displayItem.display.replyPreviews.count,
+                        visibleReplyCount: displayItem.display.visibleReplyCount,
+                        threshold: threshold)
+                else { continue }
+                props.actions.hydrateReplyPreviews?(displayItem.comment)
+            }
         }
         private static func makeItemsByID(_ commentItems: [VideoDetailCommentDisplayItem]) -> [Int:
             VideoDetailCommentDisplayItem]
@@ -1533,7 +1559,8 @@ private struct VideoDetailCommentRowHostView: View {
                     isExpanded: expandedCommentIDs.contains(id),
                     tableWidth: tableView.bounds.width,
                     horizontalPadding: props.horizontalPadding,
-                    collapseLineLimit: props.cellEnvironment.commentBodyCollapseLineLimit)
+                    collapseLineLimit: props.cellEnvironment.commentBodyCollapseLineLimit,
+                    inlineReplyExpandThreshold: props.cellEnvironment.commentInlineReplyExpandThreshold)
             case .header: return 72
             case .footer: return 64
             case .loading: return 320
@@ -1546,7 +1573,8 @@ private struct VideoDetailCommentRowHostView: View {
             isExpanded: Bool,
             tableWidth: CGFloat,
             horizontalPadding: CGFloat,
-            collapseLineLimit: Int
+            collapseLineLimit: Int,
+            inlineReplyExpandThreshold: Int
         ) -> CGFloat {
             let effectiveWidth = tableWidth > 10 ? tableWidth : 390
             let contentWidth = CommentReadingMeasurePolicy.bodyContentWidth(
@@ -1578,7 +1606,9 @@ private struct VideoDetailCommentRowHostView: View {
                 }
             }
             if displayItem.display.visibleReplyCount > 0 {
-                let previewCount = displayItem.display.replyPreviews.count
+                let previewCount = min(
+                    displayItem.display.replyPreviews.count,
+                    CommentInlineReplyExpandPolicy.normalizedThreshold(inlineReplyExpandThreshold))
                 height += 34 + CGFloat(previewCount) * 26
             }
             return max(68, ceil(height))
@@ -1626,7 +1656,7 @@ private struct VideoDetailCommentRowHostView: View {
             let actions = props.actions
             let insets = effectiveCommentInsets(forContainerWidth: fixedWidth ?? currentLayoutWidth)
             return VideoDetailCommentRowHostView(
-                displayItem: displayItem, style: props.style, horizontalPadding: insets.horizontalPadding,
+                displayItem: displayItem, horizontalPadding: insets.horizontalPadding,
                 likeButtonTrailingPadding: insets.likeButtonTrailingPadding,
                 ownerMID: props.ownerMID, cellEnvironment: props.cellEnvironment,
                 showReplies: { actions.showReplies(displayItem.comment) },
@@ -1838,13 +1868,6 @@ private struct VideoDetailCommentRowHostView: View {
                 }
             }
             return affected
-        }
-        static func timestampDurationChangeAffectsComments(
-            oldDuration: Int?, newDuration: Int?, itemsByID: [Int: VideoDetailCommentDisplayItem]
-        ) -> Bool {
-            !timestampDurationAffectedCommentItems(
-                oldDuration: oldDuration, newDuration: newDuration, itemsByID: itemsByID
-            ).isEmpty
         }
     }
 }

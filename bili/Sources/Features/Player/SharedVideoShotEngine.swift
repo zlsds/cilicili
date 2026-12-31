@@ -268,31 +268,7 @@ nonisolated enum PlayerSeekPreviewLayoutGeometry {
 /// Anchoring & grid adaptation policy for the unified Chapter/Episode switcher sheet.
 /// Never obscures the 16:9 video player in non-fullscreen modes.
 nonisolated enum PlayerChapterEpisodeSheetPlacementPolicy {
-    enum TriggerSource: Equatable, Sendable {
-        case chapterControl
-        case episodeRail
-    }
-
-    enum AnchorMode: Equatable, Sendable {
-        case belowPlayer
-        case splitCommentsColumn
-        case splitPlayerColumn
-    }
-
     static let twoColumnPortraitMinimumWidth: CGFloat = 540
-
-    static func anchorMode(
-        isTwoColumnSplit: Bool,
-        isFullscreenLayout: Bool,
-        trigger: TriggerSource
-    ) -> AnchorMode {
-        guard !isFullscreenLayout else { return .belowPlayer }
-        guard isTwoColumnSplit else { return .belowPlayer }
-        switch trigger {
-        case .chapterControl: return .splitCommentsColumn
-        case .episodeRail: return .splitPlayerColumn
-        }
-    }
 
     static func usesTwoColumnGrid(
         sheetWidth: CGFloat,

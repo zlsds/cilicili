@@ -183,10 +183,7 @@ nonisolated enum DynamicFollowingSwipePolicy {
     private(set) weak var attachedScrollView: UIScrollView?
     private var configuration: DynamicFollowingHorizontalSwipeConfiguration
     private var activeStartTarget: DynamicFollowingSwipeTarget?
-    private var startContentOffsetY: CGFloat = 0
-    private var maxVerticalScrollDrift: CGFloat = 0
-    private var maxTopOverscroll: CGFloat = 0
-    private var observedRefreshActive = false
+    private var tracking = FeedHorizontalSwipeTrackingState()
 
     init(
         configuration: DynamicFollowingHorizontalSwipeConfiguration,
@@ -195,11 +192,9 @@ nonisolated enum DynamicFollowingSwipePolicy {
         self.configuration = configuration
         self.panGestureRecognizer = panGestureRecognizer
         super.init()
-        panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
-        panGestureRecognizer.delegate = self
-        panGestureRecognizer.maximumNumberOfTouches = 1
-        panGestureRecognizer.cancelsTouchesInView = true
-        panGestureRecognizer.isEnabled = configuration.isEnabled
+        FeedHorizontalSwipeCoordinatorSupport.configure(
+            pan: panGestureRecognizer, target: self, action: #selector(handlePan(_:)),
+            delegate: self, isEnabled: configuration.isEnabled)
     }
 
     func update(configuration: DynamicFollowingHorizontalSwipeConfiguration, probeView: UIView) {
@@ -215,31 +210,25 @@ nonisolated enum DynamicFollowingSwipePolicy {
     }
 
     func attachIfNeeded(from probeView: UIView) {
-        guard let scrollView = probeView.dynamicSwipeEnclosingScrollView else { return }
+        guard let scrollView = probeView.enclosingScrollViewForGestureBridge else { return }
         attach(to: scrollView)
     }
 
     func attach(to scrollView: UIScrollView) {
-        guard attachedScrollView !== scrollView else { return }
-        detach()
-        attachedScrollView = scrollView
-        scrollView.addGestureRecognizer(panGestureRecognizer)
-        panGestureRecognizer.isEnabled = configuration.isEnabled
+        FeedHorizontalSwipeCoordinatorSupport.attach(
+            pan: panGestureRecognizer, to: scrollView, attachedScrollView: &attachedScrollView,
+            isEnabled: configuration.isEnabled, onBeforeDetach: cancelActiveGesture)
     }
 
     func detach() {
         cancelActiveGesture()
-        (attachedScrollView ?? panGestureRecognizer.view)?.removeGestureRecognizer(panGestureRecognizer)
-        attachedScrollView = nil
+        FeedHorizontalSwipeCoordinatorSupport.detach(pan: panGestureRecognizer, attachedScrollView: &attachedScrollView)
     }
 
     func cancelActiveGesture() {
-        resetTrackingState()
-        if panGestureRecognizer.state == .began || panGestureRecognizer.state == .changed {
-            let wasEnabled = panGestureRecognizer.isEnabled
-            panGestureRecognizer.isEnabled = false
-            panGestureRecognizer.isEnabled = wasEnabled
-        }
+        activeStartTarget = nil
+        tracking.reset()
+        FeedHorizontalSwipeCoordinatorSupport.cancel(pan: panGestureRecognizer)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -251,7 +240,7 @@ nonisolated enum DynamicFollowingSwipePolicy {
         guard DynamicFollowingSwipePolicy.hasAnyAdjacentTarget(from: currentTarget, entries: entries) else {
             return false
         }
-        let host = Self.coordinateView(for: scrollView)
+        let host = FeedHorizontalSwipeCoordinatorSupport.coordinateView(for: scrollView)
         let localX = touch.location(in: host).x - host.bounds.minX
         guard HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: localX, containerWidth: host.bounds.width) else {
             return false
@@ -265,7 +254,7 @@ nonisolated enum DynamicFollowingSwipePolicy {
             let currentTarget = configuration.currentTarget
         else { return false }
         let entries = configuration.liveEntries()
-        let coordinateView = Self.coordinateView(for: scrollView)
+        let coordinateView = FeedHorizontalSwipeCoordinatorSupport.coordinateView(for: scrollView)
         let translation = panGestureRecognizer.translation(in: coordinateView)
         let overscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
             contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
@@ -282,10 +271,7 @@ nonisolated enum DynamicFollowingSwipePolicy {
         else { return false }
 
         activeStartTarget = currentTarget
-        startContentOffsetY = scrollView.contentOffset.y
-        maxVerticalScrollDrift = 0
-        maxTopOverscroll = overscroll
-        observedRefreshActive = isRefreshActive
+        tracking.begin(contentOffsetY: scrollView.contentOffset.y, overscroll: overscroll, isRefreshActive: isRefreshActive)
         return true
     }
 
@@ -302,7 +288,6 @@ nonisolated enum DynamicFollowingSwipePolicy {
         shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard gestureRecognizer === panGestureRecognizer else { return false }
-        if otherGestureRecognizer is UIScreenEdgePanGestureRecognizer { return true }
         if let otherScrollView = otherGestureRecognizer.view as? UIScrollView,
             otherScrollView !== attachedScrollView,
             otherGestureRecognizer === otherScrollView.panGestureRecognizer,
@@ -310,12 +295,8 @@ nonisolated enum DynamicFollowingSwipePolicy {
         {
             return true
         }
-        guard let scrollView = attachedScrollView,
-            let navigation = scrollView.dynamicSwipeEnclosingNavigationController,
-            navigation.viewControllers.count > 1
-        else { return false }
-        return otherGestureRecognizer === navigation.interactivePopGestureRecognizer
-            || otherGestureRecognizer === navigation.interactiveContentPopGestureRecognizer
+        return FeedHorizontalSwipeCoordinatorSupport.requiresFailure(
+            of: otherGestureRecognizer, attachedScrollView: attachedScrollView)
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -328,26 +309,18 @@ nonisolated enum DynamicFollowingSwipePolicy {
                 cancelActiveGesture()
                 return
             }
-            recordScrollSample(for: scrollView)
+            tracking.recordSample(for: scrollView, isBusy: isLiveBusy(for: scrollView))
         case .ended:
             let startTarget = activeStartTarget
-            let previousDrift = maxVerticalScrollDrift
-            let previousOverscroll = maxTopOverscroll
-            let previousRefresh = observedRefreshActive
-            let baselineOffsetY = startContentOffsetY
-            resetTrackingState()
+            activeStartTarget = nil
+            let summary = tracking.finish(for: attachedScrollView, isBusy: { isLiveBusy(for: $0) })
 
             let liveTarget = configuration.currentTarget
             guard configuration.isEnabled, let startTarget, startTarget == liveTarget,
-                let scrollView = attachedScrollView
+                let scrollView = attachedScrollView, let summary
             else { return }
-            let currentOverscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
-                contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
-            let totalDrift = max(previousDrift, abs(scrollView.contentOffset.y - baselineOffsetY))
-            let totalOverscroll = max(previousOverscroll, currentOverscroll)
-            let isRefreshActive = previousRefresh || isLiveBusy(for: scrollView)
 
-            let coordinateView = Self.coordinateView(for: scrollView)
+            let coordinateView = FeedHorizontalSwipeCoordinatorSupport.coordinateView(for: scrollView)
             let translation = gesture.translation(in: coordinateView)
             let velocity = gesture.velocity(in: coordinateView)
             let entries = configuration.liveEntries()
@@ -359,14 +332,15 @@ nonisolated enum DynamicFollowingSwipePolicy {
                     isLoggedIn: configuration.isLoggedIn,
                     translation: translation,
                     velocity: velocity,
-                    maxVerticalScrollDrift: totalDrift,
-                    maxTopOverscroll: totalOverscroll,
-                    isRefreshActive: isRefreshActive),
+                    maxVerticalScrollDrift: summary.drift,
+                    maxTopOverscroll: summary.overscroll,
+                    isRefreshActive: summary.isRefreshActive),
                 target != liveTarget
             else { return }
             configuration.onCommitTarget(target)
         case .cancelled, .failed:
-            resetTrackingState()
+            activeStartTarget = nil
+            tracking.reset()
         default:
             break
         }
@@ -374,26 +348,6 @@ nonisolated enum DynamicFollowingSwipePolicy {
 
     private func isLiveBusy(for scrollView: UIScrollView) -> Bool {
         configuration.isBusy() || (scrollView.refreshControl?.isRefreshing ?? false)
-    }
-
-    private func recordScrollSample(for scrollView: UIScrollView) {
-        let overscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
-            contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
-        maxVerticalScrollDrift = max(maxVerticalScrollDrift, abs(scrollView.contentOffset.y - startContentOffsetY))
-        maxTopOverscroll = max(maxTopOverscroll, overscroll)
-        if isLiveBusy(for: scrollView) { observedRefreshActive = true }
-    }
-
-    private func resetTrackingState() {
-        activeStartTarget = nil
-        startContentOffsetY = 0
-        maxVerticalScrollDrift = 0
-        maxTopOverscroll = 0
-        observedRefreshActive = false
-    }
-
-    private static func coordinateView(for scrollView: UIScrollView) -> UIView {
-        scrollView.window ?? scrollView.superview ?? scrollView
     }
 
     static func isHorizontalOrPagingScrollView(_ scrollView: UIScrollView) -> Bool {
@@ -440,67 +394,18 @@ struct DynamicFollowingHorizontalSwipeBridge: UIViewRepresentable {
         DynamicFollowingHorizontalSwipeCoordinator(configuration: configuration)
     }
 
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        let coordinator = context.coordinator
-        view.onHierarchyChange = { [weak coordinator, weak view] in
-            guard let coordinator, let view else { return }
-            coordinator.attachIfNeeded(from: view)
-        }
-        view.onDetach = { [weak coordinator] in coordinator?.detach() }
-        return view
+    func makeUIView(context: Context) -> ScrollViewHierarchyProbeView {
+        ScrollViewHierarchyProbeView.make(
+            onAttach: { [weak coordinator = context.coordinator] view in coordinator?.attachIfNeeded(from: view) },
+            onDetach: { [weak coordinator = context.coordinator] in coordinator?.detach() })
     }
 
-    func updateUIView(_ uiView: ProbeView, context: Context) {
+    func updateUIView(_ uiView: ScrollViewHierarchyProbeView, context: Context) {
         context.coordinator.update(configuration: configuration, probeView: uiView)
     }
 
-    static func dismantleUIView(_ uiView: ProbeView, coordinator: DynamicFollowingHorizontalSwipeCoordinator) {
-        uiView.onHierarchyChange = nil
-        uiView.onDetach = nil
+    static func dismantleUIView(_ uiView: ScrollViewHierarchyProbeView, coordinator: DynamicFollowingHorizontalSwipeCoordinator) {
+        uiView.teardown()
         coordinator.detach()
-    }
-
-    final class ProbeView: UIView {
-        var onHierarchyChange: (() -> Void)?
-        var onDetach: (() -> Void)?
-        init() {
-            super.init(frame: .zero)
-            isUserInteractionEnabled = false
-            backgroundColor = .clear
-        }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func didMoveToSuperview() {
-            super.didMoveToSuperview()
-            if superview != nil { onHierarchyChange?() }
-        }
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window == nil { onDetach?() } else { onHierarchyChange?() }
-        }
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            onHierarchyChange?()
-        }
-    }
-}
-
-extension UIView {
-    fileprivate var dynamicSwipeEnclosingScrollView: UIScrollView? {
-        var current = superview
-        while let view = current {
-            if let scrollView = view as? UIScrollView { return scrollView }
-            current = view.superview
-        }
-        return nil
-    }
-
-    fileprivate var dynamicSwipeEnclosingNavigationController: UINavigationController? {
-        var responder: UIResponder? = self
-        while let current = responder {
-            if let controller = current as? UIViewController { return controller.navigationController }
-            responder = current.next
-        }
-        return nil
     }
 }

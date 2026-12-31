@@ -141,10 +141,7 @@ struct HomeFeedHorizontalSwipeConfiguration {
     private(set) weak var attachedScrollView: UIScrollView?
     private var configuration: HomeFeedHorizontalSwipeConfiguration
     private var activeStartMode: HomeFeedMode?
-    private var startContentOffsetY: CGFloat = 0
-    private var maxVerticalScrollDrift: CGFloat = 0
-    private var maxTopOverscroll: CGFloat = 0
-    private var observedRefreshActive = false
+    private var tracking = FeedHorizontalSwipeTrackingState()
 
     init(
         configuration: HomeFeedHorizontalSwipeConfiguration,
@@ -153,11 +150,7 @@ struct HomeFeedHorizontalSwipeConfiguration {
         self.configuration = configuration
         self.panGestureRecognizer = panGestureRecognizer
         super.init()
-        panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
-        panGestureRecognizer.delegate = self
-        panGestureRecognizer.maximumNumberOfTouches = 1
-        panGestureRecognizer.cancelsTouchesInView = true
-        panGestureRecognizer.isEnabled = configuration.isEnabled
+        FeedHorizontalSwipeCoordinatorSupport.configure(pan: panGestureRecognizer, target: self, action: #selector(handlePan(_:)), delegate: self, isEnabled: configuration.isEnabled)
     }
 
     func update(configuration: HomeFeedHorizontalSwipeConfiguration, probeView: UIView) {
@@ -173,31 +166,25 @@ struct HomeFeedHorizontalSwipeConfiguration {
     }
 
     func attachIfNeeded(from probeView: UIView) {
-        guard let scrollView = probeView.homeSwipeEnclosingScrollView else { return }
+        guard let scrollView = probeView.enclosingScrollViewForGestureBridge else { return }
         attach(to: scrollView)
     }
 
     func attach(to scrollView: UIScrollView) {
-        guard attachedScrollView !== scrollView else { return }
-        detach()
-        attachedScrollView = scrollView
-        scrollView.addGestureRecognizer(panGestureRecognizer)
-        panGestureRecognizer.isEnabled = configuration.isEnabled
+        FeedHorizontalSwipeCoordinatorSupport.attach(
+            pan: panGestureRecognizer, to: scrollView, attachedScrollView: &attachedScrollView,
+            isEnabled: configuration.isEnabled, onBeforeDetach: cancelActiveGesture)
     }
 
     func detach() {
         cancelActiveGesture()
-        (attachedScrollView ?? panGestureRecognizer.view)?.removeGestureRecognizer(panGestureRecognizer)
-        attachedScrollView = nil
+        FeedHorizontalSwipeCoordinatorSupport.detach(pan: panGestureRecognizer, attachedScrollView: &attachedScrollView)
     }
 
     func cancelActiveGesture() {
-        resetTrackingState()
-        if panGestureRecognizer.state == .began || panGestureRecognizer.state == .changed {
-            let wasEnabled = panGestureRecognizer.isEnabled
-            panGestureRecognizer.isEnabled = false
-            panGestureRecognizer.isEnabled = wasEnabled
-        }
+        activeStartMode = nil
+        tracking.reset()
+        FeedHorizontalSwipeCoordinatorSupport.cancel(pan: panGestureRecognizer)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -218,7 +205,7 @@ struct HomeFeedHorizontalSwipeConfiguration {
         else { return false }
         let liveMode = resolvedCurrentMode()
         let liveAtRoot = resolvedIsAtHomeRoot()
-        let coordinateView = Self.coordinateView(for: scrollView)
+        let coordinateView = FeedHorizontalSwipeCoordinatorSupport.coordinateView(for: scrollView)
         let translation = panGestureRecognizer.translation(in: coordinateView)
         let overscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
             contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
@@ -235,10 +222,7 @@ struct HomeFeedHorizontalSwipeConfiguration {
         else { return false }
 
         activeStartMode = liveMode
-        startContentOffsetY = scrollView.contentOffset.y
-        maxVerticalScrollDrift = 0
-        maxTopOverscroll = overscroll
-        observedRefreshActive = isRefreshActive
+        tracking.begin(contentOffsetY: scrollView.contentOffset.y, overscroll: overscroll, isRefreshActive: isRefreshActive)
         return true
     }
 
@@ -255,13 +239,8 @@ struct HomeFeedHorizontalSwipeConfiguration {
         shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard gestureRecognizer === panGestureRecognizer else { return false }
-        if otherGestureRecognizer is UIScreenEdgePanGestureRecognizer { return true }
-        guard let scrollView = attachedScrollView,
-            let navigation = scrollView.homeSwipeEnclosingNavigationController,
-            navigation.viewControllers.count > 1
-        else { return false }
-        return otherGestureRecognizer === navigation.interactivePopGestureRecognizer
-            || otherGestureRecognizer === navigation.interactiveContentPopGestureRecognizer
+        return FeedHorizontalSwipeCoordinatorSupport.requiresFailure(
+            of: otherGestureRecognizer, attachedScrollView: attachedScrollView)
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -273,27 +252,19 @@ struct HomeFeedHorizontalSwipeConfiguration {
                 cancelActiveGesture()
                 return
             }
-            recordScrollSample(for: scrollView)
+            tracking.recordSample(for: scrollView, isBusy: isLiveBusy(for: scrollView))
         case .ended:
             let startMode = activeStartMode
-            let previousDrift = maxVerticalScrollDrift
-            let previousOverscroll = maxTopOverscroll
-            let previousRefresh = observedRefreshActive
-            let baselineOffsetY = startContentOffsetY
-            resetTrackingState()
+            activeStartMode = nil
+            let summary = tracking.finish(for: attachedScrollView, isBusy: { isLiveBusy(for: $0) })
 
             let liveMode = resolvedCurrentMode()
             let liveAtRoot = resolvedIsAtHomeRoot()
             guard configuration.isEnabled, let startMode, startMode == liveMode, liveAtRoot,
-                let scrollView = attachedScrollView
+                let scrollView = attachedScrollView, let summary
             else { return }
-            let currentOverscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
-                contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
-            let totalDrift = max(previousDrift, abs(scrollView.contentOffset.y - baselineOffsetY))
-            let totalOverscroll = max(previousOverscroll, currentOverscroll)
-            let isRefreshActive = previousRefresh || isLiveBusy(for: scrollView)
 
-            let coordinateView = Self.coordinateView(for: scrollView)
+            let coordinateView = FeedHorizontalSwipeCoordinatorSupport.coordinateView(for: scrollView)
             let translation = gesture.translation(in: coordinateView)
             let velocity = gesture.velocity(in: coordinateView)
             guard
@@ -304,14 +275,15 @@ struct HomeFeedHorizontalSwipeConfiguration {
                     isDetailPathEmpty: liveAtRoot,
                     translation: translation,
                     velocity: velocity,
-                    maxVerticalScrollDrift: totalDrift,
-                    maxTopOverscroll: totalOverscroll,
-                    isRefreshActive: isRefreshActive),
+                    maxVerticalScrollDrift: summary.drift,
+                    maxTopOverscroll: summary.overscroll,
+                    isRefreshActive: summary.isRefreshActive),
                 targetMode != liveMode
             else { return }
             configuration.onCommitMode(targetMode)
         case .cancelled, .failed:
-            resetTrackingState()
+            activeStartMode = nil
+            tracking.reset()
         default:
             break
         }
@@ -327,26 +299,6 @@ struct HomeFeedHorizontalSwipeConfiguration {
 
     private func isLiveBusy(for scrollView: UIScrollView) -> Bool {
         configuration.isBusy() || (scrollView.refreshControl?.isRefreshing ?? false)
-    }
-
-    private func recordScrollSample(for scrollView: UIScrollView) {
-        let overscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
-            contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
-        maxVerticalScrollDrift = max(maxVerticalScrollDrift, abs(scrollView.contentOffset.y - startContentOffsetY))
-        maxTopOverscroll = max(maxTopOverscroll, overscroll)
-        if isLiveBusy(for: scrollView) { observedRefreshActive = true }
-    }
-
-    private func resetTrackingState() {
-        activeStartMode = nil
-        startContentOffsetY = 0
-        maxVerticalScrollDrift = 0
-        maxTopOverscroll = 0
-        observedRefreshActive = false
-    }
-
-    private static func coordinateView(for scrollView: UIScrollView) -> UIView {
-        scrollView.window ?? scrollView.superview ?? scrollView
     }
 
     static func shouldIgnoreTouch(on view: UIView?, within hostScrollView: UIScrollView) -> Bool {
@@ -374,50 +326,160 @@ struct HomeFeedHorizontalSwipeBridge: UIViewRepresentable {
     func makeCoordinator() -> HomeFeedHorizontalSwipeCoordinator {
         HomeFeedHorizontalSwipeCoordinator(configuration: configuration)
     }
-    func makeUIView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        let coordinator = context.coordinator
-        view.onHierarchyChange = { [weak coordinator, weak view] in
-            guard let coordinator, let view else { return }
-            coordinator.attachIfNeeded(from: view)
-        }
-        view.onDetach = { [weak coordinator] in coordinator?.detach() }
-        return view
+    func makeUIView(context: Context) -> ScrollViewHierarchyProbeView {
+        ScrollViewHierarchyProbeView.make(
+            onAttach: { [weak coordinator = context.coordinator] view in coordinator?.attachIfNeeded(from: view) },
+            onDetach: { [weak coordinator = context.coordinator] in coordinator?.detach() })
     }
-    func updateUIView(_ uiView: ProbeView, context: Context) {
+    func updateUIView(_ uiView: ScrollViewHierarchyProbeView, context: Context) {
         context.coordinator.update(configuration: configuration, probeView: uiView)
     }
-    static func dismantleUIView(_ uiView: ProbeView, coordinator: HomeFeedHorizontalSwipeCoordinator) {
-        uiView.onHierarchyChange = nil
-        uiView.onDetach = nil
+    static func dismantleUIView(_ uiView: ScrollViewHierarchyProbeView, coordinator: HomeFeedHorizontalSwipeCoordinator) {
+        uiView.teardown()
         coordinator.detach()
     }
-    final class ProbeView: UIView {
-        var onHierarchyChange: (() -> Void)?
-        var onDetach: (() -> Void)?
-        init() {
-            super.init(frame: .zero)
-            isUserInteractionEnabled = false
-            backgroundColor = .clear
+}
+
+@MainActor struct FeedHorizontalSwipeTrackingState {
+    struct Summary {
+        let drift: CGFloat
+        let overscroll: CGFloat
+        let isRefreshActive: Bool
+    }
+    private var startContentOffsetY: CGFloat = 0
+    private var maxVerticalScrollDrift: CGFloat = 0
+    private var maxTopOverscroll: CGFloat = 0
+    private var observedRefreshActive = false
+
+    mutating func begin(contentOffsetY: CGFloat, overscroll: CGFloat, isRefreshActive: Bool) {
+        startContentOffsetY = contentOffsetY
+        maxVerticalScrollDrift = 0
+        maxTopOverscroll = overscroll
+        observedRefreshActive = isRefreshActive
+    }
+
+    mutating func recordSample(for scrollView: UIScrollView, isBusy: Bool) {
+        let overscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
+            contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
+        maxVerticalScrollDrift = max(maxVerticalScrollDrift, abs(scrollView.contentOffset.y - startContentOffsetY))
+        maxTopOverscroll = max(maxTopOverscroll, overscroll)
+        if isBusy { observedRefreshActive = true }
+    }
+
+    mutating func finish(for scrollView: UIScrollView?, isBusy: (UIScrollView) -> Bool) -> Summary? {
+        let previousDrift = maxVerticalScrollDrift
+        let previousOverscroll = maxTopOverscroll
+        let previousRefresh = observedRefreshActive
+        let baselineOffsetY = startContentOffsetY
+        reset()
+        guard let scrollView else { return nil }
+        let currentOverscroll = HomeFeedSwipeSwitchPolicy.topOverscroll(
+            contentOffsetY: scrollView.contentOffset.y, adjustedTopInset: scrollView.adjustedContentInset.top)
+        return Summary(
+            drift: max(previousDrift, abs(scrollView.contentOffset.y - baselineOffsetY)),
+            overscroll: max(previousOverscroll, currentOverscroll),
+            isRefreshActive: previousRefresh || isBusy(scrollView))
+    }
+
+    mutating func reset() {
+        startContentOffsetY = 0
+        maxVerticalScrollDrift = 0
+        maxTopOverscroll = 0
+        observedRefreshActive = false
+    }
+}
+
+@MainActor enum FeedHorizontalSwipeCoordinatorSupport {
+    static func configure(
+        pan: UIPanGestureRecognizer, target: Any, action: Selector, delegate: UIGestureRecognizerDelegate, isEnabled: Bool
+    ) {
+        pan.addTarget(target, action: action)
+        pan.delegate = delegate
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = true
+        pan.isEnabled = isEnabled
+    }
+
+    static func attach(
+        pan: UIPanGestureRecognizer, to scrollView: UIScrollView,
+        attachedScrollView: inout UIScrollView?, isEnabled: Bool, onBeforeDetach: () -> Void
+    ) {
+        guard attachedScrollView !== scrollView else { return }
+        onBeforeDetach()
+        detach(pan: pan, attachedScrollView: &attachedScrollView)
+        attachedScrollView = scrollView
+        scrollView.addGestureRecognizer(pan)
+        pan.isEnabled = isEnabled
+    }
+
+    static func detach(pan: UIPanGestureRecognizer, attachedScrollView: inout UIScrollView?) {
+        (attachedScrollView ?? pan.view)?.removeGestureRecognizer(pan)
+        attachedScrollView = nil
+    }
+
+    static func cancel(pan: UIPanGestureRecognizer) {
+        if pan.state == .began || pan.state == .changed {
+            let wasEnabled = pan.isEnabled
+            pan.isEnabled = false
+            pan.isEnabled = wasEnabled
         }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func didMoveToSuperview() {
-            super.didMoveToSuperview()
-            if superview != nil { onHierarchyChange?() }
+    }
+
+    static func coordinateView(for scrollView: UIScrollView) -> UIView {
+        scrollView.window ?? scrollView.superview ?? scrollView
+    }
+
+    static func requiresFailure(
+        of otherGestureRecognizer: UIGestureRecognizer, attachedScrollView: UIScrollView?
+    ) -> Bool {
+        if otherGestureRecognizer is UIScreenEdgePanGestureRecognizer { return true }
+        guard let scrollView = attachedScrollView,
+            let navigation = scrollView.enclosingNavigationControllerForGestureBridge,
+            navigation.viewControllers.count > 1
+        else { return false }
+        return otherGestureRecognizer === navigation.interactivePopGestureRecognizer
+            || otherGestureRecognizer === navigation.interactiveContentPopGestureRecognizer
+    }
+}
+
+final class ScrollViewHierarchyProbeView: UIView {
+    var onHierarchyChange: (() -> Void)?
+    var onDetach: (() -> Void)?
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    static func make(onAttach: @escaping (UIView) -> Void, onDetach: @escaping () -> Void) -> ScrollViewHierarchyProbeView {
+        let view = ScrollViewHierarchyProbeView()
+        view.onHierarchyChange = { [weak view] in
+            guard let view else { return }
+            onAttach(view)
         }
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window == nil { onDetach?() } else { onHierarchyChange?() }
-        }
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            onHierarchyChange?()
-        }
+        view.onDetach = onDetach
+        return view
+    }
+    func teardown() {
+        onHierarchyChange = nil
+        onDetach = nil
+    }
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if superview != nil { onHierarchyChange?() }
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { onDetach?() } else { onHierarchyChange?() }
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onHierarchyChange?()
     }
 }
 
 extension UIView {
-    fileprivate var homeSwipeEnclosingScrollView: UIScrollView? {
+    var enclosingScrollViewForGestureBridge: UIScrollView? {
         var current = superview
         while let view = current {
             if let scrollView = view as? UIScrollView { return scrollView }
@@ -425,7 +487,7 @@ extension UIView {
         }
         return nil
     }
-    fileprivate var homeSwipeEnclosingNavigationController: UINavigationController? {
+    var enclosingNavigationControllerForGestureBridge: UINavigationController? {
         var responder: UIResponder? = self
         while let current = responder {
             if let controller = current as? UIViewController { return controller.navigationController }

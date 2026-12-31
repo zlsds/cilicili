@@ -581,7 +581,6 @@ struct MacChapterThumbnailView: View {
 struct MacRightInspectorView<CommentsContent: View>: View {
     @ObservedObject var state: WindowState
     @Binding var inspectorState: MacRightInspectorStateMachine
-    let split: Bool
     @ViewBuilder let commentsContent: () -> CommentsContent
 
     @Environment(\.colorScheme) private var colorScheme
@@ -717,70 +716,24 @@ struct MacRightInspectorView<CommentsContent: View>: View {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         ForEach(filteredChapters) { chapter in
                             let isCurrent = currentChapterID == chapter.id
-                            Button {
-                                jumpToChapter(chapter)
-                            } label: {
-                                HStack(alignment: .center, spacing: 10) {
-                                    if let movie = state.current, let cid = state.chapterTimeline?.cid {
-                                        MacChapterThumbnailView(
-                                            chapter: chapter,
-                                            bvid: movie.bvid,
-                                            cid: cid,
-                                            catalog: state.catalog,
-                                            store: state.videoShotPreview
-                                        )
-                                        .frame(width: 96, height: 54)
-                                        .clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                        .overlay(alignment: .bottomTrailing) {
-                                            Text(BrowserWindow.clock(chapter.start))
-                                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                                .foregroundStyle(.white)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1.5)
-                                                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
-                                                .padding(3)
-                                        }
-                                    }
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(chapter.title)
-                                            .font(.callout.weight(isCurrent ? .semibold : .regular))
-                                            .foregroundStyle(isCurrent ? accentColor : .primary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                        HStack(spacing: 6) {
-                                            if isCurrent {
-                                                Label("正在播放", systemImage: "waveform")
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(accentColor)
-                                            } else {
-                                                let span = max(0, chapter.end - chapter.start)
-                                                if span > 0 {
-                                                    Text(BrowserWindow.clock(span))
-                                                        .font(.caption.monospacedDigit())
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Spacer(minLength: 0)
+                            let span = max(0, chapter.end - chapter.start)
+                            inspectorCardRow(
+                                title: chapter.title,
+                                badge: BrowserWindow.clock(chapter.start),
+                                subtitle: span > 0 ? BrowserWindow.clock(span) : nil,
+                                isSelected: isCurrent,
+                                action: { jumpToChapter(chapter) }
+                            ) {
+                                if let movie = state.current, let cid = state.chapterTimeline?.cid {
+                                    MacChapterThumbnailView(
+                                        chapter: chapter,
+                                        bvid: movie.bvid,
+                                        cid: cid,
+                                        catalog: state.catalog,
+                                        store: state.videoShotPreview
+                                    )
                                 }
-                                .padding(7)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    isCurrent ? accentColor.opacity(0.12) : Color.primary.opacity(0.03),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(
-                                            isCurrent ? accentColor.opacity(0.38) : Color.primary.opacity(0.06),
-                                            lineWidth: isCurrent ? 1 : 0.5)
-                                }
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(isCurrent ? .isSelected : [])
                             .id(chapter.id)
                         }
                     }
@@ -907,40 +860,55 @@ struct MacRightInspectorView<CommentsContent: View>: View {
         action: @escaping () -> Void
     ) -> some View {
         let resolvedURL = coverURL.flatMap { URL(string: $0.normalizedBiliURL()) }.flatMap { $0.scheme == "https" ? $0 : nil }
-        return Button(action: action) {
-            HStack(alignment: .center, spacing: 10) {
-                ZStack {
-                    Rectangle().fill(Color.secondary.opacity(0.18))
-                    if let resolvedURL {
-                        MacPublicMediaImage(url: resolvedURL, pixelLimit: 320) { phase in
-                            if let image = phase.image {
-                                image.resizable().scaledToFill()
-                            } else {
-                                Image(systemName: "play.rectangle")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary.opacity(0.7))
-                            }
+        return inspectorCardRow(
+            title: title, badge: duration, subtitle: subtitle, isSelected: isSelected, action: action
+        ) {
+            ZStack {
+                Rectangle().fill(Color.secondary.opacity(0.18))
+                if let resolvedURL {
+                    MacPublicMediaImage(url: resolvedURL, pixelLimit: 320) { phase in
+                        if let image = phase.image {
+                            image.resizable().scaledToFill()
+                        } else {
+                            Image(systemName: "play.rectangle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary.opacity(0.7))
                         }
-                    } else {
-                        Image(systemName: "play.rectangle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary.opacity(0.7))
                     }
+                } else {
+                    Image(systemName: "play.rectangle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary.opacity(0.7))
                 }
-                .frame(width: 96, height: 54)
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(alignment: .bottomTrailing) {
-                    if let duration, !duration.isEmpty {
-                        Text(duration)
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
-                            .padding(3)
+            }
+        }
+    }
+
+    private func inspectorCardRow<Thumbnail: View>(
+        title: String,
+        badge: String?,
+        subtitle: String?,
+        isSelected: Bool,
+        action: @escaping () -> Void,
+        @ViewBuilder thumbnail: () -> Thumbnail
+    ) -> some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 10) {
+                thumbnail()
+                    .frame(width: 96, height: 54)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        if let badge, !badge.isEmpty {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 4))
+                                .padding(3)
+                        }
                     }
-                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
                         .font(.callout.weight(isSelected ? .semibold : .regular))

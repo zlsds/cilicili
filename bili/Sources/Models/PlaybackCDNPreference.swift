@@ -169,7 +169,6 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         default: Self.hostSpecs[self]?.group ?? .domestic
         }
     }
-    nonisolated var isOverseas: Bool { group == .overseas }
     nonisolated var requiresIntactSignedHost: Bool {
         self == .akamai || (self == .custom && host?.isSignedAkamaiHost == true)
     }
@@ -194,8 +193,6 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
     nonisolated static var customHost: String? {
         normalizedCustomHost(UserDefaults.standard.string(forKey: customHostStorageKey))
     }
-    nonisolated static let quickProbeCandidates: [PlaybackCDNPreference] = [
-        .ali, .alio1, .cos, .coso1, .hw, .hwo1, .hkBCache, .cosov]
     nonisolated static var manualProbeCandidates: [PlaybackCDNPreference] {
         ([.domestic, .overseas, .custom] as [PlaybackCDNGroup]).flatMap { preferences(in: $0) }.filter(\.isManualHost)
     }
@@ -680,7 +677,6 @@ nonisolated enum MPVDeclaredAutoRouteMode: String, Equatable, Sendable {
     case relayMulti
     case relaySingleNoBackup
     case directDeclared
-    case uposAllDeclaredFailedRescue
     case noDeclaredCandidates
 }
 
@@ -697,8 +693,6 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
     let hintHost: String?
     let hintAgeSeconds: TimeInterval?
     let scopeSummary: String
-    let usedAllDeclaredFailedUPOSRescue: Bool
-    let approvedRescueURLs: [URL]
     let regionalPreference:PlaybackCDNRegionalPreference
 
     init(
@@ -711,8 +705,6 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         hintHost: String?,
         hintAgeSeconds: TimeInterval?,
         scopeSummary: String,
-        usedAllDeclaredFailedUPOSRescue: Bool = false,
-        approvedRescueURLs: [URL] = [],
         regionalPreference:PlaybackCDNRegionalPreference = .automatic
     ) {
         self.orderedURLs = orderedURLs
@@ -724,18 +716,12 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         self.hintHost = hintHost
         self.hintAgeSeconds = hintAgeSeconds
         self.scopeSummary = scopeSummary
-        self.usedAllDeclaredFailedUPOSRescue = usedAllDeclaredFailedUPOSRescue
-        self.approvedRescueURLs = approvedRescueURLs
         self.regionalPreference=regionalPreference
     }
 
     var regionalStatus:String {regionalPreference.status(for:orderedURLs,selected:primaryURL)}
     var primaryURL: URL? { orderedURLs.first }
     var backupURLs: [URL] { Array(orderedURLs.dropFirst()) }
-    var backupStateLabel: String {
-        if mode == .uposAllDeclaredFailedRescue { return "rescue" }
-        return mode == .relayMulti ? "declared" : "none"
-    }
     var originHostLabel: String {
         Self.hostOnlyLabel(primaryURL?.host)
     }
@@ -749,7 +735,6 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             "hintAge=\(hintAgeLabel)",
             "candidateCount=\(orderedURLs.count)",
             "mode=\(mode.rawValue)",
-            "rescue=\(usedAllDeclaredFailedUPOSRescue ? 1 : 0)",
             "origin=\(originHostLabel)",
         ].joined(separator: " ")+(regionalPreference.isAutomatic ? "":" regionPreferenceStatus=\(regionalStatus)")
     }
@@ -761,13 +746,8 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         if orderedURLs.first == selectedURL { return self }
         let reordered = [selectedURL] + orderedURLs.filter { $0 != selectedURL }
         let relayEligible = reordered.filter(isRelayEligible)
-        let updatedMode: MPVDeclaredAutoRouteMode
-        if usedAllDeclaredFailedUPOSRescue, approvedRescueURLs.contains(selectedURL) {
-            updatedMode = .uposAllDeclaredFailedRescue
-        } else {
-            updatedMode = Self.resolveMode(orderedURLs: reordered, relayEligibleURLs: relayEligible,
-                                           isRelayEligible: isRelayEligible)
-        }
+        let updatedMode = Self.resolveMode(
+            orderedURLs: reordered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
         return MPVDeclaredAutoRoutePlan(
             orderedURLs: reordered,
             relayEligibleURLs: relayEligible,
@@ -778,8 +758,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             hintHost: hintHost,
             hintAgeSeconds: hintAgeSeconds,
             scopeSummary: scopeSummary,
-            usedAllDeclaredFailedUPOSRescue: usedAllDeclaredFailedUPOSRescue,
-            approvedRescueURLs: approvedRescueURLs,regionalPreference:regionalPreference)
+            regionalPreference: regionalPreference)
     }
 
     /// Removes exact previously failed video URLs for the current playback chain before
@@ -792,7 +771,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
     ) -> MPVDeclaredAutoRoutePlan {
         guard !excludedURLs.isEmpty else { return self }
         let remaining = orderedURLs.filter { !excludedURLs.contains($0) }
-        guard let first = remaining.first else {
+        guard !remaining.isEmpty else {
             return MPVDeclaredAutoRoutePlan(
                 orderedURLs: [],
                 relayEligibleURLs: [],
@@ -803,22 +782,13 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 hintHost: hintHost,
                 hintAgeSeconds: hintAgeSeconds,
                 scopeSummary: scopeSummary,
-                usedAllDeclaredFailedUPOSRescue: false,
-                approvedRescueURLs: [],regionalPreference:regionalPreference)
+                regionalPreference: regionalPreference)
         }
         let relayEligible = remaining.filter(isRelayEligible)
-        let remainingRescue = usedAllDeclaredFailedUPOSRescue
-            ? approvedRescueURLs.filter { remaining.contains($0) }
-            : []
-        let updatedMode: MPVDeclaredAutoRouteMode
-        if !remainingRescue.isEmpty, remainingRescue.contains(first) {
-            updatedMode = .uposAllDeclaredFailedRescue
-        } else {
-            updatedMode = Self.resolveMode(
-                orderedURLs: remaining,
-                relayEligibleURLs: relayEligible,
-                isRelayEligible: isRelayEligible)
-        }
+        let updatedMode = Self.resolveMode(
+            orderedURLs: remaining,
+            relayEligibleURLs: relayEligible,
+            isRelayEligible: isRelayEligible)
         return MPVDeclaredAutoRoutePlan(
             orderedURLs: remaining,
             relayEligibleURLs: relayEligible,
@@ -829,11 +799,10 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             hintHost: hintHost,
             hintAgeSeconds: hintAgeSeconds,
             scopeSummary: scopeSummary,
-            usedAllDeclaredFailedUPOSRescue: !remainingRescue.isEmpty,
-            approvedRescueURLs: remainingRescue,regionalPreference:regionalPreference)
+            regionalPreference: regionalPreference)
     }
 
-    /// Strict eligibility check for Bilibili UPOS mirror hosts used as rescue sources or targets.
+    /// Strict eligibility check for Bilibili UPOS mirror hosts.
     /// Never admits Akamai, MCDN, SZBDYD, 302 redirectors, IP literals, or external hosts.
     static func isEligibleUPOSMirrorHost(_ rawHost: String?) -> Bool {
         guard let raw = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -846,13 +815,58 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
               !host.contains(".szbdyd."),
               !host.contains("akamaized.net"),
               !host.isSignedAkamaiHost,
-              !host.contains("302ppio"),
-              !host.contains("302kodo"),
-              host != "upos-sz-mirror14b.bilivideo.com",
+              !host.isDisallowed302OrBadMirrorHost,
               URL.isCleanHostToken(host)
         else { return false }
-        let firstLabel = host.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        return !firstLabel.contains("302")
+        return true
+    }
+
+    fileprivate static func orderTrustedByScoreAndRegion(
+        _ items: [(index: Int, url: URL, score: Double, health: PlaybackCDNRouteHealthSummary)],
+        regionalPreference: PlaybackCDNRegionalPreference,
+        allowsRegionalPreference: Bool
+    ) -> [URL] {
+        // Pairwise epsilon equality is not transitive. Anchor each tie
+        // group to its lowest exact score, then apply secondary keys.
+        let byScore = items.sorted { lhs, rhs in
+            lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
+        }
+        let prefersRegion = allowsRegionalPreference && !regionalPreference.isAutomatic &&
+            items.contains {
+                regionalPreference.rank($0.url) != Int.max &&
+                    PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health)
+            }
+        var ordered: [URL] = []
+        ordered.reserveCapacity(byScore.count)
+        var first = 0
+        while first < byScore.count {
+            let anchor = byScore[first].score
+            let anchorClean = prefersRegion &&
+                PlaybackCDNRegionalPreference.canPreferCleanHealth(byScore[first].health)
+            var end = first + 1
+            while end < byScore.count {
+                let next = byScore[end], score = next.score
+                let band = anchorClean && PlaybackCDNRegionalPreference.canPreferCleanHealth(next.health)
+                    ? PlaybackCDNRegionalPreference.cleanTrustedScoreBand : 0.01
+                guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= band) else { break }
+                end += 1
+            }
+            let group = byScore[first..<end]
+            // Preserve exact health ordering across a wider regional band;
+            // only eligible clean routes can trade <=6 score points for geography.
+            let narrowGroup = group.last.map { $0.score == anchor || $0.score - anchor <= 0.01 } ?? true
+            let base = group.sorted { lhs, rhs in
+                narrowGroup || lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
+            }.map(\.url)
+            if prefersRegion {
+                let clean = Set(group.filter { PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health) }.map(\.url))
+                ordered += regionalPreference.preferredCleanOrder(base) { clean.contains($0) }
+            } else {
+                ordered += base
+            }
+            first = end
+        }
+        return ordered
     }
 
     static func hostOnlyLabel(_ rawHost: String?) -> String {
@@ -964,41 +978,10 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 if items.first?.tier == 1 {
                     sorted = items.map(\.url)
                 } else {
-                    // Pairwise epsilon equality is not transitive. Anchor each tie
-                    // group to its lowest exact score, then apply secondary keys.
-                    let byScore = items.sorted { lhs, rhs in
-                        lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
-                    }
-                    let prefersRegion=items.first?.tier==0 && !effectiveRegionalPreference.isAutomatic &&
-                        items.contains{effectiveRegionalPreference.rank($0.url) != Int.max &&
-                            PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health)}
-                    var ordered: [URL] = []
-                    var first = 0
-                    while first < byScore.count {
-                        let anchor = byScore[first].score
-                        let anchorClean=prefersRegion && PlaybackCDNRegionalPreference.canPreferCleanHealth(byScore[first].health)
-                        var end = first + 1
-                        while end < byScore.count {
-                            let next=byScore[end],score=next.score
-                            let band=anchorClean && PlaybackCDNRegionalPreference.canPreferCleanHealth(next.health)
-                                ? PlaybackCDNRegionalPreference.cleanTrustedScoreBand:0.01
-                            guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= band) else { break }
-                            end += 1
-                        }
-                        let group=byScore[first..<end]
-                        // Preserve exact health ordering across a wider regional band;
-                        // only eligible clean routes can trade <=6 score points for geography.
-                        let narrowGroup=group.last.map{$0.score==anchor || $0.score-anchor<=0.01} ?? true
-                        let base=group.sorted{lhs,rhs in
-                            narrowGroup || lhs.score==rhs.score ? lhs.index<rhs.index:lhs.score<rhs.score
-                        }.map(\.url)
-                        if prefersRegion {
-                            let clean=Set(group.filter{PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health)}.map(\.url))
-                            ordered += effectiveRegionalPreference.preferredCleanOrder(base){clean.contains($0)}
-                        } else {ordered += base}
-                        first = end
-                    }
-                    sorted = ordered
+                    sorted = Self.orderTrustedByScoreAndRegion(
+                        items.map { ($0.index, $0.url, $0.score, $0.health) },
+                        regionalPreference: effectiveRegionalPreference,
+                        allowsRegionalPreference: items.first?.tier == 0)
                 }
                 // Unknown and 1–2 successful, still-untrusted clean observations
                 // share the same regional ordering. Negative evidence never promotes.
@@ -1288,15 +1271,13 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
     /// Returns strictly server-declared audio URLs for `stream`, demoting avoided/degraded/probe-failed
     /// hosts to the back (never producing 0 candidates when all hosts are avoided) and prioritizing
     /// healthy trusted or video-matching hosts ahead of unproven hosts.
-    /// When ALL declared URLs are known-failed and a live-verified healthy UPOS mirror exists,
-    /// places host-only rescue URL(s) ahead of the failed declared URLs.
     static func orderedAudioURLs(
         for stream: DASHStream,
         hint: MPVDeclaredAutoHostHint,
         scope: PlaybackCDNRouteHealthScope = .current(),
         prefersBackupAudioURL: Bool,
         avoidedHosts: Set<String> = [],
-        liveHealthyUPOSRescueHosts: [String] = [],
+        liveHealthyUPOSRescueHosts _: [String] = [],
         preferredHealthyVideoHost: String? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
@@ -1304,74 +1285,39 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> [URL] {
-        resolveAudioRoute(
-            for: stream,
+        let primary = URL(string: stream.baseURL)
+        let backups = stream.backupPlayURLs
+        if prefersBackupAudioURL {
+            return declaredBackupFirstURLs(
+                primary: primary,
+                backups: backups,
+                scope: scope,
+                avoidedHosts: avoidedHosts,
+                preferredHealthyVideoHost: preferredHealthyVideoHost,
+                healthSummary: healthSummary,
+                isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: excludeBiliMCDN,
+                now: now)
+        }
+        let basePlan = MPVDeclaredAutoRoutePlan.resolve(
+            primary: primary,
+            backups: backups,
+            requestedPreference: .automatic,
             hint: hint,
             scope: scope,
-            prefersBackupAudioURL: prefersBackupAudioURL,
-            avoidedHosts: avoidedHosts,
-            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
-            preferredHealthyVideoHost: preferredHealthyVideoHost,
+            liveFailedHosts: avoidedHosts,
             healthSummary: healthSummary,
             isCellularNetwork: isCellularNetwork,
             excludeBiliMCDN: excludeBiliMCDN,
-            regionalPreference:regionalPreference,
-            now: now
-        ).urls
-    }
-
-    static func resolveAudioRoute(
-        for stream: DASHStream,
-        hint: MPVDeclaredAutoHostHint,
-        scope: PlaybackCDNRouteHealthScope = .current(),
-        prefersBackupAudioURL: Bool,
-        avoidedHosts: Set<String> = [],
-        liveHealthyUPOSRescueHosts: [String] = [],
-        preferredHealthyVideoHost: String? = nil,
-        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
-        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
-        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
-        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
-        now: Date = Date()
-    ) -> (urls: [URL], approvedRescueURLs: [URL]) {
-        let primary = URL(string: stream.baseURL)
-        let backups = stream.backupPlayURLs
-        let rankedDeclared: [URL]
-        if prefersBackupAudioURL {
-            rankedDeclared = declaredBackupFirstURLs(
-                primary: primary,
-                backups: backups,
-                scope: scope,
-                avoidedHosts: avoidedHosts,
-                preferredHealthyVideoHost: preferredHealthyVideoHost,
-                healthSummary: healthSummary,
-                isCellularNetwork: isCellularNetwork,
-                excludeBiliMCDN: excludeBiliMCDN,
-                now: now)
-        } else {
-            let basePlan = MPVDeclaredAutoRoutePlan.resolve(
-                primary: primary,
-                backups: backups,
-                requestedPreference: .automatic,
-                hint: hint,
-                scope: scope,
-                liveFailedHosts: avoidedHosts,
-                liveHealthyUPOSRescueHosts: [],
-                healthSummary: healthSummary,
-                isCellularNetwork: isCellularNetwork,
-                excludeBiliMCDN: excludeBiliMCDN,
-                regionalPreference:regionalPreference,
-                now: now)
-            rankedDeclared = rankDeclaredAudioURLs(
-                basePlan.orderedURLs,
-                scope: scope,
-                avoidedHosts: avoidedHosts,
-                preferredHealthyVideoHost: preferredHealthyVideoHost,
-                healthSummary: healthSummary,
-                now: now)
-        }
-        // Never synthesize host-rewritten/undeclared audio rescue URLs; only server-declared URLs are eligible.
-        return (rankedDeclared, [])
+            regionalPreference: regionalPreference,
+            now: now)
+        return rankDeclaredAudioURLs(
+            basePlan.orderedURLs,
+            scope: scope,
+            avoidedHosts: avoidedHosts,
+            preferredHealthyVideoHost: preferredHealthyVideoHost,
+            healthSummary: healthSummary,
+            now: now)
     }
 
     private static func declaredBackupFirstURLs(
@@ -1385,20 +1331,15 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         excludeBiliMCDN: Bool,
         now: Date
     ) -> [URL] {
-        let uniqueBackups = backups.removingDuplicates().filter {
-            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN),
-                  let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
-                  $0.user == nil, $0.password == nil, let host = $0.host, !host.isEmpty
+        func isAdmissible(_ url: URL) -> Bool {
+            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url, excludeBiliMCDN: excludeBiliMCDN),
+                  let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  url.user == nil, url.password == nil, let host = url.host, !host.isEmpty
             else { return false }
             return true
         }
-        let primaryList = [primary].compactMap { $0 }.filter {
-            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN),
-                  let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
-                  $0.user == nil, $0.password == nil, let host = $0.host, !host.isEmpty
-            else { return false }
-            return true
-        }
+        let uniqueBackups = backups.removingDuplicates().filter(isAdmissible)
+        let primaryList = [primary].compactMap { $0 }.filter(isAdmissible)
         let ordered = (
             uniqueBackups.filter { !$0.isPCDNOrMCDNURL }
                 + primaryList.filter { !$0.isPCDNOrMCDNURL }
@@ -1506,17 +1447,8 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         // An empty candidate set is absence of evidence, not a confirmed audio failure.
         // Keep the exact same admission decision in both native MPV adapters.
         var hasDeclaredCandidates: Bool { !runnableURLs.isEmpty || !knownFailedURLs.isEmpty }
-        var allDeclaredAreKnownFailed: Bool { runnableURLs.isEmpty && !knownFailedURLs.isEmpty }
         var sameSpecRunnableURLs: [URL] { Array(runnableURLs.prefix(sameSpecRunnableCount)) }
         var compatibilityFallbackRunnableURLs: [URL] { Array(runnableURLs.dropFirst(sameSpecRunnableCount)) }
-
-        func isAutomaticCompatibilityFallback(url: URL) -> Bool {
-            compatibilityFallbackStreamIDs[url] != nil
-        }
-
-        func compatibilityFallbackStreamID(for url: URL) -> Int? {
-            compatibilityFallbackStreamIDs[url]
-        }
 
         /// A fresh signed address from the *same* representation may recheck
         /// one old host-level transport exclusion in the existing probe budget.
@@ -1640,47 +1572,8 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         // An explicit backup-audio preference owns ordering inside the
         // trusted tier. Only automatic ordering may re-rank that tier.
         if !prefersBackupAudioURL, tier1TrustedClean.count > 1 {
-            // Pairwise epsilon equality is not transitive. Anchor each tie
-            // group to its lowest exact score, then apply secondary keys.
-            let byScore = tier1TrustedClean.sorted { lhs, rhs in
-                lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
-            }
-            let prefersRegion = !regionalPreference.isAutomatic &&
-                tier1TrustedClean.contains {
-                    regionalPreference.rank($0.url) != Int.max &&
-                        PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health)
-                }
-            var ordered: [URL] = []
-            ordered.reserveCapacity(byScore.count)
-            var first = 0
-            while first < byScore.count {
-                let anchor = byScore[first].score
-                let anchorClean = prefersRegion &&
-                    PlaybackCDNRegionalPreference.canPreferCleanHealth(byScore[first].health)
-                var end = first + 1
-                while end < byScore.count {
-                    let next = byScore[end], score = next.score
-                    let band = anchorClean && PlaybackCDNRegionalPreference.canPreferCleanHealth(next.health)
-                        ? PlaybackCDNRegionalPreference.cleanTrustedScoreBand : 0.01
-                    guard score == anchor || (score.isFinite && anchor.isFinite && score - anchor <= band) else { break }
-                    end += 1
-                }
-                let group = byScore[first..<end]
-                // Preserve exact health ordering across a wider regional band;
-                // only eligible clean routes can trade <=6 score points for geography.
-                let narrowGroup = group.last.map { $0.score == anchor || $0.score - anchor <= 0.01 } ?? true
-                let base = group.sorted { lhs, rhs in
-                    narrowGroup || lhs.score == rhs.score ? lhs.index < rhs.index : lhs.score < rhs.score
-                }.map(\.url)
-                if prefersRegion {
-                    let clean = Set(group.filter { PlaybackCDNRegionalPreference.canPreferCleanHealth($0.health) }.map(\.url))
-                    ordered += regionalPreference.preferredCleanOrder(base) { clean.contains($0) }
-                } else {
-                    ordered += base
-                }
-                first = end
-            }
-            orderedTrustedClean = ordered
+            orderedTrustedClean = MPVDeclaredAutoRoutePlan.orderTrustedByScoreAndRegion(
+                tier1TrustedClean, regionalPreference: regionalPreference, allowsRegionalPreference: true)
         } else {
             orderedTrustedClean = tier1TrustedClean.map(\.url)
         }
@@ -2010,6 +1903,15 @@ nonisolated struct MPVAudioCompatibilityHistory:Sendable {
     }
 }
 
+extension String {
+    fileprivate nonisolated var isDisallowed302OrBadMirrorHost: Bool {
+        if self == "upos-sz-mirror14b.bilivideo.com" { return true }
+        if contains("302ppio") || contains("302kodo") { return true }
+        let firstLabel = split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        return firstLabel.contains("302")
+    }
+}
+
 extension URL {
     fileprivate nonisolated var isUPGCXCodeURL: Bool { path.contains("/upgcxcode/") }
     fileprivate nonisolated var isAkamaiHost: Bool {
@@ -2026,10 +1928,7 @@ extension URL {
         guard normalizedHost.hasSuffix(".bilivideo.com") || normalizedHost.hasSuffix(".bilivideo.cn") else {
             return false
         }
-        if normalizedHost == "upos-sz-mirror14b.bilivideo.com" { return true }
-        if normalizedHost.contains("302ppio") || normalizedHost.contains("302kodo") { return true }
-        let firstLabel = normalizedHost.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        return firstLabel.contains("302")
+        return normalizedHost.isDisallowed302OrBadMirrorHost
     }
     fileprivate nonisolated var isMCDNHost: Bool {
         guard let host = host?.lowercased() else { return false }
@@ -2275,31 +2174,6 @@ nonisolated final class PlaybackURLPreferenceStore: @unchecked Sendable {
         guard let host = url.host else { return }
         mutateScore(host: host, networkClass: networkClass) { score in
             score.record(elapsedMilliseconds: elapsedMilliseconds, bytes: bytes, succeeded: succeeded, date: Date())
-        }
-    }
-    func recordPlaybackFeedback(url: URL, observedKilobitsPerSecond: Int, transferMilliseconds: Int, bytes: Int64,
-        stallCount: Int, networkClass: PlaybackEnvironment.NetworkClass = PlaybackEnvironment.current.networkClass) {
-        guard let host = url.host else { return }
-        let boundedTransfer = min(max(Double(transferMilliseconds), 10), 8_000)
-        let syntheticBytes: Int64
-        if bytes > 0 {
-            syntheticBytes = bytes
-        } else if observedKilobitsPerSecond > 0, transferMilliseconds > 0 {
-            syntheticBytes = Int64(
-                (Double(observedKilobitsPerSecond) * 1_000 / 8) * max(Double(transferMilliseconds) / 1_000, 0.001))
-        } else { syntheticBytes = 0 }
-        guard syntheticBytes > 0 || stallCount > 0 else { return }
-        mutateScore(host: host, networkClass: networkClass) { score in
-            let now = Date()
-            if syntheticBytes > 0 {
-                score.record(elapsedMilliseconds: boundedTransfer, bytes: syntheticBytes, succeeded: true, date: now)
-            }
-            if stallCount > 0 {
-                let penalty = min(max(boundedTransfer + Double(stallCount) * 900, 900), 8_000)
-                for _ in 0..<min(stallCount, 4) {
-                    score.record(elapsedMilliseconds: penalty, bytes: 0, succeeded: false, date: now)
-                }
-            }
         }
     }
     func rankedSnapshots(limit: Int = 8, currentNetworkOnly: Bool = true) -> [PlaybackURLPreferenceSnapshot] {

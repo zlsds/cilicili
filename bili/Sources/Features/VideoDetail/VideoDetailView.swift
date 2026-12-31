@@ -1097,12 +1097,12 @@ private struct VideoDetailSheetHostModifier: ViewModifier {
             onSelect: { lan in Task { await viewModel.selectSubtitleTrack(lan: lan) } }, close: close,
             onRetry: {
                 Task {
-                    if viewModel.subtitleRenderStore.tracks.isEmpty {
-                        await viewModel.loadSubtitleTracksForCurrentVideo(forceReload:true)
-                    } else if let selectedLan = viewModel.subtitleRenderStore.selectedLan {
+                    if !viewModel.subtitleRenderStore.tracks.isEmpty,
+                        let selectedLan = viewModel.subtitleRenderStore.selectedLan
+                    {
                         await viewModel.selectSubtitleTrack(lan: selectedLan)
                     } else {
-                        await viewModel.loadSubtitleTracksForCurrentVideo(forceReload:true)
+                        await viewModel.loadSubtitleTracksForCurrentVideo(forceReload: true)
                     }
                 }
             }
@@ -1113,46 +1113,41 @@ private struct VideoDetailSheetHostModifier: ViewModifier {
             store: viewModel.playbackRenderStore.qualityControlStore,
             selectPlayVariant: { viewModel.selectPlayVariant($0) }, close: close)
     }
-    private var commentThreadRouteBinding: Binding<VideoDetailCommentThreadSheetPresentation?> {
+    private func routeBinding<Presentation: Identifiable>(
+        extract: @escaping (VideoDetailSheetRoute) -> Presentation?,
+        wrap: @escaping (Presentation) -> VideoDetailSheetRoute,
+        onReplace: @escaping (Presentation) -> Void = { _ in },
+        onDismiss: @escaping (Presentation) -> Void
+    ) -> Binding<Presentation?> {
         Binding(
-            get: {
-                guard case .commentThread(let presentation) = route.wrappedValue else { return nil }
-                return presentation
-            },
+            get: { route.wrappedValue.flatMap(extract) },
             set: { nextPresentation in
-                guard case .commentThread(let current) = route.wrappedValue else {
-                    if let nextPresentation { route.wrappedValue = .commentThread(nextPresentation) }
+                guard let current = route.wrappedValue.flatMap(extract) else {
+                    if let nextPresentation { route.wrappedValue = wrap(nextPresentation) }
                     return
                 }
                 if let nextPresentation {
                     guard current.id != nextPresentation.id else { return }
-                    route.wrappedValue = .commentThread(nextPresentation)
+                    onReplace(current)
+                    route.wrappedValue = wrap(nextPresentation)
                 } else {
-                    viewModel.clearDeepLinkCommentThreadAnchor()
+                    onDismiss(current)
                     route.wrappedValue = nil
                 }
             })
     }
+    private var commentThreadRouteBinding: Binding<VideoDetailCommentThreadSheetPresentation?> {
+        routeBinding(
+            extract: { if case .commentThread(let presentation) = $0 { presentation } else { nil } },
+            wrap: VideoDetailSheetRoute.commentThread,
+            onDismiss: { _ in viewModel.clearDeepLinkCommentThreadAnchor() })
+    }
     private var moreControlsRouteBinding: Binding<VideoDetailMoreControlsSheetPresentation?> {
-        Binding(
-            get: {
-                guard case .moreControls(let presentation) = route.wrappedValue else { return nil }
-                return presentation
-            },
-            set: { nextPresentation in
-                guard case .moreControls(let current) = route.wrappedValue else {
-                    if let nextPresentation { route.wrappedValue = .moreControls(nextPresentation) }
-                    return
-                }
-                if let nextPresentation {
-                    guard current.id != nextPresentation.id else { return }
-                    current.finish()
-                    route.wrappedValue = .moreControls(nextPresentation)
-                } else {
-                    current.finish()
-                    route.wrappedValue = nil
-                }
-            })
+        routeBinding(
+            extract: { if case .moreControls(let presentation) = $0 { presentation } else { nil } },
+            wrap: VideoDetailSheetRoute.moreControls,
+            onReplace: { $0.finish() },
+            onDismiss: { $0.finish() })
     }
 }
 
@@ -1329,7 +1324,7 @@ private struct VideoDetailViewContentResolver: View {
         let player = viewModel.stablePlayerViewModel
         let wasPlaying = player?.isPlaying == true
         let progressMS = max(0, Int(((player?.currentTime ?? 0) * 1_000).rounded()))
-        if wasPlaying { player?.pause() }
+        if wasPlaying { player?.pause(source: "danmakuComposer") }
         danmakuComposerTarget = VideoDetailDanmakuComposerTarget(
             cid: cid, bvid: viewModel.detail.bvid, progressMilliseconds: progressMS, wasPlayingBeforeOpen: wasPlaying,
             playbackOwnerID: player.map(ObjectIdentifier.init),

@@ -268,7 +268,6 @@ struct LiveRoomTrailingControlsGroup: View {
 
 struct LiveRoomFullscreenStatusBarView: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
-    @Environment(\.appThemeTintColor) private var appTintColor
     @ObservedObject var viewModel: LiveRoomViewModel
     let onOpenAnchorProfile: ((VideoOwner) -> Void)?
     var onOpenCast: (() -> Void)? = nil

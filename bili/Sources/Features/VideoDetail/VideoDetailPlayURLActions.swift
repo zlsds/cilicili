@@ -1473,9 +1473,6 @@ extension VideoDetailViewModel {
         )
         return true
     }
-    static func playbackProbeURLs(for variant: PlayVariant?) -> [URL] {
-        SharedCDNPlaybackProbeCandidates.urls(for: variant)
-    }
     private func scheduleAutomaticCDNRecommendationAfterFirstFrameIfNeeded(variant: PlayVariant?, cid: Int?, page: Int?)
     {
         guard libraryStore.playbackCDNPreference == .automatic, let cid, let variant,

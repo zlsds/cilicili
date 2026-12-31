@@ -649,6 +649,10 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     var collectsInitialNativeVideoBody: Bool = false
     /// Reports the validated strong ETag (or `nil` if absent) observed on a verified leg.
     var onVerifiedLegStrongETag: (@Sendable (URL, UInt64, String?) -> Void)? = nil
+    /// When true, a deterministic validator failure on the initial primary leg with `If-Range`
+    /// before any response bytes are written aborts Pass 1 immediately so the relay can re-anchor
+    /// without probing alternate mirrors using the stale `If-Range`.
+    var abortPassOnPrimaryPreResponseIfRangeFailure: Bool = false
     /// Invoked once a leg delivers strict verified bytes; optional duration is first observed positive raw body, not server TTFB.
     var onVerifiedLegDelivered: (@Sendable (URL, UInt64, UInt64, Int?) -> Void)? = nil
     /// Reports sustained verified output for bounded rolling budget replenishment (with cooldown).
@@ -1072,111 +1076,22 @@ nonisolated struct HLSVerifiedStartupPrefix: Sendable {
                 state.payload=nil
                 let prefix=HLSVerifiedStartupPrefix(owner:prefixOwner,source:winner,totalLength:payload.totalLength,
                     strongETag:payload.strongETag,bytes:payload.bytes)
-                guard MPVStableVideoRangeRelay.permitsExperimentalAudioPrefix(prefix,owner:owner,videoScope:videoScope,now:now)
+                let audioScope=owner.relayScope
+                guard owner.cid>0, !owner.mediaBVID.isEmpty, owner.selectedAudio.id != nil,
+                      owner.selectedAudio.bandwidth.map({$0>0})==true,
+                      audioScope.sessionID==videoScope.sessionID, !audioScope.sessionID.isEmpty,
+                      audioScope.accountScope==videoScope.accountScope,
+                      audioScope.accountScope==owner.sourceScope.accountScope, !owner.sourceScope.accountScope.isEmpty,
+                      prefix.owner.scope==audioScope, prefix.owner.networkGeneration==owner.sourceScope.networkGeneration,
+                      prefix.owner.seekGeneration==owner.seekEpoch, prefix.owner.reusableUntil==owner.reusableUntil,
+                      audioScope.representationID==MPVStableVideoRangeRelay.experimentalAudioRepresentationID(owner.selectedAudio),
+                      audioScope.approvedURLs.count==1, audioScope.approvedURLs.first?.absoluteString==prefix.source.absoluteString,
+                      ([owner.selectedAudio.baseURL]+(owner.selectedAudio.backupURL ?? [])).contains(prefix.source.absoluteString),
+                      prefix.byteCount>1, prefix.byteCount<=MPVAudioStartupPrecheck.maxInitializationProbeBytes,
+                      Int64(prefix.byteCount)<prefix.totalLength, prefix.owner.permits(prefix.source,now:now)
                 else{return nil}
                 return Bound(owner:owner,prefix:prefix)
             }
-        }
-    }
-
-    /// Consumes an already-started, owner-scoped Range stream; never starts a request.
-    /// Existing transport still owns redirect/TLS/MCDN fencing. Exact responder equality
-    /// here intentionally excludes even otherwise permitted redirects for this experiment.
-    static func verify(
-        stream: any HLSRemoteRangeTransportStream, request: URLRequest, owner: Owner,
-        totalLength: Int64, strongETag: String, deadlineAt: CFTimeInterval,
-        isCurrentOwner: @escaping @Sendable () -> Bool,
-        currentNetworkGeneration: @escaping @Sendable () -> UInt64
-    ) async throws -> Self? {
-        try await verifyBounded(stream:stream,request:request,owner:owner,
-            expectedTotal:totalLength,expectedETag:strongETag,limit:maximumBytes,
-            deadlineAt:deadlineAt,isCurrentOwner:isCurrentOwner,currentNetworkGeneration:currentNetworkGeneration)
-    }
-
-    /// Offline audio experiment: an existing strict bounded initializer request
-    /// has no prior ETag. Learn it from the actual strict 206 + complete clean EOF,
-    /// never pretend the first request had If-Range or was an open-ended full body.
-    static func verifyInitialAudioProbe(
-        stream:any HLSRemoteRangeTransportStream,request:URLRequest,owner:Owner,
-        deadlineAt:CFTimeInterval,isCurrentOwner:@escaping @Sendable ()->Bool,
-        currentNetworkGeneration:@escaping @Sendable ()->UInt64
-    ) async throws -> Self? {
-        try await verifyBounded(stream:stream,request:request,owner:owner,
-            expectedTotal:nil,expectedETag:nil,limit:MPVAudioStartupPrecheck.maxInitializationProbeBytes,
-            deadlineAt:deadlineAt,isCurrentOwner:isCurrentOwner,currentNetworkGeneration:currentNetworkGeneration)
-    }
-
-    private static func verifyBounded(
-        stream:any HLSRemoteRangeTransportStream,request:URLRequest,owner:Owner,
-        expectedTotal:Int64?,expectedETag:String?,limit:Int,deadlineAt:CFTimeInterval,
-        isCurrentOwner:@escaping @Sendable ()->Bool,currentNetworkGeneration:@escaping @Sendable ()->UInt64
-    ) async throws -> Self? {
-        try await withTaskCancellationHandler {
-            var reachedCleanExactEOF = false
-            defer { if !reachedCleanExactEOF { stream.cancel() } }
-            try Task.checkCancellation()
-            guard isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration,
-                  let url = request.url, owner.permits(url),
-                  request.httpMethod == "GET", !request.httpShouldHandleCookies,
-                  request.httpBody == nil, request.httpBodyStream == nil,
-                  request.value(forHTTPHeaderField: "Cookie") == nil,
-                  request.value(forHTTPHeaderField: "Authorization") == nil,
-                  request.value(forHTTPHeaderField: "Proxy-Authorization") == nil,
-                  request.value(forHTTPHeaderField: "Accept-Encoding") == "identity",
-                  expectedETag.map({HLSRemoteObjectIdentityValidator.strongQuotedETag($0)==$0}) ?? (expectedTotal==nil),
-                  request.value(forHTTPHeaderField: "If-Range") == expectedETag,
-                  let range = HTTPByteRange(httpHeaderValue: request.value(forHTTPHeaderField: "Range")),
-                  range.start == 0, range.endInclusive >= 0,
-                  range.endInclusive < Int64(limit),
-                  expectedTotal.map({range.endInclusive < $0}) ?? (range.endInclusive > 0),
-                  request.value(forHTTPHeaderField: "Range") == "bytes=0-\(range.endInclusive)"
-            else { return nil }
-            let now = CACurrentMediaTime()
-            guard deadlineAt.isFinite, deadlineAt > now else { return nil }
-            // This is the experiment's bounded proof waiter, not a player/startup timeout.
-            let deadline = min(deadlineAt, now + 1)
-            let payload = try await PendingTaskDeadline.value(within: UInt64((deadline - now) * 1_000_000_000)) {
-                let response = try await stream.response()
-                try Task.checkCancellation()
-                guard isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration else {
-                    throw CancellationError()
-                }
-                let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
-                    response, requestedRange: range, expectedTotalLength: expectedTotal,
-                    expectedStrongETag: expectedETag, requireStrongETag: true)
-                guard let total=validated.totalLength,let strong=validated.strongETag else {
-                    throw VerificationFailure.bodyLengthMismatch
-                }
-                guard response.url?.absoluteString == url.absoluteString else {
-                    throw VerificationFailure.responderMismatch
-                }
-                var complete = Data()
-                complete.reserveCapacity(Int(range.length))
-                for try await chunk in stream.chunks {
-                    try Task.checkCancellation()
-                    guard isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration else {
-                        throw CancellationError()
-                    }
-                    guard chunk.count <= Int(range.length) - complete.count else {
-                        throw VerificationFailure.bodyLengthMismatch
-                    }
-                    complete.append(chunk)
-                }
-                try Task.checkCancellation()
-                guard complete.count == Int(range.length) else {
-                    throw VerificationFailure.bodyLengthMismatch
-                }
-                return (complete,total,strong)
-            }
-            // A full naturally finished iterator has no transport left to cancel.
-            reachedCleanExactEOF = payload != nil
-            try Task.checkCancellation()
-            guard let payload, CACurrentMediaTime() <= deadline,
-                  isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration,
-                  owner.permits(url) else { return nil }
-            return Self(owner: owner, source: url, totalLength: payload.1, strongETag: payload.2, bytes: payload.0)
-        } onCancel: {
-            stream.cancel()
         }
     }
 
@@ -1215,17 +1130,9 @@ nonisolated struct HLSVerifiedStartupPrefix: Sendable {
     }
 }
 
-/// Offline confirmed-demand audio tail handoff. No listener, real producer, or
-/// production caller. The existing shared streamer owns any claimed stream.
-nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@unchecked Sendable {
+/// Active single-open audio responder fencing and parked buffer cap.
+nonisolated enum HLSAudioTailHandoffExperiment {
     static let maximumParkedBytes=512*1024
-    private struct CachedHeaderStream:HLSRemoteRangeTransportStream {
-        let upstream:any HLSRemoteRangeTransportStream
-        let header:HTTPURLResponse
-        func response() async throws -> URLResponse {try Task.checkCancellation();return header}
-        var chunks:AsyncThrowingStream<Data,Error>{upstream.chunks}
-        func cancel(){upstream.cancel()}
-    }
     /// The shared transport can follow a policy-allowed redirect. Experimental
     /// audio pins one exact origin, so every cold leg must validate the responder
     /// before the streamer can write any of that leg's bytes.
@@ -1275,156 +1182,6 @@ nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@u
         }
         func cancel(){upstream.cancel()}
     }
-    private struct CancelledStream:HLSRemoteRangeTransportStream {
-        func response() async throws -> URLResponse {throw CancellationError()}
-        var chunks:AsyncThrowingStream<Data,Error>{AsyncThrowingStream{$0.finish(throwing:CancellationError())}}
-        func cancel(){}
-    }
-    private let reservedRequest:URLRequest
-    private let prefix:HLSVerifiedStartupPrefix
-    private let base:any HLSRemoteRangeTransport
-    private let isCurrentOwner:@Sendable ()->Bool
-    private let currentNetworkGeneration:@Sendable ()->UInt64
-    private let pending:OSAllocatedUnfairLock<CachedHeaderStream?>
-    private let unusedDeadline:CFTimeInterval
-
-    private init(request:URLRequest,prefix:HLSVerifiedStartupPrefix,base:any HLSRemoteRangeTransport,
-        stream:CachedHeaderStream,isCurrentOwner:@escaping @Sendable ()->Bool,
-        currentNetworkGeneration:@escaping @Sendable ()->UInt64) {
-        reservedRequest=request;self.prefix=prefix;self.base=base
-        self.isCurrentOwner=isCurrentOwner;self.currentNetworkGeneration=currentNetworkGeneration
-        pending=OSAllocatedUnfairLock(initialState:Optional(stream))
-        // An unclaimed confirmed-demand lease may not occupy a live transport
-        // indefinitely. The real owner must also call cancelUnused on invalidation.
-        unusedDeadline=CACurrentMediaTime()+1
-    }
-
-    /// Background-only operation. A real caller must inspect a completed result
-    /// at native demand, not await this function then. New tail starts only on
-    /// the exact approved original winner. Header proof is not body/EOF proof.
-    static func prepare(prefix:HLSVerifiedStartupPrefix,headers:[String:String],
-        base:any HLSRemoteRangeTransport,deadlineAt:CFTimeInterval,
-        requestTimeoutInterval:TimeInterval?=nil,isCurrentOwner:@escaping @Sendable ()->Bool,
-        currentNetworkGeneration:@escaping @Sendable ()->UInt64,
-        admissionDate:@Sendable ()->Date={Date()},
-        isCurrentAdmission:(@Sendable ()->Bool)?=nil) async throws -> Self? {
-        try Task.checkCancellation()
-        let now=CACurrentMediaTime()
-        guard isCurrentOwner(),isCurrentAdmission?() ?? true,currentNetworkGeneration()==prefix.owner.networkGeneration,
-              prefix.owner.permits(prefix.source,now:admissionDate()),prefix.byteCount>1,
-              prefix.byteCount<=MPVAudioStartupPrecheck.maxInitializationProbeBytes,
-              Int64(prefix.byteCount)<prefix.totalLength,deadlineAt.isFinite,deadlineAt>now,
-              !headers.keys.contains(where:{["cookie","authorization","proxy-authorization"].contains($0.lowercased())}) else{return nil}
-        let range=HTTPByteRange(start:Int64(prefix.byteCount),endInclusive:prefix.totalLength-1)
-        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:prefix.source,range:range,headers:headers,
-            ifRangeStrongETag:prefix.strongETag,forceIdentityEncoding:true,requestTimeoutInterval:requestTimeoutInterval)
-        let deadline=min(deadlineAt,now+1)
-        try Task.checkCancellation()
-        guard isCurrentOwner(),isCurrentAdmission?() ?? true,currentNetworkGeneration()==prefix.owner.networkGeneration,
-              prefix.owner.permits(prefix.source,now:admissionDate()) else{return nil}
-        // The shared transport enforces this cap from before task resume.
-        // No unbounded ordinary socket is opened just to speculate.
-        guard let stream=base.startParked(request:request,maximumBytes:maximumParkedBytes) else{return nil}
-        // One terminal decision: preparation either cancels or transfers ownership.
-        let terminal=OSAllocatedUnfairLock(initialState:false)
-        let abandon:@Sendable ()->Void={
-            if terminal.withLock({value in guard !value else{return false};value=true;return true}){stream.cancel()}
-        }
-        return try await withTaskCancellationHandler {
-            defer{abandon()}
-            let response=try await PendingTaskDeadline.value(within:UInt64((deadline-now)*1_000_000_000)){
-                let response=try await stream.response()
-                _ = try HLSRemoteObjectIdentityValidator.validateStrict(response,requestedRange:range,
-                    expectedTotalLength:prefix.totalLength,expectedStrongETag:prefix.strongETag,requireStrongETag:true)
-                guard let http=response as? HTTPURLResponse,http.url?.absoluteString==prefix.source.absoluteString else {
-                    throw HLSVerifiedStartupPrefix.VerificationFailure.responderMismatch
-                }
-                return http
-            }
-            try Task.checkCancellation()
-            guard let response,CACurrentMediaTime()<=deadline,isCurrentOwner(),isCurrentAdmission?() ?? true,
-                  currentNetworkGeneration()==prefix.owner.networkGeneration,
-              prefix.owner.permits(prefix.source,now:admissionDate()) else{return nil}
-            guard terminal.withLock({value in guard !value else{return false};value=true;return true}) else {return nil}
-            let handoff=Self(request:request,prefix:prefix,base:base,stream:.init(upstream:stream,header:response),
-                isCurrentOwner:isCurrentOwner,currentNetworkGeneration:currentNetworkGeneration)
-            Task.detached { [weak handoff] in
-                try? await Task.sleep(for:.seconds(1))
-                handoff?.expireUnused()
-            }
-            return handoff
-        } onCancel:{abandon()}
-    }
-
-    private static func matchesProfile(_ lhs:URLRequest,_ rhs:URLRequest)->Bool {
-        func normalizedHeaders(_ request:URLRequest)->[String:String] {
-            (request.allHTTPHeaderFields ?? [:]).reduce(into:[String:String]()){
-                if $1.key.lowercased() != "range" {$0[$1.key.lowercased()]=$1.value}
-            }
-        }
-        return lhs.url?.absoluteString==rhs.url?.absoluteString && lhs.httpMethod==rhs.httpMethod &&
-            lhs.httpShouldHandleCookies==rhs.httpShouldHandleCookies && lhs.cachePolicy==rhs.cachePolicy &&
-            lhs.timeoutInterval==rhs.timeoutInterval && lhs.networkServiceType==rhs.networkServiceType &&
-            lhs.allowsCellularAccess==rhs.allowsCellularAccess &&
-            lhs.allowsExpensiveNetworkAccess==rhs.allowsExpensiveNetworkAccess &&
-            lhs.allowsConstrainedNetworkAccess==rhs.allowsConstrainedNetworkAccess &&
-            lhs.assumesHTTP3Capable==rhs.assumesHTTP3Capable &&
-            lhs.httpBody==nil && lhs.httpBodyStream==nil && rhs.httpBody==nil && rhs.httpBodyStream==nil &&
-            normalizedHeaders(lhs)==normalizedHeaders(rhs)
-    }
-
-    private func permitsNewRequest(_ request:URLRequest,now:Date)->Bool {
-        !Task.isCancelled && isCurrentOwner() && prefix.owner.permits(prefix.source,now:now) &&
-            Self.matchesProfile(request,reservedRequest)
-    }
-
-    func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
-        start(request:request,now:Date())
-    }
-
-    // Deterministic admission clock for offline expiry tests.
-    func start(request:URLRequest,now:Date)->any HLSRemoteRangeTransportStream {
-        // This context is for one exact winning representation + origin only.
-        guard permitsNewRequest(request,now:now),request.url?.absoluteString==prefix.source.absoluteString,
-              request.httpMethod=="GET",!request.httpShouldHandleCookies,
-              request.value(forHTTPHeaderField:"Accept-Encoding")=="identity",
-              request.value(forHTTPHeaderField:"If-Range")==prefix.strongETag,
-              let range=HTTPByteRange(httpHeaderValue:request.value(forHTTPHeaderField:"Range")),
-              range.start>=0,range.endInclusive>=range.start,range.endInclusive<prefix.totalLength,
-              request.value(forHTTPHeaderField:"Range")=="bytes=\(range.start)-\(range.endInclusive)",
-              request.value(forHTTPHeaderField:"Cookie")==nil,
-              request.value(forHTTPHeaderField:"Authorization")==nil,
-              request.value(forHTTPHeaderField:"Proxy-Authorization")==nil else {
-            cancelUnused();return CancelledStream()
-        }
-        expireUnused()
-        let existing=pending.withLock{state in let old=state;state=nil;return old}
-        if let existing {
-            if currentNetworkGeneration()==prefix.owner.networkGeneration,
-               request.value(forHTTPHeaderField:"Range")==reservedRequest.value(forHTTPHeaderField:"Range"),
-               permitsNewRequest(request,now:now),CACurrentMediaTime()<unusedDeadline,
-               existing.upstream.releaseParkedLimit() {
-                return existing // exact single claim; normal demand watermarks restored
-            }
-            existing.cancel()
-        }
-        guard permitsNewRequest(request,now:now) else{return CancelledStream()}
-        // Nonmatching ranges and retries retain strict same-origin identity.
-        // A previously admitted downstream stream may continue across an epoch
-        // change; new downstream HEAD/GET and token admission are separately fenced.
-        return ExactResponderStream(upstream:base.start(request:request),expectedURL:prefix.source)
-    }
-    var hasUnclaimedPreparedStream:Bool {
-        expireUnused()
-        return pending.withLock{$0 != nil}
-    }
-
-    func expireUnused(now:CFTimeInterval=CACurrentMediaTime()) {
-        if now>=unusedDeadline || !isCurrentOwner() || currentNetworkGeneration() != prefix.owner.networkGeneration ||
-           !prefix.owner.permits(prefix.source) {cancelUnused()}
-    }
-    func cancelUnused(){pending.withLock{state in let old=state;state=nil;return old}?.cancel()}
-    deinit{cancelUnused()}
 }
 
 /// A different actual responder on an experiment's pinned-origin request.
@@ -1962,6 +1719,79 @@ enum HLSRemoteRangeStreamer {
                         response.url?.absoluteString == currentURL.absoluteString && legStream.observedNoRedirects == true
                     watchdogState.recordBytes(0, at: CACurrentMediaTime())
 
+                    func deliverOutbound(
+                        _ outboundChunk: Data,
+                        directRaw: Data? = nil,
+                        beginSinkWrite: Bool = true,
+                        checkAdmittedOwner: Bool = false,
+                        recordSustained: Bool = true
+                    ) async throws {
+                        if beginSinkWrite, identityPolicy != nil {
+                            watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime())
+                        }
+                        do {
+                            try Task.checkCancellation()
+                            if !didStartResponse {
+                                // A partial header write is already a response boundary.
+                                didStartResponse = true
+                                if outboundChunk.count <= maximumStartupChunkSize {
+                                    try await writeToSink(
+                                        coalescedFirstPacket(
+                                            responseHeader: responseHeader, firstChunk: outboundChunk),
+                                        sink: sink)
+                                } else {
+                                    try await writeToSink(responseHeader, sink: sink)
+                                    try Task.checkCancellation()
+                                    try await writeToSink(outboundChunk, sink: sink)
+                                }
+                            } else {
+                                try await writeToSink(outboundChunk, sink: sink)
+                            }
+                        } catch {
+                            if identityPolicy != nil {
+                                watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime())
+                            }
+                            throw error
+                        }
+                        try accountDeliveredBody(
+                            outboundChunk.count, pending: &pendingChunk, total: &totalBodyBytesSent,
+                            cache: cacheCollector, directRaw: directRaw)
+                        try Task.checkCancellation()
+                        if checkAdmittedOwner, let admittedPrefix,
+                           Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+                            throw CancellationError()
+                        }
+                        let wroteAt = CACurrentMediaTime()
+                        lastDownstreamByteAt = wroteAt
+                        if identityPolicy != nil {
+                            watchdogState.finishLocalSinkWrite(at: wroteAt)
+                        } else {
+                            watchdogState.recordDownstreamByte(at: wroteAt)
+                        }
+                        bytesSinceLastFailure += Int64(outboundChunk.count)
+                        if recordSustained {
+                            identityPolicy?.onSustainedVerifiedDelivery?(bytesSinceLastFailure)
+                        }
+                        if let identityPolicy, episodeResumeCount > 0,
+                           bytesSinceLastFailure >= identityPolicy.stableProgressResetBytes
+                           || (bytesSinceLastFailure >= 32 * 1024 && (lastFailureAt.map { wroteAt - $0 >= identityPolicy.stableProgressResetSeconds } ?? false))
+                        {
+                            episodeResumeCount = 0
+                            lastFailureAt = nil
+                            sameOriginRetriedURLs.removeAll(keepingCapacity: false)
+                        }
+                        if !didNotifyVerifiedLeg {
+                            didNotifyVerifiedLeg = true
+                            didDeliverAnyVerifiedBytes = true
+                            identityPolicy?.onVerifiedLegStrongETag?(currentURL, legEpoch, pinnedStrongETag)
+                            identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
+                        }
+                        if !didNotifyFirstChunk {
+                            didNotifyFirstChunk = true
+                            await onFirstChunkSent?(outboundChunk.count)
+                        }
+                    }
+
                     for try await rawData in legStream.chunks {
                         try Task.checkCancellation()
                         if let admittedPrefix, !admittedPrefix.isCurrentOwner() { throw CancellationError() }
@@ -2018,69 +1848,13 @@ enum HLSRemoteRangeStreamer {
                                 } else {
                                     watchdogState.recordBytes(data.count, at: now)
                                 }
-                            } else if identityPolicy != nil {
-                                watchdogState.setWritingLocalSink(true, at: now)
                             }
-                            do {
-                                try Task.checkCancellation()
-                                if !didStartResponse {
-                                    // A partial header write is already a response boundary.
-                                    didStartResponse = true
-                                    if outboundChunk.count <= maximumStartupChunkSize {
-                                        try await writeToSink(
-                                            coalescedFirstPacket(
-                                                responseHeader: responseHeader, firstChunk: outboundChunk),
-                                            sink: sink)
-                                    } else {
-                                        try await writeToSink(responseHeader,sink:sink)
-                                        try Task.checkCancellation()
-                                        try await writeToSink(outboundChunk,sink:sink)
-                                    }
-                                } else {
-                                    try await writeToSink(outboundChunk, sink: sink)
-                                }
-                            } catch {
-                                if identityPolicy != nil {
-                                    watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime())
-                                }
-                                throw error
-                            }
-                            try accountDeliveredBody(outboundChunk.count,pending:&pendingChunk,total:&totalBodyBytesSent,
-                                cache:cacheCollector,directRaw:directFastPath ? outboundChunk:nil)
-                            try Task.checkCancellation()
-                            // The exact connection may have been invalidated during the await.
-                            // Do not attribute its delivery to a stale owner or start another leg.
-                            if let admittedPrefix,
-                               Task.isCancelled || !admittedPrefix.isCurrentOwner() {
-                                throw CancellationError()
-                            }
-                            let wroteAt = CACurrentMediaTime()
-                            lastDownstreamByteAt = wroteAt
-                            if identityPolicy != nil {
-                                watchdogState.finishLocalSinkWrite(at: wroteAt)
-                            } else {
-                                watchdogState.recordDownstreamByte(at: wroteAt)
-                            }
-                            bytesSinceLastFailure += Int64(outboundChunk.count)
-                            identityPolicy?.onSustainedVerifiedDelivery?(bytesSinceLastFailure)
-                            if let identityPolicy, episodeResumeCount > 0,
-                               bytesSinceLastFailure >= identityPolicy.stableProgressResetBytes
-                               || (bytesSinceLastFailure >= 32 * 1024 && (lastFailureAt.map { wroteAt - $0 >= identityPolicy.stableProgressResetSeconds } ?? false))
-                            {
-                                episodeResumeCount = 0
-                                lastFailureAt = nil
-                                sameOriginRetriedURLs.removeAll(keepingCapacity: false)
-                            }
-                            if !didNotifyVerifiedLeg {
-                                didNotifyVerifiedLeg = true
-                                didDeliverAnyVerifiedBytes = true
-                                identityPolicy?.onVerifiedLegStrongETag?(currentURL, legEpoch, pinnedStrongETag)
-                                identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
-                            }
-                            if !didNotifyFirstChunk {
-                                didNotifyFirstChunk = true
-                                await onFirstChunkSent?(outboundChunk.count)
-                            }
+                            try await deliverOutbound(
+                                outboundChunk,
+                                directRaw: directFastPath ? outboundChunk : nil,
+                                beginSinkWrite: !directFastPath,
+                                checkAdmittedOwner: true,
+                                recordSustained: true)
                         }
                     }
 
@@ -2089,59 +1863,7 @@ enum HLSRemoteRangeStreamer {
                             pendingChunk, transform: transform, didApplyTransform: &didApplyTransform,
                             allowIncomplete: true)
                     {
-                        if identityPolicy != nil { watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime()) }
-                        do {
-                            try Task.checkCancellation()
-                            if !didStartResponse {
-                                // A partial header write is already a response boundary.
-                                didStartResponse = true
-                                if outboundChunk.count <= maximumStartupChunkSize {
-                                    try await writeToSink(
-                                        coalescedFirstPacket(
-                                            responseHeader: responseHeader, firstChunk: outboundChunk),
-                                        sink: sink)
-                                } else {
-                                    try await writeToSink(responseHeader,sink:sink)
-                                    try Task.checkCancellation()
-                                    try await writeToSink(outboundChunk,sink:sink)
-                                }
-                            } else {
-                                try await writeToSink(outboundChunk, sink: sink)
-                            }
-                        } catch {
-                            if identityPolicy != nil {
-                                watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime())
-                            }
-                            throw error
-                        }
-                        try accountDeliveredBody(outboundChunk.count,pending:&pendingChunk,total:&totalBodyBytesSent,cache:cacheCollector)
-                        try Task.checkCancellation()
-                        let wroteAt = CACurrentMediaTime()
-                        lastDownstreamByteAt = wroteAt
-                        if identityPolicy != nil {
-                            watchdogState.finishLocalSinkWrite(at: wroteAt)
-                        } else {
-                            watchdogState.recordDownstreamByte(at: wroteAt)
-                        }
-                        bytesSinceLastFailure += Int64(outboundChunk.count)
-                        if let identityPolicy, episodeResumeCount > 0,
-                           bytesSinceLastFailure >= identityPolicy.stableProgressResetBytes
-                           || (bytesSinceLastFailure >= 32 * 1024 && (lastFailureAt.map { wroteAt - $0 >= identityPolicy.stableProgressResetSeconds } ?? false))
-                        {
-                            episodeResumeCount = 0
-                            lastFailureAt = nil
-                            sameOriginRetriedURLs.removeAll(keepingCapacity: false)
-                        }
-                        if !didNotifyVerifiedLeg {
-                            didNotifyVerifiedLeg = true
-                            didDeliverAnyVerifiedBytes = true
-                            identityPolicy?.onVerifiedLegStrongETag?(currentURL, legEpoch, pinnedStrongETag)
-                            identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence, Task.isCancelled ? nil : nativeVideoFirstBodyMilliseconds)
-                        }
-                        if !didNotifyFirstChunk {
-                            didNotifyFirstChunk = true
-                            await onFirstChunkSent?(outboundChunk.count)
-                        }
+                        try await deliverOutbound(outboundChunk, recordSustained: false)
                     }
 
                     if observeLeg != nil {
@@ -2258,10 +1980,17 @@ enum HLSRemoteRangeStreamer {
                 let rejection: Error = deterministicError.map { $0.underlying as Error } ?? legError
                 let latestEpochForNext = identityPolicy?.currentNetworkGeneration?() ?? legEpoch
                 if !didStartResponse {
+                    let primaryIfRangeStale =
+                        identityPolicy?.abortPassOnPrimaryPreResponseIfRangeFailure == true &&
+                        activeURLIndex == 0 &&
+                        episodeResumeCount == 0 &&
+                        request.value(forHTTPHeaderField: "If-Range") != nil &&
+                        deterministicError != nil
                     let remaining = identityPolicy.map {
                         max(0, max($0.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt))
                     } ?? 0
-                    if identityPolicy != nil,
+                    if !primaryIfRangeStale,
+                       identityPolicy != nil,
                        hasEligibleAlternate(latestEpochForNext),
                        episodeResumeCount < maxAllowedResumes,
                        remaining > 0.15
@@ -2833,140 +2562,61 @@ enum HLSRemoteRangeStreamer {
             throw initialError
         }
 
-        // Transparently continue the remaining tail onto the same open NWConnection & cacheCollector.
-        let continuationURLs = alternateURLs.isEmpty ? [candidate.sourceURL] : (alternateURLs + [candidate.sourceURL])
-        var resumeCount = 1
-        var stalledURLs: [URL] = (initialError as? HLSBridgeRemoteFailure)?.isPolicyExclusion == true ? [] : [candidate.sourceURL]
-        var activeIndex = 0
-        var lastLegBytes: Int64 = 0
-        var lastResponderURL: URL? = candidate.responderURL
-        var activeRemaining = remainingRange
-
-        while true {
-            try Task.checkCancellation()
-            let currentURL = continuationURLs[activeIndex]
-            let legStart = CACurrentMediaTime()
-            let legStream = HLSRemoteRangeSystemTransport.shared.start(
-                request: makeRangeRequest(url: currentURL, range: activeRemaining, headers: headers))
-            let legWatchdog = LegWatchdogState(startedAt: legStart)
-            let legTimeout = paceMeter.midStreamStallTimeoutSeconds(
-                rangeLength: activeRemaining.length, hasAlternateSource: continuationURLs.count > 1,
-                snapshot: transferSnapshot, environment: environment)
-            let legWatchdogTask = Task(priority: .utility) {
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 200_000_000)
-                    if Task.isCancelled { return }
-                    if CACurrentMediaTime() - legWatchdog.snapshot().lastActivityAt >= legTimeout {
-                        if legWatchdog.triggerIfUnset(.stall(legTimeout)) { legStream.cancel() }
-                        return
-                    }
-                }
+        // Transparently continue the remaining tail onto the same open NWConnection & cacheCollector
+        // by delegating to `streamResilient` through a non-closing tee sink.
+        final class TailCollectorSink: HLSRangeOutputSink, @unchecked Sendable {
+            let upstream: any HLSRangeOutputSink
+            let cacheCollector: VideoRangeStreamCacheCollector?
+            init(upstream: any HLSRangeOutputSink, cacheCollector: VideoRangeStreamCacheCollector?) {
+                self.upstream = upstream
+                self.cacheCollector = cacheCollector
             }
-
-            var legBytes: Int64 = 0
-            var legBuffer = Data()
-            legBuffer.reserveCapacity(candidate.startupChunkSize)
-            let legErr: Error? = await {
-                defer {
-                    legWatchdogTask.cancel()
-                    legStream.cancel()
-                }
-                do {
-                    let response = try await legStream.response()
-                    try HLSRemoteRangeResponseValidator.validate(response, requestedRange: activeRemaining, url: currentURL)
-                    lastResponderURL = response.url
-                    legWatchdog.recordBytes(0, at: CACurrentMediaTime())
-                    for try await rawData in legStream.chunks {
-                        try Task.checkCancellation()
-                        guard !rawData.isEmpty else { continue }
-                        let allowed = candidate.range.length - totalBodyBytesSent - Int64(legBuffer.count)
-                        if allowed <= 0 { break }
-                        let data: Data = rawData.count > Int(allowed) ? Data(rawData.prefix(Int(allowed))) : rawData
-                        legBytes += Int64(data.count)
-                        legWatchdog.recordBytes(data.count, at: CACurrentMediaTime())
-                        legBuffer.append(data)
-                        if legBuffer.count >= candidate.startupChunkSize {
-                            try await writeToSink(legBuffer, sink: sink)
-                            try candidate.cacheCollector?.append(legBuffer)
-                            totalBodyBytesSent += Int64(legBuffer.count)
-                            legBuffer.removeAll(keepingCapacity: true)
-                        }
-                    }
-                    if !legBuffer.isEmpty {
-                        try await writeToSink(legBuffer, sink: sink)
-                        try candidate.cacheCollector?.append(legBuffer)
-                        totalBodyBytesSent += Int64(legBuffer.count)
-                        legBuffer.removeAll(keepingCapacity: true)
-                    }
-                    if let trigger = legWatchdog.currentTrigger() {
-                        throw watchdogFailure(trigger, url: currentURL, range: activeRemaining)
-                    }
-                    if totalBodyBytesSent < candidate.range.length {
-                        throw HLSBridgeRemoteFailure.truncatedResponse(
-                            url: currentURL, range: activeRemaining, receivedBytes: legBytes)
-                    }
-                    return nil
-                } catch {
-                    if let trigger = legWatchdog.currentTrigger(), !(error is HLSRangeLocalConnectionError) {
-                        return watchdogFailure(trigger, url: currentURL, range: activeRemaining)
-                    }
-                    return error
-                }
-            }()
-
-            lastLegBytes = legBytes
-            guard let legErr else {
-                let legElapsedMs = max((CACurrentMediaTime() - legStart) * 1_000, 0)
-                paceMeter.recordTransfer(bytes: legBytes, elapsedMilliseconds: legElapsedMs)
-                break
+            func write(_ data: Data) async throws {
+                guard !data.isEmpty else { return }
+                try await upstream.write(data)
+                try cacheCollector?.append(data)
             }
-
-            if let localError = legErr as? HLSRangeLocalConnectionError {
-                candidate.cacheCollector?.cancel()
-                sink.close()
-                throw HLSRangeStreamError.responseAlreadyStarted(localError.underlying)
-            }
-            if !legBuffer.isEmpty {
-                do {
-                    try await writeToSink(legBuffer, sink: sink)
-                    try candidate.cacheCollector?.append(legBuffer)
-                    totalBodyBytesSent += Int64(legBuffer.count)
-                    legBuffer.removeAll(keepingCapacity: true)
-                } catch {
-                    candidate.cacheCollector?.cancel()
-                    sink.close()
-                    throw HLSRangeStreamError.responseAlreadyStarted(error)
-                }
-            }
-            guard HLSMidStreamResumePolicy.canResumeMidStream(
-                didStartResponse: true, totalBodyBytesSent: totalBodyBytesSent, expectedLength: candidate.range.length,
-                transform: candidate.transform, didApplyTransform: candidate.didApplyTransform,
-                resumeCount: resumeCount, elapsedSinceStart: CACurrentMediaTime() - overallStart,
-                hasAlternateSource: continuationURLs.count > 1, isLocalConnectionError: false, error: legErr),
-                let nextRange = HLSMidStreamResumePolicy.remainingRange(
-                    originalRange: candidate.range, sentBytes: totalBodyBytesSent)
-            else {
-                candidate.cacheCollector?.cancel()
-                sink.close()
-                throw HLSRangeStreamError.responseAlreadyStarted(legErr)
-            }
-            if (legErr as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true { stalledURLs.append(currentURL) }
-            resumeCount += 1
-            activeIndex = (activeIndex + 1) % continuationURLs.count
-            activeRemaining = nextRange
+            func close() {}
         }
-
+        let continuationURLs = alternateURLs.isEmpty ? [candidate.sourceURL] : (alternateURLs + [candidate.sourceURL])
+        var stalledURLs: [URL] = (initialError as? HLSBridgeRemoteFailure)?.isPolicyExclusion == true ? [] : [candidate.sourceURL]
+        let tailResult: StreamResult
+        do {
+            tailResult = try await streamResilient(
+                range: remainingRange,
+                from: continuationURLs[0],
+                fallbackURLs: Array(continuationURLs.dropFirst()),
+                headers: headers,
+                responseHeader: Data(),
+                sink: TailCollectorSink(upstream: sink, cacheCollector: candidate.cacheCollector),
+                cacheLimit: 0,
+                startupChunkSize: candidate.startupChunkSize,
+                closesConnection: false,
+                transferSnapshot: transferSnapshot,
+                environment: environment,
+                paceMeter: paceMeter)
+        } catch HLSRangeStreamError.responseAlreadyStarted(let inner) {
+            candidate.cacheCollector?.cancel()
+            sink.close()
+            throw HLSRangeStreamError.responseAlreadyStarted(inner)
+        } catch {
+            candidate.cacheCollector?.cancel()
+            sink.close()
+            throw HLSRangeStreamError.responseAlreadyStarted(error)
+        }
+        totalBodyBytesSent += Int64(tailResult.bytesReceived)
+        stalledURLs.append(contentsOf: tailResult.stalledURLs)
         let keptConnectionAlive = !closesConnection && totalBodyBytesSent == candidate.range.length
         if !keptConnectionAlive { sink.close() }
         return StreamResult(
             cachePayload: try candidate.cacheCollector?.finish(),
             keptConnectionAlive: keptConnectionAlive,
             bytesReceived: Int(clamping: totalBodyBytesSent),
-            responderURL: lastResponderURL,
-            finalSourceURL: continuationURLs[activeIndex],
-            resumedCount: resumeCount,
+            responderURL: tailResult.responderURL ?? candidate.responderURL,
+            finalSourceURL: tailResult.finalSourceURL,
+            resumedCount: 1 + tailResult.resumedCount,
             stalledURLs: stalledURLs,
-            finalLegBytes: lastLegBytes)
+            finalLegBytes: tailResult.finalLegBytes)
     }
 
     /// Head-first bounded parallel multi-chunk Range downloader with strict ordered progressive
