@@ -1025,7 +1025,13 @@ extension UIApplication {
     var isPlaybackInvalidatedForNavigation = false {
         didSet { if isPlaybackInvalidatedForNavigation {
             detailStartupDemandFence.invalidate()
-            if !didRelinquishReferenceToMini {
+            // A covered player can retain its presentation owner until a new video takes over.
+            let keepsSuspendedReference = isAwaitingRelatedVideoReturnPlayback && !isExitingVideoDetailRoute
+                && stablePlayerViewModel.map { player in
+                    guard let context = player.referencePlaybackContext, context.receipt === macReferenceReceipt else { return false }
+                    return context.owns(ownerID: player.referencePlaybackOwnerID)
+                } == true
+            if !didRelinquishReferenceToMini && !keepsSuspendedReference {
                 macReferenceReceipt?.retire()
                 activeMacReferencePending?.retire()
                 playbackOptions.macReferencePending?.retire()

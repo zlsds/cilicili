@@ -606,6 +606,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored var onExplicitRecoverySeek: (@MainActor () -> Void)?
     @ObservationIgnored var onExplicitRetryRequested: (@MainActor () -> Void)?
     @ObservationIgnored var onExplicitReferenceReconnectReopen: (@MainActor (Double) -> Bool)?
+    @ObservationIgnored var onAcceptedLocalAudioSeekRetired: (@MainActor (TimeInterval, Bool) -> Bool)?
     @ObservationIgnored var onBufferingPressure: ((Int) -> Void)?
     @ObservationIgnored var onFirstFramePresented: (@MainActor () -> Void)?
     @ObservationIgnored var onExplicitPlaybackStartRequested: (@MainActor () -> Void)?
@@ -1832,6 +1833,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         onPlaybackFailureWithReason = nil
         onExplicitRetryRequested = nil
         onExplicitReferenceReconnectReopen=nil;referenceReconnectReopenTarget=nil
+        onAcceptedLocalAudioSeekRetired = nil
         onFirstFramePresented = nil
         onPlaybackEnded = nil
         onNextTrackRequested = nil
@@ -1847,6 +1849,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             engine.onLoadingProgressChange = nil
             engine.onFirstFrame = nil
             engine.onExternalPlaybackActiveChange = nil
+            (engine as? MPVPlayerRenderingEngine)?.onAcceptedLocalAudioSeekRetired = nil
             engine.stop()
             engine.setViewModel(nil)
         }
@@ -2508,7 +2511,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if let frame=old.currentVideoFrameImage(){rememberUsablePlaybackSnapshotImage(frame)}
         isCurrentPlaybackSurfaceReadyForDisplay=false
         old.onPlaybackStateChange=nil;old.onPlaybackIntentChange=nil;old.onLoadingProgressChange=nil
-        old.onFirstFrame=nil;old.onExternalPlaybackActiveChange=nil;old.setViewModel(nil)
+        old.onFirstFrame=nil;old.onExternalPlaybackActiveChange=nil;(old as? MPVPlayerRenderingEngine)?.onAcceptedLocalAudioSeekRetired=nil;old.setViewModel(nil)
         old.stop()
         releasePictureInPictureController()
         engine=candidate;adopted=true
@@ -5226,6 +5229,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         onPlaybackFailureWithReason = nil
         onExplicitRetryRequested = nil
         onExplicitReferenceReconnectReopen=nil;referenceReconnectReopenTarget=nil
+        onAcceptedLocalAudioSeekRetired = nil
         onBufferingPressure = nil
         onFirstFramePresented = nil
         onPictureInPictureDidStart = nil
@@ -5237,6 +5241,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         engine.onLoadingProgressChange = nil
         engine.onFirstFrame = nil
         engine.onExternalPlaybackActiveChange = nil
+        (engine as? MPVPlayerRenderingEngine)?.onAcceptedLocalAudioSeekRetired = nil
         engine.stop()
         engine.setViewModel(nil)
         surfaceView?.detachPlayerSurface()
@@ -6847,6 +6852,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 self.releaseStartupFirstFrameAudioSuppressionIfNeeded()
             }
             self.syncStandbyPictureInPictureAnchorIfNeeded()
+        }
+        if let mpvEngine = engine as? MPVPlayerRenderingEngine {
+            mpvEngine.onAcceptedLocalAudioSeekRetired = { [weak self] target, shouldPlay in
+                guard let self, self.isCurrentEngineCallbackGeneration(callbackGeneration),
+                      self.navigationAudioSuspension == nil, ActivePlaybackCoordinator.shared.isActive(self)
+                else { return false }
+                return self.onAcceptedLocalAudioSeekRetired?(target, shouldPlay) == true
+            }
         }
         isExternalPlaybackActivePublished = engine.isExternalPlaybackActive
         engine.setViewModel(self)
@@ -8571,6 +8584,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         oldEngine.onLoadingProgressChange = nil
         oldEngine.onFirstFrame = nil
         oldEngine.onExternalPlaybackActiveChange = nil
+        (oldEngine as? MPVPlayerRenderingEngine)?.onAcceptedLocalAudioSeekRetired = nil
         oldEngine.setViewModel(nil)
         if let mpvEngine = oldEngine as? MPVPlayerRenderingEngine {
             // Background PiP handoff must synchronously stop MoltenVK submits before
