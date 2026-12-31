@@ -957,6 +957,8 @@ nonisolated enum VideoFullscreenTransitionGeometry {
     func exitFullscreen() {
         switch mode {
         case .activeLandscape, .enteringLandscape:
+            activePropertyAnimator?.stopAnimation(true)
+            activePropertyAnimator = nil
             transitionGeneration &+= 1
             isInteractiveDragging = false
             entryWatchdogTask?.cancel()
