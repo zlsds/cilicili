@@ -498,16 +498,17 @@ struct BiliPlayerSurfaceOverlayLayer: View {
     let seekPreviewModel: PlayerSeekPreviewModel
     var onUnlockSpeedBoost: (() -> Void)? = nil
     var chapterTimeline: VideoChapterTimeline? = nil
+    var fullscreenBottomInset: CGFloat = 0
     private static let overlayScaleTransition = AnyTransition.opacity.combined(with: .scale(scale: 0.96))
     var body: some View {
         let topAccessoryPadding = max(0, state.contentInsets.top) + (state.presentation == .embedded ? 10 : 16)
         let overlayTransition: AnyTransition =
             reduceMotion ? .opacity : Self.overlayScaleTransition
-        let sponsorBottomClearance: CGFloat =
-            max(0, state.contentInsets.bottom) + state.controlsBottomLift
-            + (state.showsActivePlaybackControls
-                ? PlayerActionNoticeStyle.overlayBottomPaddingWithControls
-                : PlayerActionNoticeStyle.overlayBottomPaddingWithoutControls)
+        let sponsorBottomClearance = PlayerActionNoticeStyle.sponsorBottomClearance(
+            contentBottomInset: state.contentInsets.bottom,
+            fullscreenBottomInset: fullscreenBottomInset,
+            controlsBottomLift: state.controlsBottomLift,
+            showsActivePlaybackControls: state.showsActivePlaybackControls)
         ZStack {
             Group {
                 if let surfaceOverlay = state.surfaceOverlay {

@@ -43,6 +43,10 @@ func sharedPlayerChromeFixtures(_ check:(Bool,String)->Void) {
     check(PlayerSeekUndoPresentation.returnTitle(for:3742)=="回到 1:02:22","seek undo h:mm:ss timestamp")
     check(PlayerActionNoticeStyle.glassMinHeight==40,"shared action notice glass height")
     check(PlayerActionNoticeStyle.touchMinHeight==44,"shared action notice hit height")
+    check(PlayerActionNoticeStyle.overlayBottomPaddingWithControls==106,"shared action notice controls clearance")
+    check(PlayerActionNoticeStyle.sponsorBottomClearance(
+        contentBottomInset: 0, fullscreenBottomInset: 21, showsActivePlaybackControls: true, hasActiveSeekUndo: true) == 179,
+        "fullscreen SponsorBlock clears Seek Undo pill with zero overlap")
     check(BiliFormatters.timestamp(0)=="00:00","zero-second chapter formats as 00:00")
     check(BiliFormatters.timestamp(142)=="02:22","chapter timestamp formats as mm:ss")
     check(PlayerShelfInfoPresentationPolicy.descriptionBottomFadeHeight==18,"info description bottom fade height")
