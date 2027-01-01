@@ -205,7 +205,7 @@ struct TopScrollEdgeEffect: ViewModifier {
         ).toolbarBackground(
             TopScrollEdgePolicy.hidesNavigationBarBackground(inSheetContainer: prefersSoftTopScrollEdgeEffect)
                 ? .hidden : .automatic, for: .navigationBar
-        ).nativeBottomScrollEdgeBlur()
+        )
         if hidesRootNavigationTitle {
             styled.onScrollGeometryChange(for: CGFloat.self) {
                 $0.contentOffset.y

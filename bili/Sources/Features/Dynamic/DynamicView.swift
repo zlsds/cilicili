@@ -107,6 +107,25 @@ struct DynamicContentRoot: View {
     @State private var selectedUP: VideoOwner?
     @State private var showsUPSelector = false
     @State private var sidebarSearchVisible = false
+    @State private var layoutGeometry = DynamicContentRoot.initialLayoutGeometry()
+
+    nonisolated private struct LayoutGeometry: Equatable, Sendable {
+        let safeWidth: CGFloat
+        let safeHeight: CGFloat
+        let trailingChromeClearance: CGFloat
+        var safeSize: CGSize { CGSize(width: safeWidth, height: safeHeight) }
+    }
+
+    private static func initialLayoutGeometry() -> LayoutGeometry {
+        let size =
+            UIApplication.shared.playbackDetailForegroundKeyWindow?.bounds.size
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.bounds.size
+            ?? .zero
+        return LayoutGeometry(
+            safeWidth: size.width.rounded(.down),
+            safeHeight: size.height.rounded(.down),
+            trailingChromeClearance: 0)
+    }
 
     init(api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore) {
         self.api = api
@@ -157,25 +176,24 @@ struct DynamicContentRoot: View {
             isLoggedIn: sessionStore.isLoggedIn,
             choiceCount: choices.count)
 
-        GeometryReader { proxy in
-            let safeSize = AdaptiveLayoutPolicy.gridViewportSize(for: proxy)
-            let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
-            let usesSidebar =
-                sessionStore.isLoggedIn && holder.followingListStore != nil
-                && DynamicFollowingRailLayoutPolicy.usesSidebar(
-                    containerWidth: safeSize.width,
-                    horizontalSizeClass: horizontalSizeClass,
-                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                    isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
-            let sidebarWidth = DynamicFollowingRailLayoutPolicy.sidebarWidth(
+        let safeSize = layoutGeometry.safeSize
+        let trailingChromeClearance = layoutGeometry.trailingChromeClearance
+        let usesSidebar =
+            sessionStore.isLoggedIn && holder.followingListStore != nil
+            && DynamicFollowingRailLayoutPolicy.usesSidebar(
+                containerWidth: safeSize.width,
+                horizontalSizeClass: horizontalSizeClass,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
                 isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
-            let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
-                totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
-            let metrics = DynamicFeedLayoutGeometry.resolve(
-                containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode,
-                padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
+        let sidebarWidth = DynamicFollowingRailLayoutPolicy.sidebarWidth(
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+        let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
+            totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
+        let metrics = DynamicFeedLayoutGeometry.resolve(
+            containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode,
+            padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
 
-            HStack(spacing: 0) {
+        HStack(spacing: 0) {
                 if usesSidebar, let followingListStore = holder.followingListStore {
                     DynamicFollowingSidebar(
                         store: followingListStore,
@@ -243,14 +261,31 @@ struct DynamicContentRoot: View {
                             allowsIPadAuthorSwipe: UIDevice.current.userInterfaceIdiom == .pad && !usesSidebar)
                     }
                 }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: LayoutGeometry.self) { proxy in
+            let safeWidth = AdaptiveLayoutPolicy.safeContentWidth(for: proxy)
+            let safeSize = AdaptiveLayoutPolicy.gridViewportSize(
+                containerSize: proxy.size, safeAreaInsets: proxy.safeAreaInsets, safeWidth: safeWidth)
+            let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
+            return LayoutGeometry(
+                safeWidth: safeSize.width,
+                safeHeight: safeSize.height,
+                trailingChromeClearance: trailingChromeClearance.rounded(.down))
+        } action: { next in
+            if abs(next.safeWidth - layoutGeometry.safeWidth) > 0.5
+                || abs(next.safeHeight - layoutGeometry.safeHeight) > 0.5
+                || abs(next.trailingChromeClearance - layoutGeometry.trailingChromeClearance) > 0.5
+            {
+                layoutGeometry = next
             }
-            .onChange(of: usesSidebar, initial: true) { _, visible in
-                sidebarSearchVisible = visible
-            }
-            .task(id: sessionStore.isLoggedIn) {
-                if sessionStore.isLoggedIn {
-                    holder.followingListStore?.triggerLoadInitialIfNeeded()
-                }
+        }
+        .onChange(of: usesSidebar, initial: true) { _, visible in
+            sidebarSearchVisible = visible
+        }
+        .task(id: sessionStore.isLoggedIn) {
+            if sessionStore.isLoggedIn {
+                holder.followingListStore?.triggerLoadInitialIfNeeded()
             }
         }
         .environment(\.iPadDynamicCornerTreatment, UIDevice.current.userInterfaceIdiom == .pad)

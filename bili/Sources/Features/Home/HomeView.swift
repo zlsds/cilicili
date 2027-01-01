@@ -622,6 +622,7 @@ struct HomeFeedScreenContent: View {
     var onSelectPage: ((HomePageSelection) -> Void)? = nil
     var isAtHomeRoot: () -> Bool = { true }
     @State private var viewportState = HomeFeedViewportState()
+    @State private var deferredPreloadResumeTask: Task<Void, Never>?
     private var effectiveLayout: HomeFeedLayout {
         let configuredLayout = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).homeFeedLayout
         let base = AdaptiveLayoutPolicy.effectiveHomeFeedLayout(
@@ -769,12 +770,33 @@ struct HomeFeedScreenContent: View {
             }.navigationBarTitleDisplayMode(.inline).onAppear {
                 syncVisiblePreload(isActive: isPagerPageActive, marksInteractive: true)
             }.onDisappear {
+                deferredPreloadResumeTask?.cancel()
+                deferredPreloadResumeTask = nil
                 actionStore.preload.pauseVisiblePreload()
             }.onChange(of: isPagerPageActive) { _, isActive in
                 syncVisiblePreload(isActive: isActive, marksInteractive: true)
-            }.onChange(of: detailPath.isEmpty) { _, _ in
-                syncVisiblePreload(isActive: isPagerPageActive, marksInteractive: false)
+            }.onChange(of: detailPath.isEmpty) { _, isEmpty in
+                if isEmpty {
+                    scheduleDeferredVisiblePreloadResume()
+                } else {
+                    deferredPreloadResumeTask?.cancel()
+                    deferredPreloadResumeTask = nil
+                    syncVisiblePreload(isActive: isPagerPageActive, marksInteractive: false)
+                }
             }
+    }
+    private func scheduleDeferredVisiblePreloadResume() {
+        deferredPreloadResumeTask?.cancel()
+        deferredPreloadResumeTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(220))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, isPagerPageActive, detailPath.isEmpty else { return }
+            deferredPreloadResumeTask = nil
+            syncVisiblePreload(isActive: true, marksInteractive: false)
+        }
     }
     private func syncVisiblePreload(isActive: Bool, marksInteractive: Bool) {
         if isActive {
@@ -783,9 +805,13 @@ struct HomeFeedScreenContent: View {
                 actionStore.preload.resumeVisiblePreloadIfNeeded(
                     context: HomeFeedPreloadContext.current(from: dependencies))
             } else {
+                deferredPreloadResumeTask?.cancel()
+                deferredPreloadResumeTask = nil
                 actionStore.preload.pauseVisiblePreload()
             }
         } else {
+            deferredPreloadResumeTask?.cancel()
+            deferredPreloadResumeTask = nil
             actionStore.preload.pauseVisiblePreload()
         }
     }

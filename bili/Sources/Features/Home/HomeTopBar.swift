@@ -661,6 +661,9 @@ nonisolated enum RootFloatingFeedTitleLayout {
     static let inlineTopSafeAreaPadding: CGFloat = 48
     static let minimumNavigationBarTopSafeArea: CGFloat = 54
     static let minimumTopEdgeMargin: CGFloat = 4
+    private static func quantizedOffset(_ value: CGFloat) -> CGFloat {
+        (value * 2).rounded() / 2
+    }
     static func resolve(
         containerSize: CGSize, safeAreaInsets: EdgeInsets, windowBoundsSize: CGSize? = nil,
         windowSafeAreaInsets: EdgeInsets? = nil, usesDuoVerticalBar: Bool = false,
@@ -670,7 +673,8 @@ nonisolated enum RootFloatingFeedTitleLayout {
             let windowTopInset = max(windowSafeAreaInsets.top, 0)
             let navigationBarHeight = max(safeAreaInsets.top - windowTopInset, 0)
             if navigationBarHeight > navigationBarWithSearchDrawerMinHeight {
-                let titleOffsetY = -max(navigationBarHeight - minimumTopEdgeMargin, -navigationBarTitleOffsetY)
+                let titleOffsetY = quantizedOffset(
+                    -max(navigationBarHeight - minimumTopEdgeMargin, -navigationBarTitleOffsetY))
                 return RootFloatingFeedTitlePlacement(
                     usesInlineTopChrome: false, titleOffsetY: titleOffsetY, extraTopSafeAreaPadding: 0)
             }
@@ -694,7 +698,7 @@ nonisolated enum RootFloatingFeedTitleLayout {
             let windowTopInset = max(windowSafeAreaInsets.top, 0)
             let navigationBarHeight = max(safeAreaInsets.top - windowTopInset, 0)
             if navigationBarHeight > -navigationBarTitleOffsetY + minimumTopEdgeMargin {
-                let titleOffsetY = -(navigationBarHeight - minimumTopEdgeMargin)
+                let titleOffsetY = quantizedOffset(-(navigationBarHeight - minimumTopEdgeMargin))
                 return RootFloatingFeedTitlePlacement(
                     usesInlineTopChrome: false, titleOffsetY: titleOffsetY, extraTopSafeAreaPadding: 0)
             }
@@ -702,13 +706,50 @@ nonisolated enum RootFloatingFeedTitleLayout {
         let effectiveTopSafeArea = max(safeAreaInsets.top, windowSafeAreaInsets?.top ?? 0)
         let titleOffsetY =
             (effectiveTopSafeArea > 0 && effectiveTopSafeArea < minimumNavigationBarTopSafeArea)
-            ? -max(effectiveTopSafeArea - minimumTopEdgeMargin, 0) : navigationBarTitleOffsetY
+            ? quantizedOffset(-max(effectiveTopSafeArea - minimumTopEdgeMargin, 0)) : navigationBarTitleOffsetY
         return RootFloatingFeedTitlePlacement(
             usesInlineTopChrome: false, titleOffsetY: titleOffsetY, extraTopSafeAreaPadding: 0)
     }
 }
 
 private struct RootFloatingFeedTitleModifier: ViewModifier {
+    private static func hasActiveNavigationTransition(in window: UIWindow?) -> Bool {
+        guard let root = window?.rootViewController else { return false }
+        var current: UIViewController? = root
+        while let controller = current {
+            if controller.transitionCoordinator != nil { return true }
+            if let nav = controller as? UINavigationController {
+                if nav.transitionCoordinator != nil { return true }
+                current = nav.presentedViewController
+                continue
+            }
+            if let tab = controller as? UITabBarController {
+                if let selected = tab.selectedViewController {
+                    if let nav = findNavigationController(in: selected) {
+                        if nav.transitionCoordinator != nil { return true }
+                        current = selected.presentedViewController ?? nav.presentedViewController
+                    } else {
+                        current = selected.presentedViewController
+                    }
+                    continue
+                }
+                break
+            }
+            if let split = controller as? UISplitViewController {
+                current = split.viewControllers.last
+            } else {
+                current = controller.presentedViewController
+            }
+        }
+        return false
+    }
+    private static func findNavigationController(in controller: UIViewController) -> UINavigationController? {
+        if let nav = controller as? UINavigationController { return nav }
+        for child in controller.children {
+            if let nav = findNavigationController(in: child) { return nav }
+        }
+        return nil
+    }
     @Environment(\.disablesDuoVerticalBar) private var disablesDuoVerticalBar
     @Environment(\.usesDuoVerticalBar) private var usesDuoVerticalBar
     @Environment(\.rootHiddenPageSwitcher) private var rootHiddenPageSwitcher
@@ -756,6 +797,8 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
     }
     func body(content: Content) -> some View {
         let activePlacement = effectivePlacement
+        let currentPlacement = placement
+        let enabled = isEnabled
         let activeVerticalBar = usesDuoVerticalBar
         let attachedTopSearchBar = hasAttachedTopSearchBar
         let activeSwitcher = isEnabled ? rootHiddenPageSwitcher : nil
@@ -765,22 +808,29 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
         content.safeAreaPadding(.top, isEnabled ? activePlacement.extraTopSafeAreaPadding : 0).onGeometryChange(
             for: RootFloatingFeedTitlePlacement.self
         ) { proxy in
+            guard enabled else { return currentPlacement }
             let window = UIApplication.shared.playbackDetailForegroundKeyWindow
             let windowInsets = window.map {
                 let i = $0.safeAreaInsets
                 return EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
             }
-            return RootFloatingFeedTitleLayout.resolve(
+            let next = RootFloatingFeedTitleLayout.resolve(
                 containerSize: proxy.size, safeAreaInsets: proxy.safeAreaInsets, windowBoundsSize: window?.bounds.size,
                 windowSafeAreaInsets: windowInsets, usesDuoVerticalBar: activeVerticalBar,
                 hasAttachedTopSearchBar: attachedTopSearchBar)
+            if attachedTopSearchBar, next != currentPlacement,
+                next.usesInlineTopChrome == currentPlacement.usesInlineTopChrome,
+                Self.hasActiveNavigationTransition(in: window)
+            {
+                return currentPlacement
+            }
+            return next
         } action: { next in
-            if next != placement {
-                let changedChromeMode = next.usesInlineTopChrome != placement.usesInlineTopChrome
-                placement = next
-                if changedChromeMode || !attachedTopSearchBar {
-                    state.resetBaseline()
-                }
+            guard isEnabled, next != placement else { return }
+            let changedChromeMode = next.usesInlineTopChrome != placement.usesInlineTopChrome
+            placement = next
+            if changedChromeMode || !attachedTopSearchBar {
+                state.resetBaseline()
             }
         }.onChange(of: disablesDuoVerticalBar) { _, _ in
             state.resetBaseline()

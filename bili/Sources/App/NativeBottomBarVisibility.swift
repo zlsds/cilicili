@@ -38,7 +38,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
     func makeUIViewController(context _: Context) -> Controller {
         Controller(
             isDetailPresented: isDetailPresented, hidesRootTabBar: hidesRootTabBar,
-            tabBarColorScheme: tabBarColorScheme, tabBarTintColor: UIColor(appTintColor),
+            tabBarColorScheme: tabBarColorScheme, appTintColor: appTintColor,
             displayedTabs: displayedTabs, showsTabBarLabels: showsTabBarLabels,
             onRootTabTap: onRootTabTap,
             capturesSelectedTabTap: capturesSelectedTabTap, isSearchTab: isSearchTab)
@@ -50,7 +50,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         controller.installRootTabTap()
         controller.update(
             isDetailPresented: isDetailPresented, hidesRootTabBar: hidesRootTabBar,
-            tabBarColorScheme: tabBarColorScheme, tabBarTintColor: UIColor(appTintColor),
+            tabBarColorScheme: tabBarColorScheme, appTintColor: appTintColor,
             displayedTabs: displayedTabs, showsTabBarLabels: showsTabBarLabels)
     }
     static func dismantleUIViewController(_ controller: Controller, coordinator: ()) { controller.cleanup() }
@@ -67,10 +67,34 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }()
         private var hidesRootTabBar, isDetailPresented: Bool
         private var tabBarColorScheme: ColorScheme?
+        private var appTintColor: Color
         private var tabBarTintColor: UIColor
         private var displayedTabs: [AppTab]
         private var showsTabBarLabels: Bool?
         private var isRevealingForPopTransition = false
+        private var activeRevealTransitionCoordinatorID: ObjectIdentifier?
+        private var didRevealForActivePopTransition = false
+        private var hasSyncedTabBarStyle = false
+        private var lastSyncedTabBarControllerID: ObjectIdentifier?
+        private var lastSyncedTabCount = -1
+        private static let comparisonTraits: [UITraitCollection] = [
+            UITraitCollection(traitsFrom: [
+                UITraitCollection(userInterfaceStyle: .light),
+                UITraitCollection(accessibilityContrast: .normal),
+            ]),
+            UITraitCollection(traitsFrom: [
+                UITraitCollection(userInterfaceStyle: .light),
+                UITraitCollection(accessibilityContrast: .high),
+            ]),
+            UITraitCollection(traitsFrom: [
+                UITraitCollection(userInterfaceStyle: .dark),
+                UITraitCollection(accessibilityContrast: .normal),
+            ]),
+            UITraitCollection(traitsFrom: [
+                UITraitCollection(userInterfaceStyle: .dark),
+                UITraitCollection(accessibilityContrast: .high),
+            ]),
+        ]
         private static let nonSearchTabsByIdentity: [String: AppTab] = Dictionary(
             uniqueKeysWithValues: AppTab.allCases.filter { $0 != .search }.flatMap { tab in
                 [(tab.tabBarIdentity, tab), (tab.rawValue, tab)]
@@ -103,13 +127,14 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         private var traitChangeRegistration: (any UITraitChangeRegistration)?
         init(
             isDetailPresented: Bool, hidesRootTabBar: Bool, tabBarColorScheme: ColorScheme?,
-            tabBarTintColor: UIColor, displayedTabs: [AppTab], showsTabBarLabels: Bool?,
+            appTintColor: Color, displayedTabs: [AppTab], showsTabBarLabels: Bool?,
             onRootTabTap: (() -> Void)?, capturesSelectedTabTap: Bool, isSearchTab: Bool
         ) {
             self.isDetailPresented = isDetailPresented
             self.hidesRootTabBar = hidesRootTabBar
             self.tabBarColorScheme = tabBarColorScheme
-            self.tabBarTintColor = tabBarTintColor
+            self.appTintColor = appTintColor
+            self.tabBarTintColor = UIColor(appTintColor)
             self.displayedTabs = displayedTabs
             self.showsTabBarLabels = showsTabBarLabels
             self.onRootTabTap = onRootTabTap
@@ -135,17 +160,24 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            if parent != nil { reconcileAfterEnvironmentTransition() }
+            if parent != nil {
+                if let tabBarController = enclosingTabBarController() {
+                    syncTabBarInterfaceStyleIfNeeded(on: tabBarController)
+                }
+                reconcileAfterEnvironmentTransition()
+            }
         }
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
             if let tabBarController = enclosingTabBarController() {
-                syncTabBarInterfaceStyle(on: tabBarController)
+                syncTabBarInterfaceStyleIfNeeded(on: tabBarController)
             }
-            // Reveal the root TabBar inside `transitionCoordinator.animate(alongsideTransition:)`
-            // rather than directly inside `viewWillAppear` (where UIKit suppresses animations
-            // during pre-transition layout) so `UISearchTab` keeps its search bar docked in the
-            // bottom TabBar while playing the official system reveal animation.
+            // Reveal the root TabBar via `transitionCoordinator` rather than directly inside
+            // `viewWillAppear` (where UIKit suppresses animations during pre-transition layout)
+            // so `UISearchTab` keeps its search bar docked in the bottom TabBar while playing
+            // the official system reveal animation. For interactive pops, defer `setTabBarHidden`
+            // until the user commits the swipe (`notifyWhenInteractionChanges`) to avoid a Frame-0
+            // layout/safe-area storm while the finger is still dragging.
             guard !hidesRootTabBar, let nav = selectedNavigationController(),
                 let coordinator = transitionCoordinator ?? nav.transitionCoordinator,
                 let toVC = coordinator.viewController(forKey: .to), isDescendant(of: toVC),
@@ -153,20 +185,71 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                 tabBarController.isTabBarHidden
             else { return }
             reconcileTask?.cancel()
+            settleCheckTask?.cancel()
+            if coordinator.isInteractive {
+                beginInteractivePopReveal(with: coordinator)
+                return
+            }
+            let coordinatorID = ObjectIdentifier(coordinator)
             isRevealingForPopTransition = true
+            activeRevealTransitionCoordinatorID = coordinatorID
+            didRevealForActivePopTransition = false
             let shouldAnimate = animated || coordinator.isAnimated
-            coordinator.animate(
+            let didAnimate = coordinator.animate(
                 alongsideTransition: { [weak self] _ in
                     guard let self else { return }
                     self.setRootTabBarHidden(false, animated: shouldAnimate)
                 },
                 completion: { [weak self] context in
-                    guard let self else { return }
-                    self.isRevealingForPopTransition = false
-                    if context.isCancelled {
-                        self.setRootTabBarHidden(self.isDetailPresented || self.hidesRootTabBar, animated: false)
-                    } else { self.reconcile(animated: false) }
+                    self?.finishPopRevealTransition(coordinatorID: coordinatorID, isCancelled: context.isCancelled)
                 })
+            if !didAnimate {
+                isRevealingForPopTransition = false
+                activeRevealTransitionCoordinatorID = nil
+                didRevealForActivePopTransition = false
+                setRootTabBarHidden(false, animated: shouldAnimate)
+            }
+        }
+        private func beginInteractivePopReveal(with coordinator: UIViewControllerTransitionCoordinator) {
+            let coordinatorID = ObjectIdentifier(coordinator)
+            if isRevealingForPopTransition, activeRevealTransitionCoordinatorID == coordinatorID {
+                return
+            }
+            reconcileTask?.cancel()
+            settleCheckTask?.cancel()
+            isRevealingForPopTransition = true
+            activeRevealTransitionCoordinatorID = coordinatorID
+            didRevealForActivePopTransition = false
+            coordinator.notifyWhenInteractionChanges { [weak self] context in
+                guard let self, !context.isInteractive else { return }
+                guard !context.isCancelled,
+                    !self.didRevealForActivePopTransition,
+                    self.activeRevealTransitionCoordinatorID == nil
+                        || self.activeRevealTransitionCoordinatorID == coordinatorID,
+                    !self.hidesRootTabBar
+                else { return }
+                self.didRevealForActivePopTransition = true
+                self.setRootTabBarHidden(false, animated: true)
+            }
+            let didRegisterCompletion = coordinator.animate(alongsideTransition: nil) { [weak self] context in
+                self?.finishPopRevealTransition(coordinatorID: coordinatorID, isCancelled: context.isCancelled)
+            }
+            if !didRegisterCompletion {
+                isRevealingForPopTransition = false
+                activeRevealTransitionCoordinatorID = nil
+            }
+        }
+        private func finishPopRevealTransition(coordinatorID: ObjectIdentifier, isCancelled: Bool) {
+            if activeRevealTransitionCoordinatorID == nil || activeRevealTransitionCoordinatorID == coordinatorID {
+                isRevealingForPopTransition = false
+                activeRevealTransitionCoordinatorID = nil
+                didRevealForActivePopTransition = false
+            }
+            if isCancelled {
+                setRootTabBarHidden(isDetailPresented || hidesRootTabBar, animated: false)
+            } else {
+                reconcile(animated: false)
+            }
         }
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
@@ -199,15 +282,9 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             case (nil, _), (_, nil): return false
             case let (l?, r?):
                 if l === r { return true }
-                for style in [UIUserInterfaceStyle.light, .dark] {
-                    for contrast in [UIAccessibilityContrast.normal, .high] {
-                        let traits = UITraitCollection(traitsFrom: [
-                            UITraitCollection(userInterfaceStyle: style),
-                            UITraitCollection(accessibilityContrast: contrast),
-                        ])
-                        if !l.resolvedColor(with: traits).isEqual(r.resolvedColor(with: traits)) {
-                            return false
-                        }
+                for traits in comparisonTraits {
+                    if !l.resolvedColor(with: traits).isEqual(r.resolvedColor(with: traits)) {
+                        return false
                     }
                 }
                 return true
@@ -215,19 +292,27 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }
         func update(
             isDetailPresented: Bool, hidesRootTabBar: Bool, tabBarColorScheme: ColorScheme?,
-            tabBarTintColor: UIColor, displayedTabs: [AppTab], showsTabBarLabels: Bool?
+            appTintColor: Color, displayedTabs: [AppTab], showsTabBarLabels: Bool?
         ) {
+            let tintChanged: Bool
+            if self.appTintColor == appTintColor {
+                tintChanged = false
+            } else {
+                self.appTintColor = appTintColor
+                let resolvedTintColor = UIColor(appTintColor)
+                tintChanged = !Self.resolvedColorsMatch(self.tabBarTintColor, resolvedTintColor)
+                self.tabBarTintColor = resolvedTintColor
+            }
             let appearanceChanged =
                 self.tabBarColorScheme != tabBarColorScheme
-                || !Self.resolvedColorsMatch(self.tabBarTintColor, tabBarTintColor)
+                || tintChanged
                 || self.displayedTabs != displayedTabs
                 || self.showsTabBarLabels != showsTabBarLabels
             self.tabBarColorScheme = tabBarColorScheme
-            self.tabBarTintColor = tabBarTintColor
             self.displayedTabs = displayedTabs
             self.showsTabBarLabels = showsTabBarLabels
             if let tabBarController = enclosingTabBarController() {
-                syncTabBarInterfaceStyle(on: tabBarController)
+                syncTabBarInterfaceStyleIfNeeded(on: tabBarController, force: appearanceChanged)
             }
             if appearanceChanged {
                 scheduleTabBarStyleResync()
@@ -238,17 +323,42 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             self.isDetailPresented = isDetailPresented
             self.hidesRootTabBar = hidesRootTabBar
             let shouldHide = isDetailPresented || hidesRootTabBar
-            if !shouldHide, viewIfLoaded?.window != nil,
+            if shouldHide {
+                isRevealingForPopTransition = false
+                activeRevealTransitionCoordinatorID = nil
+                didRevealForActivePopTransition = false
+                reconcileSoon()
+                return
+            }
+            if viewIfLoaded?.window != nil,
                 let tabBarController = enclosingTabBarController(),
                 isInSelectedTab(of: tabBarController),
                 let navigationController = selectedNavigationController(),
                 let coordinator = navigationController.transitionCoordinator
             {
+                let coordinatorID = ObjectIdentifier(coordinator)
+                if isRevealingForPopTransition,
+                    activeRevealTransitionCoordinatorID == nil || activeRevealTransitionCoordinatorID == coordinatorID
+                {
+                    return
+                }
+                if coordinator.isInteractive {
+                    beginInteractivePopReveal(with: coordinator)
+                    return
+                }
                 reconcileTask?.cancel()
                 settleCheckTask?.cancel()
+                isRevealingForPopTransition = true
+                activeRevealTransitionCoordinatorID = coordinatorID
+                didRevealForActivePopTransition = false
                 setRootTabBarHidden(false, animated: true)
-                coordinator.animate(alongsideTransition: nil) { [weak self] _ in
-                    self?.reconcile(animated: false)
+                let didRegisterCompletion = coordinator.animate(alongsideTransition: nil) { [weak self] context in
+                    self?.finishPopRevealTransition(coordinatorID: coordinatorID, isCancelled: context.isCancelled)
+                }
+                if !didRegisterCompletion {
+                    isRevealingForPopTransition = false
+                    activeRevealTransitionCoordinatorID = nil
+                    didRevealForActivePopTransition = false
                 }
                 return
             }
@@ -261,6 +371,12 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             settleCheckTask = nil
             tabBarStyleResyncTask?.cancel()
             tabBarStyleResyncTask = nil
+            isRevealingForPopTransition = false
+            activeRevealTransitionCoordinatorID = nil
+            didRevealForActivePopTransition = false
+            hasSyncedTabBarStyle = false
+            lastSyncedTabBarControllerID = nil
+            lastSyncedTabCount = -1
             if let traitChangeRegistration {
                 unregisterForTraitChanges(traitChangeRegistration)
                 self.traitChangeRegistration = nil
@@ -320,7 +436,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                 guard !Task.isCancelled, let self, let tabBarController = self.enclosingTabBarController() else {
                     return
                 }
-                self.syncTabBarInterfaceStyle(on: tabBarController)
+                self.syncTabBarInterfaceStyleIfNeeded(on: tabBarController, force: true)
             }
         }
         private func reconcileSoon() {
@@ -334,8 +450,21 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                     let navigationController = self.selectedNavigationController()
                 else { return }
                 let coordinator = navigationController.transitionCoordinator
-                let animated = coordinator != nil
                 let shouldHide = self.isDetailPresented || self.hidesRootTabBar
+                if !shouldHide, let coordinator {
+                    let coordinatorID = ObjectIdentifier(coordinator)
+                    if self.isRevealingForPopTransition,
+                        self.activeRevealTransitionCoordinatorID == nil
+                            || self.activeRevealTransitionCoordinatorID == coordinatorID
+                    {
+                        return
+                    }
+                    if coordinator.isInteractive {
+                        self.beginInteractivePopReveal(with: coordinator)
+                        return
+                    }
+                }
+                let animated = coordinator != nil
                 self.setRootTabBarHidden(shouldHide, animated: animated)
                 if let coordinator {
                     coordinator.animate(alongsideTransition: nil) { [weak self] _ in
@@ -391,7 +520,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }
         private func setRootTabBarHidden(_ hidden: Bool, animated: Bool) {
             guard let tabBarController = enclosingTabBarController() else { return }
-            syncTabBarInterfaceStyle(on: tabBarController)
+            syncTabBarInterfaceStyleIfNeeded(on: tabBarController)
             if tabBarController.isTabBarHidden != hidden {
                 tabBarController.setTabBarHidden(hidden, animated: animated)
             }
@@ -404,14 +533,49 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                 ? UIColor(white: 1.0, alpha: 0.88)
                 : UIColor(white: 0.0, alpha: 0.86)
         }
-        private func syncTabBarInterfaceStyle(on tabBarController: UITabBarController) {
-            let targetStyle: UIUserInterfaceStyle
+        private var resolvedTargetUserInterfaceStyle: UIUserInterfaceStyle {
             switch tabBarColorScheme {
-            case .dark: targetStyle = .dark
-            case .light: targetStyle = .light
-            case nil: targetStyle = .unspecified
-            @unknown default: targetStyle = .unspecified
+            case .dark: return .dark
+            case .light: return .light
+            case nil: return .unspecified
+            @unknown default: return .unspecified
             }
+        }
+        private func needsTabBarStyleSync(on tabBarController: UITabBarController) -> Bool {
+            let targetStyle = resolvedTargetUserInterfaceStyle
+            let tabBar = tabBarController.tabBar
+            if !hasSyncedTabBarStyle
+                || lastSyncedTabBarControllerID != ObjectIdentifier(tabBarController)
+                || lastSyncedTabCount != tabBarController.tabs.count
+                || tabBar.overrideUserInterfaceStyle != targetStyle
+            {
+                return true
+            }
+            if targetStyle != .unspecified, tabBar.traitCollection.userInterfaceStyle != targetStyle {
+                return true
+            }
+            return false
+        }
+        private func syncTabBarInterfaceStyleIfNeeded(
+            on tabBarController: UITabBarController, force: Bool = false
+        ) {
+            guard force || needsTabBarStyleSync(on: tabBarController) else { return }
+            let controllerID = ObjectIdentifier(tabBarController)
+            let tabCount = tabBarController.tabs.count
+            let wasSyncedForController =
+                hasSyncedTabBarStyle
+                && lastSyncedTabBarControllerID == controllerID
+                && lastSyncedTabCount == tabCount
+            syncTabBarInterfaceStyle(on: tabBarController)
+            hasSyncedTabBarStyle = true
+            lastSyncedTabBarControllerID = controllerID
+            lastSyncedTabCount = tabCount
+            if !wasSyncedForController && !force {
+                scheduleTabBarStyleResync()
+            }
+        }
+        private func syncTabBarInterfaceStyle(on tabBarController: UITabBarController) {
+            let targetStyle = resolvedTargetUserInterfaceStyle
             let tabBar = tabBarController.tabBar
             // Native tab bar selection follows the same adaptive theme token as SwiftUI.
             // Unselected icons retain the existing neutral high-contrast color.

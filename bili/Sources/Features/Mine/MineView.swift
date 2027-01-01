@@ -144,10 +144,14 @@ struct MineView: View {
         routeAction: ((MineOverlayRoute) -> Void)? = nil, tracksFloatingTitle: Bool = true,
         usesNativeSearchBar: Bool = true
     ) -> some View {
+        let openRoute: (MineOverlayRoute) -> Void = { route in
+            isSearching = false
+            (routeAction ?? onOpenRoute)(route)
+        }
         MineContentView(
             viewModel: viewModel, accountMessageViewModel: accountMessageViewModel, sessionStore: sessionStore,
             libraryStore: dependencies.libraryStore, onQRCodeLogin: { loginSheet = .qrCode },
-            onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: routeAction ?? onOpenRoute,
+            onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: openRoute,
             searchText: $searchText, isSearchFocused: isSearchFocused,
             titleState: tracksFloatingTitle ? titleState : nil,
             usesNativeSearchBar: usesNativeSearchBar,
@@ -352,6 +356,7 @@ struct MineContentView: View {
             ) { geometry in
                 MineTitleScrollSample(
                     sum: geometry.contentOffset.y + geometry.contentInsets.top, insetsTop: geometry.contentInsets.top)
+                    .quantized
             } action: { _, sample in
                 titleState?.update(
                     scrollSum: sample.sum, insetsTop: sample.insetsTop, tracksRefreshInsetInflation: false)
@@ -488,7 +493,19 @@ struct MineTabBottomSearchAccessory: View {
     }
 }
 
-private struct MineTitleScrollSample: Equatable { let sum, insetsTop: CGFloat }
+private struct MineTitleScrollSample: Equatable {
+    let sum, insetsTop: CGFloat
+    var quantized: Self {
+        let clampedInsets = (insetsTop * 2).rounded() / 2
+        let clampedSum: CGFloat
+        if sum > FeedChromeTitleState.fadeDistance + 4 {
+            clampedSum = FeedChromeTitleState.fadeDistance + 4
+        } else {
+            clampedSum = (sum * 2).rounded() / 2
+        }
+        return Self(sum: clampedSum, insetsTop: clampedInsets)
+    }
+}
 
 enum MineOverlayRoute: Hashable {
     case accountMessages, accountManagement, history, favorites, watchLater, offlineCaches

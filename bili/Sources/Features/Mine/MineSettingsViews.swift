@@ -175,7 +175,7 @@ extension View {
             }
         }.navigationBarTitleDisplayMode(.inline).tint(tint).formStyle(.grouped).standardPageHorizontalContentMargins()
             .oledPureBlackBackground(fallback: Color(.systemGroupedBackground))
-            .nativeTopScrollEdgeEffect()
+            .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
     }
 }
 

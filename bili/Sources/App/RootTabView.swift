@@ -98,6 +98,7 @@ struct RootTabView: View {
     @State private var isVideoStatusBarContrastRequested = false
     @State private var isPortraitFeedDarkChromeRequested = false
     @State private var hidesPlaybackStatusBar = false
+    @State private var videoStatusBarContrastClearTask: Task<Void, Never>?
     @State private var observedSystemColorScheme: ColorScheme? = RootTabView.initialObservedSystemColorScheme()
     @State private var isDuoInnerFullscreenActive = RootTabView.initialDuoDisplayState().isInner
     @State private var isDuoFoldedCoverActive = RootTabView.initialDuoDisplayState().isCover
@@ -177,6 +178,85 @@ struct RootTabView: View {
         }
         return nil
     }
+    private func handleVideoStatusBarContrastPreferenceChange(_ requested: Bool) {
+        if requested {
+            videoStatusBarContrastClearTask?.cancel()
+            videoStatusBarContrastClearTask = nil
+            if !isVideoStatusBarContrastRequested { isVideoStatusBarContrastRequested = true }
+            return
+        }
+        guard isVideoStatusBarContrastRequested else { return }
+        if activeRootNavigationPathIsEmpty,
+            let coordinator = Self.activeRootNavigationTransitionCoordinator(
+                in: UIApplication.shared.playbackDetailForegroundKeyWindow)
+        {
+            videoStatusBarContrastClearTask?.cancel()
+            videoStatusBarContrastClearTask = nil
+            let registered = coordinator.animate(alongsideTransition: nil) { context in
+                guard !context.isCancelled else { return }
+                Task { @MainActor in
+                    if activeRootNavigationPathIsEmpty {
+                        isVideoStatusBarContrastRequested = false
+                    }
+                }
+            }
+            if !registered {
+                scheduleVideoStatusBarContrastFallbackClearIfNeeded()
+            }
+            return
+        }
+        videoStatusBarContrastClearTask?.cancel()
+        videoStatusBarContrastClearTask = nil
+        isVideoStatusBarContrastRequested = false
+    }
+    private func scheduleVideoStatusBarContrastFallbackClearIfNeeded() {
+        guard isVideoStatusBarContrastRequested, activeRootNavigationPathIsEmpty else { return }
+        videoStatusBarContrastClearTask?.cancel()
+        if let coordinator = Self.activeRootNavigationTransitionCoordinator(
+            in: UIApplication.shared.playbackDetailForegroundKeyWindow)
+        {
+            let registered = coordinator.animate(alongsideTransition: nil) { context in
+                guard !context.isCancelled else { return }
+                Task { @MainActor in
+                    if activeRootNavigationPathIsEmpty {
+                        isVideoStatusBarContrastRequested = false
+                    }
+                }
+            }
+            if registered { return }
+        }
+        videoStatusBarContrastClearTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            videoStatusBarContrastClearTask = nil
+            if activeRootNavigationPathIsEmpty,
+                Self.activeRootNavigationTransitionCoordinator(
+                    in: UIApplication.shared.playbackDetailForegroundKeyWindow) == nil
+            {
+                isVideoStatusBarContrastRequested = false
+            }
+        }
+    }
+    private static func activeRootNavigationTransitionCoordinator(in window: UIWindow?)
+        -> UIViewControllerTransitionCoordinator?
+    {
+        guard let root = window?.rootViewController else { return nil }
+        func findNavigationController(in vc: UIViewController) -> UINavigationController? {
+            if let nav = vc as? UINavigationController { return nav }
+            if let tab = vc as? UITabBarController, let selected = tab.selectedViewController {
+                return findNavigationController(in: selected)
+            }
+            for child in vc.children {
+                if let found = findNavigationController(in: child) { return found }
+            }
+            return nil
+        }
+        return findNavigationController(in: root)?.transitionCoordinator
+    }
     private static func initialDuoDisplayState() -> (isInner: Bool, isCover: Bool, isVerticalBarSupported: Bool) {
         let window = UIApplication.shared.playbackDetailForegroundKeyWindow
         let size =
@@ -209,7 +289,7 @@ struct RootTabView: View {
         let hasActiveDetailRoute = !activeRootNavigationPathIsEmpty
         let effectivePortraitFeedDarkChrome = hasActiveDetailRoute && isPortraitFeedDarkChromeRequested
         let usesVideoStatusBarContrast = RootAppearancePolicy.usesVideoStatusBarContrast(
-            isRequested: (hasActiveDetailRoute && isVideoStatusBarContrastRequested) || showsColdLaunchPortraitCurtain,
+            isRequested: isVideoStatusBarContrastRequested || showsColdLaunchPortraitCurtain,
             contentColorScheme: resolvedContentScheme,
             isDuoInnerDisplay: isDuoInnerFullscreenActive, isDuoFoldedCoverDisplay: isDuoFoldedCoverActive,
             hasKnownSystemAppearance: hasKnownSystemAppearance)
@@ -341,7 +421,7 @@ struct RootTabView: View {
                     usesVideoStatusBarContrast: usesVideoStatusBarContrast,
                     appearanceMode: rootSettings.appearanceMode)
             ).onPreferenceChange(VideoDetailStatusBarContrastPreferenceKey.self) { requested in
-                if isVideoStatusBarContrastRequested != requested { isVideoStatusBarContrastRequested = requested }
+                handleVideoStatusBarContrastPreferenceChange(requested)
             }.onPreferenceChange(PortraitFeedDarkNavigationChromePreferenceKey.self) { requested in
                 if isPortraitFeedDarkChromeRequested != requested { isPortraitFeedDarkChromeRequested = requested }
             }.onPreferenceChange(PlaybackDetailStatusBarHiddenPreferenceKey.self) { hidden in
@@ -413,8 +493,14 @@ struct RootTabView: View {
                 if count == 0 {
                     repairSelectedTabIfNeeded(visibleTabs: visibleRootTabs)
                     hostedRootTabs = visibleRootTabs
+                    scheduleVideoStatusBarContrastFallbackClearIfNeeded()
                 }
             }.onChange(of: selectedTab) { oldTab, tab in
+                if activeRootNavigationPathIsEmpty {
+                    videoStatusBarContrastClearTask?.cancel()
+                    videoStatusBarContrastClearTask = nil
+                    if isVideoStatusBarContrastRequested { isVideoStatusBarContrastRequested = false }
+                }
                 PrecreatedVideoDetailRouteStore.shared.discardUnclaimed()
                 cancelPlaybackLinkResolution()
                 homePortraitFeedOpenGate.cancel()
@@ -664,7 +750,7 @@ struct RootTabView: View {
             displayedTabs: displayedRootTabs, showsTabBarLabels: rootSettings.showsTabBarLabels,
             onRootTabTap: selectedTab == tab ? { tabSelection.wrappedValue = showsPageSwitcher ? .home : tab } : nil,
             capturesSelectedTabTap: showsPageSwitcher, isSearchTab: false
-        ).navigationHistoryStack(path: detailPath, rootTitle: tab.title).nativeBottomScrollEdgeBlur()
+        ).navigationHistoryStack(path: detailPath, rootTitle: tab.title)
     }
     private func searchRootTabNavigationStack(detailPath: Binding<NavigationPath>) -> some View {
         let rootSettings = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore)
@@ -707,7 +793,7 @@ struct RootTabView: View {
                 displayedTabs: displayedRootTabs, showsTabBarLabels: rootSettings.showsTabBarLabels,
                 onRootTabTap: selectedTab == .search ? { tabSelection.wrappedValue = .search } : nil,
                 capturesSelectedTabTap: false, isSearchTab: false)
-        }.navigationHistoryStack(path: detailPath, rootTitle: AppTab.search.title).nativeBottomScrollEdgeBlur()
+        }.navigationHistoryStack(path: detailPath, rootTitle: AppTab.search.title)
     }
     private var resolvedHomeTopBarActions: HomeTopBarActions {
         HomeTopBarActions(

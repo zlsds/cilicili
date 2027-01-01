@@ -297,11 +297,34 @@ extension View {
     }
 }
 
+private struct MineObservedAccountMessagesDestination: View {
+    @ObservedObject var holder: MineViewModelHolder
+    var body: some View {
+        if let viewModel = holder.accountMessageViewModel {
+            AccountMessageCenterView(viewModel: viewModel)
+        } else {
+            ProgressView()
+        }
+    }
+}
+
+private struct MineObservedAccountLibraryDestination: View {
+    let kind: AccountLibraryKind
+    @ObservedObject var holder: MineViewModelHolder
+    var body: some View {
+        if let viewModel = holder.viewModel {
+            AccountLibraryListPage(kind: kind, viewModel: viewModel)
+        } else {
+            ProgressView().bottomBarBackButton()
+        }
+    }
+}
+
 struct RootMineNavigationDestination: View {
     let route: MineOverlayRoute
-    @ObservedObject var holder: MineViewModelHolder
-    @ObservedObject var libraryStore: LibraryStore
-    @ObservedObject var sessionStore: SessionStore
+    let holder: MineViewModelHolder
+    let libraryStore: LibraryStore
+    let sessionStore: SessionStore
     let api: BiliAPIClient
     var embedded: Bool = false
     private var managesOwnBottomBar: Bool { route == .history || route == .favorites || route == .watchLater }
@@ -320,16 +343,15 @@ struct RootMineNavigationDestination: View {
     @ViewBuilder private var destinationContent: some View {
         switch route {
         case .accountMessages:
-            if let viewModel = holder.accountMessageViewModel {
-                AccountMessageCenterView(viewModel: viewModel)
-            } else {
-                ProgressView()
-            }
+            MineObservedAccountMessagesDestination(holder: holder)
         case .accountManagement:
             MineAccountManagementView(sessionStore: sessionStore, libraryStore: libraryStore, api: api)
-        case .history: accountLibraryPage(kind: .history)
-        case .favorites: accountLibraryPage(kind: .favorites)
-        case .watchLater: accountLibraryPage(kind: .watchLater)
+        case .history:
+            MineObservedAccountLibraryDestination(kind: .history, holder: holder)
+        case .favorites:
+            MineObservedAccountLibraryDestination(kind: .favorites, holder: holder)
+        case .watchLater:
+            MineObservedAccountLibraryDestination(kind: .watchLater, holder: holder)
         case .offlineCaches: OfflineCacheManagementView()
         case .interfaceSettings: MineInterfaceSettingsView(libraryStore: libraryStore)
         case .homeAndSearchSettings: MineHomeAndSearchSettingsView(libraryStore: libraryStore)
@@ -341,13 +363,6 @@ struct RootMineNavigationDestination: View {
         case .contentFilterSettings:
             MineContentFilterSettingsView(libraryStore: libraryStore, sessionStore: sessionStore, api: api)
         case .privacySettings: MinePrivacySettingsView(libraryStore: libraryStore)
-        }
-    }
-    @ViewBuilder private func accountLibraryPage(kind: AccountLibraryKind) -> some View {
-        if let viewModel = holder.viewModel {
-            AccountLibraryListPage(kind: kind, viewModel: viewModel)
-        } else {
-            ProgressView().bottomBarBackButton()
         }
     }
 }

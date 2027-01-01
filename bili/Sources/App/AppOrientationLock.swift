@@ -529,17 +529,33 @@ private struct NavigationHistoryTitleProbe: UIViewControllerRepresentable {
         Controller(title: title, role: role, caller: caller, history: history)
     }
     func updateUIViewController(_ controller: Controller, context: Context) {
+        let inputsChanged =
+            controller.historyTitle != title
+            || controller.role != role
+            || controller.caller !== caller
+            || controller.history?.controller !== history?.controller
         controller.historyTitle = title
         controller.role = role
         controller.caller = caller
         controller.history = history
-        controller.scheduleRefresh()
+        if inputsChanged {
+            controller.markNeedsRegistration()
+        }
+        if inputsChanged || !controller.hasRegisteredWithNavigationController {
+            controller.scheduleRefresh()
+        }
     }
     final class Controller: UIViewController {
         var historyTitle: String?
         var role: NavigationHistoryDestinationRole?
         var caller: NavigationHistoryCallerReference?
         var history: NavigationHistoryContext?
+        private var isRefreshScheduled = false
+        private weak var registeredNavigationController: UINavigationController?
+        var hasRegisteredWithNavigationController: Bool {
+            guard let registeredNavigationController, let navigation = navigationController else { return false }
+            return registeredNavigationController === navigation
+        }
         init(
             title: String?, role: NavigationHistoryDestinationRole?, caller: NavigationHistoryCallerReference?,
             history: NavigationHistoryContext?
@@ -554,18 +570,29 @@ private struct NavigationHistoryTitleProbe: UIViewControllerRepresentable {
         override func loadView() { view = ClearPassthroughView() }
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            scheduleRefresh()
+            registeredNavigationController = nil
+            if parent != nil {
+                scheduleRefresh()
+            }
         }
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             refresh()
         }
+        func markNeedsRegistration() {
+            registeredNavigationController = nil
+        }
         func scheduleRefresh() {
-            guard history != nil || caller != nil else { return }
-            DispatchQueue.main.async { [weak self] in self?.refresh() }
+            guard history != nil || caller != nil, !isRefreshScheduled else { return }
+            isRefreshScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isRefreshScheduled = false
+                self.refresh()
+            }
         }
         private func refresh() {
-            guard let navigation = navigationController else { return }
+            guard let navigation = navigationController, navigation.transitionCoordinator == nil else { return }
             var ancestor = parent
             while let controller = ancestor {
                 if navigation.viewControllers.contains(where: { $0 === controller }) {
@@ -579,6 +606,7 @@ private struct NavigationHistoryTitleProbe: UIViewControllerRepresentable {
                         }
                         history.refresh()
                     }
+                    registeredNavigationController = navigation
                     return
                 }
                 ancestor = controller.parent

@@ -254,6 +254,19 @@ private struct StandardPageHorizontalContentMarginsModifier: ViewModifier {
         let leadingMargin = metrics?.leadingMargin ?? explicitBaseInset ?? LibraryStore.standardPageHorizontalInset
         let trailingChromeClearance = metrics?.trailingChromeClearance ?? 0
         let styled = content.onGeometryChange(for: Metrics.self) { proxy in
+            if !isDuoFullWidthDisplay && sizeClass == .compact {
+                let width = max(
+                    proxy.size.width - max(proxy.safeAreaInsets.leading, 0) - max(proxy.safeAreaInsets.trailing, 0),
+                    0
+                ).rounded(.down)
+                let compactSize = CGSize(width: width, height: proxy.size.height)
+                return Metrics(
+                    leadingMargin: AdaptiveLayoutPolicy.standardPageLeadingMargin(
+                        containerSize: compactSize, horizontalSizeClass: sizeClass,
+                        explicitBaseInset: explicitBaseInset, maxContentWidth: maxContentWidth,
+                        adaptiveEnabled: true),
+                    trailingChromeClearance: 0)
+            }
             let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
             return Metrics(
                 leadingMargin: AdaptiveLayoutPolicy.standardPageLeadingMargin(
@@ -264,12 +277,12 @@ private struct StandardPageHorizontalContentMarginsModifier: ViewModifier {
             if metrics != newMetrics { metrics = newMetrics }
         }.contentMargins(.leading, leadingMargin, for: .scrollContent).contentMargins(
             .trailing, leadingMargin + trailingChromeClearance, for: .scrollContent
-        ).background {
-            DuoCoverTrailingSafeAreaNeutralizer(isActive: isDuoFullWidthDisplay)
-                .frame(width: 0, height: 0).allowsHitTesting(false)
-        }
+        )
         if isDuoFullWidthDisplay {
-            styled.ignoresSafeArea(.container, edges: .trailing)
+            styled.background {
+                DuoCoverTrailingSafeAreaNeutralizer(isActive: true)
+                    .frame(width: 0, height: 0).allowsHitTesting(false)
+            }.ignoresSafeArea(.container, edges: .trailing)
         } else {
             styled
         }
