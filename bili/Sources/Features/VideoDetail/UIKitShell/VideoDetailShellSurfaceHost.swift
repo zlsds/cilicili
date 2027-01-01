@@ -3075,7 +3075,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     chromeState, context: renderContext, renderState: renderState),
                 speedBoostModel: renderContext.speedBoostModel,
                 seekPreviewModel: renderContext.seekPreviewModel, onUnlockSpeedBoost: speedActions.unlock,
-                chapterTimeline: render.timeline
+                chapterTimeline: render.timeline,
+                fullscreenBottomInset: isFullscreenOverlayActive ? layout.fullscreenInsets.bottom : 0
             ).zIndex(2)
             if isPortraitFeedChromeActive, !isScreenLocked {
                 let safeInsets = fullscreenSafeAreaInsets()

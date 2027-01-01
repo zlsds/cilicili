@@ -116,8 +116,20 @@ nonisolated enum PlayerActionNoticeStyle {
     static let actionHorizontalPadding: CGFloat = 10
     static let actionVerticalPadding: CGFloat = 6
     static let noticeStackSpacing: CGFloat = 8
-    static let overlayBottomPaddingWithControls: CGFloat = 100
+    static let overlayBottomPaddingWithControls: CGFloat = 106
     static let overlayBottomPaddingWithoutControls: CGFloat = 20
+    static func sponsorBottomClearance(
+        contentBottomInset: CGFloat,
+        fullscreenBottomInset: CGFloat = 0,
+        controlsBottomLift: CGFloat = 0,
+        showsActivePlaybackControls: Bool,
+        hasActiveSeekUndo: Bool = false
+    ) -> CGFloat {
+        let base = showsActivePlaybackControls ? overlayBottomPaddingWithControls : overlayBottomPaddingWithoutControls
+        let seekUndoLift: CGFloat = (showsActivePlaybackControls && hasActiveSeekUndo)
+            ? (touchMinHeight + noticeStackSpacing) : 0
+        return max(0, max(contentBottomInset, fullscreenBottomInset)) + controlsBottomLift + base + seekUndoLift
+    }
 }
 
 nonisolated enum PlayerSeekUndoPresentation {

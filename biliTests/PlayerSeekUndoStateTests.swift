@@ -126,8 +126,40 @@ final class PlayerSeekUndoStateTests: XCTestCase {
         XCTAssertEqual(PlayerSeekUndoPresentation.returnTitle(for: .nan), "回到 00:00")
         XCTAssertEqual(PlayerActionNoticeStyle.glassMinHeight, 40)
         XCTAssertEqual(PlayerActionNoticeStyle.touchMinHeight, 44)
-        XCTAssertEqual(PlayerActionNoticeStyle.overlayBottomPaddingWithControls, 100)
+        XCTAssertEqual(PlayerActionNoticeStyle.overlayBottomPaddingWithControls, 106)
         XCTAssertEqual(PlayerActionNoticeStyle.overlayBottomPaddingWithoutControls, 20)
         XCTAssertEqual(PlayerActionNoticeStyle.noticeStackSpacing, 8)
+    }
+
+    func testLandscapeFullscreenSponsorNoticeClearsSeekUndoPillWithZeroOverlap() {
+        let bottomInset: CGFloat = 21
+        let standardControlsTop = bottomInset + 2 + 44 + 8 + PlayerNativeProgressSlider.bottomEdgeLayoutHeight
+        let seekUndoTopStandard = standardControlsTop
+            + PlayerSeekUndoPlacementPolicy.fallbackClearance
+            + PlayerSeekUndoPlacementPolicy.touchHeight
+        let chapterProgressControlsTop = bottomInset + 2 + 44 + 8 + 44
+        let seekUndoTopWithChapterChip = chapterProgressControlsTop
+            + PlayerSeekUndoPlacementPolicy.fallbackClearance
+            + PlayerSeekUndoPlacementPolicy.touchHeight
+
+        // When state.contentInsets.bottom == 0 in landscape fullscreen, fullscreenBottomInset lifts SponsorBlock.
+        let sponsorBottom = PlayerActionNoticeStyle.sponsorBottomClearance(
+            contentBottomInset: 0,
+            fullscreenBottomInset: bottomInset,
+            controlsBottomLift: 0,
+            showsActivePlaybackControls: true,
+            hasActiveSeekUndo: true)
+        XCTAssertEqual(sponsorBottom, 179)
+        XCTAssertGreaterThanOrEqual(sponsorBottom, seekUndoTopStandard)
+        XCTAssertGreaterThanOrEqual(sponsorBottom, seekUndoTopWithChapterChip)
+
+        let sponsorWithoutSeekUndo = PlayerActionNoticeStyle.sponsorBottomClearance(
+            contentBottomInset: 0,
+            fullscreenBottomInset: bottomInset,
+            controlsBottomLift: 0,
+            showsActivePlaybackControls: true,
+            hasActiveSeekUndo: false)
+        XCTAssertEqual(sponsorWithoutSeekUndo, 127)
+        XCTAssertGreaterThan(sponsorWithoutSeekUndo, chapterProgressControlsTop)
     }
 }
