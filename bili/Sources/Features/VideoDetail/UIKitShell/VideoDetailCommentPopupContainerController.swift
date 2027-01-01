@@ -271,15 +271,16 @@ enum VideoDetailCommentPopupPresentation {
     private let hostEnvironmentState: HostEnvironmentState
     private var embeddedNavigationState: CommentEmbeddedNavigationState?
     private var contentHostController: UIHostingController<AnyView>?
-    private var activePresentationID: UUID?
-    private var dismissingPresentationID: UUID?
-    private var activeAnimator: UIViewPropertyAnimator?
+    private(set) var activePresentationID: UUID?
+    private(set) var dismissingPresentationID: UUID?
+    private(set) var activeAnimator: UIViewPropertyAnimator?
+    private var layoutAnimator: UIViewPropertyAnimator?
     private var isRegisteredSheetDriverObserver = false
     private var lastReportedVisibility = false
     private var cancellables = Set<AnyCancellable>()
 
-    private var geometrySnapshot = VideoDetailCommentPopupGeometrySnapshot.empty
-    private var resolvedGeometry = VideoDetailCommentPopupResolvedGeometry.hidden
+    private(set) var geometrySnapshot = VideoDetailCommentPopupGeometrySnapshot.empty
+    private(set) var resolvedGeometry = VideoDetailCommentPopupResolvedGeometry.hidden
     private var pageColorScheme: ColorScheme?
 
     private(set) lazy var verticalDismissPanGestureRecognizer: UIPanGestureRecognizer = {
@@ -346,6 +347,8 @@ enum VideoDetailCommentPopupPresentation {
     isolated deinit {
         activeAnimator?.stopAnimation(true)
         activeAnimator = nil
+        layoutAnimator?.stopAnimation(true)
+        layoutAnimator = nil
         if isRegisteredSheetDriverObserver {
             sheetDriver?.unregisterHeaderObserver(self)
         }
@@ -404,12 +407,9 @@ enum VideoDetailCommentPopupPresentation {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        if geometrySnapshot.containerSize != view.bounds.size, view.bounds.width > 1, view.bounds.height > 1 {
-            geometrySnapshot.containerSize = view.bounds.size
-            applyResolvedGeometry(animated: false)
-        } else {
-            updateCardShadowAndRimPaths()
-        }
+        // Never patch containerSize alone onto a stale geometry snapshot; wait for the
+        // host to deliver a complete, atomic VideoDetailCommentPopupGeometrySnapshot.
+        updateCardShadowAndRimPaths()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -429,7 +429,7 @@ enum VideoDetailCommentPopupPresentation {
             pop()
             return true
         }
-        dismiss(animated: true)
+        dismissPopup(animated: true)
         return true
     }
 
@@ -447,11 +447,29 @@ enum VideoDetailCommentPopupPresentation {
         updateCardSurfaceAppearance()
     }
 
+    private func isDriverConfigurationCompatible(
+        _ configuration: VideoDetailContentSheetConfiguration,
+        with snapshot: VideoDetailCommentPopupGeometrySnapshot
+    ) -> Bool {
+        guard configuration.isCompactStacked, configuration.restingTopY > 0.5,
+            snapshot.adaptiveMode == .compactStacked, !snapshot.usesFullscreenLayout,
+            snapshot.containerSize.width > 1
+        else { return false }
+        let expectedStandardHeight = VideoDetailShellLayout.standardPlayerHeight(forWidth: snapshot.containerSize.width)
+        return abs(configuration.standardPlayerHeight - expectedStandardHeight) <= 2.0
+    }
+
     func updateGeometry(_ snapshot: VideoDetailCommentPopupGeometrySnapshot) {
+        if !snapshot.usesFullscreenLayout,
+            snapshot.containerSize.width <= 1 || snapshot.containerSize.height <= 1,
+            geometrySnapshot.containerSize.width > 1 && geometrySnapshot.containerSize.height > 1
+        {
+            return
+        }
         var next = snapshot
         if next.adaptiveMode == .compactStacked, !next.usesFullscreenLayout,
             let driver = sheetDriver, driver.hasConfiguredLayout,
-            driver.configuration.isCompactStacked, driver.configuration.restingTopY > 0.5
+            isDriverConfigurationCompatible(driver.configuration, with: next)
         {
             next.liveCommentsTopY = max(driver.configuration.topSafeArea, 0) + driver.sheetTopY
         }
@@ -469,8 +487,12 @@ enum VideoDetailCommentPopupPresentation {
             hostEnvironmentState.videoSheetContext = splitColumnOverlay.videoSheetContext
         }
 
-        if next.usesFullscreenLayout, hasActivePopup {
-            dismiss(animated: false)
+        if next.usesFullscreenLayout, activePresentationID != nil {
+            dismissPopup(animated: false)
+            return
+        }
+
+        if dismissingPresentationID != nil {
             return
         }
 
@@ -480,16 +502,14 @@ enum VideoDetailCommentPopupPresentation {
     func updatePresentation(_ presentation: VideoDetailCommentPopupPresentation?, animated: Bool = true) {
         guard let presentation else {
             if activePresentationID != nil {
-                dismiss(animated: animated)
+                dismissPopup(animated: animated)
             }
             return
         }
         if activePresentationID == presentation.id {
             if dismissingPresentationID == presentation.id {
-                cancelActiveAnimator()
-                dismissingPresentationID = nil
-                popupCardView.transform = .identity
-                rootPassthroughView.isUserInteractionEnabled = !resolvedGeometry.isHidden
+                // Never allow a same-route refresh to revoke an in-flight dismissal.
+                return
             }
             syncDriverObservationIfNeeded()
             applyResolvedGeometry(animated: false)
@@ -498,10 +518,50 @@ enum VideoDetailCommentPopupPresentation {
         present(presentation, animated: animated)
     }
 
-    func dismiss(animated: Bool, velocity: CGFloat = 0, horizontalExit: Bool = false) {
+    func sceneWillDeactivate() {
+        cancelActiveVerticalDragAndRestoreScrollView(resetTransform: dismissingPresentationID == nil)
+        if horizontalDragTargetsNestedDialog {
+            horizontalDragTargetsNestedDialog = false
+            embeddedNavigationState?.interactiveDialogPopOffset = 0
+        }
+        if let pendingDismissID = dismissingPresentationID {
+            cancelActiveAnimator()
+            finalizeTeardown(notifyingDismissedID: pendingDismissID)
+        }
+    }
+
+    func sceneDidActivate() {
+        if let pendingDismissID = dismissingPresentationID {
+            cancelActiveAnimator()
+            finalizeTeardown(notifyingDismissedID: pendingDismissID)
+            return
+        }
+        if hasActivePopup, isViewLoaded {
+            let shouldShow = !resolvedGeometry.isHidden
+            clipContainerView.isHidden = !shouldShow
+            rootPassthroughView.isUserInteractionEnabled = shouldShow
+            if activeAnimator == nil && !isVerticalDragEngaged && popupCardView.transform != .identity {
+                popupCardView.transform = .identity
+            }
+        }
+    }
+
+    func dismissPopup(
+        animated: Bool,
+        velocity: CGFloat = 0,
+        horizontalExit: Bool = false,
+        expectedID: UUID? = nil
+    ) {
         guard let dismissedID = activePresentationID else { return }
-        if dismissingPresentationID == dismissedID, animated { return }
+        if let expectedID, dismissedID != expectedID { return }
+        if dismissingPresentationID == dismissedID {
+            if animated { return }
+            cancelActiveAnimator()
+            finalizeTeardown(notifyingDismissedID: dismissedID)
+            return
+        }
         cancelActiveAnimator()
+        cancelActiveVerticalDragAndRestoreScrollView(resetTransform: false)
 
         let shouldAnimate =
             animated
@@ -542,13 +602,21 @@ enum VideoDetailCommentPopupPresentation {
         animator.addAnimations { [weak self] in
             self?.popupCardView.transform = targetTransform
         }
-        animator.addCompletion { [weak self] position in
-            guard let self, position == .end, self.dismissingPresentationID == dismissedID else { return }
-            self.activeAnimator = nil
-            self.finalizeTeardown(notifyingDismissedID: dismissedID)
+        animator.addCompletion { [weak self, weak animator] _ in
+            // Always finalize the dismissal regardless of UIViewAnimatingPosition (.end, .start, or .current).
+            self?.completeDismissalIfCurrent(dismissedID: dismissedID, animator: animator)
         }
         activeAnimator = animator
         animator.startAnimation()
+    }
+
+    private func completeDismissalIfCurrent(dismissedID: UUID, animator: UIViewPropertyAnimator?) {
+        guard dismissingPresentationID == dismissedID else { return }
+        if let animator, let activeAnimator, activeAnimator !== animator {
+            return
+        }
+        activeAnimator = nil
+        finalizeTeardown(notifyingDismissedID: dismissedID)
     }
 
     /// Synchronously destroys the embedded comment popup without firing external binding mutations.
@@ -573,10 +641,7 @@ enum VideoDetailCommentPopupPresentation {
         configuration: VideoDetailContentSheetConfiguration
     ) {
         guard hasActivePopup,
-            geometrySnapshot.adaptiveMode == .compactStacked,
-            !geometrySnapshot.usesFullscreenLayout,
-            configuration.isCompactStacked,
-            configuration.restingTopY > 0.5
+            isDriverConfigurationCompatible(configuration, with: geometrySnapshot)
         else { return }
         let liveTopY = max(configuration.topSafeArea, 0) + configuration.sheetTopY(forOuterOffset: outerOffset)
         guard abs((geometrySnapshot.liveCommentsTopY ?? -1) - liveTopY) > 0.25 else { return }
@@ -592,14 +657,16 @@ enum VideoDetailCommentPopupPresentation {
     private func present(_ presentation: VideoDetailCommentPopupPresentation, animated: Bool) {
         loadViewIfNeeded()
         cancelActiveAnimator()
+        cancelActiveVerticalDragAndRestoreScrollView(resetTransform: true)
         removeContentHostController()
 
+        let presentationID = presentation.id
         let navState = CommentEmbeddedNavigationState()
         navState.onDismissPopup = { [weak self] in
-            self?.dismiss(animated: true)
+            self?.dismissPopup(animated: true, expectedID: presentationID)
         }
         embeddedNavigationState = navState
-        activePresentationID = presentation.id
+        activePresentationID = presentationID
         dismissingPresentationID = nil
 
         hostEnvironmentState.videoSheetContext = splitColumnOverlay.videoSheetContext
@@ -618,7 +685,7 @@ enum VideoDetailCommentPopupPresentation {
                 embeddedNavigationState: navState,
                 openVideoOwnerRoute: openVideoOwnerRoute,
                 openAppURL: openAppURL,
-                onDismiss: { [weak self] in self?.dismiss(animated: true) },
+                onDismiss: { [weak self] in self?.dismissPopup(animated: true, expectedID: presentationID) },
                 content: contentView
             )
         )
@@ -636,8 +703,7 @@ enum VideoDetailCommentPopupPresentation {
 
         syncDriverObservationIfNeeded()
         if let driver = sheetDriver, driver.hasConfiguredLayout,
-            driver.configuration.isCompactStacked, driver.configuration.restingTopY > 0.5,
-            geometrySnapshot.adaptiveMode == .compactStacked
+            isDriverConfigurationCompatible(driver.configuration, with: geometrySnapshot)
         {
             geometrySnapshot.liveCommentsTopY = max(driver.configuration.topSafeArea, 0) + driver.sheetTopY
         }
@@ -658,8 +724,9 @@ enum VideoDetailCommentPopupPresentation {
             animator.addAnimations { [weak self] in
                 self?.popupCardView.transform = .identity
             }
-            animator.addCompletion { [weak self] _ in
-                self?.activeAnimator = nil
+            animator.addCompletion { [weak self, weak animator] _ in
+                guard let self, self.activeAnimator === animator else { return }
+                self.activeAnimator = nil
             }
             activeAnimator = animator
             animator.startAnimation()
@@ -699,14 +766,12 @@ enum VideoDetailCommentPopupPresentation {
 
     private func finalizeTeardown(notifyingDismissedID dismissedID: UUID?) {
         unregisterDriverObservationIfNeeded()
+        cancelActiveVerticalDragAndRestoreScrollView(resetTransform: false)
+        horizontalDragTargetsNestedDialog = false
         removeContentHostController()
         activePresentationID = nil
         dismissingPresentationID = nil
         embeddedNavigationState = nil
-        restoreTrackedScrollViewBouncesIfNeeded()
-        verticalDragTrackedScrollView = nil
-        isVerticalDragEngaged = false
-        lastVerticalDragTranslationY = 0
         popupCardView.transform = .identity
         if isViewLoaded {
             clipContainerView.isHidden = true
@@ -728,9 +793,18 @@ enum VideoDetailCommentPopupPresentation {
     }
 
     private func cancelActiveAnimator() {
-        guard let animator = activeAnimator else { return }
-        activeAnimator = nil
-        animator.stopAnimation(true)
+        if let animator = activeAnimator {
+            activeAnimator = nil
+            animator.stopAnimation(true)
+        }
+        cancelLayoutAnimator()
+    }
+
+    private func cancelLayoutAnimator() {
+        if let animator = layoutAnimator {
+            layoutAnimator = nil
+            animator.stopAnimation(true)
+        }
     }
 
     private func syncDriverObservationIfNeeded() {
@@ -767,6 +841,9 @@ enum VideoDetailCommentPopupPresentation {
         let shouldShow = hasActivePopup && !next.isHidden
         clipContainerView.isHidden = !shouldShow
         rootPassthroughView.isUserInteractionEnabled = shouldShow
+        if !shouldShow {
+            cancelActiveVerticalDragAndRestoreScrollView(resetTransform: dismissingPresentationID == nil)
+        }
         guard !next.isHidden else { return }
 
         let topBleed = min(VideoDetailCommentPopupGeometryPolicy.shadowBleedTop, max(next.clipFrame.minY, 0))
@@ -801,12 +878,18 @@ enum VideoDetailCommentPopupPresentation {
             self.updateCardShadowAndRimPaths()
         }
 
+        cancelLayoutAnimator()
         if animated {
             let animator = UIViewPropertyAnimator(
                 duration: 0.28,
                 timingParameters: UISpringTimingParameters(duration: 0.28, bounce: 0.0)
             )
             animator.addAnimations(applyFrames)
+            animator.addCompletion { [weak self, weak animator] _ in
+                guard let self, self.layoutAnimator === animator else { return }
+                self.layoutAnimator = nil
+            }
+            layoutAnimator = animator
             animator.startAnimation()
         } else {
             applyFrames()
@@ -895,6 +978,18 @@ enum VideoDetailCommentPopupPresentation {
         }
     }
 
+    private func cancelActiveVerticalDragAndRestoreScrollView(resetTransform: Bool = true) {
+        restoreTrackedScrollViewBouncesIfNeeded()
+        verticalDragTrackedScrollView = nil
+        isVerticalDragEngaged = false
+        verticalDragStartedInHeader = false
+        verticalDragOriginTranslationY = 0
+        lastVerticalDragTranslationY = 0
+        if resetTransform, popupCardView.transform != .identity {
+            popupCardView.transform = .identity
+        }
+    }
+
     private func restoreTrackedScrollViewBouncesIfNeeded() {
         if let scrollView = verticalDragTrackedScrollView, let originalBounces = verticalDragOriginalBounces {
             if scrollView.bounces != originalBounces {
@@ -905,15 +1000,30 @@ enum VideoDetailCommentPopupPresentation {
     }
 
     @objc private func handleVerticalDismissPan(_ gesture: UIPanGestureRecognizer) {
-        guard hasActivePopup else { return }
-        let translation = gesture.translation(in: popupCardView)
-        let velocity = gesture.velocity(in: popupCardView)
+        processVerticalDismissPan(
+            state: gesture.state,
+            location: gesture.location(in: popupCardView),
+            translation: gesture.translation(in: popupCardView),
+            velocity: gesture.velocity(in: popupCardView)
+        )
+    }
 
-        switch gesture.state {
+    func processVerticalDismissPan(
+        state: UIGestureRecognizer.State,
+        location: CGPoint,
+        translation: CGPoint,
+        velocity: CGPoint
+    ) {
+        if state == .cancelled || state == .failed || (!hasActivePopup && state == .ended) {
+            cancelActiveVerticalDragAndRestoreScrollView(resetTransform: hasActivePopup)
+            return
+        }
+        guard hasActivePopup else { return }
+
+        switch state {
         case .began:
             cancelActiveAnimator()
             restoreTrackedScrollViewBouncesIfNeeded()
-            let location = gesture.location(in: popupCardView)
             verticalDragStartedInHeader = location.y <= CommentEmbeddedHeaderMetrics.totalHeaderHeight
             verticalDragTrackedScrollView =
                 verticalDragStartedInHeader ? nil : findVerticalScrollView(at: location)
@@ -952,7 +1062,7 @@ enum VideoDetailCommentPopupPresentation {
             }
 
             let effectiveY = translation.y - verticalDragOriginTranslationY
-            if effectiveY > 0 {
+            if effectiveY >= 0 {
                 if let scrollView = verticalDragTrackedScrollView {
                     let topOffset = -scrollView.adjustedContentInset.top
                     if scrollView.bounces {
@@ -962,26 +1072,34 @@ enum VideoDetailCommentPopupPresentation {
                         scrollView.contentOffset.y = topOffset
                     }
                 }
-                popupCardView.transform = CGAffineTransform(translationX: 0, y: effectiveY)
+                popupCardView.transform = effectiveY > 0 ? CGAffineTransform(translationX: 0, y: effectiveY) : .identity
             } else if verticalDragStartedInHeader {
                 let rubberBand = -min(pow(-effectiveY, 0.72) * 0.45, 18)
                 popupCardView.transform = CGAffineTransform(translationX: 0, y: rubberBand)
-            } else {
-                // Seamless handoff back into inner scrolling when pushing back up past top.
+            } else if effectiveY < -1.0 {
+                // Seamless handoff back into inner scrolling only when genuinely pushing upward past top.
                 popupCardView.transform = .identity
                 restoreTrackedScrollViewBouncesIfNeeded()
                 isVerticalDragEngaged = false
+            } else {
+                // Keep engagement across tiny negative jitter within [-1.0, 0).
+                if let scrollView = verticalDragTrackedScrollView {
+                    let topOffset = -scrollView.adjustedContentInset.top
+                    if scrollView.bounces {
+                        scrollView.bounces = false
+                    }
+                    if abs(scrollView.contentOffset.y - topOffset) > 0.25 {
+                        scrollView.contentOffset.y = topOffset
+                    }
+                }
+                popupCardView.transform = .identity
             }
 
-        case .ended, .cancelled, .failed:
+        case .ended:
             let wasEngaged = isVerticalDragEngaged
             let effectiveY = max(translation.y - verticalDragOriginTranslationY, 0)
             let trackedScrollView = verticalDragTrackedScrollView
-            restoreTrackedScrollViewBouncesIfNeeded()
-            isVerticalDragEngaged = false
-            verticalDragStartedInHeader = false
-            verticalDragTrackedScrollView = nil
-            lastVerticalDragTranslationY = 0
+            cancelActiveVerticalDragAndRestoreScrollView(resetTransform: false)
             guard wasEngaged else { return }
 
             if let trackedScrollView {
@@ -994,10 +1112,8 @@ enum VideoDetailCommentPopupPresentation {
                 }
             }
 
-            if gesture.state == .ended,
-                CommentPanelDismissPolicy.shouldDismissPullDown(translationY: effectiveY, velocityY: velocity.y)
-            {
-                dismiss(animated: true, velocity: max(velocity.y, 0), horizontalExit: false)
+            if CommentPanelDismissPolicy.shouldDismissPullDown(translationY: effectiveY, velocityY: velocity.y) {
+                dismissPopup(animated: true, velocity: max(velocity.y, 0), horizontalExit: false)
             } else {
                 snapCardBackToIdentity()
             }
@@ -1043,7 +1159,7 @@ enum VideoDetailCommentPopupPresentation {
                 }
             } else {
                 if shouldComplete {
-                    dismiss(animated: true, velocity: max(velocity.x, 0), horizontalExit: true)
+                    dismissPopup(animated: true, velocity: max(velocity.x, 0), horizontalExit: true)
                 } else {
                     snapCardBackToIdentity()
                 }
@@ -1067,30 +1183,41 @@ enum VideoDetailCommentPopupPresentation {
         animator.addAnimations { [weak self] in
             self?.popupCardView.transform = .identity
         }
-        animator.addCompletion { [weak self] _ in
-            self?.activeAnimator = nil
+        animator.addCompletion { [weak self, weak animator] _ in
+            guard let self, self.activeAnimator === animator else { return }
+            self.activeAnimator = nil
         }
         activeAnimator = animator
         animator.startAnimation()
     }
 
-    private func findVerticalScrollView(at pointInCard: CGPoint) -> UIScrollView? {
-        let isVerticalCandidate: (UIScrollView) -> Bool = { scrollView in
-            guard scrollView.isScrollEnabled, !scrollView.isHidden, scrollView.alpha > 0.01 else { return false }
-            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 1
-            let isVerticallyScrollable =
-                scrollView.contentSize.height + scrollView.adjustedContentInset.top
-                    + scrollView.adjustedContentInset.bottom > scrollView.bounds.height - 1
-                || scrollView.alwaysBounceVertical
-            if isHorizontallyScrollable && !isVerticallyScrollable {
+    private func isVerticalScrollCandidate(_ scrollView: UIScrollView) -> Bool {
+        guard scrollView.isScrollEnabled, !scrollView.isHidden, scrollView.alpha > 0.01,
+            scrollView.isUserInteractionEnabled
+        else { return false }
+        var ancestor: UIView? = scrollView.superview
+        while let current = ancestor, current !== cardSurfaceView {
+            if current.isHidden || current.alpha <= 0.01 || !current.isUserInteractionEnabled {
                 return false
             }
-            return isVerticallyScrollable || !isHorizontallyScrollable
+            ancestor = current.superview
         }
+        let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 1
+        let isVerticallyScrollable =
+            scrollView.contentSize.height + scrollView.adjustedContentInset.top
+                + scrollView.adjustedContentInset.bottom > scrollView.bounds.height - 1
+            || scrollView.alwaysBounceVertical
+        if isHorizontallyScrollable && !isVerticallyScrollable {
+            return false
+        }
+        return isVerticallyScrollable || !isHorizontallyScrollable
+    }
+
+    private func findVerticalScrollView(at pointInCard: CGPoint) -> UIScrollView? {
         if let hitView = cardSurfaceView.hitTest(pointInCard, with: nil) {
             var current: UIView? = hitView
             while let view = current, view !== cardSurfaceView {
-                if let scrollView = view as? UIScrollView, isVerticalCandidate(scrollView) {
+                if let scrollView = view as? UIScrollView, isVerticalScrollCandidate(scrollView) {
                     return scrollView
                 }
                 current = view.superview
@@ -1098,8 +1225,9 @@ enum VideoDetailCommentPopupPresentation {
         }
         var stack = cardSurfaceView.subviews
         while let view = stack.popLast() {
+            guard !view.isHidden, view.alpha > 0.01, view.isUserInteractionEnabled else { continue }
             if let scrollView = view as? UIScrollView,
-                isVerticalCandidate(scrollView),
+                isVerticalScrollCandidate(scrollView),
                 scrollView.bounds.width > 1, scrollView.bounds.height > 1
             {
                 let rectInCard = scrollView.convert(scrollView.bounds, to: cardSurfaceView)
@@ -1149,7 +1277,10 @@ enum VideoDetailCommentPopupPresentation {
             otherGestureRecognizer === scrollView.panGestureRecognizer,
             scrollView.isDescendant(of: cardSurfaceView)
         else { return false }
-        return true
+        if let tracked = verticalDragTrackedScrollView {
+            return scrollView === tracked
+        }
+        return isVerticalScrollCandidate(scrollView) && scrollView === findVerticalScrollView(at: location)
     }
 
     func gestureRecognizer(
