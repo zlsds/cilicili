@@ -245,7 +245,7 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
     nonisolated static func metadataDelayNanoseconds(for source: PlayerScrubInteractionSource?) -> UInt64 {
         source == .surfaceGesture ? 0 : 60_000_000
     }
-    private let maximumCachedFrames = 16
+    private let maximumCachedFrames = 64
     private var metadataState: MetadataState = .idle
     private var metadataContext, activeContext: PlayerSeekPreviewContext?
     private var activeSource: PlayerScrubInteractionSource?
@@ -253,10 +253,12 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
     private var metadataWasReadyAtBegin = false
     private var activeTile: VideoShotTile?
     private var activeImage: UIImage?
+    private var activeSprite: (url: URL, image: UIImage)?
     private var anchorProgress: Double = 0
     private var fineScrubScale: Double = 1.0
     private var frameCache = [VideoShotTile: UIImage]()
     private var frameCacheOrder = [VideoShotTile]()
+    private var inFlightChapterTasks = [VideoShotTile: Task<UIImage?, Never>]()
     private var metadataLoadTask, imageLoadTask: Task<Void, Never>?
     private var metadataLoadGeneration = 0
     private var loadingSpriteURL: URL?
@@ -287,6 +289,9 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
         }
         activeContext = context
         activeSource = source
+        if metadataContext != context {
+            activeSprite = nil
+        }
         firstFrameStartedAt = CACurrentMediaTime()
         metadataWasReadyAtBegin = false
         if metadataContext == context, case .ready = metadataState { metadataWasReadyAtBegin = true }
@@ -308,8 +313,15 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
                 metadata.tile(for: clampedProgress * duration)
             } else { nil }
         guard nextRoundedSecond != currentRoundedSecond || nextTile != activeTile else { return }
-        // Time updates immediately, but an old tile must never represent the new target.
-        if nextTile != activeTile { activeImage = nextTile.flatMap { frameCache[$0] } }
+        // Time updates immediately; keep the active frame briefly while cropping
+        // a neighboring tile from the already-loaded sprite to avoid ProgressView flicker.
+        if nextTile != activeTile {
+            if let cached = nextTile.flatMap({ frameCache[$0] }) {
+                activeImage = cached
+            } else if nextTile?.sourceURL != activeSprite?.url {
+                activeImage = nil
+            }
+        }
         publish(progress: clampedProgress, duration: duration, isCancelPending: presentation.isCancelPending)
         updateFrameIfPossible()
     }
@@ -338,6 +350,7 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
         scrubState.update(source: nil)
         activeTile = nil
         activeImage = nil
+        activeSprite = nil
         anchorProgress = 0
         fineScrubScale = 1.0
         imageLoadGeneration &+= 1
@@ -427,19 +440,29 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
         guard isCurrent(), case .ready(let metadata) = metadataState,
             let tile = metadata.tile(for: time) else { return nil }
         if let cached = frameCache[tile] { return cached }
-        var sprite = await RemoteImageCache.shared.image(for: tile.sourceURL, scale: 1, targetPixelSize: nil)
-        guard isCurrent() else { return nil }
-        if sprite == nil {
-            sprite = await RemoteImageCache.shared.load(
-                url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .visible)
+        if let existingTask = inFlightChapterTasks[tile] {
+            return await existingTask.value
         }
-        guard isCurrent(), let sprite else { return nil }
-        if let cached = frameCache[tile] { return cached }
-        let cropped = await Task.detached(priority: .utility) {
-            PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: tile)
-        }.value
-        guard isCurrent(), let cropped else { return nil }
-        cache(cropped, for: tile)
+        let task = Task<UIImage?, Never> { @MainActor [weak self, tile] in
+            defer { self?.inFlightChapterTasks.removeValue(forKey: tile) }
+            var sprite = await RemoteImageCache.shared.image(for: tile.sourceURL, scale: 1, targetPixelSize: nil)
+            guard !Task.isCancelled else { return nil }
+            if sprite == nil {
+                sprite = await RemoteImageCache.shared.load(
+                    url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .visible)
+            }
+            guard !Task.isCancelled, let self, let sprite else { return nil }
+            if let cached = self.frameCache[tile] { return cached }
+            let cropped = await Task.detached(priority: .utility) {
+                PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: tile)
+            }.value
+            guard !Task.isCancelled, let cropped else { return nil }
+            self.cache(cropped, for: tile)
+            return cropped
+        }
+        inFlightChapterTasks[tile] = task
+        let cropped = await task.value
+        guard isCurrent() else { return nil }
         return cropped
     }
 
@@ -547,11 +570,40 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
             refreshPresentation()
             recordFirstFrame(path: "frameCache")
             return }
-        activeImage = nil
         loadFrame(tile, metadata: metadata, context: activeContext)
         refreshPresentation()
     }
     private func loadFrame(_ tile: VideoShotTile, metadata: VideoShotMetadata, context: PlayerSeekPreviewContext) {
+        if let cachedSprite = activeSprite, cachedSprite.url == tile.sourceURL {
+            imageLoadGeneration &+= 1
+            let generation = imageLoadGeneration
+            imageLoadTask?.cancel()
+            loadingSpriteURL = nil
+            let sprite = cachedSprite.image
+            imageLoadTask = Task { @MainActor [weak self, tile, metadata, context] in
+                let croppedFrame = await Task.detached(priority: .userInitiated) {
+                    PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: tile)
+                }.value
+                guard let self, !Task.isCancelled, self.imageLoadGeneration == generation,
+                    self.activeContext == context else { return }
+                self.imageLoadTask = nil
+                guard self.activeTile == tile else { return }
+                guard let frame = croppedFrame else {
+                    self.activeImage = nil
+                    self.refreshPresentation()
+                    self.record("preview state=frameUnavailable")
+                    return }
+                self.cache(frame, for: tile)
+                self.activeImage = frame
+                self.refreshPresentation()
+                self.recordFirstFrame(path: "activeSprite")
+                self.record(
+                    "preview state=frameReady frame=\(tile.frameIndex) grid=\(metadata.imageColumnCount)x\(metadata.imageRowCount)"
+                )
+            }
+            return
+        }
+        activeImage = nil
         // Neighboring tiles share one sprite. Let its request finish, then crop
         // whichever tile the finger is currently pointing at.
         if imageLoadTask != nil, loadingSpriteURL == tile.sourceURL { return }
@@ -571,6 +623,7 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
                 self.refreshPresentation()
                 return
             }
+            self.activeSprite = (url: tile.sourceURL, image: sprite)
             let croppedFrame = await Task.detached(priority: .userInitiated) {
                 PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: currentTile)
             }.value

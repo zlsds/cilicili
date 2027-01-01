@@ -234,7 +234,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var playbackNetworkAddressFamilyPreference: PlaybackNetworkAddressFamilyPreference =
         .automatic
     @Published private(set) var prefersBackupAudioURL = false
-    @Published private(set) var playbackCDNProbeSnapshot: PlaybackCDNProbeSnapshot?
     @Published private(set) var blocksAdDynamics = true
     @Published private(set) var blocksGoodsDynamics = true
     @Published private(set) var blocksGoodsComments = true
@@ -764,12 +763,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         if let data = userDefaults.data(forKey: Self.playbackCDNProbeSnapshotsByContextKey),
             let snapshots = try? JSONDecoder.bili.decode([String: PlaybackCDNProbeSnapshot].self, from: data) {
             playbackCDNProbeSnapshotsByContext = snapshots
-            playbackCDNProbeSnapshot = snapshots[contextKey]
         } else if !excludeBiliMCDN, let data = userDefaults.data(forKey: Self.playbackCDNProbeSnapshotKey),
             let snapshot = try? JSONDecoder.bili.decode(PlaybackCDNProbeSnapshot.self, from: data) {
             playbackCDNProbeSnapshotsByContext = [contextKey: snapshot]
-            playbackCDNProbeSnapshot = snapshot
-        } else { playbackCDNProbeSnapshot = nil }
+        }
     }
     private func readBool(_ key: String, default fallback: Bool) -> Bool {
         userDefaults.object(forKey: key) as? Bool ?? fallback
@@ -1331,8 +1328,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         // A same-class network change may retain the same historical snapshot.
         objectWillChange.send()
         invalidateActiveProbeHintAndEpoch()
-        let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
-        if playbackCDNProbeSnapshot != currentSnapshot { playbackCDNProbeSnapshot = currentSnapshot }
     }
     private var currentLiveProbeContext: SharedPlaybackCDNLiveProbeOwner.Context {
         .init(scope: currentRouteHealthScope(), accountScope: currentPlaybackCDNProbeAccountScope,
@@ -1375,7 +1370,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         let stabilizedRaw = result.snapshot
         let contextKey = token.capturedContextKey
         let persistedSnapshot = snapshot == nil ? nil : (displaySnapshot ?? stabilizedRaw)
-        playbackCDNProbeSnapshot = persistedSnapshot
         playbackCDNProbeSnapshotsByContext[contextKey] = persistedSnapshot
         let snapshotToPersist = persistedSnapshot
         let snapshotsByContextToPersist = playbackCDNProbeSnapshotsByContext
@@ -1413,8 +1407,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private func invalidateActiveProbeHintAndEpoch() { liveProbeOwner.invalidate() }
     func syncPlaybackCDNProbeSnapshotForCurrentContext() {
         invalidateActiveProbeHintIfContextChanged()
-        let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
-        if playbackCDNProbeSnapshot != currentSnapshot { playbackCDNProbeSnapshot = currentSnapshot }
     }
     private func playbackCDNRecommendation(allowExpired: Bool) -> PlaybackCDNPreference? {
         guard let snapshot = playbackCDNProbeSnapshotForCurrentContext,
@@ -1434,7 +1426,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     private func clearPlaybackCDNProbeSnapshots() {
         invalidateActiveProbeHintAndEpoch()
-        playbackCDNProbeSnapshot = nil
         playbackCDNProbeSnapshotsByContext.removeAll()
         nonisolated(unsafe) let defaults = userDefaults
         let snapshotKey = Self.playbackCDNProbeSnapshotKey

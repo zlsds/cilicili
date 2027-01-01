@@ -83,26 +83,6 @@ nonisolated struct PlayerLevelTracker: Equatable, Sendable {
     }
 }
 
-@MainActor private enum PlayerSurfaceVerticalDetentHaptics {
-    private static let selectionGenerator = UISelectionFeedbackGenerator()
-    private static let rigidGenerator = UIImpactFeedbackGenerator(style: .rigid)
-    static func prepare() {
-        selectionGenerator.prepare()
-        rigidGenerator.prepare()
-    }
-    static func play(_ event: PlayerSlideDetents.DetentEvent) {
-        switch event {
-        case .none: break
-        case .tick:
-            selectionGenerator.selectionChanged()
-            selectionGenerator.prepare()
-        case .endStop:
-            rigidGenerator.impactOccurred(intensity: 0.8)
-            rigidGenerator.prepare()
-        }
-    }
-}
-
 /// The system's bottom swipe region belongs to the window, not the video.
 nonisolated enum PlayerLandscapeBottomGesturePolicy {
     static func reservation(bottomInset: CGFloat, isLandscapeFullscreen: Bool) -> CGFloat {
@@ -766,6 +746,7 @@ struct PlayerSystemControlsHost: UIViewRepresentable {
         return view
     }
     func updateUIView(_ uiView: PlayerSystemControlsAnchorView, context _: Context) {
+        guard uiView.boundVolumeController !== controller else { return }
         controller.bind(to: uiView)
     }
     static func dismantleUIView(_ uiView: PlayerSystemControlsAnchorView, coordinator _: ()) {
@@ -775,6 +756,8 @@ struct PlayerSystemControlsHost: UIViewRepresentable {
 
 final class PlayerSystemControlsHostView: UIView {
     static let hiddenVolumeViewFrame = CGRect(x: 0, y: 0, width: 120, height: 40)
+    private static let emptySliderImage = UIImage()
+    private var configuredVolumeViewID: ObjectIdentifier?
     static func configureHiddenVolumeView(_ volumeView: MPVolumeView, isVisibleForSuppression: Bool = true) {
         volumeView.showsVolumeSlider = true
         volumeView.isUserInteractionEnabled = false
@@ -785,15 +768,16 @@ final class PlayerSystemControlsHostView: UIView {
         volumeView.tintColor = .clear
         volumeView.isAccessibilityElement = false
         volumeView.accessibilityElementsHidden = true
-        volumeView.setMinimumVolumeSliderImage(UIImage(), for: .normal)
-        volumeView.setMaximumVolumeSliderImage(UIImage(), for: .normal)
-        volumeView.setVolumeThumbImage(UIImage(), for: .normal)
+        volumeView.setMinimumVolumeSliderImage(emptySliderImage, for: .normal)
+        volumeView.setMaximumVolumeSliderImage(emptySliderImage, for: .normal)
+        volumeView.setVolumeThumbImage(emptySliderImage, for: .normal)
     }
     private(set) var volumeView = MPVolumeView(frame: PlayerSystemControlsHostView.hiddenVolumeViewFrame)
     func renewVolumeView() {
         volumeView.removeFromSuperview()
         volumeView = MPVolumeView(frame: bounds.isEmpty ? Self.hiddenVolumeViewFrame : bounds)
         Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: !isHidden)
+        configuredVolumeViewID = ObjectIdentifier(volumeView)
         addSubview(volumeView)
         setNeedsLayout()
         layoutIfNeeded()
@@ -808,12 +792,23 @@ final class PlayerSystemControlsHostView: UIView {
         isAccessibilityElement = false
         accessibilityElementsHidden = true
         Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: false)
+        configuredVolumeViewID = ObjectIdentifier(volumeView)
         addSubview(volumeView)
     }
     required init?(coder: NSCoder) { nil }
     func setVolumeSuppressionActive(_ active: Bool) {
-        isHidden = !active
-        Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: active)
+        let targetHidden = !active
+        let volumeViewID = ObjectIdentifier(volumeView)
+        guard isHidden != targetHidden || volumeView.isHidden != targetHidden || configuredVolumeViewID != volumeViewID else {
+            return
+        }
+        isHidden = targetHidden
+        if configuredVolumeViewID != volumeViewID {
+            Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: active)
+            configuredVolumeViewID = volumeViewID
+        } else {
+            volumeView.isHidden = targetHidden
+        }
         if active {
             volumeView.frame = bounds.isEmpty ? Self.hiddenVolumeViewFrame : bounds
             setNeedsLayout()
@@ -821,14 +816,34 @@ final class PlayerSystemControlsHostView: UIView {
         }
     }
     func prepareForWindowHosting(suppressingSystemHUD: Bool = true) {
-        frame = Self.hiddenVolumeViewFrame
+        let targetHidden = !suppressingSystemHUD
+        let volumeViewID = ObjectIdentifier(volumeView)
+        let targetFrame = Self.hiddenVolumeViewFrame
+        if frame == targetFrame,
+           isHidden == targetHidden,
+           volumeView.isHidden == targetHidden,
+           volumeView.frame == bounds,
+           configuredVolumeViewID == volumeViewID,
+           !clipsToBounds,
+           alpha == 1.0,
+           !isUserInteractionEnabled,
+           !isAccessibilityElement,
+           accessibilityElementsHidden {
+            return
+        }
+        frame = targetFrame
         clipsToBounds = false
-        isHidden = !suppressingSystemHUD
+        isHidden = targetHidden
         alpha = 1.0
         isUserInteractionEnabled = false
         isAccessibilityElement = false
         accessibilityElementsHidden = true
-        Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: suppressingSystemHUD)
+        if configuredVolumeViewID != volumeViewID {
+            Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: suppressingSystemHUD)
+            configuredVolumeViewID = volumeViewID
+        } else {
+            volumeView.isHidden = targetHidden
+        }
         volumeView.frame = bounds
         setNeedsLayout()
         layoutIfNeeded()
@@ -836,6 +851,39 @@ final class PlayerSystemControlsHostView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         volumeView.frame = bounds.isEmpty ? Self.hiddenVolumeViewFrame : bounds
+    }
+}
+
+@MainActor private final class PlayerSystemControlsControllerHolder: ObservableObject {
+    let controller = PlayerSystemControlsController()
+}
+
+@MainActor private final class PlayerSurfaceFeedbackHUDModel: ObservableObject {
+    @Published var verticalAdjustmentTarget: PlayerSurfaceVerticalAdjustmentTarget?
+    @Published var verticalAdjustmentValue: Float?
+    @Published var danmakuToggleFeedbackEnabled: Bool?
+}
+
+private struct PlayerSurfaceFeedbackHUDOverlay: View {
+    @ObservedObject var hudModel: PlayerSurfaceFeedbackHUDModel
+    @ObservedObject var systemControlsController: PlayerSystemControlsController
+    let reduceMotion: Bool
+
+    var body: some View {
+        Group {
+            if let target = hudModel.verticalAdjustmentTarget, let value = hudModel.verticalAdjustmentValue {
+                PlayerSurfaceVerticalAdjustmentIndicator(
+                    target: target,
+                    value: target == .volume ? systemControlsController.outputVolume : value
+                )
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            } else if let danmakuEnabled = hudModel.danmakuToggleFeedbackEnabled {
+                PlayerSurfaceDanmakuToggleIndicator(isEnabled: danmakuEnabled)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
     }
 }
 
@@ -862,14 +910,13 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     var onSurfaceSingleTap: (() -> Void)? = nil
     var isDanmakuEnabled = true
     var onToggleDanmaku: (() -> Void)? = nil
-    @StateObject private var systemControlsController = PlayerSystemControlsController()
-    @State private var verticalAdjustmentTarget: PlayerSurfaceVerticalAdjustmentTarget?
-    @State private var verticalAdjustmentValue: Float?
+    @StateObject private var systemControlsHolder = PlayerSystemControlsControllerHolder()
+    @State private var feedbackHUDModel = PlayerSurfaceFeedbackHUDModel()
     @State private var volumeHUDDismissTask: Task<Void, Never>?
-    @State private var danmakuToggleFeedbackEnabled: Bool?
     @State private var danmakuToggleFeedbackDismissTask: Task<Void, Never>?
     @State private var threeZoneVerticalGestureOverride: Bool?
     @State private var pinchFullscreenGestureOverride: Bool?
+    private var systemControlsController: PlayerSystemControlsController { systemControlsHolder.controller }
     private var resolvedDuration: TimeInterval { viewModel.playbackClock.duration ?? viewModel.displayDuration ?? 0 }
     var body: some View {
         ZStack {
@@ -950,31 +997,31 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     }
                     volumeHUDDismissTask?.cancel()
                     volumeHUDDismissTask = nil
-                    verticalAdjustmentTarget = target
-                    verticalAdjustmentValue = value
+                    feedbackHUDModel.verticalAdjustmentTarget = target
+                    feedbackHUDModel.verticalAdjustmentValue = value
                 }, onVerticalAdjustmentChanged: { target, value in
-                    verticalAdjustmentTarget = target
-                    verticalAdjustmentValue = value
+                    feedbackHUDModel.verticalAdjustmentTarget = target
+                    feedbackHUDModel.verticalAdjustmentValue = value
                     switch target {
                     case .brightness: systemControlsController.setDisplayBrightness(value)
                     case .volume: systemControlsController.setOutputVolume(value, requiresActiveGesture: true)
                     }
                 }, onVerticalAdjustmentEnded: { immediateRelease in
-                    let wasVolume = verticalAdjustmentTarget == .volume
+                    let wasVolume = feedbackHUDModel.verticalAdjustmentTarget == .volume
                     volumeHUDDismissTask?.cancel()
                     if wasVolume && !immediateRelease {
                         volumeHUDDismissTask = Task { @MainActor in
                             try? await Task.sleep(nanoseconds: PlayerVolumeHUDTiming.holdNanoseconds)
                             guard !Task.isCancelled else { return }
                             withAnimation(reduceMotion ? nil : .easeOut(duration: PlayerVolumeHUDTiming.fadeSeconds)) {
-                                verticalAdjustmentTarget = nil
-                                verticalAdjustmentValue = nil
+                                feedbackHUDModel.verticalAdjustmentTarget = nil
+                                feedbackHUDModel.verticalAdjustmentValue = nil
                             }
                             volumeHUDDismissTask = nil
                         }
                     } else {
-                        verticalAdjustmentTarget = nil
-                        verticalAdjustmentValue = nil
+                        feedbackHUDModel.verticalAdjustmentTarget = nil
+                        feedbackHUDModel.verticalAdjustmentValue = nil
                     }
                     if wasVolume {
                         systemControlsController.endVolumeAdjustment(
@@ -983,18 +1030,11 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     }
                 }, portraitFeedPaging: portraitFeedGestures
             ).frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityHidden(true)
-            if let verticalAdjustmentTarget, let verticalAdjustmentValue {
-                PlayerSurfaceVerticalAdjustmentIndicator(
-                    target: verticalAdjustmentTarget,
-                    value: verticalAdjustmentTarget == .volume ? systemControlsController.outputVolume : verticalAdjustmentValue
-                )
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            } else if let danmakuToggleFeedbackEnabled {
-                PlayerSurfaceDanmakuToggleIndicator(isEnabled: danmakuToggleFeedbackEnabled)
-                    .allowsHitTesting(false)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
-            }
+            PlayerSurfaceFeedbackHUDOverlay(
+                hudModel: feedbackHUDModel,
+                systemControlsController: systemControlsController,
+                reduceMotion: reduceMotion
+            )
         }.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
             .onReceive(dependencies.libraryStore.$playerThreeZoneVerticalGestureEnabled.removeDuplicates()) { enabled in
                 if threeZoneVerticalGestureOverride != enabled { threeZoneVerticalGestureOverride = enabled }
@@ -1004,12 +1044,12 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
             }.onChange(of: ObjectIdentifier(viewModel)) { _, _ in
                 systemControlsController.endVolumeAdjustment(cooldown: 0)
                 clearReleasedVolumeHUD()
-                verticalAdjustmentTarget = nil
-                verticalAdjustmentValue = nil
+                feedbackHUDModel.verticalAdjustmentTarget = nil
+                feedbackHUDModel.verticalAdjustmentValue = nil
             }.onDisappear {
                 clearReleasedVolumeHUD()
-                verticalAdjustmentTarget = nil
-                verticalAdjustmentValue = nil
+                feedbackHUDModel.verticalAdjustmentTarget = nil
+                feedbackHUDModel.verticalAdjustmentValue = nil
                 systemControlsController.endVolumeAdjustment(cooldown: 0)
                 dismissDanmakuToggleFeedback()
                 seekPreviewModel.endScrub()
@@ -1039,8 +1079,8 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
         guard let task = volumeHUDDismissTask else { return }
         task.cancel()
         volumeHUDDismissTask = nil
-        verticalAdjustmentTarget = nil
-        verticalAdjustmentValue = nil
+        feedbackHUDModel.verticalAdjustmentTarget = nil
+        feedbackHUDModel.verticalAdjustmentValue = nil
     }
     private func handleSurfaceSingleTap() {
         clearReleasedVolumeHUD()
@@ -1061,17 +1101,17 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     private func presentDanmakuToggleFeedback(isEnabled: Bool) {
         danmakuToggleFeedbackDismissTask?.cancel()
         if reduceMotion {
-            danmakuToggleFeedbackEnabled = isEnabled
+            feedbackHUDModel.danmakuToggleFeedbackEnabled = isEnabled
         } else {
-            withAnimation(.easeOut(duration: 0.14)) { danmakuToggleFeedbackEnabled = isEnabled }
+            withAnimation(.easeOut(duration: 0.14)) { feedbackHUDModel.danmakuToggleFeedbackEnabled = isEnabled }
         }
         danmakuToggleFeedbackDismissTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
             if reduceMotion {
-                danmakuToggleFeedbackEnabled = nil
+                feedbackHUDModel.danmakuToggleFeedbackEnabled = nil
             } else {
-                withAnimation(.easeIn(duration: 0.16)) { danmakuToggleFeedbackEnabled = nil }
+                withAnimation(.easeIn(duration: 0.16)) { feedbackHUDModel.danmakuToggleFeedbackEnabled = nil }
             }
         }
     }
@@ -1079,7 +1119,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     private func dismissDanmakuToggleFeedback() {
         danmakuToggleFeedbackDismissTask?.cancel()
         danmakuToggleFeedbackDismissTask = nil
-        danmakuToggleFeedbackEnabled = nil
+        feedbackHUDModel.danmakuToggleFeedbackEnabled = nil
     }
 }
 
@@ -1426,7 +1466,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                     verticalLevelTracker = PlayerLevelTracker(
                         start: Double(initialValue), sensitivity: trackerSensitivity)
                     verticalSlideDetents = PlayerSlideDetents(origin: Double(initialValue))
-                    PlayerSurfaceVerticalDetentHaptics.prepare()
+                    PlayerSlideDetentHaptics.prepare()
                     panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: false)
                     parent.onVerticalAdjustmentBegan(target, initialValue)
                 case .fullscreenToggle:
@@ -1469,7 +1509,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 if var detents = verticalSlideDetents {
                     let event = detents.update(progress: nextDouble)
                     verticalSlideDetents = detents
-                    PlayerSurfaceVerticalDetentHaptics.play(event)
+                    PlayerSlideDetentHaptics.play(event)
                 }
                 panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: true)
                 parent.onVerticalAdjustmentChanged(target, Float(nextDouble))

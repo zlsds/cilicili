@@ -451,11 +451,6 @@ struct NativeFeedRefreshControlTrigger: UIViewRepresentable {
                     x: scrollView.contentOffset.x,
                     y: HomeNativeRefreshLayout.targetOffsetY(restingTopOffsetY: restingTopOffsetY))
                 scrollView.setContentOffset(targetOffset, animated: true)
-                try? await Task.sleep(for: .milliseconds(320))
-                guard !Task.isCancelled else {
-                    refreshControl.endRefreshing()
-                    return
-                }
                 await action()
                 refreshControl.endRefreshing()
             }

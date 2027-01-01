@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import Combine
 import Foundation
+import os
 import OSLog
 import SwiftUI
 import UIKit
@@ -1010,6 +1011,13 @@ enum PlayerMetricsLog {
             PlayerPerformanceCopyTextFormatter.redactedDiagnosticText($0)
         }
         PlayerPerformanceStore.shared.record(event, metricsID: metricsID, title: title, message: safeEnrichedMessage)
+        #if DEBUG
+            if event == .firstFrame {
+                startupTraceIDs[metricsID] = nil
+                startupTraceOrder.removeAll { $0 == metricsID }
+            }
+        #endif
+        guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else { return }
         let safeTitle = title.map {
             PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(shortTitle($0))
         }
@@ -1020,19 +1028,17 @@ enum PlayerMetricsLog {
             safeEnrichedMessage.map { "message=\($0)" }, ]
         #if DEBUG
             diagnosticFields.insert(traceField, at: 2)
-            if event == .firstFrame {
-                startupTraceIDs[metricsID] = nil
-                startupTraceOrder.removeAll { $0 == metricsID }
-            }
         #endif
         diagnosticRedacted(diagnosticFields.compactMap { $0 }.joined(separator: " "))
     }
     nonisolated static func diagnostic(_ message: String) {
+        guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else { return }
         diagnosticRedacted(PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message))
     }
     nonisolated private static func diagnosticRedacted(_ alreadyRedactedMessage: String) {
+        guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else { return }
         let line = "\(PlayerDiagnosticsTimestampFormatter.iso8601UTCString()) \(alreadyRedactedMessage)"
-        Task.detached(priority: .utility) { await PlayerDiagnosticsFileWriter.shared.enqueue(line) }
+        PlayerDiagnosticsFileWriter.shared.enqueueCoalesced(line)
     }
     nonisolated static func elapsedMilliseconds(since start: CFTimeInterval) -> Double {
         (CACurrentMediaTime() - start) * 1000
@@ -1107,11 +1113,16 @@ actor PlayerDiagnosticsFileWriter {
     static let shared = PlayerDiagnosticsFileWriter()
     nonisolated static let defaultFlushDelayNanoseconds: UInt64 = 3_000_000_000
     nonisolated static let defaultMaximumPendingLineCount = 96
+    private struct CoalescedBufferState {
+        var lines: [String] = []
+        var drainScheduled = false
+    }
     private let fileName: String
     private let directoryURLOverride: URL?
     private let flushDelayNanoseconds: UInt64
     private let maximumPendingLineCount: Int
     private let trimCheckByteInterval = 64 * 1024
+    private nonisolated let coalescedBuffer = OSAllocatedUnfairLock(initialState: CoalescedBufferState())
     private var pendingLines: [String] = []
     private var flushTask: Task<Void, Never>?
     private var bytesWrittenSinceLastTrimCheck = 0
@@ -1127,6 +1138,48 @@ actor PlayerDiagnosticsFileWriter {
         self.maximumPendingLineCount = max(1, maximumPendingLineCount)
     }
     var pendingLineCount: Int { pendingLines.count }
+    nonisolated func enqueueCoalesced(_ line: String) {
+        let shouldScheduleDrain = coalescedBuffer.withLock { state -> Bool in
+            state.lines.append(line)
+            if state.drainScheduled { return false }
+            state.drainScheduled = true
+            return true
+        }
+        guard shouldScheduleDrain else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            await self?.drainCoalescedBuffer()
+        }
+    }
+    private func drainCoalescedBuffer() {
+        while true {
+            let batch = coalescedBuffer.withLock { state -> [String] in
+                if state.lines.isEmpty {
+                    state.drainScheduled = false
+                    return []
+                }
+                let drained = state.lines
+                state.lines.removeAll(keepingCapacity: true)
+                return drained
+            }
+            guard !batch.isEmpty else { return }
+            enqueueBatch(batch)
+        }
+    }
+    private func enqueueBatch(_ lines: [String]) {
+        pendingLines.append(contentsOf: lines)
+        if pendingLines.count >= maximumPendingLineCount {
+            flushTask?.cancel()
+            flushTask = nil
+            flush()
+            return
+        }
+        guard flushTask == nil else { return }
+        let delay = flushDelayNanoseconds
+        flushTask = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            if !Task.isCancelled { await self?.flush() }
+        }
+    }
     func enqueue(_ line: String) {
         pendingLines.append(line)
         if pendingLines.count >= maximumPendingLineCount {
@@ -1142,6 +1195,13 @@ actor PlayerDiagnosticsFileWriter {
         }
     }
     func flushNow() {
+        let remaining = coalescedBuffer.withLock { state -> [String] in
+            let drained = state.lines
+            state.lines.removeAll(keepingCapacity: true)
+            state.drainScheduled = false
+            return drained
+        }
+        if !remaining.isEmpty { pendingLines.append(contentsOf: remaining) }
         flushTask?.cancel()
         flushTask = nil
         flush()
@@ -1783,9 +1843,32 @@ enum PlayerPerformanceCopyTextFormatter {
     var hasPendingPersistenceForTesting: Bool { hasPendingPersistence }
     private var performanceCopyLogTasks: [String: Task<Void, Never>] = [:]
     private var lastPerformanceCopyLogSignatures: [String: String] = [:]
-    private var isOverlayEnabled: Bool {
-        UserDefaults.standard.bool(forKey: Self.performanceOverlayEnabledKey)
+    private struct DiagnosticsFlagsCache {
+        var overlayEnabled: Bool
+        var activeObserverCount: Int
     }
+    private nonisolated static let diagnosticsFlagsCache: OSAllocatedUnfairLock<DiagnosticsFlagsCache> = {
+        let initial = UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
+        let lock = OSAllocatedUnfairLock(initialState: DiagnosticsFlagsCache(overlayEnabled: initial, activeObserverCount: 0))
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+        ) { _ in
+            let next = UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
+            lock.withLock { $0.overlayEnabled = next }
+        }
+        return lock
+    }()
+    nonisolated static var isOverlayEnabledCached: Bool {
+        diagnosticsFlagsCache.withLock { $0.overlayEnabled }
+    }
+    nonisolated static var isDiagnosticsFileLoggingEnabled: Bool {
+        #if DEBUG
+            return true
+        #else
+            return diagnosticsFlagsCache.withLock { $0.overlayEnabled || $0.activeObserverCount > 0 }
+        #endif
+    }
+    private var isOverlayEnabled: Bool { Self.isOverlayEnabledCached }
     private var shouldPersistSessions: Bool { isOverlayEnabled || activeObserverCount > 0 }
     private var shouldPublishObjectWillChange: Bool { isOverlayEnabled || activeObserverCount > 0 }
     private init() {
@@ -1793,10 +1876,14 @@ enum PlayerPerformanceCopyTextFormatter {
     }
     func beginDiagnosticsObservation() {
         activeObserverCount += 1
+        let count = activeObserverCount
+        Self.diagnosticsFlagsCache.withLock { $0.activeObserverCount = count }
         loadPersistedSessionsIfNeeded()
     }
     func endDiagnosticsObservation() {
         activeObserverCount = max(0, activeObserverCount - 1)
+        let count = activeObserverCount
+        Self.diagnosticsFlagsCache.withLock { $0.activeObserverCount = count }
     }
     func record(_ kind: PlayerPerformanceEvent.Kind, metricsID: String, title: String? = nil, message: String? = nil) {
         if shouldPublishObjectWillChange { objectWillChange.send() }

@@ -27,19 +27,6 @@
 		};
 /* End PBXContainerItemProxy section */
 
-/* Begin PBXCopyFilesBuildPhase section */
-		2CAB4F7EF14C4D4F92A6A43D /* Embed Frameworks */ = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			dstPath = "";
-			dstSubfolderSpec = 10;
-			files = (
-			);
-			name = "Embed Frameworks";
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-/* End PBXCopyFilesBuildPhase section */
-
 /* Begin PBXFileReference section */
 		7FB932AC2FA5009100F93779 /* bili.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = bili.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		7FB940012FA9000000F93779 /* biliTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = biliTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -99,7 +86,6 @@
 				7FB940002FA9000000F93779 /* biliTests */,
 				A11C0DE10000000000000002 /* biliUITests */,
 				7FB932AD2FA5009100F93779 /* Products */,
-				7FB933B02FA6588C00F93779 /* Recovered References */,
 			);
 			sourceTree = "<group>";
 		};
@@ -113,13 +99,6 @@
 			name = Products;
 			sourceTree = "<group>";
 		};
-		7FB933B02FA6588C00F93779 /* Recovered References */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			name = "Recovered References";
-			sourceTree = "<group>";
-		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -129,7 +108,6 @@
 			buildPhases = (
 				7FB932A82FA5009100F93779 /* Sources */,
 				7FB932A92FA5009100F93779 /* Frameworks */,
-				2CAB4F7EF14C4D4F92A6A43D /* Embed Frameworks */,
 				7FB932AA2FA5009100F93779 /* Resources */,
 			);
 			buildRules = (
@@ -430,7 +408,7 @@
 				ASSETCATALOG_COMPILER_OPTIMIZATION = space;
 				CILICILI_DISABLE_UPSTREAM_UPDATES = YES;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 1185;
+				CURRENT_PROJECT_VERSION = 1186;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_PREVIEWS = YES;
 				FRAMEWORK_SEARCH_PATHS = "$(inherited)";
@@ -464,8 +442,8 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_OPTIMIZATION = space;
 				CILICILI_DISABLE_UPSTREAM_UPDATES = YES;
-				CURRENT_PROJECT_VERSION = 1185;
-				ENABLE_PREVIEWS = YES;
+				CURRENT_PROJECT_VERSION = 1186;
+				ENABLE_PREVIEWS = NO;
 				FRAMEWORK_SEARCH_PATHS = "$(inherited)";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Config/bili-Info.plist";
@@ -492,7 +470,7 @@
 				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1185;
+				CURRENT_PROJECT_VERSION = 1186;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -521,7 +499,7 @@
 				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1185;
+				CURRENT_PROJECT_VERSION = 1186;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -548,7 +526,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1185;
+				CURRENT_PROJECT_VERSION = 1186;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
 				MARKETING_VERSION = 2.2.3;
@@ -568,7 +546,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1185;
+				CURRENT_PROJECT_VERSION = 1186;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.1;
 				MARKETING_VERSION = 2.2.3;

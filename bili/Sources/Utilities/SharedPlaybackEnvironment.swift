@@ -308,16 +308,19 @@ final class NetworkPathSnapshot: @unchecked Sendable {
             #if DEBUG
                 cachedDiagnosticsFlags = (isConstrained, isExpensive)
             #endif
+            let hasObservedInitialPath = cachedInterfaceNames != nil
             let recoveredFromUnsatisfied =
                 ((previousPrimaryUnavailable == true) || (previousPathStatus == "requiresConnection"))
                 && (path.status == .satisfied)
             let interfacesChanged =
-                path.status == .satisfied && cachedInterfaceNames != nil && cachedInterfaceNames != interfaceNames
+                path.status == .satisfied && hasObservedInitialPath && cachedInterfaceNames != interfaceNames
             let flagsChanged =
                 (cachedIsExpensive != nil && cachedIsExpensive != isExpensive)
                 || (cachedIsConstrained != nil && cachedIsConstrained != isConstrained)
+            let classChanged = hasObservedInitialPath && cachedClass != .unknown && cachedClass != value
+            let cellularChanged = hasObservedInitialPath && cachedClass != .unknown && cachedUsesCellular != usesCellular
             let didChange =
-                cachedClass != value || cachedUsesCellular != usesCellular || interfacesChanged || flagsChanged
+                classChanged || cellularChanged || interfacesChanged || flagsChanged
                 || recoveredFromUnsatisfied
             cachedClass = value
             cachedUsesCellular = usesCellular

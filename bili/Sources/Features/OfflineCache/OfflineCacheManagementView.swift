@@ -304,7 +304,7 @@ struct OfflineCacheManagementView: View {
     @ViewBuilder
     private func multiPartGroupRow(_ group: OfflineVideoGroup) -> some View {
         let isExpanded = expandedGroupBVIDs.contains(group.bvid)
-        let leadCoverURL = group.primaryEntry.flatMap { store.localCoverURL(for: $0) }
+        let leadCoverURL = group.primaryEntry.flatMap { store.expectedCoverURL(for: $0) }
         Button {
             Haptics.light()
             if isExpanded {
@@ -366,7 +366,7 @@ struct OfflineCacheManagementView: View {
     }
 
     private func completedEntryRow(_ entry: OfflineVideoEntry, isIndented: Bool) -> some View {
-        let coverURL = store.localCoverURL(for: entry)
+        let coverURL = store.expectedCoverURL(for: entry)
         return Button {
             Haptics.light()
             openOfflineVideo(entry)

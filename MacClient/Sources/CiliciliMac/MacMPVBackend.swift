@@ -1105,14 +1105,14 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let nonref:MPVNonrefDebugSnapshot
         let startupMediaSnapshot:[String:String]?
     }
-    func readControls(expected:UUID,includeStartupMediaSnapshot:Bool=false,callback:@escaping @Sendable(UUID,Controls?)->Void){
+    func readControls(expected:UUID,includeDiagnostics:Bool=false,includeStartupMediaSnapshot:Bool=false,callback:@escaping @Sendable(UUID,Controls?)->Void){
         queue.async{[self] in
             guard generation==expected,let handle else{callback(expected,nil);return}
             func number(_ key:String)->Double?{var value:Double=0;return mpv_get_property(handle,key,MPV_FORMAT_DOUBLE,&value)>=0 && value.isFinite ? value:nil}
             func integer(_ key:String)->Int64?{var value:Int64=0;return mpv_get_property(handle,key,MPV_FORMAT_INT64,&value)>=0 ? value:nil}
             func flag(_ key:String)->Bool?{var value:Int32=0;return mpv_get_property(handle,key,MPV_FORMAT_FLAG,&value)>=0 ? value != 0:nil}
-            let avsyncMs=number("avsync").map{$0*1000}
-            let hwdec=stringProperty(handle,"hwdec-current")
+            let avsyncMs = includeDiagnostics ? number("avsync").map{$0*1000} : nil
+            let hwdec = includeDiagnostics ? stringProperty(handle,"hwdec-current") : nil
             var startupMediaSnapshot:[String:String]?
             // No additional control poll: the caller permits this one-time
             // property snapshot only after qualifying the actual drawable.
@@ -1127,10 +1127,17 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             callback(expected,.init(
                 position:number("time-pos"),duration:number("duration"),speed:number("speed"),volume:number("volume"),paused:flag("pause"),muted:flag("mute"),
-                voDrop:integer("frame-drop-count"),decDrop:integer("decoder-frame-drop-count"),pausedForCache:flag("paused-for-cache"),
-                cacheBuffering:number("cache-buffering-state"),cacheDuration:number("demuxer-cache-duration"),
-                avsyncMs:avsyncMs,containerFps:number("container-fps"),estimatedVfFps:number("estimated-vf-fps"),hwdecCurrent:hwdec,
-                nonref:MPVNativeSpeedABI.nonrefDebugState(handle),startupMediaSnapshot:startupMediaSnapshot))
+                voDrop:includeDiagnostics ? integer("frame-drop-count") : nil,
+                decDrop:includeDiagnostics ? integer("decoder-frame-drop-count") : nil,
+                pausedForCache:flag("paused-for-cache"),
+                cacheBuffering:includeDiagnostics ? number("cache-buffering-state") : nil,
+                cacheDuration:includeDiagnostics ? number("demuxer-cache-duration") : nil,
+                avsyncMs:avsyncMs,
+                containerFps:includeDiagnostics ? number("container-fps") : nil,
+                estimatedVfFps:includeDiagnostics ? number("estimated-vf-fps") : nil,
+                hwdecCurrent:hwdec,
+                nonref:includeDiagnostics ? MPVNativeSpeedABI.nonrefDebugState(handle) : .unsupportedStockLibmpv,
+                startupMediaSnapshot:startupMediaSnapshot))
         }
     }
     func stop(onStopped:(@Sendable ()->Void)?=nil){queue.async{[self] in destroy();onStopped?()}}

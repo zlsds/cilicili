@@ -117,7 +117,13 @@ final class VideoSurfaceContainerView: UIView {
     var onBoundsChange: (() -> Void)?
     var disablesImplicitLayoutAnimations = false
     private weak var playerViewModel: PlayerStateViewModel?
-    private let nativeSurfaceGestureController = NativePlayerSurfaceGestureController()
+    private var nativeSurfaceGestureController: NativePlayerSurfaceGestureController?
+    private func makeOrGetNativeSurfaceGestureController() -> NativePlayerSurfaceGestureController {
+        if let existing = nativeSurfaceGestureController { return existing }
+        let created = NativePlayerSurfaceGestureController()
+        nativeSurfaceGestureController = created
+        return created
+    }
     private(set) var prefersNativePlaybackControls = true
     private var showsSystemPlaybackControls = false
     private var enablesNativeSurfaceGestures = true
@@ -138,7 +144,9 @@ final class VideoSurfaceContainerView: UIView {
     private var deferredBoundSurfaceLayoutRefreshTask: Task<Void, Never>?
     #if DEBUG
         private(set) var debugBoundSurfaceLayoutRefreshCount = 0
-        var debugNativeSurfaceGestureController: NativePlayerSurfaceGestureController { nativeSurfaceGestureController }
+        var debugNativeSurfaceGestureController: NativePlayerSurfaceGestureController {
+            makeOrGetNativeSurfaceGestureController()
+        }
     #endif
     private static let coordinatedSurfaceLayoutRefreshDelays: [UInt64] = [
         0, 80_000_000, 180_000_000, 320_000_000, 520_000_000, ]
@@ -364,7 +372,7 @@ final class VideoSurfaceContainerView: UIView {
             installNativePlayerViewControllerIfPossible()
             configureNativeSurfaceGestures()
         } else {
-            nativeSurfaceGestureController.detach()
+            nativeSurfaceGestureController?.detach()
             removeNativePlayerViewController()
         }
     }
@@ -602,14 +610,15 @@ final class VideoSurfaceContainerView: UIView {
         guard isNativePlaybackControllerEnabled, enablesNativeSurfaceGestures, let playerViewModel,
             !playerViewModel.isTerminated else {
             setSystemPlaybackControlsSuppressedByGesture(false, hidesNativeTransportControls: false)
-            nativeSurfaceGestureController.detach()
+            nativeSurfaceGestureController?.detach()
             return }
-        nativeSurfaceGestureController.onCustomGestureSuppressionChanged = {
+        let controller = makeOrGetNativeSurfaceGestureController()
+        controller.onCustomGestureSuppressionChanged = {
             [weak self] isSuppressed, hidesNativeTransportControls in
             self?.setSystemPlaybackControlsSuppressedByGesture(
                 isSuppressed, hidesNativeTransportControls: hidesNativeTransportControls)
         }
-        nativeSurfaceGestureController.attach(to: nativePlayerViewController, viewModel: playerViewModel)
+        controller.attach(to: nativePlayerViewController, viewModel: playerViewModel)
     }
     private func installNativePlayerViewControllerIfPossible() {
         guard isNativePlaybackControllerEnabled, playerViewModel?.isNativeFullScreenPresented != true,

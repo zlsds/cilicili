@@ -939,45 +939,113 @@ enum CompactDynamicImageDisplayItems {
 #if os(macOS)
 /// AppKit presentation only. Use the same URL/cache/headers as the mobile image loader
 /// rather than AsyncImage's implicit session. Never retain account credentials.
+private actor MacPublicImageInFlight {
+    private var tasks: [String: Task<CGImage, Error>] = [:]
+
+    func run(key: String, operation: @escaping @Sendable () async throws -> CGImage) async throws -> CGImage {
+        if let existing = tasks[key] {
+            return try await existing.value
+        }
+        let task = Task<CGImage, Error> {
+            try await operation()
+        }
+        tasks[key] = task
+        defer { tasks[key] = nil }
+        return try await task.value
+    }
+}
+
 enum MacPublicImageStore {
-    private static let cache = URLCache(memoryCapacity: SharedBiliImageTransport.desktopMemoryCapacity,
-        diskCapacity: 0, directory: nil)
+    private static let cacheDirectory: URL? = {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("CiliciliMacImageCache", isDirectory: true)
+    }()
+    private static let cache = URLCache(
+        memoryCapacity: SharedBiliImageTransport.desktopMemoryCapacity,
+        diskCapacity: 128 * 1024 * 1024,
+        directory: cacheDirectory
+    )
+    private static let decodedCache: NSCache<NSString, CGImage> = {
+        let store = NSCache<NSString, CGImage>()
+        store.totalCostLimit = 128 * 1024 * 1024
+        store.countLimit = 400
+        return store
+    }()
+    private static let inFlight = MacPublicImageInFlight()
     static let session = URLSession(configuration: SharedBiliImageTransport.configuration(cache: cache))
     static func cacheUsage() -> (memoryBytes: Int, diskBytes: Int) {
         (cache.currentMemoryUsage, cache.currentDiskUsage)
     }
     /// Current visible bitmaps and tasks retain their own ownership, and a new
     /// authorized image response may populate this cache again after clearing.
-    static func clearCache() { cache.removeAllCachedResponses() }
+    static func clearCache() {
+        decodedCache.removeAllObjects()
+        cache.removeAllCachedResponses()
+    }
+    private static func decodedCacheKey(url: URL, limit: Int) -> NSString {
+        "\(url.absoluteString)|\(limit)" as NSString
+    }
+    static func cachedImage(at url: URL?, limit: Int) -> CGImage? {
+        guard let url else { return nil }
+        return decodedCache.object(forKey: decodedCacheKey(url: url, limit: limit))
+    }
+    private static func bitmapByteCost(_ image: CGImage) -> Int {
+        max(1, image.bytesPerRow * image.height)
+    }
     static func image(at url:URL,limit:Int,strictPublicAvatar:Bool=false) async throws -> CGImage {
         guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
             throw URLError(.unsupportedURL)
         }
         if strictPublicAvatar,!SharedBiliImageTransport.isEligibleAvatarURL(url){throw URLError(.unsupportedURL)}
-        let (data,response)=try await session.data(from:url,
-            delegate:strictPublicAvatar ? MacPublicAvatarRedirectFence.shared : nil)
-        try Task.checkCancellation()
-        if strictPublicAvatar, response.url.map(SharedBiliImageTransport.isEligibleAvatarURL) != true{
-            throw URLError(.unsupportedURL)
+        let cacheKey = decodedCacheKey(url: url, limit: limit)
+        if let cached = decodedCache.object(forKey: cacheKey) {
+            return cached
         }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-            let source = CGImageSourceCreateWithData(data as CFData, nil),
-            let result = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: limit] as CFDictionary) else { throw URLError(.cannotDecodeContentData) }
-        return result
+        let coalescingKey = "\(cacheKey)|\(strictPublicAvatar ? 1 : 0)"
+        let decoded = try await inFlight.run(key: coalescingKey) {
+            let (data, response) = try await session.data(
+                from: url,
+                delegate: strictPublicAvatar ? MacPublicAvatarRedirectFence.shared : nil
+            )
+            try Task.checkCancellation()
+            if strictPublicAvatar, response.url.map(SharedBiliImageTransport.isEligibleAvatarURL) != true {
+                throw URLError(.unsupportedURL)
+            }
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let result = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                      kCGImageSourceCreateThumbnailFromImageAlways: true,
+                      kCGImageSourceCreateThumbnailWithTransform: true,
+                      kCGImageSourceShouldCacheImmediately: true,
+                      kCGImageSourceThumbnailMaxPixelSize: limit
+                  ] as CFDictionary)
+            else { throw URLError(.cannotDecodeContentData) }
+            return result
+        }
+        decodedCache.setObject(decoded, forKey: cacheKey, cost: bitmapByteCost(decoded))
+        return decoded
     }
     static func fullImage(at url: URL) async throws -> CGImage {
         guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
             throw URLError(.unsupportedURL)
         }
-        let (data, response) = try await session.data(from: url)
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let result = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else { throw URLError(.cannotDecodeContentData) }
-        return result
+        let cacheKey = decodedCacheKey(url: url, limit: 0)
+        if let cached = decodedCache.object(forKey: cacheKey) {
+            return cached
+        }
+        let decoded = try await inFlight.run(key: "\(cacheKey)|full") {
+            let (data, response) = try await session.data(from: url)
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let result = CGImageSourceCreateImageAtIndex(source, 0, [
+                      kCGImageSourceShouldCacheImmediately: true
+                  ] as CFDictionary)
+            else { throw URLError(.cannotDecodeContentData) }
+            return result
+        }
+        decodedCache.setObject(decoded, forKey: cacheKey, cost: bitmapByteCost(decoded))
+        return decoded
     }
 }
 
@@ -1005,8 +1073,20 @@ struct MacPublicMediaImage<Content: View>: View {
     private struct Key:Hashable{let url,fallback:URL?;let limit:Int;let strict:Bool}
     var body:some View{
         let key=Key(url:url,fallback:fallback,limit:pixelLimit,strict:strictPublicAvatar)
+        let syncCached: CGImage? = MacPublicImageStore.cachedImage(at: url, limit: pixelLimit)
+            ?? MacPublicImageStore.cachedImage(at: fallback, limit: pixelLimit)
+        let activePhase: AsyncImagePhase = {
+            if let syncCached { return .success(Image(decorative: syncCached, scale: 1)) }
+            return presentedKey == key ? phase : .empty
+        }()
         // Stable non-empty loader host, even when a caller's placeholder is EmptyView.
-        ZStack{content(presentedKey==key ? phase:.empty)}.task(id:key){
+        ZStack{content(activePhase)}.task(id:key){
+            if let syncCached {
+                presentedKey = key
+                loadedKey = key
+                phase = .success(Image(decorative: syncCached, scale: 1))
+                return
+            }
             guard loadedKey != key || presentedKey != key else{return}
             presentedKey=key;phase = .empty
             do {

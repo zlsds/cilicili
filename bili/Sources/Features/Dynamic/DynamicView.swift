@@ -257,20 +257,6 @@ struct DynamicContentRoot: View {
         .duoCoverFullWidthContainer()
         .oledPureBlackBackground(fallback: feedBackgroundColor)
         .contentMargins(.top, 0, for: .scrollContent)
-        .safeAreaInset(edge: .top, spacing: usesRootNavigationToolbar ? 0 : 12) {
-            if !usesRootNavigationToolbar {
-                DynamicTopBar(
-                    titleState: titleState,
-                    pageTitle: activeFeedKind.pageTitle,
-                    hasSelectedUP: selectedUP != nil,
-                    layoutMode: layoutMode,
-                    visibleLayoutModes: sessionStore.isLoggedIn ? visibleLayoutModes : [],
-                    showsUPSearch: sessionStore.isLoggedIn && !sidebarSearchVisible,
-                    onSelectLayoutMode: { libraryStore.setDynamicFeedLayoutMode($0) },
-                    onSetLayoutModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) },
-                    onSearchUP: { showsUPSelector = true })
-            }
-        }
         .toolbarVisibility(
             usesRootNavigationToolbar ? .visible : (isRootTabContent ? .hidden : .visible), for: .navigationBar
         )
@@ -432,55 +418,6 @@ extension View {
 }
 
 // MARK: - Top Bar & Menus
-
-struct DynamicTopBar: View {
-    private static let controlHeight: CGFloat = 44
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject var titleState: FeedChromeTitleState
-    var pageTitle: String = DynamicFeedKind.all.pageTitle
-    var hasSelectedUP = false
-    var layoutMode: DynamicFeedLayoutMode = LibraryStore.defaultDynamicFeedLayoutMode
-    var visibleLayoutModes: [DynamicFeedLayoutMode] = DynamicFeedLayoutMode.defaultOrder
-    var showsUPSearch = false
-    var onSelectLayoutMode: ((DynamicFeedLayoutMode) -> Void)?
-    var onSetLayoutModeVisible: ((DynamicFeedLayoutMode, Bool) -> Void)?
-    var onSearchUP: (() -> Void)?
-    var body: some View {
-        let titleProgress = DynamicTitleScrollPolicy.effectiveTitleProgress(
-            rawProgress: titleState.progress, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-            hasSelectedUP: hasSelectedUP)
-        HStack(spacing: 10) {
-            if titleProgress <= 0.9 {
-                Text(pageTitle).appTypography(.pageTitle, fallback: .largeTitle.bold()).foregroundStyle(
-                    .primary
-                ).lineLimit(1).minimumScaleFactor(0.75).fixedSize(horizontal: true, vertical: false).offset(
-                    y: reduceMotion ? 0 : -titleProgress * FeedChromeTitleState.slideDistance
-                ).opacity(1 - titleProgress).accessibilityIdentifier("dynamic.feed.title").accessibilityAddTraits(
-                    .isHeader
-                ).allowsHitTesting(false)
-            }
-            Spacer(minLength: 8)
-            if let onSelectLayoutMode, visibleLayoutModes.count > 1 {
-                DynamicLayoutModeMenu(
-                    layoutMode: layoutMode, visibleModes: visibleLayoutModes, usesGlassCircle: true,
-                    onSelect: onSelectLayoutMode, onSetModeVisible: onSetLayoutModeVisible)
-            }
-            if showsUPSearch, let onSearchUP {
-                Button {
-                    Haptics.light()
-                    onSearchUP()
-                } label: {
-                    Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
-                }
-                .tint(.primary)
-                .foregroundStyle(.primary)
-                .biliGlassEffect(interactive: true, in: Circle())
-                .accessibilityLabel("搜索已关注 UP 主")
-                .accessibilityIdentifier("dynamic.up.search")
-            }
-        }.padding(.horizontal, 16).frame(height: Self.controlHeight).frame(maxWidth: .infinity)
-    }
-}
 
 private struct DynamicLayoutModeMenu: View {
     let layoutMode: DynamicFeedLayoutMode

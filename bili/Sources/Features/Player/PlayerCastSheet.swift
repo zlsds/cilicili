@@ -903,7 +903,7 @@ private struct PlayerCastElasticSlider: View {
 struct PlayerCastOverlayButton: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
     @Environment(\.appThemeTintColor) private var appTintColor
-    @ObservedObject private var castManager = DLNACastSessionManager.shared
+    @State private var isActive = DLNACastSessionManager.shared.isAnyCastActive
     var diameter: CGFloat? = nil
     var isDisabled = false
     let action: () -> Void
@@ -922,7 +922,6 @@ struct PlayerCastOverlayButton: View {
     }
 
     var body: some View {
-        let isActive = castManager.isAnyCastActive
         let hitInset = max((44 - resolvedDiameter) / 2, 0)
         Button {
             Haptics.light()
@@ -969,6 +968,14 @@ struct PlayerCastOverlayButton: View {
         .accessibilityHint("轻点打开投屏控台，支持隔空播放与局域网设备")
         .accessibilityValue(isActive ? "已连接" : "未连接")
         .accessibilityIdentifier("ui.player.cast.button")
+        .onReceive(
+            DLNACastSessionManager.shared.$activeDevice
+                .combineLatest(DLNACastSessionManager.shared.$airPlayRouteName)
+                .map { device, airPlayRoute in device != nil || airPlayRoute != nil }
+                .removeDuplicates()
+        ) { nextIsActive in
+            if isActive != nextIsActive { isActive = nextIsActive }
+        }
     }
 }
 
@@ -997,14 +1004,6 @@ struct PlayerCastMediaRequest {
     let ensureAirPlayDirectStream: ((_ preferredQuality: Int?) async -> String?)?
     let switchAirPlayQuality: ((_ preferredQuality: Int) async throws -> BiliAPIClient.CastResolvedMedia)?
     let onHostCastExitNotice: ((String) -> Void)?
-
-    var metadataSubtitle: String {
-        PlayerCastConsolePolicy.formattedMetadataSubtitle(
-            authorName: authorName,
-            qualityTitle: qualityTitle,
-            isLive: isLive
-        )
-    }
 
     var activeCastMetadata: DLNAActiveCastMedia {
         DLNAActiveCastMedia(

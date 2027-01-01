@@ -513,7 +513,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
     private var offset = ""
     private var hasMore = true
     private var seenCursors = Set<String>()
-    private var topUploaderStripTask: Task<Void, Never>?
     var isLoggedIn: Bool { sessionStore.isLoggedIn }
     var hasMoreItems: Bool { hasMore }
     init(
@@ -531,7 +530,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
         accountIdentity = sessionStore.accountCacheIdentityKey(
             for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled)
     }
-    deinit { topUploaderStripTask?.cancel() }
     func setPageActive(_ isActive: Bool) {
         resourcePrefetchCoordinator.setPageActive(isActive)
     }
@@ -548,8 +546,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
     func removeVisiblePlayback(_ item:DynamicFeedItem){resourcePrefetchCoordinator.removeVisiblePlayback(item)}
     func prepareLoggedOutState() {
         requestGeneration &+= 1
-        topUploaderStripTask?.cancel()
-        topUploaderStripTask = nil
         rawItems = []
         resourcePrefetchCoordinator.replacePlaybackFeedRoot("")
         seenCursors = []
@@ -558,8 +554,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
     }
     func cancelInFlightRequests() {
         requestGeneration &+= 1
-        topUploaderStripTask?.cancel()
-        topUploaderStripTask = nil
     }
     func loadInitialPage() async throws -> [DynamicFeedItem] {
         resetPagination()
@@ -662,19 +656,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
     func filteredCurrentItems() -> [DynamicFeedItem] {
         contentFilter.filtered(rawItems.filter { feedKind.includes($0) })
     }
-    func refreshTopUploaderStripItems(setItems: @escaping ([DynamicTopUploaderStripItem]) -> Void) {
-        let generation = requestGeneration
-        topUploaderStripTask?.cancel()
-        topUploaderStripTask = Task { [weak self, api] in
-            let portal = try? await api.fetchDynamicPortal()
-            guard !Task.isCancelled else { return }
-            let items = Self.makeTopUploaderStripItems(portal: portal, limit: 10)
-            await MainActor.run {
-                guard let self, !Task.isCancelled, (try? self.validate(generation)) != nil else { return }
-                setItems(items)
-            }
-        }
-    }
     private func resetPagination() {
         requestGeneration &+= 1
         offset = ""
@@ -721,25 +702,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
         if !visible.isEmpty { StageOneBaselineMetricsStore.shared.markDynamicFirstData() }
         return visible
     }
-    private nonisolated static func makeTopUploaderStripItems(portal: DynamicPortalData?, limit: Int)
-        -> [DynamicTopUploaderStripItem]
-    {
-        var items: [DynamicTopUploaderStripItem] = []
-        var usedMIDs = Set<Int>()
-        for liveUser in portal?.liveUsers?.items ?? [] {
-            let owner = liveUser.owner
-            guard owner.mid <= 0 || usedMIDs.insert(owner.mid).inserted else { continue }
-            items.append(DynamicTopUploaderStripItem(owner: owner, liveRoom: liveUser.liveRoom))
-            if items.count >= limit { return items }
-        }
-        for upItem in portal?.upList?.items ?? [] {
-            let owner = upItem.owner
-            guard owner.mid > 0, usedMIDs.insert(owner.mid).inserted else { continue }
-            items.append(DynamicTopUploaderStripItem(owner: owner, liveRoom: nil))
-            if items.count >= limit { break }
-        }
-        return items
-    }
 }
 
 // MARK: - ViewModel & Holder
@@ -756,14 +718,9 @@ private struct DynamicImageLookaheadRequest: Equatable {
     }
     private(set) var cells: [DynamicFeedCellModel] = []
     private(set) var cellStore = DynamicFeedCellStore()
-    @Published private(set) var topUploaderStripItems: [DynamicTopUploaderStripItem] = [] {
-        didSet { topUploaderStripRevision &+= 1 }
-    }
-    @Published private(set) var isTopUploaderStripLoading = false
     @Published private(set) var isRefreshing = false
     @Published var state: LoadingState = .idle
     @Published private(set) var itemsRevision = 0
-    @Published private(set) var topUploaderStripRevision = 0
     private let lifecycleCoordinator: DynamicFeedLifecycleCoordinator
     private var filterCancellable: AnyCancellable?
     private var loadRequestRevision = 0
@@ -953,8 +910,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
         cellStore.invalidate()
         items = []
         savedScrollOffset = 0
-        topUploaderStripItems = []
-        isTopUploaderStripLoading = false
         state = .idle
     }
     func invalidateAccount() { prepareLoggedOutState() }
@@ -992,24 +947,13 @@ private struct DynamicImageLookaheadRequest: Equatable {
             if requestRevision == loadRequestRevision { cachedInitialRefreshTask = nil }
         }
     }
-    func refreshTopUploaderStrip() {
-        guard feedKind == .all, (query.hostMID ?? 0) <= 0, lifecycleCoordinator.isLoggedIn else { return }
-        isTopUploaderStripLoading = true
-        lifecycleCoordinator.refreshTopUploaderStripItems { [weak self] items in
-            self?.topUploaderStripItems = items
-            self?.isTopUploaderStripLoading = false
-        }
-    }
 }
 
 @MainActor final class DynamicViewModelHolder: ObservableObject {
     @Published var viewModel: DynamicViewModel?
     private(set) var followingListStore: DynamicFollowingListStore?
     private(set) var selectionState = DynamicFeedSelectionCoordinatorState()
-    private var cancellable: AnyCancellable?
     private var followingEntriesCancellable: AnyCancellable?
-    private var snapshotRefreshTask: Task<Void, Never>?
-    private var lastSnapshot: DynamicRenderSnapshot?
     private var viewModels: [DynamicFeedQuery: DynamicViewModel] = [:]
     private var recentHostMIDs: [Int] = []
     private var recentPagerHostMIDs: [Int] = []
@@ -1062,11 +1006,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         activeAPI = api
         activeLibraryStore = libraryStore
         activeSessionStore = sessionStore
-        snapshotRefreshTask?.cancel()
-        snapshotRefreshTask = nil
-        cancellable = nil
         viewModel = nil
-        lastSnapshot = nil
         viewModels.values.forEach { $0.invalidateAccount() }
         viewModels.removeAll()
         recentHostMIDs = []
@@ -1146,9 +1086,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
         authorPrefetchController.noteSelection(
             kind: kind, hostMID: query.hostMID, entries: followingListStore?.entries ?? [])
         viewModel?.cancelInFlightRequests()
-        snapshotRefreshTask?.cancel()
-        snapshotRefreshTask = nil
-        cancellable = nil
         let model =
             viewModels[query]
             ?? DynamicViewModel(
@@ -1207,41 +1144,5 @@ private struct DynamicImageLookaheadRequest: Equatable {
     private func observe(_ viewModel: DynamicViewModel) {
         viewModels[viewModel.query] = viewModel
         self.viewModel = viewModel
-        lastSnapshot = DynamicRenderSnapshot(viewModel)
-        cancellable = viewModel.objectWillChange.sink { [weak self] _ in self?.scheduleSnapshotRefresh(for: viewModel) }
-    }
-    private func scheduleSnapshotRefresh(for viewModel: DynamicViewModel) {
-        guard snapshotRefreshTask == nil else { return }
-        snapshotRefreshTask = Task { @MainActor [weak self, weak viewModel] in
-            try? await Task.sleep(nanoseconds: 16_000_000)
-            guard let self, let viewModel, !Task.isCancelled else { return }
-            self.snapshotRefreshTask = nil
-            let snapshot = DynamicRenderSnapshot(viewModel)
-            guard snapshot != self.lastSnapshot else { return }
-            self.lastSnapshot = snapshot
-            self.objectWillChange.send()
-            self.scheduleAdjacentAuthorPrefetchIfEligible(for: viewModel)
-        }
-    }
-    deinit { snapshotRefreshTask?.cancel() }
-}
-
-private struct DynamicRenderSnapshot: Equatable {
-    let state: LoadingState
-    let hasMoreItems: Bool
-    let topUploaderStripRevision: Int
-    let isTopUploaderStripLoading: Bool
-    let itemCount: Int
-    let firstItemID, lastItemID: String?
-    let itemsRevision: Int
-    init(_ viewModel: DynamicViewModel) {
-        state = viewModel.state
-        hasMoreItems = viewModel.hasMoreItems
-        topUploaderStripRevision = viewModel.topUploaderStripRevision
-        isTopUploaderStripLoading = viewModel.isTopUploaderStripLoading
-        itemCount = viewModel.items.count
-        firstItemID = viewModel.items.first?.id
-        lastItemID = viewModel.items.last?.id
-        itemsRevision = viewModel.itemsRevision
     }
 }

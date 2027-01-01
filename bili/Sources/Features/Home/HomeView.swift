@@ -954,12 +954,6 @@ private struct HomeFloatingRefreshOverlayButton: View {
                 }
                 if !scrollActions.isAtTop {
                     scrollActions.requestScrollToTop(animated: !reduceMotion)
-                    if !reduceMotion {
-                        for _ in 0..<16 {
-                            if scrollActions.isAtTop || Task.isCancelled { break }
-                            try? await Task.sleep(for: .milliseconds(25))
-                        }
-                    }
                 }
                 guard !Task.isCancelled else { return }
                 await viewModel.refreshFromUserPull()

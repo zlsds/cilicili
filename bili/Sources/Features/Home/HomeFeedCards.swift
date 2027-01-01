@@ -237,9 +237,6 @@ struct HomeFeedContentSection: View {
         } else if metrics.mode.isDoubleColumn {
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
                 ForEach(cells) { cell in
-                    if visibleLastSeenMarkerIndex == cell.index {
-                        HomeFeedLastSeenMarkerCard(metrics: metrics, action: actions.onRefreshFromLastSeenMarker)
-                    }
                     HomeFeedDoubleColumnCard(
                         metrics: metrics, cell: cell, isLoadMoreTrigger: false, actions: actions
                     ).equatable()
@@ -261,28 +258,10 @@ struct HomeFeedContentSection: View {
     private var singleColumnBody: some View {
         Group {
             if metrics.singleColumnColumns.count > 1 {
-                if let markerIndex = visibleLastSeenMarkerIndex,
-                    let splitOffset = cells.firstIndex(where: { $0.index == markerIndex })
-                {
-                    let before = Array(cells.prefix(splitOffset))
-                    let after = Array(cells.dropFirst(splitOffset))
-                    VStack(spacing: metrics.singleColumnGridSpacing) {
-                        if !before.isEmpty { singleColumnGrid(cells: before, includesLoadingMore: false) }
-                        HomeFeedLastSeenMarkerCard(metrics: metrics, action: actions.onRefreshFromLastSeenMarker)
-                        if !after.isEmpty || isLoadingMore {
-                            singleColumnGrid(cells: after, includesLoadingMore: isLoadingMore)
-                        }
-                    }
-                } else {
-                    singleColumnGrid(cells: cells, includesLoadingMore: isLoadingMore)
-                }
+                singleColumnGrid(cells: cells, includesLoadingMore: isLoadingMore)
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(cells) { cell in
-                        if visibleLastSeenMarkerIndex == cell.index {
-                            HomeFeedLastSeenMarkerCard(metrics: metrics, action: actions.onRefreshFromLastSeenMarker)
-                                .padding(.vertical, metrics.mode == .borderedSingleColumn ? 6 : 8)
-                        }
                         HomeFeedSingleColumnCard(
                             metrics: metrics, cell: cell, isFirstCell: cell.id == cells.first?.id,
                             isLoadMoreTrigger: false, actions: actions
@@ -555,119 +534,6 @@ private struct HomeFeedLoadMoreRetryFooter: View {
             .accessibilityLabel("更多内容加载失败，点按重试").accessibilityHint(errorMessage)
             .accessibilityIdentifier("home.feed.loadMoreRetry")
             .onAppear { AccessibilityNotification.Announcement("更多内容加载失败，可点按底部按钮重试").post() }
-    }
-}
-
-struct HomeFeedLastSeenMarkerCard: View {
-    @Environment(\.appThemeTintColor) private var appTintColor
-    @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    let metrics: HomeFeedLayoutMetrics
-    let action: () async -> Void
-    var body: some View {
-        Button {
-            Haptics.light()
-            Task { await action() }
-        } label: {
-            switch metrics.mode {
-            case .singleColumn, .borderedSingleColumn:
-                singleColumnPillLabel(usesSystemSecondaryFill: metrics.mode == .singleColumn)
-            case .doubleColumn:
-                VStack(alignment: .leading, spacing: 8) {
-                    coverArtwork(
-                        in: RoundedRectangle(cornerRadius: 15, style: .continuous),
-                        aspectRatio: metrics.coverAspectRatio.ratio
-                    )
-                        .videoCoverSurface(cornerRadius: 15, shadowLevel: .control)
-                    doubleColumnTextStack.padding(.horizontal, 2)
-                }.frame(maxWidth: .infinity, alignment: .topLeading).contentShape(Rectangle())
-            case .borderedDoubleColumn:
-                VStack(alignment: .leading, spacing: 8) {
-                    coverArtwork(
-                        in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16, style: .continuous),
-                        aspectRatio: metrics.coverAspectRatio.ratio
-                    ).videoCardBorderedCover(cornerRadius: 16)
-                    doubleColumnTextStack.padding(.horizontal, 10).padding(.bottom, 10)
-                }.videoCardBorderedSurface(cornerRadius: 16, showsShadow: false, usesGroupedSurface: true).frame(
-                    maxWidth: .infinity, alignment: .topLeading
-                ).contentShape(Rectangle())
-            }
-        }.buttonStyle(HomeLastSeenMarkerButtonStyle()).accessibilityLabel("上次看到这里，轻点获取新推荐")
-    }
-    private func singleColumnPillLabel(usesSystemSecondaryFill: Bool) -> some View {
-        let fill =
-            usesSystemSecondaryFill ? Color(.secondarySystemBackground) : Color(.secondarySystemGroupedBackground)
-        let stacksText = HomeFeedMarkerAndPaginationPolicy.stacksSingleColumnMarkerText(
-            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
-        return HStack(spacing: 12) {
-            if !stacksText { VStack(spacing: 0) { Divider() }.frame(maxWidth: .infinity) }
-            Group {
-                if stacksText {
-                    VStack(spacing: 4) {
-                        Text(HomeFeedMarkerAndPaginationPolicy.doubleColumnCardTitle)
-                            .foregroundStyle(CommentPalette.secondaryMeta).multilineTextAlignment(.center)
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise").font(.caption.weight(.semibold))
-                                .accessibilityHidden(true)
-                            Text(HomeFeedMarkerAndPaginationPolicy.doubleColumnCardSubtitle)
-                        }.foregroundStyle(softBadgeTextColor)
-                    }.frame(maxWidth: .infinity)
-                } else {
-                    HStack(spacing: 6) {
-                        Text(HomeFeedMarkerAndPaginationPolicy.doubleColumnCardTitle)
-                            .foregroundStyle(CommentPalette.secondaryMeta)
-                        Text("·").foregroundStyle(CommentPalette.tertiaryMeta)
-                        HStack(spacing: 3) {
-                            Text("轻点刷新")
-                            Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .semibold))
-                                .accessibilityHidden(true)
-                        }.foregroundStyle(softBadgeTextColor)
-                    }.fixedSize(horizontal: true, vertical: false)
-                }
-            }.appTypography(.homeCardMeta, fallback: .caption).fontWeight(.medium).padding(.horizontal, 15).padding(
-                .vertical, 8
-            ).frame(minHeight: 38).background(fill, in: Capsule()).overlay {
-                Capsule().strokeBorder(
-                    Color(.separator).opacity(colorSchemeContrast == .increased ? 0.5 : 0.22),
-                    lineWidth: colorSchemeContrast == .increased ? 1 : 0.5)
-            }
-            if !stacksText { VStack(spacing: 0) { Divider() }.frame(maxWidth: .infinity) }
-        }.frame(minHeight: 44).frame(maxWidth: .infinity).contentShape(Rectangle())
-    }
-    private var doubleColumnTextStack: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            StableVideoTitleText(HomeFeedMarkerAndPaginationPolicy.doubleColumnCardTitle, style: .homeCompact).frame(
-                minHeight: StableVideoTitleText.minimumTwoLineHeight(
-                    for: .homeCompact, dynamicTypeSize: dynamicTypeSize), alignment: .topLeading
-            ).frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 5) {
-                Image(systemName: "arrow.clockwise.circle.fill").font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(softBadgeTextColor).accessibilityHidden(true)
-                Text(HomeFeedMarkerAndPaginationPolicy.doubleColumnCardSubtitle)
-                    .appTypography(.homeCardAuthor, fallback: .caption.weight(.medium))
-                    .foregroundStyle(softBadgeTextColor).lineLimit(1)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-    private func coverArtwork<CoverShape: Shape>(in shape: CoverShape, aspectRatio: CGFloat) -> some View {
-        Color.clear.aspectRatio(aspectRatio, contentMode: .fit).overlay {
-            ZStack {
-                shape.fill(Color(.secondarySystemGroupedBackground))
-                shape.fill(
-                    LinearGradient(
-                        colors: [appTintColor.opacity(0.09), Color(.tertiarySystemFill).opacity(0.45)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing))
-                Circle().fill(appTintColor.opacity(0.14)).frame(width: 44, height: 44).overlay {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 18, weight: .semibold)).foregroundStyle(
-                        appTintColor)
-                }.overlay {
-                    if colorSchemeContrast == .increased {
-                        Circle().strokeBorder(appTintColor.opacity(0.65), lineWidth: 1)
-                    }
-                }
-            }
-        }.frame(maxWidth: .infinity)
     }
 }
 

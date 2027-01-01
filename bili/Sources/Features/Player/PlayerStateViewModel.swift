@@ -1333,7 +1333,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
 
     var surfaceHostWindowScene: UIWindowScene? { surfaceView?.window?.windowScene }
     private let durationHint: TimeInterval?
-    private var resumeTime: TimeInterval
+    @ObservationIgnored private var resumeTime: TimeInterval
     @ObservationIgnored private var referenceHistoryBinding: MobileReferenceHistoryBinding?
     func configureReferenceHistory(_ coordinator: SharedReferenceHistoryCoordinator,
         catalog: DesktopCatalog, movie: Movie, cid: Int, mediaID: UUID, diagnosticsOwnerID: UUID? = nil,

@@ -517,6 +517,7 @@ enum BiliWebCookieStore {
 }
 
 struct QRCodeImage: View {
+    private static let sharedCIContext = CIContext()
     let value: String
     var body: some View {
         if let image = Self.render(from: value) {
@@ -531,7 +532,7 @@ struct QRCodeImage: View {
         filter.correctionLevel = "M"
         guard let outputImage = filter.outputImage else { return nil }
         let scaledImage = outputImage.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
-        guard let cgImage = CIContext().createCGImage(scaledImage, from: scaledImage.extent) else { return nil }
+        guard let cgImage = sharedCIContext.createCGImage(scaledImage, from: scaledImage.extent) else { return nil }
         return UIImage(cgImage: cgImage)
     }
 }

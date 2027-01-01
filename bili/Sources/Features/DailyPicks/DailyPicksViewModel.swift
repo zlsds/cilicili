@@ -866,14 +866,6 @@ nonisolated enum DailyPicksProfilePersona {
         let isArchive = isViewingArchive
         let currentSnapshot = snapshot
         let displayedVideos = displayedSnapshot?.allDisplayedVideos ?? []
-        let pool: DailyPicksDailyPoolCache? =
-            (!isArchive && currentSnapshot != nil)
-            ? resolvedPoolCache(
-                dayKey: currentSnapshot!.dayKey,
-                accountMID: currentSnapshot!.accountMID,
-                isSignedIn: currentSnapshot!.isSignedIn)
-            : nil
-        let watched = libraryStore.watchedVideoBVIDs().union(locallyWatchedBVIDs)
         let blockedOwnerMIDs = libraryStore.blockedHomeRecommendationUPMIDs
         let feedback = negativeFeedback
         let preferences = userPreferences
@@ -884,6 +876,14 @@ nonisolated enum DailyPicksProfilePersona {
         poolSearchDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self else { return }
+            let pool: DailyPicksDailyPoolCache? =
+                (!isArchive && currentSnapshot != nil)
+                ? self.resolvedPoolCache(
+                    dayKey: currentSnapshot!.dayKey,
+                    accountMID: currentSnapshot!.accountMID,
+                    isSignedIn: currentSnapshot!.isSignedIn)
+                : nil
+            let watched = self.libraryStore.watchedVideoBVIDs().union(self.locallyWatchedBVIDs)
             let results: [DailyPicksScoredVideo] = await Task.detached(priority: .userInitiated) {
                 if let pool {
                     let statSnapshots = store.loadStatSnapshots()
@@ -1024,33 +1024,33 @@ nonisolated enum DailyPicksProfilePersona {
             return
         }
 
-        let storedPair: (snapshot: DailyPicksSnapshot?, pool: DailyPicksDailyPoolCache?)
+        let storedSnapshot: DailyPicksSnapshot?
         if diskStore.isStateLoadedInMemory || diskStore.prefersSynchronousHydration {
-            let stored = diskStore.loadSnapshot(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
-            let pool = stored != nil
-                ? diskStore.loadPoolCache(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
-                : nil
-            storedPair = (stored, pool)
+            storedSnapshot = diskStore.loadSnapshot(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
         } else {
             let store = diskStore
-            storedPair = await Task.detached(priority: .userInitiated) {
-                let stored = store.loadSnapshot(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
-                let pool = stored != nil
-                    ? store.loadPoolCache(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
-                    : nil
-                return (stored, pool)
+            storedSnapshot = await Task.detached(priority: .userInitiated) {
+                store.loadSnapshot(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
             }.value
         }
 
-        if let stored = storedPair.snapshot, !stored.isEmpty {
-            cachedPool = storedPair.pool
+        if let stored = storedSnapshot, !stored.isEmpty {
             snapshot = applyCurrentFilters(to: stored)
             errorMessage = nil
             refreshDailyArchiveList(accountMID: accountMID, isSignedIn: isSignedIn)
-            if isSignedIn {
-                reconcileWeeklyReports(from: cachedPool?.signals ?? [], accountMID: accountMID, now: now)
-            } else {
+            if !isSignedIn {
                 refreshWeeklyReportState(accountMID: accountMID)
+            }
+            let store = diskStore
+            Task(priority: .utility) { @MainActor [weak self] in
+                guard let self else { return }
+                let pool = await Task.detached(priority: .utility) {
+                    store.loadPoolCache(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
+                }.value
+                self.cachedPool = pool
+                if isSignedIn {
+                    self.reconcileWeeklyReports(from: pool?.signals ?? [], accountMID: accountMID, now: now)
+                }
             }
             return
         }

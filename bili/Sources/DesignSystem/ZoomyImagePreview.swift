@@ -68,43 +68,6 @@ nonisolated enum ZoomyImagePreviewQuality: Int, Sendable { case thumbnail, viewe
     }
 }
 
-struct ZoomySourceFrameReader: UIViewRepresentable {
-    let onFrameChange: (UIView, CGRect) -> Void
-    func makeUIView(context _: Context) -> FrameView {
-        let view = FrameView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = false
-        view.onFrameChange = onFrameChange
-        return view
-    }
-    func updateUIView(_ view: FrameView, context _: Context) {
-        view.onFrameChange = onFrameChange
-        view.reportFrame()
-    }
-    final class FrameView: UIView {
-        var onFrameChange: ((UIView, CGRect) -> Void)?
-        private var lastReportedFrame = CGRect.null
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            reportFrame()
-        }
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            reportFrame()
-        }
-        func reportFrame() {
-            guard let window, bounds.width > 1, bounds.height > 1 else { return }
-            let frame = convert(bounds, to: window).integral
-            guard frame != lastReportedFrame else { return }
-            lastReportedFrame = frame
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.lastReportedFrame == frame else { return }
-                self.onFrameChange?(self, frame)
-            }
-        }
-    }
-}
-
 nonisolated enum ZoomySourceVisibilityPolicy {
     static let minimumVisibleAreaRatio: CGFloat = 0.7
     static func isUsableSource(rect: CGRect, visibleRect: CGRect) -> Bool {
@@ -152,6 +115,7 @@ struct ZoomyThumbnailImageView: UIViewRepresentable {
     let cornerRadius: CGFloat
     let contentMode: UIView.ContentMode
     let contentAlignment: ZoomyImageContentAlignment
+    var sourceAnchor: ZoomySourceAnchor? = nil
     func makeUIView(context _: Context) -> ZoomyThumbnailUIImageView {
         let imageView = ZoomyThumbnailUIImageView()
         imageView.backgroundColor = .clear
@@ -166,6 +130,7 @@ struct ZoomyThumbnailImageView: UIViewRepresentable {
         }
         imageView.layer.cornerCurve = .continuous
         imageView.layer.cornerRadius = cornerRadius
+        sourceAnchor?.view = imageView
         return imageView
     }
     func updateUIView(_ imageView: ZoomyThumbnailUIImageView, context _: Context) {
@@ -173,6 +138,9 @@ struct ZoomyThumbnailImageView: UIViewRepresentable {
         imageView.displayContentMode = contentMode
         imageView.contentAlignment = contentAlignment
         imageView.layer.cornerRadius = cornerRadius
+        if let sourceAnchor, sourceAnchor.view !== imageView {
+            sourceAnchor.view = imageView
+        }
     }
 }
 
@@ -355,15 +323,14 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
             ZStack {
                 ZoomyThumbnailImageView(
                     image: displayedImage, cornerRadius: cornerRadius, contentMode: contentMode.uiViewContentMode,
-                    contentAlignment: contentAlignment
+                    contentAlignment: contentAlignment, sourceAnchor: sourceAnchor
                 ).frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
                 if displayedImage == nil {
                     placeholder(loader.phase).frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity).opacity(shouldHide ? 0 : 1).animation(
                 nil, value: shouldHide
-            ).contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)).background(
-                ZoomySourceFrameReader { view, frame in sourceAnchor.update(view: view, windowFrame: frame) })
+            ).contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }.buttonStyle(.plain).task(id: cacheIdentity) {
             registerWithViewerGroup()
             await loader.load(
@@ -380,19 +347,21 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                 if isViewerPresented { viewerGroup?.activeItemID = nil }
                 onViewerPresentationChange?(false)
                 if loader.image == nil { loader.reset() }
-            }.background(
-                ZoomyImageViewerPresenter(
-                    isPresented: $isViewerPresented, initialImage: displayedImage, url: viewerURL ?? url,
-                    items: resolvedViewerItems, initialItemID: resolvedViewerItemID, viewerGroup: viewerGroup,
-                    targetPixelSize: viewerTargetPixelSize, sourceAnchor: sourceAnchor,
-                    sourceCornerRadius: cornerRadius, sourceContentMode: contentMode.uiViewContentMode,
-                    onDismissed: {
-                        isSourceContentHidden = false
-                        if viewerGroup?.activeItemID != nil { viewerGroup?.activeItemID = nil }
-                        onViewerPresentationChange?(false)
-                    }
-                ).frame(width: 0, height: 0)
-            )
+            }.background {
+                if isViewerPresented {
+                    ZoomyImageViewerPresenter(
+                        isPresented: $isViewerPresented, initialImage: displayedImage, url: viewerURL ?? url,
+                        items: resolvedViewerItems, initialItemID: resolvedViewerItemID, viewerGroup: viewerGroup,
+                        targetPixelSize: viewerTargetPixelSize, sourceAnchor: sourceAnchor,
+                        sourceCornerRadius: cornerRadius, sourceContentMode: contentMode.uiViewContentMode,
+                        onDismissed: {
+                            isSourceContentHidden = false
+                            if viewerGroup?.activeItemID != nil { viewerGroup?.activeItemID = nil }
+                            onViewerPresentationChange?(false)
+                        }
+                    ).frame(width: 0, height: 0)
+                }
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityLabel(
                 ZoomyPreviewAccessibilityPolicy.accessibilityLabel(

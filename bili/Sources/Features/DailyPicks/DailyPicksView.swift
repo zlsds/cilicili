@@ -865,14 +865,7 @@ struct DailyPicksView: View {
             isPullRefreshInFlight = false
             syncPreloadLifecycle()
         }
-        let startedAt = ContinuousClock.now
         await viewModel.refreshByRotatingBatch(playHaptic: playHaptic)
-        let elapsed = startedAt.duration(to: .now)
-        let minDuration = Duration.nanoseconds(
-            Int64(DailyPicksPresentationPolicy.pullRefreshMinimumIndicatorDurationNanoseconds))
-        if elapsed < minDuration {
-            try? await Task.sleep(for: minDuration - elapsed)
-        }
     }
 
     private func openPortraitSwipeSession() {

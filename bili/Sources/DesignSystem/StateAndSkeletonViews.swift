@@ -155,6 +155,7 @@ nonisolated enum SkeletonShimmerPolicy {
     static let minOpacity: Double = 0.55
     static let maxOpacity: Double = 0.92
     static let cycleDuration: TimeInterval = 1.15
+    static let enablesContinuousBreathingByDefault = false
     static func shouldAnimate(reduceMotion: Bool) -> Bool {
         !reduceMotion
     }
@@ -165,18 +166,21 @@ nonisolated enum SkeletonShimmerPolicy {
 
 struct SkeletonLoadingContainer<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var animatesBreathing = SkeletonShimmerPolicy.enablesContinuousBreathingByDefault
     @State private var isBreathingDim = false
     @ViewBuilder let content: () -> Content
     var body: some View {
+        let shouldBreathe = animatesBreathing && SkeletonShimmerPolicy.shouldAnimate(reduceMotion: reduceMotion)
         content()
+            .compositingGroup()
             .opacity(
-                SkeletonShimmerPolicy.shouldAnimate(reduceMotion: reduceMotion)
+                shouldBreathe
                     ? (isBreathingDim ? SkeletonShimmerPolicy.minOpacity : SkeletonShimmerPolicy.maxOpacity)
-                    : SkeletonShimmerPolicy.restingOpacity(reduceMotion: true)
+                    : SkeletonShimmerPolicy.restingOpacity(reduceMotion: reduceMotion)
             )
-            .task(id: reduceMotion) {
-                guard SkeletonShimmerPolicy.shouldAnimate(reduceMotion: reduceMotion) else {
-                    isBreathingDim = false
+            .task(id: shouldBreathe) {
+                guard shouldBreathe else {
+                    withTransaction(Transaction(animation: nil)) { isBreathingDim = false }
                     return
                 }
                 isBreathingDim = false
@@ -186,7 +190,9 @@ struct SkeletonLoadingContainer<Content: View>: View {
                     isBreathingDim = true
                 }
             }
-            .onDisappear { isBreathingDim = false }
+            .onDisappear {
+                withTransaction(Transaction(animation: nil)) { isBreathingDim = false }
+            }
     }
 }
 

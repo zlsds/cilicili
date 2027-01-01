@@ -6,10 +6,11 @@ import OSLog
 import SwiftUI
 import UIKit
 
+#if DEBUG
 enum UITestFixtureScenario: String {
     case danmaku
     #if DEBUG
-        case danmakuSync, searchScroll, rootTabScroll, privateMessage, libraryManagement, commentSpacing
+        case searchScroll, rootTabScroll, privateMessage, libraryManagement, commentSpacing
         case commentAppearance, dynamicReplies, dynamicPGC, dynamicSpacing, dynamicFeedTabs, dynamicFeedTabSettings
         case homeFeedback, videoOwnerMenu, mineTopBar, searchTopBar
     #endif
@@ -73,7 +74,6 @@ struct UITestFixtureRootView: View {
         Group {
             switch scenario {
             case .danmaku: UITestDanmakuFixtureView(libraryStore: dependencies.libraryStore) #if DEBUG
-                case .danmakuSync: UITestDanmakuSyncFixtureView()
                 case .searchScroll: UITestSearchScrollFixtureView(api: dependencies.api)
                 case .rootTabScroll: UITestRootTabScrollFixtureView(dependencies: dependencies)
                 case .privateMessage: UITestPrivateMessageFixtureView()
@@ -1483,189 +1483,6 @@ struct UITestFixtureRootView: View {
             }.environment(\.appThemeTintColor, libraryStore.appTintColor)
         }
     }
-
-    private let danmakuSyncProbeLog = Logger(subsystem: "cc.bili", category: "DanmakuSyncProbe")
-
-    @MainActor struct UITestDanmakuSyncFixtureView: View {
-        @State private var controller: PlayerController?
-        @MainActor final class PlayerController: ObservableObject {
-            let player: AVPlayer
-            let host = DanmakuRendererHostView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
-            private var timeObserver: Any?
-            private var endObserver: NSObjectProtocol?
-            init() {
-                let item = AVPlayerItem(url: Self.makeLocalVideoURL())
-                player = AVPlayer(playerItem: item)
-                let host = self.host
-                let items = Self.makeProbeItems()
-                host.setClockMode(.avPlayer)
-                host.setPlaybackPlayer(player)
-                host.apply(configuration: Self.overlayConfig(items: items, revision: 1, time: 0))
-                danmakuSyncProbeLog.info("probe configured items=\(items.count, privacy: .public)")
-                var windowRevision = 1
-                timeObserver = player.addPeriodicTimeObserver(
-                    forInterval: CMTime(seconds: 1, preferredTimescale: 10), queue: .main
-                ) { time in
-                    let seconds = time.seconds
-                    Task { @MainActor in
-                        host.synchronizePlaybackTime(seconds)
-                        windowRevision += 1
-                        let windowed = items.filter { abs($0.time - seconds) < 10 }
-                        host.apply(
-                            configuration: Self.overlayConfig(items: windowed, revision: windowRevision, time: seconds))
-                        if let syncView = host.debugActiveRenderer as? DanmakuSynchronizedLayerView {
-                            danmakuSyncProbeLog.info(
-                                "probe t=\(String(format: "%.1f", seconds), privacy: .public) windowed=\(windowed.count, privacy: .public) \(syncView.debugLayerSummary, privacy: .public)"
-                            )
-                        }
-                    }
-                }
-                endObserver = NotificationCenter.default.addObserver(
-                    forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-                ) { [weak player] _ in
-                    Task { @MainActor [weak player] in
-                        player?.seek(to: .zero)
-                        player?.play()
-                    }
-                }
-                player.play()
-            }
-            private static func overlayConfig(items: [DanmakuItem], revision: Int, time: Double)
-                -> DanmakuOverlayConfiguration
-            {
-                DanmakuOverlayConfiguration(
-                    items: items, itemsRevision: revision, currentTime: time, isPlaying: true, playbackRate: 1,
-                    isEnabled: true, hasPresentedPlayback: true, isLoadShedding: false,
-                    settings: DanmakuSettings(danmakuKit: .init(displayArea: .full)), topInset: 28, bottomInset: 84)
-            }
-            static func makeProbeItems() -> [DanmakuItem] {
-                let colors: [UInt32] = [0xFFFFFF, 0x55D6FF, 0xFFD6E7, 0xB7FF8A]
-                let texts = [
-                    "正如蓝宝石所言", "五千人blg决赛加涨然单人路对线", "加油啊", "BLG能否击败GEN?", "上单这个版本很难carry", "666", "分析师牛逼", "这波BP有问题啊",
-                ]
-                var items = (0..<132).map { index in
-                    DanmakuItem(
-                        id: "probe-\(index)", time: 0.6 + Double(index) * 0.45,
-                        mode: index % 11 == 0 ? 5 : (index % 11 == 4 ? 4 : 1), fontSize: 25, color: colors[index % 4],
-                        text: texts[index % texts.count])
-                }
-                for burst in 0..<8 {
-                    items.append(
-                        DanmakuItem(
-                            id: "burst-\(burst)", time: 10.0 + Double(burst) * 0.12, mode: 1, fontSize: 25,
-                            color: colors[burst % 4], text: "簇发弹幕\(burst)号排队测试"))
-                }
-                return items
-            }
-            static func makeLocalVideoURL() -> URL {
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("danmaku-sync-probe.mov")
-                try? FileManager.default.removeItem(at: url)
-                let writer = try! AVAssetWriter(outputURL: url, fileType: .mov)
-                let input = AVAssetWriterInput(
-                    mediaType: .video,
-                    outputSettings: [
-                        AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 640, AVVideoHeightKey: 360,
-                    ])
-                let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-                    assetWriterInput: input,
-                    sourcePixelBufferAttributes: [
-                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
-                        kCVPixelBufferWidthKey as String: 640, kCVPixelBufferHeightKey as String: 360,
-                    ])
-                writer.add(input)
-                writer.startWriting()
-                writer.startSession(atSourceTime: .zero)
-                let sharedBuffer = Self.makeFrame(adaptor: adaptor)
-                for frame in 0..<900 {
-                    while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
-                    adaptor.append(
-                        sharedBuffer,
-                        withPresentationTime: CMTime(seconds: Double(frame) / 15.0, preferredTimescale: 600))
-                }
-                input.markAsFinished()
-                let semaphore = DispatchSemaphore(value: 0)
-                writer.finishWriting { semaphore.signal() }
-                semaphore.wait()
-                return url
-            }
-            private static func makeFrame(adaptor: AVAssetWriterInputPixelBufferAdaptor) -> CVPixelBuffer {
-                var buffer: CVPixelBuffer?
-                CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer)
-                let pixelBuffer = buffer!
-                CVPixelBufferLockBaseAddress(pixelBuffer, [])
-                let width = CVPixelBufferGetWidth(pixelBuffer)
-                let height = CVPixelBufferGetHeight(pixelBuffer)
-                let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-                let base = CVPixelBufferGetBaseAddress(pixelBuffer)!
-                for y in 0..<height {
-                    let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
-                    for x in 0..<width {
-                        let offset = x * 4
-                        row[offset] = 40
-                        row[offset + 1] = UInt8((x * 255 / width) & 0xFF)
-                        row[offset + 2] = UInt8((y * 255 / height) & 0xFF)
-                        row[offset + 3] = 255
-                    }
-                }
-                CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-                return pixelBuffer
-            }
-            func tearDown() {
-                if let timeObserver { player.removeTimeObserver(timeObserver) }
-                endObserver.map { NotificationCenter.default.removeObserver($0) }
-                player.pause()
-                host.stop()
-            }
-        }
-        var body: some View {
-            Group {
-                if let controller {
-                    ZStack(alignment: .top) {
-                        Color.black
-                        VStack(spacing: 0) {
-                            ZStack {
-                                PlayerLayerView(player: controller.player)
-                                HostEmbeddingView(host: controller.host).allowsHitTesting(false)
-                            }.frame(width: 430, height: 242)
-                            Text("danmaku-sync probe · portrait band 430×242").foregroundStyle(.white).padding(.top, 16)
-                                .accessibilityIdentifier("ui.danmakuSync.ready")
-                            Spacer()
-                        }
-                    }
-                } else {
-                    Color.black.task { controller = PlayerController() }
-                }
-            }.ignoresSafeArea().onDisappear { controller?.tearDown() }
-        }
-        private final class PlayerLayerHostView: UIView {
-            let playerLayer = AVPlayerLayer()
-            init(player: AVPlayer) {
-                super.init(frame: .zero)
-                playerLayer.player = player
-                playerLayer.videoGravity = .resizeAspect
-                layer.addSublayer(playerLayer)
-                accessibilityIdentifier = "ui.danmakuSync.playerLayer"
-            }
-            required init?(coder: NSCoder) { nil }
-            override func layoutSubviews() {
-                super.layoutSubviews()
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                playerLayer.frame = bounds
-                CATransaction.commit()
-            }
-        }
-        private struct PlayerLayerView: UIViewRepresentable {
-            let player: AVPlayer
-            func makeUIView(context: Context) -> PlayerLayerHostView { PlayerLayerHostView(player: player) }
-            func updateUIView(_ uiView: PlayerLayerHostView, context: Context) { uiView.setNeedsLayout() }
-        }
-        private struct HostEmbeddingView: UIViewRepresentable {
-            let host: DanmakuRendererHostView
-            func makeUIView(context: Context) -> DanmakuRendererHostView { host }
-            func updateUIView(_ uiView: DanmakuRendererHostView, context _: Context) {}
-        }
-    }
 #endif
 
 private struct UITestCommentActionFixtureView: View {
@@ -2168,3 +1985,4 @@ struct UITestHistoryBackFixtureView: View {
         onPlaybackStateChange?(.failed(message))
     }
 }
+#endif

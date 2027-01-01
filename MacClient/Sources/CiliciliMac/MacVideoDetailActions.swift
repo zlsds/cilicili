@@ -62,8 +62,80 @@ enum MacVideoAction: CaseIterable {
     }
 }
 
+@MainActor
+private final class MacDetailStyleCache {
+    static let shared = MacDetailStyleCache()
+
+    private var cachedPointSizes: AppTypography.MacPointSizes?
+    private var cachedAccentLight: Color?
+    private var cachedAccentDark: Color?
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.invalidate()
+            }
+        }
+    }
+
+    func invalidate() {
+        cachedPointSizes = nil
+        cachedAccentLight = nil
+        cachedAccentDark = nil
+    }
+
+    var pointSizes: AppTypography.MacPointSizes {
+        if let cachedPointSizes { return cachedPointSizes }
+        let computed = AppTypography.MacPointSizes(preference: .stored())
+        cachedPointSizes = computed
+        return computed
+    }
+
+    func accent(for scheme: ColorScheme) -> Color {
+        if scheme == .light, let cachedAccentLight { return cachedAccentLight }
+        if scheme != .light, let cachedAccentDark { return cachedAccentDark }
+        let resolved: Color
+        if let raw = UserDefaults.standard.string(forKey: Color.macThemeTintHexStorageKey),
+           let rgb = Self.parseMacHexRGB(raw)
+        {
+            if scheme == .light {
+                resolved = Color(
+                    red: max(0, rgb.r * 0.78),
+                    green: max(0, rgb.g * 0.72),
+                    blue: max(0, rgb.b * 0.78))
+            } else {
+                resolved = Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+            }
+        } else {
+            resolved = .accentColor
+        }
+        if scheme == .light {
+            cachedAccentLight = resolved
+        } else {
+            cachedAccentDark = resolved
+        }
+        return resolved
+    }
+
+    private static func parseMacHexRGB(_ raw: String) -> (r: Double, g: Double, b: Double)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+        guard trimmed.count == 6, let value = UInt64(trimmed, radix: 16) else { return nil }
+        return (
+            r: Double((value >> 16) & 0xFF) / 255.0,
+            g: Double((value >> 8) & 0xFF) / 255.0,
+            b: Double(value & 0xFF) / 255.0
+        )
+    }
+}
+
+@MainActor
 enum MacDetailType {
-    private static var pointSizes: AppTypography.MacPointSizes { .init(preference: .stored()) }
+    private static var pointSizes: AppTypography.MacPointSizes { MacDetailStyleCache.shared.pointSizes }
 
     static func font(_ role: AppTypography.Role, weight: Font.Weight = .regular) -> Font {
         .system(size: pointSizes.pointSize(for: role), weight: weight)
@@ -86,29 +158,9 @@ struct MacReadingTypography: DynamicProperty {
 extension Color {
     static let macThemeTintHexStorageKey = "cc.bili.appearance.tintColorHex.v1"
 
+    @MainActor
     static func macDetailAccent(for scheme: ColorScheme) -> Color {
-        if let raw = UserDefaults.standard.string(forKey: macThemeTintHexStorageKey),
-           let rgb = parseMacHexRGB(raw)
-        {
-            if scheme == .light {
-                return Color(
-                    red: max(0, rgb.r * 0.78),
-                    green: max(0, rgb.g * 0.72),
-                    blue: max(0, rgb.b * 0.78))
-            }
-            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
-        }
-        return .accentColor
-    }
-
-    private static func parseMacHexRGB(_ raw: String) -> (r: Double, g: Double, b: Double)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
-        guard trimmed.count == 6, let value = UInt64(trimmed, radix: 16) else { return nil }
-        return (
-            r: Double((value >> 16) & 0xFF) / 255.0,
-            g: Double((value >> 8) & 0xFF) / 255.0,
-            b: Double(value & 0xFF) / 255.0
-        )
+        MacDetailStyleCache.shared.accent(for: scheme)
     }
 }
 

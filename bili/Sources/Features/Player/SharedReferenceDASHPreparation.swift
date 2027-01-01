@@ -439,25 +439,122 @@ nonisolated enum MacAudioPrecheckAdapter{
     }
 }
 // Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
-nonisolated enum MacPlaybackDiagLogger{
-    private static let queue=DispatchQueue(label:"cc.bili.mac.diaglog",qos:.utility)
-    private static let isoFormatter:ISO8601DateFormatter={let f=ISO8601DateFormatter();f.formatOptions=[.withInternetDateTime,.withFractionalSeconds];return f}()
-    static let logURL:URL={
-        let dir=URL(fileURLWithPath:NSHomeDirectory(),isDirectory:true).appendingPathComponent("Library/Logs/CiliciliDev",isDirectory:true)
+nonisolated enum MacPlaybackDiagLogger {
+    private static let queue = DispatchQueue(label: "cc.bili.mac.diaglog", qos: .utility)
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let performanceOverlayEnabledKey = "cc.bili.playback.performanceOverlayEnabled.v1"
+    private static let maximumFileBytes = 2 * 1024 * 1024
+    private static let retainedFileBytes = 1024 * 1024
+    private static let trimCheckByteInterval = 64 * 1024
+    private static let envOptIn: Bool? = {
+        switch ProcessInfo.processInfo.environment["CILICILI_MAC_PLAYBACK_DIAG"]?.lowercased() {
+        case "1", "true", "yes": return true
+        case "0", "false", "no": return false
+        default: return nil
+        }
+    }()
+    private static let enabledCache: OSAllocatedUnfairLock<Bool> = {
+        let initial = computeEnabled()
+        let lock = OSAllocatedUnfairLock(initialState: initial)
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+        ) { _ in
+            let next = computeEnabled()
+            lock.withLock { $0 = next }
+        }
+        return lock
+    }()
+    private nonisolated(unsafe) static var didEnsureDirectory = false
+    private nonisolated(unsafe) static var bytesWrittenSinceTrimCheck = trimCheckByteInterval
+
+    private static func computeEnabled() -> Bool {
+        if let envOptIn { return envOptIn }
+        #if DEBUG
+            return true
+        #else
+            return UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
+        #endif
+    }
+
+    static var isEnabled: Bool {
+        enabledCache.withLock { $0 }
+    }
+
+    static let logURL: URL = {
+        let dir = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent("Library/Logs/CiliciliDev", isDirectory: true)
         return dir.appendingPathComponent("playback-diag.jsonl")
     }()
-    static func write(_ payload:[String:Any]){
-        guard let snapshot=MacImmutableDiagSnapshot.capture(payload,at:Date()) else{return}
-        queue.async{
-            guard let data=snapshot.encodeJSONData(timestampFormatter:isoFormatter) else{return}
-            let dir=logURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
-            var line=data;line.append(0x0A)
-            if let handle=try? FileHandle(forWritingTo:logURL){
-                try? handle.seekToEnd();try? handle.write(contentsOf:line);try? handle.close()
-            }else{
-                try? line.write(to:logURL,options:.atomic)
+
+    static func write(_ payload: [String: Any]) {
+        guard isEnabled else { return }
+        guard let snapshot = MacImmutableDiagSnapshot.capture(payload, at: Date()) else { return }
+        queue.async {
+            guard let data = snapshot.encodeJSONData(timestampFormatter: isoFormatter) else { return }
+            if !didEnsureDirectory {
+                let dir = logURL.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                didEnsureDirectory = true
             }
+            var line = data
+            line.append(0x0A)
+            if let handle = try? FileHandle(forWritingTo: logURL) {
+                try? handle.seekToEnd()
+                try? handle.write(contentsOf: line)
+                try? handle.close()
+                bytesWrittenSinceTrimCheck += line.count
+                if bytesWrittenSinceTrimCheck >= trimCheckByteInterval {
+                    bytesWrittenSinceTrimCheck = 0
+                    trimLogIfNeeded()
+                }
+            } else {
+                if (try? line.write(to: logURL, options: .atomic)) != nil {
+                    excludeFromBackup(at: logURL)
+                    bytesWrittenSinceTrimCheck = line.count
+                }
+            }
+        }
+    }
+
+    private static func excludeFromBackup(at url: URL) {
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var mutableURL = url
+        try? mutableURL.setResourceValues(values)
+    }
+
+    private static func trimLogIfNeeded() {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+            let fileSize = (attributes[.size] as? NSNumber)?.intValue,
+            fileSize > maximumFileBytes,
+            let handle = try? FileHandle(forReadingFrom: logURL)
+        else {
+            excludeFromBackup(at: logURL)
+            return
+        }
+        let readOffset = UInt64(max(0, fileSize - retainedFileBytes))
+        let rawTail: Data
+        do {
+            try handle.seek(toOffset: readOffset)
+            rawTail = try handle.readToEnd() ?? Data()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            return
+        }
+        var trimmed = rawTail
+        if readOffset > 0, let newlineIndex = rawTail.firstIndex(of: 0x0A) {
+            let nextIndex = rawTail.index(after: newlineIndex)
+            if nextIndex < rawTail.endIndex {
+                trimmed = Data(rawTail[nextIndex...])
+            }
+        }
+        if (try? trimmed.write(to: logURL, options: .atomic)) != nil {
+            excludeFromBackup(at: logURL)
         }
     }
 }

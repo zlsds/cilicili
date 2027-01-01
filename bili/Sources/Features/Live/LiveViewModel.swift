@@ -31,23 +31,10 @@ nonisolated struct LiveFeedCategory: Hashable {
 @MainActor final class LiveViewModelHolder: ObservableObject {
     @Published private(set) var viewModel: LiveViewModel?
     private(set) var followedViewModel: LiveViewModel?
-    private var cancellable: AnyCancellable?
-    private var lastSnapshot: LiveRenderSnapshot?
     func configure(api: BiliAPIClient) {
         guard viewModel == nil else { return }
         followedViewModel = LiveViewModel(api: api, source: .followed)
-        let feed = LiveViewModel(api: api)
-        viewModel = feed
-        lastSnapshot = LiveRenderSnapshot(feed)
-        cancellable = feed.objectWillChange.sink { [weak self, weak feed] _ in
-            Task { @MainActor in
-                guard let self, let feed, self.viewModel === feed else { return }
-                let snapshot = LiveRenderSnapshot(feed)
-                guard snapshot != self.lastSnapshot else { return }
-                self.lastSnapshot = snapshot
-                self.objectWillChange.send()
-            }
-        }
+        viewModel = LiveViewModel(api: api)
     }
     func refresh() async {
         async let followed: Void? = followedViewModel?.refresh()
@@ -298,25 +285,5 @@ nonisolated struct LiveFeedCategory: Hashable {
         guard let face = room.face?.normalizedBiliURL(), let url = URL(string: face.biliImageThumbnailURL(maxSide: 420))
         else { return nil }
         return ("avatar|\(face)", RemoteImageSource(url: url, fallbackURL: URL(string: face)))
-    }
-}
-
-private struct LiveRenderSnapshot: Equatable {
-    let state: LoadingState
-    let isLoadingMore, isRefreshing: Bool
-    let loadMoreMessage: String?
-    let roomCount: Int
-    let firstRoomID, lastRoomID: Int?
-    let roomsRevision, accountRevision: Int
-    init(_ viewModel: LiveViewModel) {
-        state = viewModel.state
-        isLoadingMore = viewModel.isLoadingMore
-        isRefreshing = viewModel.isRefreshing
-        loadMoreMessage = viewModel.loadMoreMessage
-        roomCount = viewModel.rooms.count
-        firstRoomID = viewModel.rooms.first?.roomID
-        lastRoomID = viewModel.rooms.last?.roomID
-        roomsRevision = viewModel.roomsRevision
-        accountRevision = viewModel.accountRevision
     }
 }

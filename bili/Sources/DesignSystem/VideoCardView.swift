@@ -118,12 +118,12 @@ struct VideoCardTextStack: View {
 }
 
 struct VideoCardView: View, Equatable {
-    enum SurfaceStyle: Equatable { case elevated, blended, bordered }
+    enum SurfaceStyle: Equatable { case blended, bordered }
     let display: VideoCardDisplayModel
     var showsPublishTimeInAuthorRow = false
     var showsAuthorIdentity = true
     var usesGenericAuthorIcon = false
-    var surfaceStyle: SurfaceStyle = .elevated
+    var surfaceStyle: SurfaceStyle = .blended
     var coverAspectRatio: CGFloat = 16.0 / 9.0
     var fixedCoverSize: CGSize? = nil
     var coverMaximumPixelLength = 1280
@@ -132,14 +132,6 @@ struct VideoCardView: View, Equatable {
     var body: some View {
         Group {
             switch surfaceStyle {
-            case .elevated:
-                VStack(alignment: .leading, spacing: 0) {
-                    cover
-                    textStack.padding(.horizontal, 8).padding(.top, 7).padding(.bottom, 8)
-                }.background(Color(.secondarySystemGroupedBackground)).overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(
-                        Color(.separator).opacity(0.10), lineWidth: 0.5)
-                }.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             case .blended:
                 VStack(alignment: .leading, spacing: 8) {
                     cover.videoCoverSurface(cornerRadius: 15, shadowLevel: .control)
@@ -167,22 +159,6 @@ struct VideoCardView: View, Equatable {
                 maximumPixelLength: coverMaximumPixelLength, usesLightweightDuration: usesLightweightCoverDuration,
                 metadataInset: usesLightweightCoverDuration ? 8 : 10)
         }.frame(maxWidth: .infinity).clipped()
-    }
-}
-
-extension VideoCardView {
-    init(
-        video: VideoItem, showsPublishTimeInAuthorRow: Bool = false, showsAuthorIdentity: Bool = true,
-        usesGenericAuthorIcon: Bool = false, surfaceStyle: SurfaceStyle = .elevated,
-        coverAspectRatio: CGFloat = 16.0 / 9.0, fixedCoverSize: CGSize? = nil, coverMaximumPixelLength: Int = 1280,
-        usesLightweightCoverDuration: Bool = false
-    ) {
-        self.init(
-            display: VideoCardDisplayModel(video: video), showsPublishTimeInAuthorRow: showsPublishTimeInAuthorRow,
-            showsAuthorIdentity: showsAuthorIdentity, usesGenericAuthorIcon: usesGenericAuthorIcon,
-            surfaceStyle: surfaceStyle, coverAspectRatio: coverAspectRatio, fixedCoverSize: fixedCoverSize,
-            coverMaximumPixelLength: coverMaximumPixelLength, usesLightweightCoverDuration: usesLightweightCoverDuration
-        )
     }
 }
 
@@ -288,25 +264,15 @@ extension View {
 }
 
 private struct VideoCardBorderedSurfaceModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let cornerRadius: CGFloat
     let showsShadow, usesGroupedSurface: Bool
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let forcesOpaque = usesGroupedSurface || reduceTransparency || colorSchemeContrast == .increased
-        let borderColor =
-            forcesOpaque
-            ? Color(.separator).opacity(colorSchemeContrast == .increased ? 0.42 : 0.16)
-            : (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
+        let borderColor = Color(.separator).opacity(colorSchemeContrast == .increased ? 0.42 : 0.16)
         content.background {
-            if forcesOpaque {
-                shape.fill(Color(.secondarySystemGroupedBackground))
-            } else {
-                shape.fill(.ultraThinMaterial)
-            }
-        }.clipShape(shape).overlay { shape.strokeBorder(borderColor, lineWidth: usesGroupedSurface ? 0.5 : 1) }
+            shape.fill(Color(.secondarySystemGroupedBackground))
+        }.clipShape(shape).overlay { shape.strokeBorder(borderColor, lineWidth: 0.5) }
     }
 }
 
@@ -487,25 +453,6 @@ struct YouTubeStyleVideoFeedCardView: View, Equatable {
                 usesHomeTypography: usesHomeTypography, titleLineLimit: titleLineLimit)
         }.frame(maxWidth: .infinity, alignment: .topLeading).contentShape(Rectangle())
             .accessibilityElement(children: .combine).accessibilityLabel(display.accessibilitySummary)
-    }
-}
-
-extension YouTubeStyleVideoFeedCardView {
-    init(
-        video: VideoItem, showsMetadataSummary: Bool = true, showsPlayBadge: Bool = false,
-        usesGenericAuthorIcon: Bool = false, placesViewAndPublishTimeTrailing: Bool = false,
-        fixedCoverAspectRatio: CGFloat? = nil, fixedCoverSize: CGSize? = nil, coverMaximumPixelLength: Int = 1280,
-        coverShadowLevel: MediaShadowLevel = .control, usesHomeTypography: Bool = false, titleLineLimit: Int? = nil,
-        usesLightweightCoverDuration: Bool = false
-    ) {
-        self.init(
-            display: VideoCardDisplayModel(video: video), showsMetadataSummary: showsMetadataSummary,
-            showsPlayBadge: showsPlayBadge, usesGenericAuthorIcon: usesGenericAuthorIcon,
-            placesViewAndPublishTimeTrailing: placesViewAndPublishTimeTrailing,
-            fixedCoverAspectRatio: fixedCoverAspectRatio, fixedCoverSize: fixedCoverSize,
-            coverMaximumPixelLength: coverMaximumPixelLength, coverShadowLevel: coverShadowLevel,
-            usesHomeTypography: usesHomeTypography, titleLineLimit: titleLineLimit,
-            usesLightweightCoverDuration: usesLightweightCoverDuration)
     }
 }
 

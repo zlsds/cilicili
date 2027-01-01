@@ -373,7 +373,6 @@ struct RootTabView: View {
                 await Task.yield()
                 guard !Task.isCancelled else { return }
                 runtimeSettings.bind(dependencies.libraryStore)
-                AppIconController.apply(runtimeSettings.appIconStyle)
                 PictureInPictureRestoreCoordinator.shared.restoreHandler = {
                     await restoreVideoPlaybackUIForPictureInPicture($0)
                 }
@@ -381,16 +380,25 @@ struct RootTabView: View {
                     await restoreLiveRoomPlaybackUIForPictureInPicture($0)
                 }
                 hostedRootTabs = visibleRootTabs
-                mineViewModelHolder.configure(
-                    api: dependencies.api, sessionStore: dependencies.sessionStore,
-                    accountMessageService: dependencies.accountMessageService)
-                configureSearchViewModelIfNeeded()
                 repairSelectedTabIfNeeded(visibleTabs: visibleRootTabs)
+                if selectedTab == .search {
+                    configureSearchViewModelIfNeeded()
+                } else if selectedTab == .mine || selectedTab == .messages {
+                    mineViewModelHolder.configure(
+                        api: dependencies.api, sessionStore: dependencies.sessionStore,
+                        accountMessageService: dependencies.accountMessageService)
+                }
                 openStartupVideoIfNeeded()
                 openStartupLiveRoomIfNeeded()
                 openStartupUploaderIfNeeded()
                 openDefaultPortraitStreamIfNeeded()
                 dependencies.scheduleStartupWorkIfNeeded()
+                let iconStyle = runtimeSettings.appIconStyle
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard !Task.isCancelled else { return }
+                    AppIconController.apply(iconStyle)
+                }
             }.task(id: dependencies.sessionStore.playbackCredentialVersion) {
                 await refreshHomeMessageUnreadIfNeeded(deferDuringHomeStartup: true)
             }
@@ -414,7 +422,16 @@ struct RootTabView: View {
                 cancelPlaybackLinkResolution()
                 homePortraitFeedOpenGate.cancel()
                 recentPlaybackPreloadGate.cancelAdmission()
-                if tab != .search { isRootSearchFocused = false }
+                if tab == .search {
+                    configureSearchViewModelIfNeeded()
+                } else {
+                    isRootSearchFocused = false
+                }
+                if tab == .mine || tab == .messages {
+                    mineViewModelHolder.configure(
+                        api: dependencies.api, sessionStore: dependencies.sessionStore,
+                        accountMessageService: dependencies.accountMessageService)
+                }
                 if tab != .mine { isMineSearchFocused = false }
                 dependencies.libraryStore.syncDynamicFeedLayoutModeOnTabSelectionChange(
                     from: oldTab, to: tab, isDynamicDetailPresented: !dynamicNavigationPath.isEmpty)

@@ -5,7 +5,9 @@ import UIKit
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     init() {
         URLCache.shared = URLCache(memoryCapacity: 8 * 1024 * 1024, diskCapacity: 32 * 1024 * 1024)
+        #if DEBUG
         if UITestFixtureScenario.current != nil { UIView.setAnimationsEnabled(UITestFixtureScenario.animationsEnabled) }
+        #endif
         RefreshRateManager.shared.restorePersistedPreference()
     }
     var body: some Scene { WindowGroup { MainInterfaceHost().background(LaunchWindowBackgroundInstaller()) } }
@@ -25,6 +27,7 @@ private struct LaunchWindowBackgroundInstaller: UIViewRepresentable {
 
 private struct MainInterfaceHost: View {
     var body: some View {
+        #if DEBUG
         if let fixture = UITestFixtureScenario.current {
             if UITestFixtureScenario.animationsEnabled {
                 UITestFixtureRootView(scenario: fixture)
@@ -34,6 +37,9 @@ private struct MainInterfaceHost: View {
         } else {
             ProductionMainInterfaceHost()
         }
+        #else
+        ProductionMainInterfaceHost()
+        #endif
     }
 }
 

@@ -96,6 +96,10 @@ nonisolated private struct LiveFeedViewportGeometry: Equatable, Sendable {
 
 private struct LiveTitleScrollSample: Equatable {
     let offset, topInset: CGFloat
+    init(offset: CGFloat, topInset: CGFloat) {
+        self.offset = min(max(offset, 0), FeedChromeTitleState.fadeDistance + 4).rounded()
+        self.topInset = topInset.rounded()
+    }
 }
 
 struct LiveFeedView: View {
@@ -181,7 +185,7 @@ struct LiveFeedView: View {
             if abs(trailingChromeClearance - geometry.trailingChromeClearance) > 0.5 {
                 trailingChromeClearance = geometry.trailingChromeClearance
             }
-        }.rootFloatingTabBarContentPadding().contentMargins(.top, 0, for: .scrollContent).onScrollGeometryChange(
+        }.defersRemoteImageLoadsDuringFastScroll().rootFloatingTabBarContentPadding().contentMargins(.top, 0, for: .scrollContent).onScrollGeometryChange(
             for: LiveTitleScrollSample.self) { geometry in
             LiveTitleScrollSample(
                 offset: geometry.contentOffset.y + geometry.contentInsets.top, topInset: geometry.contentInsets.top)
@@ -401,12 +405,12 @@ private struct LiveFeedContent: View {
             Button {
                 openLiveRoom(room)
             } label: {
-                LiveRoomCard(room: room)
+                LiveRoomCard(room: room).equatable()
             }.buttonStyle(LiveCardPressButtonStyle())
                 .modifier(LiveRoomCardContextMenu(room: room))
                 .accessibilityIdentifier("live.feed.card.\(room.id)")
         } else {
-            NavigationLink(value: room) { LiveRoomCard(room: room) }
+            NavigationLink(value: room) { LiveRoomCard(room: room).equatable() }
                 .buttonStyle(LiveCardPressButtonStyle())
                 .modifier(LiveRoomCardContextMenu(room: room))
                 .accessibilityIdentifier("live.feed.card.\(room.id)")
@@ -462,7 +466,10 @@ struct LiveFeedFooter: View {
     }
 }
 
-struct LiveRoomCard: View {
+struct LiveRoomCard: View, Equatable {
+    static func == (lhs: LiveRoomCard, rhs: LiveRoomCard) -> Bool {
+        lhs.room == rhs.room
+    }
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let room: LiveRoom
@@ -494,7 +501,7 @@ struct LiveRoomCard: View {
                     targetPixelSize: 420, animatesAppearance: false) { image in
                     image.resizable().scaledToFill()
                 } placeholder: {
-                    coverFallbackPlaceholder
+                    coverFallbackPlaceholder(usesAvatarFallback: candidates.isEmpty)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             }.overlay(alignment: .topLeading) {
                 if LiveFeedCardPresentationPolicy.showsTopLeadingLiveBadge {
@@ -544,13 +551,13 @@ struct LiveRoomCard: View {
             .contentShape(Rectangle()).accessibilityElement(children: .combine)
             .accessibilityLabel(accessibilitySummary)
     }
-    @ViewBuilder private var coverFallbackPlaceholder: some View {
+    @ViewBuilder private func coverFallbackPlaceholder(usesAvatarFallback: Bool) -> some View {
         let base = LinearGradient(
             colors: [Color(.secondarySystemFill), Color(.tertiarySystemFill)], startPoint: .topLeading,
             endPoint: .bottomTrailing)
         ZStack {
             base
-            if let avatarFallbackURL {
+            if usesAvatarFallback, let avatarFallbackURL {
                 CachedRemoteImage(url: avatarFallbackURL, targetPixelSize: 180, animatesAppearance: false) { image in
                     image.resizable().scaledToFill()
                 } placeholder: {
