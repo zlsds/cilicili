@@ -3794,6 +3794,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             clock: viewModel.playbackClock,
             timeline: request.timeline,
             previewContext: previewContext,
+            fallbackCoverURL: video.pic,
             loadChapterFrame: { context, time in
                 await seekPreviewModel.chapterFrame(
                     api: dependencies.api,
@@ -4539,6 +4540,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             errorMessage: context.surfaceState.errorMessage,
             recentSponsorBlockSkipNotice: context.surfaceState.recentSponsorBlockSkipNotice,
             onUndoSponsorBlockSkip: { viewModel.undoRecentSponsorBlockSkip() },
+            seekUndoController: viewModel.playbackClock.seekUndo,
+            seekUndoScope: viewModel.seekUndoScope,
             onRetryPlayback: {
                 Haptics.light()
                 if detailViewModel.selectedPlayVariant == nil {
@@ -6024,7 +6027,7 @@ private struct VideoDetailFullscreenShelf: View {
         PlayerNativeShelfChapterCard(chapter:chapter,isCurrent:isCurrent,height:height,
             showsThumbnail:true,action:{onChapter(chapter)}) {
             VideoChapterThumbnailView(chapter: chapter, previewContext: previewContext,
-                loadVideoShotFrame: loadChapterFrame)
+                loadVideoShotFrame: loadChapterFrame, fallbackCoverURL: detail.pic)
         }
     }
 

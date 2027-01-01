@@ -2864,6 +2864,10 @@ nonisolated enum BiliFormatters {
         guard let seconds, seconds > 0 else { return "--:--" }
         return clockDuration(seconds, padLeadingMinutes: true)
     }
+    static func timestamp(_ seconds: Double) -> String {
+        guard seconds.isFinite else { return "00:00" }
+        return clockDuration(Int(min(max(seconds, 0), Double(Int32.max))), padLeadingMinutes: true)
+    }
     static func clockDuration(_ seconds: Int, padLeadingMinutes: Bool = true) -> String {
         let clamped = max(0, seconds)
         let h = clamped / 3600
@@ -2900,6 +2904,15 @@ nonisolated enum BiliFormatters {
     static func publishDate(_ timestamp: Int?) -> String {
         guard let timestamp, timestamp > 0 else { return "-" }
         return formatDate(Date(timeIntervalSince1970: TimeInterval(timestamp)), relativeTo: Date())
+    }
+    static func compactNumericDate(_ timestamp: Int?) -> String {
+        guard let timestamp, timestamp > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let comps = calendarLock.withLock {
+            gregorianCalendar.dateComponents([.year, .month, .day], from: date)
+        }
+        guard let year = comps.year, let month = comps.month, let day = comps.day else { return "" }
+        return "\(fourDigits(year))-\(twoDigits(month))-\(twoDigits(day))"
     }
     static func accountMessageDateTime(_ date: Date?) -> String? {
         guard let date else { return nil }

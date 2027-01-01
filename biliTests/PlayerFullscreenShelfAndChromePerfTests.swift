@@ -251,5 +251,34 @@ final class PlayerFullscreenShelfAndChromePerfTests: XCTestCase {
             ["CC"])
         XCTAssertEqual(PlayerShelfInfoPresentationPolicy.resolvedActionPillWidth(containerWidth: 900), 188)
         XCTAssertEqual(PlayerShelfInfoPresentationPolicy.resolvedActionPillWidth(containerWidth: 500), 136)
+        XCTAssertEqual(PlayerShelfInfoPresentationPolicy.descriptionBottomFadeHeight, 18)
+
+        // 2026-12-31 12:00:00 UTC -> compact YYYY-MM-DD, never verbose YYYY年MM月DD日
+        let compactMetadata = PlayerShelfInfoPresentationPolicy.metadataLine(
+            ownerName: "影视飓风", duration: 605, viewCount: 125_000, pubdate: 1_798_718_400)
+        XCTAssertTrue(compactMetadata.contains("2026-12-31"), "expected compact date in \(compactMetadata)")
+        XCTAssertFalse(compactMetadata.contains("2026年"), "unexpected verbose date in \(compactMetadata)")
+    }
+
+    func testZeroSecondChapterTimestampAndCoverFallback() {
+        XCTAssertEqual(BiliFormatters.duration(0), "--:--")
+        XCTAssertEqual(BiliFormatters.timestamp(0), "00:00")
+        XCTAssertEqual(BiliFormatters.timestamp(142), "02:22")
+        XCTAssertEqual(BiliFormatters.timestamp(3742), "1:02:22")
+        XCTAssertEqual(BiliFormatters.timestamp(-3), "00:00")
+        XCTAssertEqual(BiliFormatters.timestamp(.nan), "00:00")
+
+        let intro = VideoChapterTimeline.Chapter(start: 0, end: 30, title: "引言", imgURL: nil)
+        let cover = "//i0.hdslb.com/bfs/archive/cover.jpg"
+        XCTAssertTrue(PlayerChapterThumbnailResolution.prefersFallbackCover(for: intro, fallbackCoverURL: cover))
+        XCTAssertFalse(PlayerChapterThumbnailResolution.prefersFallbackCover(for: intro, fallbackCoverURL: nil))
+
+        let introWithOfficial = VideoChapterTimeline.Chapter(
+            start: 0, end: 30, title: "引言", imgURL: "//i0.hdslb.com/bfs/vp/intro.jpg")
+        XCTAssertFalse(
+            PlayerChapterThumbnailResolution.prefersFallbackCover(for: introWithOfficial, fallbackCoverURL: cover))
+
+        let middle = VideoChapterTimeline.Chapter(start: 45, end: 90, title: "正文", imgURL: nil)
+        XCTAssertFalse(PlayerChapterThumbnailResolution.prefersFallbackCover(for: middle, fallbackCoverURL: cover))
     }
 }

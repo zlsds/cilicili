@@ -114,4 +114,20 @@ final class PlayerSeekUndoStateTests: XCTestCase {
         XCTAssertEqual(state.take(duration: 30, scope: mac, now: t), 1)
         XCTAssertNil(state.entry)
     }
+
+    func testSeekUndoPresentationMatchesUnifiedReturnNoticeCopyAndStyle() {
+        XCTAssertEqual(PlayerSeekUndoPresentation.timestampText(for: 0), "00:00")
+        XCTAssertEqual(PlayerSeekUndoPresentation.timestampText(for: 142), "02:22")
+        XCTAssertEqual(PlayerSeekUndoPresentation.timestampText(for: 3742), "1:02:22")
+        XCTAssertEqual(PlayerSeekUndoPresentation.returnTitle(for: 0), "回到 00:00")
+        XCTAssertEqual(PlayerSeekUndoPresentation.returnTitle(for: 141.7), "回到 02:22")
+        XCTAssertEqual(PlayerSeekUndoPresentation.returnTitle(for: 3742), "回到 1:02:22")
+        XCTAssertEqual(PlayerSeekUndoPresentation.returnTitle(for: -5), "回到 00:00")
+        XCTAssertEqual(PlayerSeekUndoPresentation.returnTitle(for: .nan), "回到 00:00")
+        XCTAssertEqual(PlayerActionNoticeStyle.glassMinHeight, 40)
+        XCTAssertEqual(PlayerActionNoticeStyle.touchMinHeight, 44)
+        XCTAssertEqual(PlayerActionNoticeStyle.overlayBottomPaddingWithControls, 100)
+        XCTAssertEqual(PlayerActionNoticeStyle.overlayBottomPaddingWithoutControls, 20)
+        XCTAssertEqual(PlayerActionNoticeStyle.noticeStackSpacing, 8)
+    }
 }

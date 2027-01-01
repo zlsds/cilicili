@@ -600,6 +600,7 @@ nonisolated struct MacRelatedReturnStack {
     @Published private(set) var manualSwitchPending=false
     @Published private(set) var manualVariantIssue:String?
     var currentManualChoice:MacRenditionKey? { activePlan.flatMap { MacRenditionKey($0.variant) } }
+    var activePlayVariant:PlayVariant? { activePlan?.variant }
     func manualChoices()->[MacRenditionKey] {
         guard let plan=activePlan,catalog.isCurrentSelection(plan),let source=plan.manualManifest,source.bvid==current?.bvid,source.cid==currentCID else {return []}
         return source.options(plan:plan)
@@ -6478,7 +6479,19 @@ struct BrowserWindow: View {
                         .padding(.top, 10).padding(.bottom, fullscreen ? 12 : 6)
                         .frame(maxWidth: .infinity)
                         .background {
-                            LinearGradient(colors: [.clear, .black.opacity(0.72)], startPoint: .top, endPoint: .bottom)
+                            LinearGradient(
+                                stops: (fullscreen && presentedPlayerShelf != nil)
+                                    ? [
+                                        .init(color: .clear, location: 0),
+                                        .init(color: .black.opacity(0.32), location: 0.28),
+                                        .init(color: .black.opacity(0.68), location: 0.62),
+                                        .init(color: .black.opacity(0.86), location: 1),
+                                    ]
+                                    : [
+                                        .init(color: .clear, location: 0),
+                                        .init(color: .black.opacity(0.72), location: 1),
+                                    ],
+                                startPoint: .top, endPoint: .bottom)
                                 .allowsHitTesting(false)
                         }
                         .environment(\.colorScheme, .dark)
@@ -6823,7 +6836,7 @@ struct BrowserWindow: View {
                 pages: MacEpisodeListSelection.multiPageItems(from: detail.pages), seasonItems: items,
                 nextItems: next, pgcItems: detail.pgcEpisodes,
                 currentChapterID: activeChapterID, chapterCount: state.chapterTimeline?.chapters.count ?? 0,
-                activePlayVariant: state.activePlan?.variant,
+                activePlayVariant: state.activePlayVariant,
                 hasSubtitles: state.subtitleContextIsCurrent && !state.subtitleStore.tracks.isEmpty,
                 height: 112, onComments: {
                     playerShelf = nil; state.rightInspector.returnToComments(); state.exitPlayerFullscreen(); state.setPanel(.comments)
@@ -6864,7 +6877,8 @@ struct BrowserWindow: View {
                                         bvid: movie.bvid,
                                         cid: timeline.cid,
                                         catalog: state.catalog,
-                                        store: state.videoShotPreview
+                                        store: state.videoShotPreview,
+                                        fallbackCoverURL: movie.pic
                                     )
                                 })
                                 .id(PlayerShelfChapterIdentity.id(for: chapter))

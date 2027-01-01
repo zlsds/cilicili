@@ -22,6 +22,8 @@ struct BiliPlayerSurfaceChromeState {
     let errorMessage: String?
     var recentSponsorBlockSkipNotice: SponsorBlockSkipNotice? = nil
     var onUndoSponsorBlockSkip: (() -> Void)? = nil
+    var seekUndoController: PlayerSeekUndoController? = nil
+    var seekUndoScope: PlayerSeekUndoScope? = nil
     var onRetryPlayback: (() -> Void)? = nil
     var activeLevelIndicator: PlayerLevelIndicatorState? = nil
     fileprivate var showsSeekSnapshot: Bool { seekSnapshot != nil && (isUserSeeking || seekSnapshotOpacity > 0) }
@@ -316,8 +318,12 @@ struct BiliPlayerControlsOverlayLayer: View {
             // Keep heavy top/bottom UIKit & Liquid Glass chrome mounted across show/hide taps
             // to avoid rebuilding UIButtons, UIMenus, and CABackdropLayers on the animation frame.
             Group {
-                if isEdgeScrimEnabled, mountAuxiliaryChrome {
-                    PlayerControlEdgeScrimLayer(contentInsets: state.contentInsets, showsTopScrim: hasTopChrome)
+                if mountAuxiliaryChrome && (isEdgeScrimEnabled || fullscreenShelfMotion.controlsLifted) {
+                    PlayerControlEdgeScrimLayer(
+                        contentInsets: state.contentInsets,
+                        showsTopScrim: hasTopChrome && isEdgeScrimEnabled,
+                        showsNormalBottomScrim: isEdgeScrimEnabled,
+                        isShelfExpanded: fullscreenShelfMotion.controlsLifted)
                         .zIndex(1)
                 }
                 if mountAuxiliaryChrome, let topLeading = state.topLeadingControlsAccessory {
@@ -437,25 +443,41 @@ private struct PlayerControlsVisibilityObserverLayer<Content: View>: View {
 private struct PlayerControlEdgeScrimLayer: View {
     let contentInsets: EdgeInsets
     var showsTopScrim = true
+    var showsNormalBottomScrim = true
+    var isShelfExpanded = false
     var body: some View {
         GeometryReader { proxy in
             let visibleWidth = max(1, proxy.size.width - contentInsets.leading - contentInsets.trailing)
             let visibleHeight = max(1, proxy.size.height - contentInsets.top - contentInsets.bottom)
-            VStack(spacing: 0) {
-                if showsTopScrim {
-                    LinearGradient(stops: [.init(color: .black.opacity(0.64), location: 0),
-                            .init(color: .black.opacity(0.36), location: 0.45),
-                            .init(color: .black.opacity(0.10), location: 0.78), .init(color: .clear, location: 1),
-                        ], startPoint: .top, endPoint: .bottom
-                    ).frame(width: visibleWidth, height: min(max(visibleHeight * 0.24, 80), 132))
-                        .frame(maxWidth: .infinity, alignment: .top)
+            ZStack {
+                VStack(spacing: 0) {
+                    if showsTopScrim {
+                        LinearGradient(stops: [.init(color: .black.opacity(0.64), location: 0),
+                                .init(color: .black.opacity(0.36), location: 0.45),
+                                .init(color: .black.opacity(0.10), location: 0.78), .init(color: .clear, location: 1),
+                            ], startPoint: .top, endPoint: .bottom
+                        ).frame(width: visibleWidth, height: min(max(visibleHeight * 0.24, 80), 132))
+                            .frame(maxWidth: .infinity, alignment: .top)
+                    }
+                    Spacer(minLength: 0)
+                    if showsNormalBottomScrim {
+                        LinearGradient(stops: [
+                                .init(color: .clear, location: 0), .init(color: .black.opacity(0.18), location: 0.52),
+                                .init(color: .black.opacity(0.44), location: 1), ], startPoint: .top, endPoint: .bottom
+                        ).frame(width: visibleWidth, height: min(max(visibleHeight * 0.28, 72), 148))
+                            .frame(maxWidth: .infinity, alignment: .bottom)
+                            .opacity(isShelfExpanded ? 0 : 1)
+                    }
                 }
-                Spacer(minLength: 0)
                 LinearGradient(stops: [
-                        .init(color: .clear, location: 0), .init(color: .black.opacity(0.18), location: 0.52),
-                        .init(color: .black.opacity(0.44), location: 1), ], startPoint: .top, endPoint: .bottom
-                ).frame(width: visibleWidth, height: min(max(visibleHeight * 0.28, 72), 148))
-                    .frame(maxWidth: .infinity, alignment: .bottom)
+                    .init(color: .clear, location: 0),
+                    .init(color: .black.opacity(0.32), location: 0.28),
+                    .init(color: .black.opacity(0.68), location: 0.62),
+                    .init(color: .black.opacity(0.86), location: 1),
+                ], startPoint: .top, endPoint: .bottom)
+                .frame(width: visibleWidth, height: min(max(visibleHeight * 0.72, 240), 420))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .opacity(isShelfExpanded ? 1 : 0)
             }.padding(contentInsets)
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
@@ -483,7 +505,9 @@ struct BiliPlayerSurfaceOverlayLayer: View {
             reduceMotion ? .opacity : Self.overlayScaleTransition
         let sponsorBottomClearance: CGFloat =
             max(0, state.contentInsets.bottom) + state.controlsBottomLift
-            + (state.showsActivePlaybackControls ? 100 : 20)
+            + (state.showsActivePlaybackControls
+                ? PlayerActionNoticeStyle.overlayBottomPaddingWithControls
+                : PlayerActionNoticeStyle.overlayBottomPaddingWithoutControls)
         ZStack {
             Group {
                 if let surfaceOverlay = state.surfaceOverlay {
@@ -534,14 +558,28 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                 ).zIndex(8.5)
             }
             if let notice = state.recentSponsorBlockSkipNotice, state.errorMessage == nil {
-                PlayerSponsorBlockSkipNoticeOverlay(
-                    notice: notice,
-                    leadingPadding: max(14, state.contentInsets.leading + 16),
-                    bottomPadding: sponsorBottomClearance,
-                    onUndo: state.onUndoSponsorBlockSkip
-                )
-                .transition(overlayTransition)
-                .zIndex(8.2)
+                if let seekUndo = state.seekUndoController {
+                    PlayerSponsorBlockSkipNoticeSeekUndoAwareHost(
+                        seekUndo: seekUndo,
+                        seekUndoScope: state.seekUndoScope,
+                        showsActivePlaybackControls: state.showsActivePlaybackControls,
+                        notice: notice,
+                        leadingPadding: max(14, state.contentInsets.leading + 16),
+                        baseBottomPadding: sponsorBottomClearance,
+                        onUndo: state.onUndoSponsorBlockSkip
+                    )
+                    .transition(overlayTransition)
+                    .zIndex(8.2)
+                } else {
+                    PlayerSponsorBlockSkipNoticeOverlay(
+                        notice: notice,
+                        leadingPadding: max(14, state.contentInsets.leading + 16),
+                        bottomPadding: sponsorBottomClearance,
+                        onUndo: state.onUndoSponsorBlockSkip
+                    )
+                    .transition(overlayTransition)
+                    .zIndex(8.2)
+                }
             }
             PlayerSpeedBoostOverlayHost(
                 speedBoostModel: speedBoostModel, topAccessoryPadding: topAccessoryPadding,
@@ -617,45 +655,44 @@ private struct PlayerSurfaceErrorOverlayCard: View {
     }
 }
 
+private struct PlayerSponsorBlockSkipNoticeSeekUndoAwareHost: View {
+    @ObservedObject var seekUndo: PlayerSeekUndoController
+    let seekUndoScope: PlayerSeekUndoScope?
+    let showsActivePlaybackControls: Bool
+    let notice: SponsorBlockSkipNotice
+    let leadingPadding: CGFloat
+    let baseBottomPadding: CGFloat
+    let onUndo: (() -> Void)?
+    private var liftsForSeekUndo: Bool {
+        guard showsActivePlaybackControls, let entry = seekUndo.state.entry else { return false }
+        return seekUndoScope == nil || entry.scope == seekUndoScope
+    }
+    var body: some View {
+        let extraClearance: CGFloat = liftsForSeekUndo
+            ? PlayerActionNoticeStyle.touchMinHeight + PlayerActionNoticeStyle.noticeStackSpacing : 0
+        PlayerSponsorBlockSkipNoticeOverlay(
+            notice: notice,
+            leadingPadding: leadingPadding,
+            bottomPadding: baseBottomPadding + extraClearance,
+            onUndo: onUndo)
+    }
+}
+
 private struct PlayerSponsorBlockSkipNoticeOverlay: View {
     let notice: SponsorBlockSkipNotice
     let leadingPadding: CGFloat
     let bottomPadding: CGFloat
     let onUndo: (() -> Void)?
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "forward.end.fill")
-                .font(.caption.weight(.bold))
-                .accessibilityHidden(true)
-            Text(notice.displayText)
-                .font(.caption.weight(.semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-            if let onUndo {
-                Color.white.opacity(0.28).frame(width: 1, height: 14).accessibilityHidden(true)
-                Button {
-                    PlayerPlaybackControlsVisibilityModel.afterTouch(onUndo)
-                } label: {
-                    Text(notice.undoActionTitle)
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.20), in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                        .padding(.vertical, -2)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("撤回跳过\(notice.categoryTitle)")
-                .accessibilityIdentifier("ui.player.sponsorBlock.undo")
-            }
-        }
-        .foregroundStyle(.white)
-        .padding(.leading, 12)
-        .padding(.trailing, onUndo != nil ? 6 : 12)
-        .frame(minHeight: 40)
-        .biliPlayerLegibleClearGlass(interactive: onUndo != nil, in: Capsule())
-        .frame(minHeight: 44)
+        PlayerActionNoticeCapsule(
+            systemImage: "forward.end.fill",
+            message: notice.displayText,
+            actionTitle: onUndo != nil ? notice.undoActionTitle : nil,
+            actionAccessibilityLabel: "撤回跳过\(notice.categoryTitle)",
+            actionAccessibilityIdentifier: "ui.player.sponsorBlock.undo",
+            onAction: onUndo.map { action in
+                { PlayerPlaybackControlsVisibilityModel.afterTouch(action) }
+            })
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ui.player.sponsorBlock.notice")
         .padding(.leading, leadingPadding)
