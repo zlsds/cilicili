@@ -1651,9 +1651,9 @@ struct PlayerNativeShelfTabs: View {
             // Keep the 44pt press area inside the scroll viewport when controlHeight < 44.
             .padding(.vertical, verticalHalo)
         }
+        .scrollClipDisabled()
         .defaultScrollAnchor(.leading)
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: max(44, tabHeight), alignment: .leading)
-        .clipped()
     }
 }
 
@@ -1974,7 +1974,7 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                         }
                     }
                 }.frame(height: height)
-            }.frame(height: height)
+            }.scrollClipDisabled().frame(height: height)
             .task(id: scrollTrigger) {
                 let episodeTarget = selection == .episodes ? currentEpisode : nil
                 let chapterTarget = selection == .chapters ? currentChapterTarget : nil

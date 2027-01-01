@@ -299,6 +299,8 @@ enum VideoDetailCommentPopupPresentation {
     private var verticalDragStartedInHeader = false
     private var isVerticalDragEngaged = false
     private var verticalDragOriginTranslationY: CGFloat = 0
+    private var lastVerticalDragTranslationY: CGFloat = 0
+    private var verticalDragOriginalBounces: Bool?
     private weak var verticalDragTrackedScrollView: UIScrollView?
     private var horizontalDragTargetsNestedDialog = false
 
@@ -701,8 +703,10 @@ enum VideoDetailCommentPopupPresentation {
         activePresentationID = nil
         dismissingPresentationID = nil
         embeddedNavigationState = nil
+        restoreTrackedScrollViewBouncesIfNeeded()
         verticalDragTrackedScrollView = nil
         isVerticalDragEngaged = false
+        lastVerticalDragTranslationY = 0
         popupCardView.transform = .identity
         if isViewLoaded {
             clipContainerView.isHidden = true
@@ -865,6 +869,41 @@ enum VideoDetailCommentPopupPresentation {
 
     // MARK: - Interactive Pull-Down & Edge-Swipe Gestures
 
+    private func engageVerticalDrag(
+        atTranslationY translationY: CGFloat,
+        scrollView: UIScrollView?
+    ) {
+        isVerticalDragEngaged = true
+        if let scrollView {
+            let topOffset = -scrollView.adjustedContentInset.top
+            let existingOverscroll = max(0, topOffset - scrollView.contentOffset.y)
+            verticalDragOriginTranslationY = translationY - existingOverscroll
+            if verticalDragOriginalBounces == nil {
+                verticalDragOriginalBounces = scrollView.bounces
+            }
+            if scrollView.bounces {
+                scrollView.bounces = false
+            }
+            if abs(scrollView.contentOffset.y - topOffset) > 0.25 {
+                scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: topOffset), animated: false)
+            }
+            if existingOverscroll > 0 {
+                popupCardView.transform = CGAffineTransform(translationX: 0, y: existingOverscroll)
+            }
+        } else {
+            verticalDragOriginTranslationY = translationY
+        }
+    }
+
+    private func restoreTrackedScrollViewBouncesIfNeeded() {
+        if let scrollView = verticalDragTrackedScrollView, let originalBounces = verticalDragOriginalBounces {
+            if scrollView.bounces != originalBounces {
+                scrollView.bounces = originalBounces
+            }
+        }
+        verticalDragOriginalBounces = nil
+    }
+
     @objc private func handleVerticalDismissPan(_ gesture: UIPanGestureRecognizer) {
         guard hasActivePopup else { return }
         let translation = gesture.translation(in: popupCardView)
@@ -873,40 +912,53 @@ enum VideoDetailCommentPopupPresentation {
         switch gesture.state {
         case .began:
             cancelActiveAnimator()
-            let startY = gesture.location(in: popupCardView).y
-            verticalDragStartedInHeader = startY <= CommentEmbeddedHeaderMetrics.totalHeaderHeight
+            restoreTrackedScrollViewBouncesIfNeeded()
+            let location = gesture.location(in: popupCardView)
+            verticalDragStartedInHeader = location.y <= CommentEmbeddedHeaderMetrics.totalHeaderHeight
             verticalDragTrackedScrollView =
-                verticalDragStartedInHeader ? nil : findVerticalScrollView(at: gesture.location(in: popupCardView))
-            isVerticalDragEngaged = verticalDragStartedInHeader
+                verticalDragStartedInHeader ? nil : findVerticalScrollView(at: location)
+            isVerticalDragEngaged = false
             verticalDragOriginTranslationY = 0
+            lastVerticalDragTranslationY = translation.y
+
+            if verticalDragStartedInHeader {
+                isVerticalDragEngaged = true
+            } else if let scrollView = verticalDragTrackedScrollView {
+                let topOffset = -scrollView.adjustedContentInset.top
+                if scrollView.contentOffset.y <= topOffset + 1.0 && (velocity.y > 0 || translation.y > 0) {
+                    engageVerticalDrag(atTranslationY: translation.y, scrollView: scrollView)
+                }
+            } else if velocity.y > 0 || translation.y > 0 {
+                isVerticalDragEngaged = true
+            }
 
         case .changed:
+            let deltaY = translation.y - lastVerticalDragTranslationY
+            lastVerticalDragTranslationY = translation.y
+
             if !isVerticalDragEngaged {
                 if let scrollView = verticalDragTrackedScrollView {
                     let topOffset = -scrollView.adjustedContentInset.top
-                    if scrollView.contentOffset.y <= topOffset + 2, translation.y > 0 {
-                        isVerticalDragEngaged = true
-                        verticalDragOriginTranslationY = translation.y
-                    } else if translation.y < -6 {
-                        gesture.isEnabled = false
-                        gesture.isEnabled = true
-                        return
+                    if scrollView.contentOffset.y <= topOffset + 1.0 && deltaY > 0 {
+                        engageVerticalDrag(atTranslationY: translation.y, scrollView: scrollView)
                     } else {
                         return
                     }
                 } else if translation.y > 0 {
-                    isVerticalDragEngaged = true
-                    verticalDragOriginTranslationY = 0
+                    engageVerticalDrag(atTranslationY: 0, scrollView: nil)
                 } else {
                     return
                 }
             }
 
             let effectiveY = translation.y - verticalDragOriginTranslationY
-            if effectiveY >= 0 {
+            if effectiveY > 0 {
                 if let scrollView = verticalDragTrackedScrollView {
                     let topOffset = -scrollView.adjustedContentInset.top
-                    if abs(scrollView.contentOffset.y - topOffset) > 0.5 {
+                    if scrollView.bounces {
+                        scrollView.bounces = false
+                    }
+                    if abs(scrollView.contentOffset.y - topOffset) > 0.25 {
                         scrollView.contentOffset.y = topOffset
                     }
                 }
@@ -915,16 +967,32 @@ enum VideoDetailCommentPopupPresentation {
                 let rubberBand = -min(pow(-effectiveY, 0.72) * 0.45, 18)
                 popupCardView.transform = CGAffineTransform(translationX: 0, y: rubberBand)
             } else {
+                // Seamless handoff back into inner scrolling when pushing back up past top.
                 popupCardView.transform = .identity
+                restoreTrackedScrollViewBouncesIfNeeded()
+                isVerticalDragEngaged = false
             }
 
         case .ended, .cancelled, .failed:
             let wasEngaged = isVerticalDragEngaged
             let effectiveY = max(translation.y - verticalDragOriginTranslationY, 0)
+            let trackedScrollView = verticalDragTrackedScrollView
+            restoreTrackedScrollViewBouncesIfNeeded()
             isVerticalDragEngaged = false
             verticalDragStartedInHeader = false
             verticalDragTrackedScrollView = nil
+            lastVerticalDragTranslationY = 0
             guard wasEngaged else { return }
+
+            if let trackedScrollView {
+                let topOffset = -trackedScrollView.adjustedContentInset.top
+                if trackedScrollView.contentOffset.y < topOffset || effectiveY > 0 {
+                    trackedScrollView.setContentOffset(
+                        CGPoint(x: trackedScrollView.contentOffset.x, y: topOffset),
+                        animated: false
+                    )
+                }
+            }
 
             if gesture.state == .ended,
                 CommentPanelDismissPolicy.shouldDismissPullDown(translationY: effectiveY, velocityY: velocity.y)
@@ -1007,18 +1075,39 @@ enum VideoDetailCommentPopupPresentation {
     }
 
     private func findVerticalScrollView(at pointInCard: CGPoint) -> UIScrollView? {
-        guard let hitView = cardSurfaceView.hitTest(pointInCard, with: nil) else { return nil }
-        var current: UIView? = hitView
-        while let view = current, view !== cardSurfaceView {
-            if let scrollView = view as? UIScrollView,
-                scrollView.isScrollEnabled,
+        let isVerticalCandidate: (UIScrollView) -> Bool = { scrollView in
+            guard scrollView.isScrollEnabled, !scrollView.isHidden, scrollView.alpha > 0.01 else { return false }
+            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 1
+            let isVerticallyScrollable =
                 scrollView.contentSize.height + scrollView.adjustedContentInset.top
                     + scrollView.adjustedContentInset.bottom > scrollView.bounds.height - 1
-                    || scrollView.alwaysBounceVertical
-            {
-                return scrollView
+                || scrollView.alwaysBounceVertical
+            if isHorizontallyScrollable && !isVerticallyScrollable {
+                return false
             }
-            current = view.superview
+            return isVerticallyScrollable || !isHorizontallyScrollable
+        }
+        if let hitView = cardSurfaceView.hitTest(pointInCard, with: nil) {
+            var current: UIView? = hitView
+            while let view = current, view !== cardSurfaceView {
+                if let scrollView = view as? UIScrollView, isVerticalCandidate(scrollView) {
+                    return scrollView
+                }
+                current = view.superview
+            }
+        }
+        var stack = cardSurfaceView.subviews
+        while let view = stack.popLast() {
+            if let scrollView = view as? UIScrollView,
+                isVerticalCandidate(scrollView),
+                scrollView.bounds.width > 1, scrollView.bounds.height > 1
+            {
+                let rectInCard = scrollView.convert(scrollView.bounds, to: cardSurfaceView)
+                if rectInCard.contains(pointInCard) {
+                    return scrollView
+                }
+            }
+            stack.append(contentsOf: view.subviews)
         }
         return nil
     }
@@ -1041,15 +1130,8 @@ enum VideoDetailCommentPopupPresentation {
         if gestureRecognizer === verticalDismissPanGestureRecognizer {
             let velocity = verticalDismissPanGestureRecognizer.velocity(in: popupCardView)
             guard abs(velocity.y) > abs(velocity.x) * 1.15 else { return false }
-            let location = verticalDismissPanGestureRecognizer.location(in: popupCardView)
-            if location.y <= CommentEmbeddedHeaderMetrics.totalHeaderHeight {
-                return true
-            }
-            guard velocity.y > 0 else { return false }
-            if let scrollView = findVerticalScrollView(at: location) {
-                let topOffset = -scrollView.adjustedContentInset.top
-                return scrollView.contentOffset.y <= topOffset + 2
-            }
+            // Allow beginning on any vertical drag inside the popup so continuous
+            // scroll-to-top pull-down seamlessly hands off to moving the entire card.
             return true
         }
 
