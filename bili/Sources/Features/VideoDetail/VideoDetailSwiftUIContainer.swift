@@ -1111,6 +1111,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
             onInlineOverlayBottomToolbarHiddenChange?(hidesForInlineOverlay)
         }
     }
+    var hasPendingLayoutSynchronization: Bool { layoutSynchronizationScheduled || pendingLayout != nil }
+    var lastObservedHorizontalSizeClass: UserInterfaceSizeClass? { lastHorizontalSizeClass }
+
+    func cancelPendingLayoutSynchronization() {
+        pendingLayout = nil
+    }
+
     func scheduleLayoutSynchronization(_ layout: VideoDetailShellLayout, force: Bool = false) {
         if !force {
             if layoutSynchronizationScheduled {
@@ -2052,7 +2059,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
             let expectedPortraitFeedSheet =
                 viewModel.isPortraitFeedPresentationActive && !model.isFullscreenStageActive && size.height > size.width
             guard
-                newLayout.playerFrame != model.playerFrame || newLayout.contentTopInset != model.contentState.topInset
+                model.hasPendingLayoutSynchronization
+                    || newLayout.playerFrame != model.playerFrame || newLayout.contentTopInset != model.contentState.topInset
                     || newLayout.contentFrame != model.splitContentFrame
                     || (newLayout.adaptiveMode == .twoColumnSplit) != model.isTwoColumnSplitActive
                     || model.videoSheetContext.usesFullscreenLayout != expectedFullscreen
@@ -2608,7 +2616,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
         else { return }
         let insets = playerSafeAreaInsets
         let horizontalSizeClass: UserInterfaceSizeClass? =
-            traitCollection.horizontalSizeClass == .regular ? .regular : .compact
+            switch traitCollection.horizontalSizeClass {
+            case .regular: .regular
+            case .compact: .compact
+            default: nil
+            }
         let initialLayout = contentModel.layout(
             in: view.bounds.size, safeAreaTop: insets.top, safeAreaBottom: insets.bottom,
             safeAreaLeading: insets.left, safeAreaTrailing: insets.right,
@@ -2742,6 +2754,48 @@ struct VideoRotationFrameReportFloatingWindow: View {
         contentModel.recoverStableLayout()
         syncRootSafeAreaInsetsImmediatelyIfNeeded()
     }
+    func handleSceneWillDeactivate() {
+        guard isCommentPopupContainerInstalled else { return }
+        commentPopupContainer.sceneWillDeactivate()
+    }
+    func handleSceneDidActivate() {
+        if isCommentPopupContainerInstalled {
+            commentPopupContainer.sceneDidActivate()
+        }
+        reconcileLiveLayoutIfAppropriate()
+    }
+    func reconcileLiveLayoutIfAppropriate() {
+        guard isViewLoaded, view.window != nil,
+            view.bounds.width > 1, view.bounds.height > 1,
+            !rotationCoordinator.isTransitioning,
+            !contentModel.isFullscreenStageActive
+        else { return }
+        let liveInsets = playerSafeAreaInsets
+        let effectiveInsets =
+            contentModel.canApplySafeAreaInsets(liveInsets, isPortraitContainer: isPortraitContainerBounds)
+            ? liveInsets : contentModel.rootSafeAreaInsets
+        let horizontalSizeClass: UserInterfaceSizeClass? =
+            switch traitCollection.horizontalSizeClass {
+            case .regular: .regular
+            case .compact: .compact
+            default: contentModel.lastObservedHorizontalSizeClass
+            }
+        let freshLayout = contentModel.layout(
+            in: view.bounds.size,
+            safeAreaTop: effectiveInsets.top,
+            safeAreaBottom: effectiveInsets.bottom,
+            safeAreaLeading: effectiveInsets.left,
+            safeAreaTrailing: effectiveInsets.right,
+            horizontalSizeClass: horizontalSizeClass,
+            rotationCoordinator: rotationCoordinator
+        )
+        guard freshLayout.contentFrame.height > 0 || freshLayout.playerFrame.height > 0 else { return }
+        contentModel.cancelPendingLayoutSynchronization()
+        contentModel.synchronize(layout: freshLayout)
+        if isCommentPopupContainerInstalled {
+            commentPopupContainer.updateGeometry(contentModel.commentPopupGeometrySnapshot)
+        }
+    }
     func prepareForInPlaceFullscreenPortraitExit() { contentModel.prepareForInPlaceFullscreenPortraitExit() }
     func dismissPlayerMoreControls() { onDismissPlayerMoreControls() }
     func presentPlayerMoreControls(onDismiss: @escaping () -> Void) {
@@ -2859,7 +2913,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if splitColumnOverlay.commentDialogSheet?.id == dismissedID {
             splitColumnOverlay.commentDialogSheet = nil
         }
-        if isSplitSheetContainerInstalled {
+        var hasOtherActiveThreadRoute = false
+        if case .commentThread(let current) = sheetRoute.wrappedValue, current.id != dismissedID {
+            hasOtherActiveThreadRoute = true
+        }
+        if isSplitSheetContainerInstalled, !hasOtherActiveThreadRoute {
             splitSheetContainer.updateCommentThreadPresentation(nil)
         }
         syncInlineOverlayVisibility()
@@ -2867,7 +2925,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     func dismissCommentPopup(animated: Bool) {
         if animated {
             if isCommentPopupContainerInstalled, commentPopupContainer.hasActivePopup {
-                commentPopupContainer.dismiss(animated: true)
+                commentPopupContainer.dismissPopup(animated: true)
                 return
             }
         } else if isCommentPopupContainerInstalled {
@@ -4433,12 +4491,19 @@ struct VideoRotationFrameReportFloatingWindow: View {
             guard let self, let scene = note.object as? UIWindowScene,
                 scene === self.viewIfLoaded?.window?.windowScene else { return }
             self.rotationFocusGeneration &+= 1
+            self.contentController.handleSceneWillDeactivate()
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIScene.didEnterBackgroundNotification).sink { [weak self] note in
+            guard let self, let scene = note.object as? UIWindowScene,
+                scene === self.viewIfLoaded?.window?.windowScene else { return }
+            self.contentController.handleSceneWillDeactivate()
         }.store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIScene.didActivateNotification).sink { [weak self] note in
             guard let self, let scene = note.object as? UIWindowScene,
                 scene === self.viewIfLoaded?.window?.windowScene else { return }
             self.rotationFocusGeneration &+= 1
             self.rememberSettledInterfaceOrientation()
+            self.contentController.handleSceneDidActivate()
         }.store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification).sink { [weak self] _ in
             guard let self, self.isViewActive else { return }
@@ -4458,6 +4523,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                    !self.fullscreenStage.isActive
                 {
                     self.contentController.recoverStableLayout()
+                    self.contentController.handleSceneDidActivate()
                     self.setImmersivePlayback(
                         self.shouldUseImmersiveChrome(
                             for: self.view.bounds.size, isLandscapeFullscreen: self.resolvedLandscapeForRecovery))

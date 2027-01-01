@@ -2345,8 +2345,12 @@ struct VideoDetailSplitUtilitySheetPayload: Identifiable {
         }
     }
     func dismissAll() {
-        selectionSheet = nil
-        commentDialogSheet = nil
+        if selectionSheet != nil {
+            selectionSheet = nil
+        }
+        if commentDialogSheet != nil {
+            commentDialogSheet = nil
+        }
         if !activeModalComposerOwnerIDs.isEmpty {
             activeModalComposerOwnerIDs.removeAll()
             hasActiveModalCommentComposer = false
