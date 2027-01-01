@@ -1482,10 +1482,10 @@ struct VideoDetailInfoLoadingPlaceholder: View {
 struct VideoDetailResolvedInfoContent: View {
     static let collapseButtonMinHeight: CGFloat = 44
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appThemeTintColor) private var appTintColor
     @ObservedObject var store: VideoDetailDescriptionRenderStore
-    @Binding var isExpanded: Bool
+    let isExpanded: Bool
+    let setExpanded: (Bool) -> Void
     var allowsCollapse = true
     @State private var headerWidth: CGFloat = 0
     private var effectiveIsExpanded: Bool { !allowsCollapse || isExpanded }
@@ -1557,7 +1557,6 @@ struct VideoDetailResolvedInfoContent: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, width in
             if abs(headerWidth - width) > 1 { headerWidth = width }
         }
-        .animation(allowsCollapse && !reduceMotion ? .snappy(duration: 0.22) : nil, value: effectiveIsExpanded)
     }
     @ViewBuilder private func disclosureHeader(presentation: VideoDetailInfoPresentation, canToggle: Bool) -> some View {
         let headerBody = VStack(alignment: .leading, spacing: 5) {
@@ -1597,17 +1596,13 @@ struct VideoDetailResolvedInfoContent: View {
                 .accessibilityHidden(true) // The enclosing title button already exposes the expansion action.
             }
         }
-        .frame(maxWidth: .infinity, minHeight: canToggle ? 44 : nil, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: canToggle ? 44 : nil, alignment: .topLeading)
         .contentShape(Rectangle())
 
         if canToggle {
             Button {
                 Haptics.light()
-                if reduceMotion {
-                    isExpanded.toggle()
-                } else {
-                    withAnimation(.snappy(duration: 0.22)) { isExpanded.toggle() }
-                }
+                setExpanded(!effectiveIsExpanded)
             } label: {
                 headerBody
             }
@@ -1640,11 +1635,7 @@ struct VideoDetailResolvedInfoContent: View {
             if allowsCollapse && canToggle {
                 Button {
                     Haptics.light()
-                    if reduceMotion {
-                        isExpanded = false
-                    } else {
-                        withAnimation(.snappy(duration: 0.22)) { isExpanded = false }
-                    }
+                    setExpanded(false)
                 } label: {
                     Label("收起简介", systemImage: "chevron.up")
                         .font(.footnote.weight(.semibold))
@@ -1687,6 +1678,8 @@ struct VideoDetailResolvedInfoContent: View {
 }
 
 struct VideoDetailInfoBlock: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.videoDetailDescriptionCollapseAction) private var descriptionCollapseAction
     @ObservedObject var store: VideoDetailDescriptionRenderStore
     let defaultExpanded: Bool
     @State private var isExpanded: Bool
@@ -1702,13 +1695,20 @@ struct VideoDetailInfoBlock: View {
         Group {
             if store.hasResolvedDetailMetadata || store.hasSeededMetadata {
                 VideoDetailResolvedInfoContent(
-                    store: store, isExpanded: $isExpanded, allowsCollapse: true)
+                    store: store, isExpanded: isExpanded, setExpanded: setExpanded, allowsCollapse: true)
             } else {
                 VideoDetailInfoLoadingPlaceholder(titleText: store.titleText, isExpanded: defaultExpanded)
             }
         }.onChange(of: store.videoIdentity) { oldValue, newValue in
             if !oldValue.isEmpty, oldValue != newValue { isExpanded = defaultExpanded }
-        }.onChange(of: defaultExpanded) { _, newValue in isExpanded = newValue }
+        }.onChange(of: defaultExpanded) { _, newValue in setExpanded(newValue) }
+    }
+    private func setExpanded(_ expanded: Bool) {
+        guard isExpanded != expanded else { return }
+        if !expanded { descriptionCollapseAction?.scrollToTop() }
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+            isExpanded = expanded
+        }
     }
 }
 

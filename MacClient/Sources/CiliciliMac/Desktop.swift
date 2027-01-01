@@ -5190,7 +5190,7 @@ nonisolated struct MacRelatedReturnStack {
                     if closingWasReady { self?.relatedReturnStack.updatePosition(mediaID:closingID,seconds:pos) }
                     guard let pos,let duration,catalog.isCurrent(plan),catalog.historyWriteOwner()==owner else{return stoppedAt}
                     if localHistory.saveProgress(bvid:movie.bvid,cid:cid,playbackID:closingID,
-                                                 elapsed:pos,duration:duration,scope:owner.scope,immediate:true){
+                                                 elapsed:pos,duration:duration,scope:owner.scope,persistence:.offMainImmediate){
                         guard let self else{return stoppedAt}
                         self.reloadHistory()
                         // This snapshot belongs to exactly the retired media; the

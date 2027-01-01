@@ -764,6 +764,7 @@ struct DailyPicksView: View {
         .rootFloatingTabBarContentPadding()
         .contentMargins(.top, 0, for: .scrollContent)
         .defersRemoteImageLoadsDuringFastScroll()
+        .onScrollPhaseChange { _, phase in actionStore.preload.setScrollPhase(phase) }
         .onScrollGeometryChange(for: DailyPicksTitleScrollSample.self) { geometry in
             DailyPicksTitleScrollSample.quantized(
                 offset: geometry.contentOffset.y + geometry.contentInsets.top,
@@ -815,9 +816,17 @@ struct DailyPicksView: View {
         .onAppear {
             runtimeSettings.bind(dependencies.libraryStore)
             viewModel.syncLocalWatchedState()
+            actionStore.preload.setHomeScrollActivityEnabled(isPagerPageActive && detailPath.isEmpty)
             syncPreloadLifecycle()
         }
-        .onDisappear { actionStore.preload.pauseVisiblePreload() }
+        .onChange(of: isPagerPageActive && detailPath.isEmpty) { _, atActiveRoot in
+            actionStore.preload.setHomeScrollActivityEnabled(atActiveRoot)
+        }
+        .onDisappear {
+            actionStore.preload.pauseVisiblePreload()
+            actionStore.preload.setHomeScrollActivityEnabled(false)
+            actionStore.preload.setScrollPhase(.idle)
+        }
         .onChange(of: preloadEnabled) { _, _ in syncPreloadLifecycle() }
         .onChange(of: preloadScopeKey) { _, _ in
             actionStore.preload.invalidateDailyPicksVisibility(eligibleBVIDs: [], context: preloadContext, resetsBudget: true)

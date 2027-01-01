@@ -742,7 +742,8 @@ struct HomeFeedScreenContent: View {
         HomeFeedScrollView(
             viewModel: viewModel, viewportState: $viewportState, scrollActions: actionStore.scroll,
             nativeRefreshActionStore: actionStore.nativeRefresh, layout: layout,
-            horizontalSwipeConfiguration: swipeConfiguration, allowsPagination: detailPath.isEmpty
+            horizontalSwipeConfiguration: swipeConfiguration, allowsPagination: detailPath.isEmpty,
+            onScrollPhaseChange: { actionStore.preload.setScrollPhase($0) }
         ) {
             HomeFeedContentSection(
                 metrics: metrics, cells: viewModel.videoCells, lastSeenMarkerIndex: visibleLastSeenMarkerIndex,
@@ -773,11 +774,14 @@ struct HomeFeedScreenContent: View {
                 deferredPreloadResumeTask?.cancel()
                 deferredPreloadResumeTask = nil
                 actionStore.preload.pauseVisiblePreload()
+                actionStore.preload.setHomeScrollActivityEnabled(false)
+                actionStore.preload.setScrollPhase(.idle)
             }.onChange(of: isPagerPageActive) { _, isActive in
                 syncVisiblePreload(isActive: isActive, marksInteractive: true)
             }.onChange(of: detailPath.isEmpty) { _, isEmpty in
                 if isEmpty {
-                    scheduleDeferredVisiblePreloadResume()
+                    actionStore.preload.setHomeScrollActivityEnabled(isPagerPageActive)
+                    if actionStore.preload.isPaused { scheduleDeferredVisiblePreloadResume() }
                 } else {
                     deferredPreloadResumeTask?.cancel()
                     deferredPreloadResumeTask = nil
@@ -799,9 +803,12 @@ struct HomeFeedScreenContent: View {
         }
     }
     private func syncVisiblePreload(isActive: Bool, marksInteractive: Bool) {
+        actionStore.preload.setHomeScrollActivityEnabled(isActive && detailPath.isEmpty)
         if isActive {
             if marksInteractive { StageOneBaselineMetricsStore.shared.markHomeFirstInteractive() }
             if detailPath.isEmpty {
+                deferredPreloadResumeTask?.cancel()
+                deferredPreloadResumeTask = nil
                 actionStore.preload.resumeVisiblePreloadIfNeeded(
                     context: HomeFeedPreloadContext.current(from: dependencies))
             } else {

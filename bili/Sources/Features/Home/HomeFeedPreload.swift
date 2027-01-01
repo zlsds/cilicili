@@ -238,14 +238,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     }
     func schedulePlaybackPreload(for videos: [VideoItem], initialDelay: TimeInterval) {
         playbackPreloadTask?.cancel()
-        guard !PlaybackEnvironment.current.shouldPreferConservativePlayback else {
-            playbackPreloadTask = nil
-            return
-        }
-        let limit = 1
-        let candidates = Array(
-            videos.filter { !$0.bvid.isEmpty && !$0.bvid.hasPrefix("av") && !$0.isPGCEpisode }.prefix(limit))
-        guard !candidates.isEmpty else {
+        guard !videos.isEmpty, !PlaybackEnvironment.current.shouldPreferConservativePlayback else {
             playbackPreloadTask = nil
             return
         }
@@ -258,18 +251,19 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             try? await Task.sleep(nanoseconds: UInt64(startupDelay * 1_000_000_000))
             let fgDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(for: .home)
             if fgDelay > 0 { try? await Task.sleep(nanoseconds: fgDelay) }
-            guard !Task.isCancelled else { return }
-            for (index, video) in candidates.enumerated() {
-                guard !Task.isCancelled else { return }
-                if MacReferencePlaybackMode.isEnabled {
-                    api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:preferredQuality,cdnPreference:cdnPreference,
-                        expectedAccountScope:accountScope,intent:.visibleCandidate,source:"homeInitial",sequential:true)
-                }else{
-                    await VideoPreloadCenter.shared.preloadSpeculativeStartup(
-                        video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                        intent: .visibleCandidate, expectedAccountScope: accountScope, source: "homeInitial")
-                }
-                if index < candidates.count - 1 { try? await Task.sleep(nanoseconds: 280_000_000) }
+            while HomeScrollActivity.shared.isScrolling, !Task.isCancelled {
+                await HomeScrollActivity.shared.waitUntilIdle()
+            }
+            guard !Task.isCancelled,
+                let video = videos.first(where: { !$0.bvid.isEmpty && !$0.bvid.hasPrefix("av") && !$0.isPGCEpisode })
+            else { return }
+            if MacReferencePlaybackMode.isEnabled {
+                api.macReferenceCoordinator.preloadSpeculative(video,preferredQuality:preferredQuality,cdnPreference:cdnPreference,
+                    expectedAccountScope:accountScope,intent:.visibleCandidate,source:"homeInitial",sequential:true)
+            } else {
+                await VideoPreloadCenter.shared.preloadSpeculativeStartup(
+                    video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                    intent: .visibleCandidate, expectedAccountScope: accountScope, source: "homeInitial")
             }
         }
     }
@@ -280,6 +274,37 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         imageLookaheadTask = nil
         imageLookaheadRequest = nil
         imageLookaheadFeedRootBVID = rootBVID
+    }
+}
+
+@MainActor final class HomeScrollActivity {
+    static let shared = HomeScrollActivity()
+
+    private var scrollingPages: Set<UUID> = []
+    private var idleWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
+    var isScrolling: Bool { !scrollingPages.isEmpty }
+
+    func waitUntilIdle() async {
+        guard isScrolling, !Task.isCancelled else { return }
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        idleWaiters[id] = continuation
+        defer { idleWaiters[id] = nil }
+        await withTaskCancellationHandler {
+            for await _ in stream {}
+        } onCancel: {
+            continuation.finish()
+        }
+    }
+
+    func update(page: UUID, isScrolling: Bool) {
+        if isScrolling {
+            scrollingPages.insert(page)
+        } else if scrollingPages.remove(page) != nil, scrollingPages.isEmpty {
+            let waiters = idleWaiters.values
+            idleWaiters.removeAll()
+            for waiter in waiters { waiter.finish() }
+        }
     }
 }
 
@@ -299,6 +324,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     private var speculativeOwner = UUID()
     // Only standalone navigation owns this admission. RootTab owns its routed taps.
     private let localPlaybackDemandGate = RecentPlaybackPreloadGate()
+    private let scrollActivityID = UUID()
+    private var isScrolling = false
+    private var participatesInHomeScrollActivity = false
     private let sourcePrefix: String
     private var unconfirmedPressTask: Task<Void, Never>?
     private(set) var isPaused: Bool
@@ -309,6 +337,30 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     deinit {
         stableVisiblePreloadTask?.cancel()
         unconfirmedPressTask?.cancel()
+        if participatesInHomeScrollActivity, isScrolling {
+            Task { @MainActor [scrollActivityID] in
+                HomeScrollActivity.shared.update(page: scrollActivityID, isScrolling: false)
+            }
+        }
+    }
+    func setScrollPhase(_ phase: ScrollPhase) {
+        let isScrolling = phase != .idle
+        guard self.isScrolling != isScrolling else { return }
+        self.isScrolling = isScrolling
+        if isScrolling { cancelStableVisiblePreload() }
+        publishHomeScrollActivity()
+        if !isScrolling, !isPaused, let latestContext {
+            scheduleStableVisiblePreload(context: latestContext)
+        }
+    }
+    func setHomeScrollActivityEnabled(_ enabled: Bool) {
+        guard participatesInHomeScrollActivity != enabled else { return }
+        participatesInHomeScrollActivity = enabled
+        publishHomeScrollActivity()
+    }
+    private func publishHomeScrollActivity() {
+        HomeScrollActivity.shared.update(
+            page: scrollActivityID, isScrolling: participatesInHomeScrollActivity && isScrolling)
     }
     func pauseVisiblePreload(preserving bvid: String? = nil) {
         guard !isPaused else { return }
@@ -445,10 +497,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         }
     }
     private func scheduleStableVisiblePreload(context: HomeFeedPreloadContext) {
-        guard !isPaused else {
-            cancelStableVisiblePreload()
-            return
-        }
+        guard !isPaused, !isScrolling else { return }
         if let waiting=stableVisibleSelection.awaitingCompletion {
             if stableVisibleCandidates[waiting.key] != nil{return}
             cancelStableVisiblePreload()
@@ -479,7 +528,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             guard !Task.isCancelled, let self else { return }
             var advance=false
             @MainActor func ownsSelection() -> Bool {
-                !Task.isCancelled && !self.isPaused && self.speculativeOwner == owner
+                !Task.isCancelled && !self.isPaused && !self.isScrolling && self.speculativeOwner == owner
                     && self.stableVisibleSelection.owns(ticket) && self.stableVisibleFeedRootBVID == feedRootBVID
                     && self.stableVisibleCandidates[candidateBVID] != nil
                     && NetworkPathSnapshot.shared.networkGeneration == networkGeneration

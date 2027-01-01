@@ -115,7 +115,8 @@ import Foundation
         var savedLocal=false
         if let duration, duration.isFinite, duration > 0 {
             savedLocal = local.saveProgress(bvid: movie.bvid, cid: cid, playbackID: mediaID,
-                                   elapsed: time, duration: duration, scope: owner.scope, immediate: closing)
+                                   elapsed: time, duration: duration, scope: owner.scope,
+                                   persistence: closing ? .offMainImmediate : .debounced)
         }
         if closing && !savedLocal {
             local.flushPendingWrites()
