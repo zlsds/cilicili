@@ -4,6 +4,17 @@
 
 ## 2027-01-01 · `2.2.3 (1185)` Apple TV 风格全屏抽屉、等大按钮、选集排序、横屏简介与章节自动定位
 
+- **补充修整（同版本号 `1185`，未升 `1186`）**：
+  - **Seek Undo 与 SponsorBlock 提示样式完全统一**：在 `SharedPlayerControlSurface.swift` 新增共享 `PlayerActionNoticeStyle`、`PlayerSeekUndoPresentation` 与 `PlayerActionNoticeCapsule`；`PlayerSponsorBlockSkipNoticeOverlay` 与 `PlayerNativePlaybackControls.seekUndoPill`（iOS + Mac 共用）均复用同一 Liquid Glass 胶囊视觉（`40pt` 玻璃 / `44pt` 触控、相同圆角内边距排版、统一左下避让位置与淡入缩放过渡），Seek Undo 文案改为 `回到 <时间>`（`BiliFormatters.clockDuration` + `monospacedDigit()`，如 `回到 02:22`、`回到 1:02:22`），并在 `BiliPlayerSurfaceOverlayLayer` 通过 `PlayerSponsorBlockSkipNoticeSeekUndoAwareHost` 在双提示同时出现时将 SponsorBlock 提示上抬 `52pt` 防重叠。
+  - **首张 `0s` 章节卡时间与封面回退**：`BiliFormatters` 新增 `timestamp(_:)`（保留 `duration(0) == "--:--"` 不变），替换 `SharedPlayerControlSurface.swift` 与 `VideoChapters.swift` 中全部 4 处章节时间格式化，使 `start == 0` 正常显示 `00:00`；`PlayerChapterThumbnailResolution` 新增 `normalizedCoverURL(_:)` 与 `prefersFallbackCover(for:fallbackCoverURL:)`，`VideoChapterThumbnailView`、`VideoDetailUnifiedChapterEpisodeSheet` 与 Mac `MacChapterThumbnailView` 在 `start <= 0` 且无官方章节图或 `videoshot` 缺失/失败时统一回退主视频封面（`detail.pic` / `movie.pic`）。
+  - **简介抽屉对比度与正文底边渐隐**：`PlayerControlEdgeScrimLayer`（常驻挂载仅切换 `opacity`，遵循 `1184` 性能约定）在 `fullscreenShelfMotion.controlsLifted` 时平滑切入深沉底部渐变遮罩（`.clear → 0.32 → 0.68 → 0.86`，高度 `min(max(visibleHeight * 0.72, 240), 420)`），Mac `Desktop.swift` 同步加深抽屉展开态底部遮罩；`PlayerNativeShelfCards.infoLayout` 正文 `ScrollView` 通过 `onScrollGeometryChange` 检测溢出且未滚到底时施加 `18pt` 底部渐隐遮罩消除半行裁切。
+  - **简介元数据行紧凑日期与 Mac 编译访问修复**：`BiliFormatters` 新增 `compactNumericDate(_:)`（`YYYY-MM-DD`，如 `2026-12-31`），`PlayerShelfInfoPresentationPolicy.metadataLine` 改用紧凑日期并补充 `minimumScaleFactor(0.9)` 防止徽标前日期截断；`Desktop.swift` `WindowState` 补充只读 `var activePlayVariant: PlayVariant?` 修复 `1185` 中 `activePlan` 私有访问编译错误。
+  - **验证结论**：
+    - `MacClient`（`swift test --scratch-path /private/tmp/cili-mac-native-cache -j 1`）：`SharedPlayerChromeMigrationTests` **1/1** 通过；`MacVideoDetailTests` **23/24** 通过（仅 1 项既定历史基线 `testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry`）。
+    - `iOS 27.3`（`iPhone 18 Pro Max`，`CILICILI_STOCK_LIBMPV`）：8 组回归套件 **176/181** 通过——`PlayerSeekUndoStateTests` **7/7**、`PlayerFullscreenShelfAndChromePerfTests` **10/10**、`PlayerSeekPreviewTests` **10/10**、`PlayerBottomProgressBarTests` **11/11**、`PlayerControlsLayoutRedesignTests` **20/20**、`PlayerPlaybackControlsVisibilityModelTests` **10/10** 全部通过；其余 5 项失败均为无关既有项（`PlayerFormalPlaybackConfigurationTests` 3 项字体基线 `17.0 != 16.0`；`PhaseElevenFormattersStartupAndHLSPipelineOptimizationTests` `testSharedBiliJSONCodersReuseSingletonsAndGuardNonJSONDynamicStrings` 与 `testSIDXParserZeroCopyParsesVersion0AndVersion1WithLeadingBox`）。
+    - 双树 `281` 生产文件与 `69` 符号链接逐字节 0 差异；版本号保持 `2.2.3 (1185)`；无 `.toolbarVisibility(.hidden, for: .tabBar)` 违规。
+    - 真机与模拟器视觉实拍待复验（`not measured`）；本轮未装机、未 `git push`。
+
 - **已实现**。
   - **独立胶囊标签栏与全出血 16:9 玻璃卡片**（对标 Apple TV `IMG_8876.jpg`，保留玻璃边框）：
     - 移除 `PlayerNativeShelfTabs` 的外层大胶囊底板与嵌套 `PlayerShelfTabSelectedGlassCapsule`，每个标签均为间距 `10pt` 的独立交互式 Liquid Glass 胶囊（高 `38pt`、水平内边距 `16pt`、固定 `.subheadline.weight(.semibold)` 字重）；选中态通过 `PlayerShelfTabGlassModifier` 在 `.glassEffect(.regular.tint(.white).interactive(true), in: Capsule())` 上直接切为纯白实体底 + 黑字，无双层玻璃重影；标签行与下方内容保持 `16pt` 间距（`fullscreenShelfLift = shelfHeight + 16`，Mac 端补充 `6pt` 顶距对齐），无右侧 `↓` 按钮。

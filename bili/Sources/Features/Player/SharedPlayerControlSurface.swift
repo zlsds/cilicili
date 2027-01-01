@@ -102,6 +102,105 @@ nonisolated struct PlayerSeekUndoState: Equatable, Sendable {
     }
 }
 
+nonisolated enum PlayerActionNoticeStyle {
+    static let iconMessageSpacing: CGFloat = 8
+    static let leadingPadding: CGFloat = 12
+    static let trailingPaddingWithoutAction: CGFloat = 12
+    static let trailingPaddingWithAction: CGFloat = 6
+    static let glassMinHeight: CGFloat = 40
+    static let touchMinHeight: CGFloat = 44
+    static let dividerWidth: CGFloat = 1
+    static let dividerHeight: CGFloat = 14
+    static let dividerOpacity: Double = 0.28
+    static let actionBackgroundOpacity: Double = 0.20
+    static let actionHorizontalPadding: CGFloat = 10
+    static let actionVerticalPadding: CGFloat = 6
+    static let noticeStackSpacing: CGFloat = 8
+    static let overlayBottomPaddingWithControls: CGFloat = 100
+    static let overlayBottomPaddingWithoutControls: CGFloat = 20
+}
+
+nonisolated enum PlayerSeekUndoPresentation {
+    static func timestampText(for seconds: Double) -> String {
+        guard seconds.isFinite else { return "00:00" }
+        let clamped = Int(min(max(seconds, 0).rounded(), Double(Int32.max)))
+        return BiliFormatters.clockDuration(clamped, padLeadingMinutes: true)
+    }
+    static func returnTitle(for seconds: Double) -> String {
+        "回到 \(timestampText(for: seconds))"
+    }
+}
+
+struct PlayerActionNoticeCapsule: View {
+    let systemImage: String
+    let message: String
+    var actionTitle: String? = nil
+    var actionAccessibilityLabel: String? = nil
+    var actionAccessibilityIdentifier: String? = nil
+    var onAction: (() -> Void)? = nil
+    var onPrimaryTap: (() -> Void)? = nil
+    private var hasTrailingAction: Bool { actionTitle != nil && onAction != nil }
+    private var isInteractive: Bool { hasTrailingAction || onPrimaryTap != nil }
+    private var capsuleContent: some View {
+        HStack(spacing: PlayerActionNoticeStyle.iconMessageSpacing) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.bold))
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+            if let actionTitle, let onAction {
+                Color.white.opacity(PlayerActionNoticeStyle.dividerOpacity)
+                    .frame(width: PlayerActionNoticeStyle.dividerWidth, height: PlayerActionNoticeStyle.dividerHeight)
+                    .accessibilityHidden(true)
+                Button(action: onAction) {
+                    Text(actionTitle)
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, PlayerActionNoticeStyle.actionHorizontalPadding)
+                        .padding(.vertical, PlayerActionNoticeStyle.actionVerticalPadding)
+                        .background(Color.white.opacity(PlayerActionNoticeStyle.actionBackgroundOpacity), in: Capsule())
+                        .frame(minHeight: PlayerActionNoticeStyle.touchMinHeight)
+                        .contentShape(Rectangle())
+                        .padding(.vertical, -2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(actionAccessibilityLabel ?? actionTitle)
+                .modifier(OptionalAccessibilityIdentifierModifier(identifier: actionAccessibilityIdentifier))
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.leading, PlayerActionNoticeStyle.leadingPadding)
+        .padding(.trailing, hasTrailingAction
+            ? PlayerActionNoticeStyle.trailingPaddingWithAction
+            : PlayerActionNoticeStyle.trailingPaddingWithoutAction)
+        .frame(minHeight: PlayerActionNoticeStyle.glassMinHeight)
+        .biliPlayerLegibleClearGlass(interactive: isInteractive, in: Capsule())
+        .frame(minHeight: PlayerActionNoticeStyle.touchMinHeight)
+    }
+    var body: some View {
+        if !hasTrailingAction, let onPrimaryTap {
+            Button(action: onPrimaryTap) {
+                capsuleContent.contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        } else {
+            capsuleContent
+        }
+    }
+}
+
+private struct OptionalAccessibilityIdentifierModifier: ViewModifier {
+    let identifier: String?
+    func body(content: Content) -> some View {
+        if let identifier, !identifier.isEmpty {
+            content.accessibilityIdentifier(identifier)
+        } else {
+            content
+        }
+    }
+}
+
 /// The existing row remains unchanged in size. A full touch target fits only
 /// within a measured free gap, clear of neighboring buttons and the slider.
 nonisolated enum PlayerSeekUndoPlacementPolicy {
@@ -336,7 +435,6 @@ struct PlayerNativePlaybackControls: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let clock: NativeControlClock
     @ObservedObject var seekUndo: PlayerSeekUndoController
-    @State private var seekUndoControlRowGap: CGFloat = 0
     let metrics: PlayerNativeControlMetrics
     let layout: BiliPlayerControlLayout
     var allowsPlay = true
@@ -379,41 +477,23 @@ struct PlayerNativePlaybackControls: View {
     private var showsSeekUndoPill: Bool {
         layout.showsProgress && seekUndoEntry != nil && !isScrubProgressOnlyActive && !shelfHidesOtherActions && actions.onUndoSeek != nil
     }
-    private var seekUndoFitsControlRow: Bool {
-        !hidesControlButtonRow && showsControlButtonRow && PlayerSeekUndoPlacementPolicy.canUseControlRowGap(
-            width: seekUndoControlRowGap, hasCenterAccessory: controlsCenterAccessory != nil,
-            rowHeight: metrics.controlHeight,
-            verticalSpacing: progressStyle.usesEdgeToEdgeBottomAlignment ? 8 : metrics.stackSpacing,
-            sliderBottomHitOverflow: progressStyle.usesEdgeToEdgeBottomAlignment ? 2 : 8)
+    private var seekUndoLeadingPadding: CGFloat {
+        progressStyle.usesEdgeToEdgeBottomAlignment ? max(14, bottomEdgeButtonRowInsets.leading) : 0
     }
     @ViewBuilder private var seekUndoPill: some View {
         if let entry = seekUndoEntry, !isScrubProgressOnlyActive, let onReturn = actions.onUndoSeek {
-            let timestamp = BiliFormatters.duration(Int(min(entry.originalTime.rounded(), Double(Int32.max))))
-            // Same standalone native selector capsule as quality and speed.
-            // The timestamp keeps its natural width; only the existing shared
-            // hit halo extends to at least 44pt, not the visible glass.
-            PlayerNativeSelectorPill(metrics: metrics) {
-                Button {
+            let title = PlayerSeekUndoPresentation.returnTitle(for: entry.originalTime)
+            PlayerActionNoticeCapsule(
+                systemImage: "arrow.uturn.backward",
+                message: title,
+                onPrimaryTap: {
                     guard let scope = actions.seekUndoScope?(),
                           let progress = seekUndo.take(duration: clock.nativeControlDuration ?? 0, scope: scope) else { return }
                     NativePlayerTactile.light()
                     onReturn(progress)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.uturn.backward")
-                        Text(timestamp).monospacedDigit()
-                    }
-                    .font(.system(size: PlayerNativeSelectorPresentation.fontSize(iconSize: metrics.iconSize),
-                                  weight: .semibold))
-                    .foregroundStyle(.white).lineLimit(1)
-                    .padding(.horizontal, metrics.qualityHorizontalPadding)
-                    .frame(minWidth: metrics.controlHeight, minHeight: metrics.controlHeight)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
+                })
             .accessibilityIdentifier("ui.player.seekUndo")
-            .accessibilityLabel("返回 \(timestamp)")
+            .accessibilityLabel(title)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
         }
     }
@@ -423,8 +503,6 @@ struct PlayerNativePlaybackControls: View {
             showsDanmakuButton: showsDanmakuButton, canToggleFullscreen: canToggleFullscreen,
             isFullscreenActive: isFullscreenActive, controlsLeadingAccessory: controlsLeadingAccessory,
             controlsAccessory: controlsAccessory, controlsCenterAccessory: controlsCenterAccessory,
-            gapAccessory: showsSeekUndoPill && seekUndoFitsControlRow ? AnyView(seekUndoPill) : nil,
-            onGapWidthChanged: { seekUndoControlRowGap = $0 },
             hidesTimeLabel: hidesTimeLabel, actions: actions)
     }
     var body: some View {
@@ -503,12 +581,14 @@ struct PlayerNativePlaybackControls: View {
                     alignment: .center)
             }
         }.frame(maxWidth: .infinity).biliLiquidGlassForeground(shadowOpacity: 0.20).controlSize(.mini)
-            // A compact row with no safe gap places the pill above all existing
-            // controls. Overlay placement never contributes to VStack height.
-            .overlay(alignment: .top) {
-                if showsSeekUndoPill && !seekUndoFitsControlRow {
-                    seekUndoPill.offset(y: -PlayerSeekUndoPlacementPolicy.touchHeight
-                        - PlayerSeekUndoPlacementPolicy.fallbackClearance)
+            // Always match SponsorBlock skip notice placement above the controls
+            // bar at bottom-leading. Overlay placement never alters VStack height.
+            .overlay(alignment: .topLeading) {
+                if showsSeekUndoPill {
+                    seekUndoPill
+                        .padding(.leading, seekUndoLeadingPadding)
+                        .offset(y: -PlayerSeekUndoPlacementPolicy.touchHeight
+                            - PlayerSeekUndoPlacementPolicy.fallbackClearance)
                 }
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsSeekUndoPill)
@@ -1299,6 +1379,7 @@ nonisolated enum PlayerShelfInfoPresentationPolicy {
     static let actionPillWidth: CGFloat = 188
     static let actionPillHeight: CGFloat = 44
     static let actionPillSpacing: CGFloat = 10
+    static let descriptionBottomFadeHeight: CGFloat = 18
     static func coverWidth(for height: CGFloat) -> CGFloat {
         (max(0, height) * (16.0 / 9.0)).rounded()
     }
@@ -1331,8 +1412,8 @@ nonisolated enum PlayerShelfInfoPresentationPolicy {
             parts.append("\(BiliFormatters.compactCount(viewCount))观看")
         }
         if let pubdate, pubdate > 0 {
-            let date = BiliFormatters.publishDate(pubdate)
-            if !date.isEmpty, date != "-" { parts.append(date) }
+            let date = BiliFormatters.compactNumericDate(pubdate)
+            if !date.isEmpty { parts.append(date) }
         }
         return parts.joined(separator: " · ")
     }
@@ -1570,6 +1651,7 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
     @ViewBuilder let chapters: () -> Chapters
     @ViewBuilder let artwork: (String?, Bool) -> Artwork
     @State private var lastScrolledTarget: AnyHashable? = nil
+    @State private var infoDescriptionOverflowsBottom = false
     private var resolvedCID: Int? { selectedCID ?? detail.cid }
     private var currentEpisode: PlayerShelfEpisodeIdentity? {
         guard selection == .episodes else { return nil }
@@ -1658,6 +1740,29 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                             .foregroundStyle(.white.opacity(trimmedDesc.isEmpty ? 0.56 : 0.85))
                             .lineSpacing(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, 6)
+                    }
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        let overflow = geometry.contentSize.height > geometry.containerSize.height + 1
+                        let atBottom = geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 2
+                        return overflow && !atBottom
+                    } action: { _, shouldFade in
+                        if infoDescriptionOverflowsBottom != shouldFade {
+                            infoDescriptionOverflowsBottom = shouldFade
+                        }
+                    }
+                    .mask {
+                        if infoDescriptionOverflowsBottom {
+                            VStack(spacing: 0) {
+                                Color.black
+                                LinearGradient(
+                                    colors: [.black, .clear],
+                                    startPoint: .top, endPoint: .bottom)
+                                    .frame(height: PlayerShelfInfoPresentationPolicy.descriptionBottomFadeHeight)
+                            }
+                        } else {
+                            Color.black
+                        }
                     }
                     .frame(maxHeight: .infinity, alignment: .topLeading)
                     if !metadata.isEmpty || !badges.isEmpty {
@@ -1667,6 +1772,7 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                                     .font(.caption.weight(.medium).monospacedDigit())
                                     .foregroundStyle(.white.opacity(0.76))
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.9)
                                     .truncationMode(.tail)
                             }
                             ForEach(badges) { badge in
@@ -2229,7 +2335,7 @@ struct PlayerNativeShelfChapterCard<Thumbnail:View>:View{
                         .lineLimit(showsThumbnail ? 1 : 2)
                         .shadow(color:.black.opacity(0.55),radius:2,y:1)
                     HStack(spacing:5){
-                        Text(BiliFormatters.duration(Int(chapter.start))).monospacedDigit()
+                        Text(BiliFormatters.timestamp(chapter.start)).monospacedDigit()
                             .font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.86))
                         if isCurrent{
                             Label("正在播放",systemImage:"play.fill").font(.caption.weight(.semibold))

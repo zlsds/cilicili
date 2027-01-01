@@ -124,12 +124,21 @@ struct VideoChapterThumbnailView: View {
     let chapter: VideoChapterTimeline.Chapter
     let previewContext: PlayerSeekPreviewContext?
     let loadVideoShotFrame: @MainActor (PlayerSeekPreviewContext, TimeInterval) async -> UIImage?
+    var fallbackCoverURL: String? = nil
     var iconSize: CGFloat = 16
     @State private var loadedKey: VideoShotRequestKey? = nil
     @State private var videoShotImage: UIImage? = nil
 
     private var resolution: PlayerChapterThumbnailResolution.Source {
         PlayerChapterThumbnailResolution.resolve(chapter: chapter, hasVideoShotContext: previewContext != nil)
+    }
+
+    private var resolvedFallbackCoverURL: URL? {
+        PlayerChapterThumbnailResolution.normalizedCoverURL(fallbackCoverURL)
+    }
+
+    private var prefersFallbackCover: Bool {
+        PlayerChapterThumbnailResolution.prefersFallbackCover(for: chapter, fallbackCoverURL: fallbackCoverURL)
     }
 
     private var videoShotKey: VideoShotRequestKey? {
@@ -146,17 +155,39 @@ struct VideoChapterThumbnailView: View {
             }
             .accessibilityHidden(true)
         case .videoShot:
-            videoShotFallbackView
-                .accessibilityHidden(true)
+            if prefersFallbackCover, let coverURL = resolvedFallbackCoverURL {
+                fallbackCoverImageView(coverURL)
+                    .accessibilityHidden(true)
+            } else {
+                videoShotFallbackView
+                    .accessibilityHidden(true)
+            }
         case .none:
+            if let coverURL = resolvedFallbackCoverURL {
+                fallbackCoverImageView(coverURL)
+                    .accessibilityHidden(true)
+            } else {
+                BiliMediaPlaceholder(style: .video, iconSize: iconSize)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func fallbackCoverImageView(_ url: URL) -> some View {
+        CachedRemoteImage(url: url, targetPixelSize: 480, animatesAppearance: false) { image in
+            image.resizable().scaledToFill()
+        } placeholder: {
             BiliMediaPlaceholder(style: .video, iconSize: iconSize)
-                .accessibilityHidden(true)
         }
     }
 
     private var videoShotFallbackView: some View {
         ZStack {
-            BiliMediaPlaceholder(style: .video, iconSize: iconSize)
+            if let coverURL = resolvedFallbackCoverURL {
+                fallbackCoverImageView(coverURL)
+            } else {
+                BiliMediaPlaceholder(style: .video, iconSize: iconSize)
+            }
             if let videoShotImage, loadedKey == videoShotKey, videoShotKey != nil {
                 Image(uiImage: videoShotImage).resizable().scaledToFill()
             }
@@ -201,6 +232,7 @@ struct VideoDetailUnifiedChapterEpisodeSheet: View {
     let clock: PlayerPlaybackClock
     let timeline: VideoChapterTimeline
     let previewContext: PlayerSeekPreviewContext?
+    let fallbackCoverURL: String?
     let loadChapterFrame: @MainActor (PlayerSeekPreviewContext, TimeInterval) async -> UIImage?
     var episodeSectionTitle: String = "选集"
     var episodeItems: [VideoDetailCompactSelectionItem] = []
@@ -223,6 +255,7 @@ struct VideoDetailUnifiedChapterEpisodeSheet: View {
         clock: PlayerPlaybackClock,
         timeline: VideoChapterTimeline,
         previewContext: PlayerSeekPreviewContext?,
+        fallbackCoverURL: String? = nil,
         loadChapterFrame: @escaping @MainActor (PlayerSeekPreviewContext, TimeInterval) async -> UIImage?,
         episodeSectionTitle: String = "选集",
         episodeItems: [VideoDetailCompactSelectionItem] = [],
@@ -234,6 +267,7 @@ struct VideoDetailUnifiedChapterEpisodeSheet: View {
         self.clock = clock
         self.timeline = timeline
         self.previewContext = previewContext
+        self.fallbackCoverURL = fallbackCoverURL
         self.loadChapterFrame = loadChapterFrame
         self.episodeSectionTitle = episodeSectionTitle
         self.episodeItems = episodeItems
@@ -251,7 +285,7 @@ struct VideoDetailUnifiedChapterEpisodeSheet: View {
         guard !trimmed.isEmpty else { return timeline.chapters }
         return timeline.chapters.filter { chapter in
             chapter.title.localizedStandardContains(trimmed)
-                || BiliFormatters.duration(Int(chapter.start)).localizedStandardContains(trimmed)
+                || BiliFormatters.timestamp(chapter.start).localizedStandardContains(trimmed)
         }
     }
 
@@ -511,13 +545,14 @@ struct VideoDetailUnifiedChapterEpisodeSheet: View {
                     chapter: chapter,
                     previewContext: previewContext,
                     loadVideoShotFrame: loadChapterFrame,
+                    fallbackCoverURL: fallbackCoverURL,
                     iconSize: compactGrid ? 14 : 16
                 )
                 .frame(width: thumbSize.width, height: thumbSize.height)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: compactGrid ? 7 : 8, style: .continuous))
                 .overlay(alignment: .bottomTrailing) {
-                    Text(BiliFormatters.duration(Int(chapter.start)))
+                    Text(BiliFormatters.timestamp(chapter.start))
                         .font(.caption2.weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(.white)
@@ -579,7 +614,7 @@ struct VideoDetailUnifiedChapterEpisodeSheet: View {
             .contentShape(cardShape)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(BiliFormatters.duration(Int(chapter.start)))，\(chapter.title)")
+        .accessibilityLabel("\(BiliFormatters.timestamp(chapter.start))，\(chapter.title)")
         .accessibilityValue(isCurrent ? "当前播放" : "")
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .accessibilityIdentifier("ui.player.chapters.item.\(chapter.start)")

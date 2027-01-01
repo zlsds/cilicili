@@ -189,28 +189,48 @@ struct MacSeekPreviewState: Equatable {
     }
 
     /// Loads a 16:9 chapter thumbnail prioritizing official `chapter.imgURL`,
-    /// falling back to the shared `videoshot` sprite crop at `chapter.start`.
+    /// falling back to the main video cover for `start <= 0` chapters or when
+    /// `videoshot` sprite cropping is unavailable.
     func chapterThumbnail(
         chapter: VideoChapterTimeline.Chapter,
         bvid: String,
         cid: Int,
-        catalog: DesktopCatalog
+        catalog: DesktopCatalog,
+        fallbackCoverURL: String? = nil
     ) async -> NSImage? {
         let context = PlayerSeekPreviewContext(bvid: bvid, cid: cid)
         let resolution = PlayerChapterThumbnailResolution.resolve(
             chapter: chapter, hasVideoShotContext: context != nil)
+        let coverURL = PlayerChapterThumbnailResolution.normalizedCoverURL(fallbackCoverURL)
+        func loadCover() async -> NSImage? {
+            guard let coverURL,
+                  let cgImage = try? await MacPublicImageStore.image(at: coverURL, limit: 480),
+                  !Task.isCancelled
+            else { return nil }
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
         switch resolution {
         case .officialURL(let url):
             if let cgImage = try? await MacPublicImageStore.image(at: url, limit: 360), !Task.isCancelled {
                 return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
             }
-            guard !Task.isCancelled, let context else { return nil }
-            return await loadVideoShotFrame(context: context, time: chapter.start, catalog: catalog)
+            guard !Task.isCancelled else { return nil }
+            if let context, let frame = await loadVideoShotFrame(context: context, time: chapter.start, catalog: catalog) {
+                return frame
+            }
+            return await loadCover()
         case .videoShot(let time):
-            guard let context else { return nil }
-            return await loadVideoShotFrame(context: context, time: time, catalog: catalog)
+            if PlayerChapterThumbnailResolution.prefersFallbackCover(for: chapter, fallbackCoverURL: fallbackCoverURL),
+               let cover = await loadCover()
+            {
+                return cover
+            }
+            if let context, let frame = await loadVideoShotFrame(context: context, time: time, catalog: catalog) {
+                return frame
+            }
+            return await loadCover()
         case .none:
-            return nil
+            return await loadCover()
         }
     }
 
@@ -537,17 +557,19 @@ struct MacChapterThumbnailView: View {
         let cid: Int
         let start: TimeInterval
         let imgURL: String?
+        let fallbackCoverURL: String?
     }
     let chapter: VideoChapterTimeline.Chapter
     let bvid: String
     let cid: Int
     let catalog: DesktopCatalog
     let store: MacVideoShotPreviewStore
+    var fallbackCoverURL: String? = nil
     @State private var image: NSImage?
     @State private var loadedKey: RequestKey?
 
     private var requestKey: RequestKey {
-        RequestKey(bvid: bvid, cid: cid, start: chapter.start, imgURL: chapter.imgURL)
+        RequestKey(bvid: bvid, cid: cid, start: chapter.start, imgURL: chapter.imgURL, fallbackCoverURL: fallbackCoverURL)
     }
 
     var body: some View {
@@ -566,7 +588,8 @@ struct MacChapterThumbnailView: View {
             image = nil
             loadedKey = nil
             let fetched = await store.chapterThumbnail(
-                chapter: chapter, bvid: bvid, cid: cid, catalog: catalog)
+                chapter: chapter, bvid: bvid, cid: cid, catalog: catalog,
+                fallbackCoverURL: fallbackCoverURL)
             guard !Task.isCancelled else { return }
             image = fetched
             loadedKey = requestKey

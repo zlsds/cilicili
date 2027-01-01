@@ -180,13 +180,24 @@ nonisolated enum PlayerChapterThumbnailResolution {
         case none
     }
 
+    static func normalizedCoverURL(_ raw: String?) -> URL? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw.normalizedBiliURL()),
+              url.scheme?.lowercased() == "https",
+              url.host != nil
+        else { return nil }
+        return url
+    }
+
+    static func prefersFallbackCover(for chapter: VideoChapterTimeline.Chapter, fallbackCoverURL: String?) -> Bool {
+        guard chapter.start <= 0, normalizedCoverURL(fallbackCoverURL) != nil else { return false }
+        if case .officialURL = resolve(chapter: chapter, hasVideoShotContext: false) { return false }
+        return true
+    }
+
     static func resolve(chapter: VideoChapterTimeline.Chapter, hasVideoShotContext: Bool) -> Source {
-        if let raw = chapter.imgURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty,
-           let url = URL(string: raw.normalizedBiliURL()),
-           url.scheme?.lowercased() == "https",
-           url.host != nil
-        {
+        if let url = normalizedCoverURL(chapter.imgURL) {
             return .officialURL(url)
         }
         if hasVideoShotContext, chapter.start.isFinite, chapter.start >= 0 {

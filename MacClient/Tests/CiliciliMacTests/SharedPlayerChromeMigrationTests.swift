@@ -38,6 +38,18 @@ func sharedPlayerChromeFixtures(_ check:(Bool,String)->Void) {
     check(PlayerClearGlassLegibilityPolicy.dimmingBackingOpacity==0.35,"shared original clear glass contrast")
     check(PlayerClearGlassLegibilityPolicy.reducedTransparencyBackingOpacity==0.82,"shared reduced transparency")
     check(PlayerClearGlassLegibilityPolicy.reducedTransparencyBorderOpacity==0.36,"shared high-contrast edge")
+    check(PlayerSeekUndoPresentation.returnTitle(for:0)=="回到 00:00","seek undo zero timestamp")
+    check(PlayerSeekUndoPresentation.returnTitle(for:142)=="回到 02:22","seek undo mm:ss timestamp")
+    check(PlayerSeekUndoPresentation.returnTitle(for:3742)=="回到 1:02:22","seek undo h:mm:ss timestamp")
+    check(PlayerActionNoticeStyle.glassMinHeight==40,"shared action notice glass height")
+    check(PlayerActionNoticeStyle.touchMinHeight==44,"shared action notice hit height")
+    check(BiliFormatters.timestamp(0)=="00:00","zero-second chapter formats as 00:00")
+    check(BiliFormatters.timestamp(142)=="02:22","chapter timestamp formats as mm:ss")
+    check(PlayerShelfInfoPresentationPolicy.descriptionBottomFadeHeight==18,"info description bottom fade height")
+    let compactMeta = PlayerShelfInfoPresentationPolicy.metadataLine(
+        ownerName: "UP", duration: 120, viewCount: 1000, pubdate: 1_798_718_400)
+    check(compactMeta.contains("2026-12-31"),"info metadata uses compact numeric date")
+    check(!compactMeta.contains("2026年"),"info metadata avoids verbose year-month-day date")
 }
 final class SharedPlayerChromeMigrationTests:XCTestCase {
     func testNativeMacAdapterUsesSharedMobileGeometry() { sharedPlayerChromeFixtures { XCTAssertTrue($0,$1) } }

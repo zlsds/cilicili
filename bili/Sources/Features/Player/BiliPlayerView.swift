@@ -380,6 +380,8 @@ private struct BiliPlayerViewContent: View {
             errorMessage: context.surfaceState.errorMessage,
             recentSponsorBlockSkipNotice: context.surfaceState.recentSponsorBlockSkipNotice,
             onUndoSponsorBlockSkip: { context.viewModel.undoRecentSponsorBlockSkip() },
+            seekUndoController: context.viewModel.playbackClock.seekUndo,
+            seekUndoScope: context.viewModel.seekUndoScope,
             onRetryPlayback: { context.viewModel.retryPlaybackFromError() })
     }
 }
