@@ -90,6 +90,7 @@ private struct PlayerFullscreenBottomCornerInsetReader: UIViewRepresentable {
 
     func updateUIView(_ uiView: ConcentricCornerProbeView, context: Context) {
         uiView.onInsetChange = onInsetChange
+        guard uiView.isProbeEnabled != isEnabled else { return }
         uiView.isProbeEnabled = isEnabled
         uiView.reportEffectiveInsetIfNeeded()
     }
@@ -469,15 +470,16 @@ private struct PlayerControlEdgeScrimLayer: View {
                             .opacity(isShelfExpanded ? 0 : 1)
                     }
                 }
-                LinearGradient(stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .black.opacity(0.32), location: 0.28),
-                    .init(color: .black.opacity(0.68), location: 0.62),
-                    .init(color: .black.opacity(0.86), location: 1),
-                ], startPoint: .top, endPoint: .bottom)
-                .frame(width: visibleWidth, height: min(max(visibleHeight * 0.72, 240), 420))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                .opacity(isShelfExpanded ? 1 : 0)
+                if isShelfExpanded {
+                    LinearGradient(stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black.opacity(0.32), location: 0.28),
+                        .init(color: .black.opacity(0.68), location: 0.62),
+                        .init(color: .black.opacity(0.86), location: 1),
+                    ], startPoint: .top, endPoint: .bottom)
+                    .frame(width: visibleWidth, height: min(max(visibleHeight * 0.72, 240), 420))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                }
             }.padding(contentInsets)
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
@@ -804,17 +806,45 @@ private struct PlayerOfflineNoticeOverlay: View {
     }
 }
 
+private struct PlayerOfflineNoticeHostModifier: ViewModifier {
+    let isBuffering: Bool
+    let isPresented: Bool
+    let bottomInset: CGFloat
+    @State private var networkUnavailable = false
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { updateConnectivityState() }
+            .onReceive(NotificationCenter.default.publisher(for: .biliPlaybackConnectivityDidChange)) { _ in
+                updateConnectivityState()
+            }
+            .overlay {
+                if isPresented && networkUnavailable {
+                    Color.clear
+                        .overlayPreferenceValue(PlayerProgressBoundsPreferenceKey.self) { progressBounds in
+                            GeometryReader { proxy in
+                                let bottomPadding = progressBounds.map { max(8, proxy.size.height - proxy[$0].minY + 8) }
+                                    ?? (bottomInset + PlayerBottomEdgeIdleProgressBar.idleTrackHeight + 10)
+                                PlayerOfflineNoticeOverlay(isBuffering: isBuffering, bottomPadding: bottomPadding)
+                            }.allowsHitTesting(false)
+                        }
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+
+    private func updateConnectivityState() {
+        networkUnavailable = currentPlayerNetworkUnavailable()
+    }
+}
+
 extension View {
     func playerOfflineNotice(isBuffering: Bool, isPresented: Bool = true, bottomInset: CGFloat = 0) -> some View {
-        overlayPreferenceValue(PlayerProgressBoundsPreferenceKey.self) { progressBounds in
-            if isPresented {
-                GeometryReader { proxy in
-                    let bottomPadding = progressBounds.map { max(8, proxy.size.height - proxy[$0].minY + 8) }
-                        ?? (bottomInset + PlayerBottomEdgeIdleProgressBar.idleTrackHeight + 10)
-                    PlayerOfflineNoticeOverlay(isBuffering: isBuffering, bottomPadding: bottomPadding)
-                }.allowsHitTesting(false)
-            }
-        }
+        modifier(PlayerOfflineNoticeHostModifier(
+            isBuffering: isBuffering,
+            isPresented: isPresented,
+            bottomInset: bottomInset
+        ))
     }
 }
 

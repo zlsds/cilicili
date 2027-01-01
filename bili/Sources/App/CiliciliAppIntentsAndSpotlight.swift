@@ -96,68 +96,25 @@ nonisolated struct CiliciliAppShortcuts: AppShortcutsProvider {
     }
 }
 
-actor CiliciliSpotlightIndexer {
-    nonisolated static let shared = CiliciliSpotlightIndexer()
-    nonisolated static let domainIdentifier = "cc.bili.video"
-    nonisolated static let identifierPrefix = "bvid:"
+nonisolated enum CiliciliSpotlightIndexer {
+    static let domainIdentifier = "cc.bili.video"
+    static let identifierPrefix = "bvid:"
 
-    private let index: CSSearchableIndex
-
-    init(index: CSSearchableIndex = .default()) {
-        self.index = index
-    }
-
-    nonisolated static func uniqueIdentifier(for bvid: String) -> String {
+    static func uniqueIdentifier(for bvid: String) -> String {
         "\(identifierPrefix)\(bvid.trimmingCharacters(in: .whitespacesAndNewlines))"
     }
 
-    nonisolated static func bvid(fromUniqueIdentifier identifier: String) -> String? {
+    static func bvid(fromUniqueIdentifier identifier: String) -> String? {
         guard identifier.hasPrefix(identifierPrefix) else { return nil }
         let value = String(identifier.dropFirst(identifierPrefix.count))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? nil : value
     }
 
-    nonisolated static func bvid(from userActivity: NSUserActivity) -> String? {
+    static func bvid(from userActivity: NSUserActivity) -> String? {
         guard userActivity.activityType == CSSearchableItemActionType,
             let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String
         else { return nil }
         return bvid(fromUniqueIdentifier: identifier)
-    }
-
-    func indexVideo(
-        bvid: String,
-        title: String,
-        author: String,
-        durationSeconds: Int
-    ) async throws {
-        let normalizedBVID = bvid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedAuthor = author.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedBVID.isEmpty, !normalizedTitle.isEmpty else { return }
-
-        let attributeSet = CSSearchableItemAttributeSet(contentType: .audiovisualContent)
-        attributeSet.title = normalizedTitle
-        attributeSet.contentDescription = normalizedAuthor
-        attributeSet.artist = normalizedAuthor
-        attributeSet.creator = normalizedAuthor
-        attributeSet.keywords = [normalizedTitle, normalizedAuthor, normalizedBVID].filter { !$0.isEmpty }
-        if durationSeconds > 0 { attributeSet.duration = NSNumber(value: durationSeconds) }
-
-        let item = CSSearchableItem(
-            uniqueIdentifier: Self.uniqueIdentifier(for: normalizedBVID),
-            domainIdentifier: Self.domainIdentifier,
-            attributeSet: attributeSet)
-        try await index.indexSearchableItems([item])
-    }
-
-    func removeVideo(bvid: String) async throws {
-        let normalizedBVID = bvid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedBVID.isEmpty else { return }
-        try await index.deleteSearchableItems(withIdentifiers: [Self.uniqueIdentifier(for: normalizedBVID)])
-    }
-
-    func clearAll() async throws {
-        try await index.deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier])
     }
 }

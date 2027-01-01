@@ -78,7 +78,10 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     private var statsStartTime:CFTimeInterval?
     private var lastPresentedTime:CFTimeInterval?
     private var presentedCount=0
-    private var intervals=[Double]()
+    private static let intervalRingCapacity = 1200
+    private var intervalRing = [Double](repeating: 0, count: 1200)
+    private var intervalWriteIndex = 0
+    private var intervalCount = 0
     private var ge40Count=0
     private var ge60Count=0
     func arm(id:UUID,handler:@escaping @Sendable(UUID,CFTimeInterval)->Void){
@@ -88,7 +91,8 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             statsStartTime=nil
             lastPresentedTime=nil
             presentedCount=0
-            intervals.removeAll(keepingCapacity:true)
+            intervalWriteIndex=0
+            intervalCount=0
             ge40Count=0
             ge60Count=0
         }
@@ -120,35 +124,6 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     func cancelRaw(id: UUID) {
         observationLock.withLock { if rawObservation?.state.ticket.id == id { rawObservation = nil } }
     }
-    #if DEBUG
-    func debugRawObservationTicket() -> MacRawDrawableObservation.Ticket? {
-        observationLock.withLock { rawObservation?.state.ticket }
-    }
-    func debugCheckoutQualifiedOwnerID() -> UUID? {
-        observationLock.withLock { qualifiedObservation?.0 ?? prearmedQualifiedID }
-    }
-    @discardableResult
-    func debugDeliverQualifiedPresentation(checkoutOwnerID: UUID, presentedAt: Double, observedAt: Double) -> Bool {
-        guard presentedAt.isFinite, presentedAt > 0 else { return false }
-        let qualified: (UUID, @Sendable (UUID, Double, Double) -> Void)? = observationLock.withLock {
-            guard let current = self.qualifiedObservation,
-                  current.0 == checkoutOwnerID,
-                  StartupDrawableQualification.acceptsDrawable(
-                      presentedAt: presentedAt,
-                      armedAt: current.1,
-                      observedAt: observedAt)
-            else { return nil }
-            self.qualifiedObservation = nil
-            if self.prearmedQualifiedID == checkoutOwnerID { self.prearmedQualifiedID = nil }
-            return (current.0, current.2)
-        }
-        if let (id, callback) = qualified {
-            callback(id, presentedAt, observedAt)
-            return true
-        }
-        return false
-    }
-    #endif
     func cancelQualified(){
         observationLock.withLock{prearmedQualifiedID=nil;qualifiedObservation=nil;rawObservation=nil}
     }
@@ -162,24 +137,36 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             statsStartTime=nil
             lastPresentedTime=nil
             presentedCount=0
-            intervals.removeAll(keepingCapacity:false)
+            intervalWriteIndex=0
+            intervalCount=0
             ge40Count=0
             ge60Count=0
         }
     }
     func snapshot(for id:UUID)->PresentationStats?{
-        observationLock.withLock{
+        let raw: (presented: Int, start: CFTimeInterval, last: CFTimeInterval, ge40: Int, ge60: Int, samples: [Double])? = observationLock.withLock {
             guard statsID==id,let start=statsStartTime,let last=lastPresentedTime,presentedCount>0 else{return nil}
-            let winMs=max(0,(last-start)*1000)
-            let fps=winMs>0 ? Double(max(0,presentedCount-1))/(winMs/1000) : 0
-            let sorted=intervals.sorted()
-            func pct(_ f:Double)->Double?{
-                guard !sorted.isEmpty else{return nil}
-                let idx=max(0,min(sorted.count-1,Int(ceil(Double(sorted.count)*f))-1))
-                return sorted[idx]
+            let count = intervalCount
+            var samples = [Double]()
+            samples.reserveCapacity(count)
+            if count == Self.intervalRingCapacity {
+                samples.append(contentsOf: intervalRing[intervalWriteIndex..<Self.intervalRingCapacity])
+                samples.append(contentsOf: intervalRing[0..<intervalWriteIndex])
+            } else if count > 0 {
+                samples.append(contentsOf: intervalRing[0..<count])
             }
-            return .init(presented:presentedCount,windowMs:winMs,fps:fps,p50Ms:pct(0.5),p95Ms:pct(0.95),maxMs:sorted.last,ge40:ge40Count,ge60:ge60Count)
+            return (presentedCount, start, last, ge40Count, ge60Count, samples)
         }
+        guard let raw else { return nil }
+        let winMs=max(0,(raw.last-raw.start)*1000)
+        let fps=winMs>0 ? Double(max(0,raw.presented-1))/(winMs/1000) : 0
+        let sorted=raw.samples.sorted()
+        func pct(_ f:Double)->Double?{
+            guard !sorted.isEmpty else{return nil}
+            let idx=max(0,min(sorted.count-1,Int(ceil(Double(sorted.count)*f))-1))
+            return sorted[idx]
+        }
+        return .init(presented:raw.presented,windowMs:winMs,fps:fps,p50Ms:pct(0.5),p95Ms:pct(0.95),maxMs:sorted.last,ge40:raw.ge40,ge60:raw.ge60)
     }
     override func nextDrawable()->CAMetalDrawable?{
         let drawable=super.nextDrawable()
@@ -200,8 +187,9 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
                     if self.statsStartTime==nil{self.statsStartTime=ts}
                     if let prev=self.lastPresentedTime,ts>prev{
                         let dtMs=(ts-prev)*1000
-                        if self.intervals.count>=1200{self.intervals.removeFirst(self.intervals.count-1199)}
-                        self.intervals.append(dtMs)
+                        self.intervalRing[self.intervalWriteIndex]=dtMs
+                        self.intervalWriteIndex=(self.intervalWriteIndex+1) % Self.intervalRingCapacity
+                        if self.intervalCount<Self.intervalRingCapacity{self.intervalCount+=1}
                         if dtMs>=40-0.000001{self.ge40Count+=1}
                         if dtMs>=60-0.000001{self.ge60Count+=1}
                     }

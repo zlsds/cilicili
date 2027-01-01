@@ -162,7 +162,6 @@ extension UIWindow {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        PlayerSystemMediaControls.clear()
         LaunchAppearance.applyToConnectedWindows()
         if !hasRegisteredSceneLifecycleObservers {
             hasRegisteredSceneLifecycleObservers = true
@@ -175,10 +174,17 @@ extension UIWindow {
                 name: UIScene.willEnterForegroundNotification, object: nil)
         }
         AppMemoryPressureMonitor.shared.start()
-        let retiredDailyPicksReminderIDs = ["cc.bili.dailyPicks.dailyReminder"]
-        let notificationCenter = UNUserNotificationCenter.current()
-        notificationCenter.removePendingNotificationRequests(withIdentifiers: retiredDailyPicksReminderIDs)
-        notificationCenter.removeDeliveredNotifications(withIdentifiers: retiredDailyPicksReminderIDs)
+        Task { @MainActor in
+            PlayerSystemMediaControls.clear()
+            let retiredCleanupFlagKey = "cc.bili.dailyPicks.retiredReminderCleaned.v1"
+            if !UserDefaults.standard.bool(forKey: retiredCleanupFlagKey) {
+                let retiredDailyPicksReminderIDs = ["cc.bili.dailyPicks.dailyReminder"]
+                let notificationCenter = UNUserNotificationCenter.current()
+                notificationCenter.removePendingNotificationRequests(withIdentifiers: retiredDailyPicksReminderIDs)
+                notificationCenter.removeDeliveredNotifications(withIdentifiers: retiredDailyPicksReminderIDs)
+                UserDefaults.standard.set(true, forKey: retiredCleanupFlagKey)
+            }
+        }
         return true
     }
     @objc private func handleSceneDidEnterBackgroundNotification(_ notification: Notification) {

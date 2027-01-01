@@ -1239,8 +1239,12 @@ nonisolated struct ResourceCacheSummary: Sendable {
 actor ResourceCacheAutoTrimCoordinator {
     static let shared = ResourceCacheAutoTrimCoordinator()
     private var scheduledTask: Task<Void, Never>?
+    private var lastRunUptime: TimeInterval = 0
+    private let minimumInterval: TimeInterval = 60
     func scheduleIfNeeded() {
         guard ResourceCacheLimitSettings.isEnabled, scheduledTask == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard lastRunUptime == 0 || (now - lastRunUptime) >= minimumInterval else { return }
         scheduledTask = Task(priority: .utility) {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled else { return }
@@ -1248,7 +1252,10 @@ actor ResourceCacheAutoTrimCoordinator {
             await ResourceCacheAutoTrimCoordinator.shared.finishScheduledTask()
         }
     }
-    func finishScheduledTask() { scheduledTask = nil }
+    func finishScheduledTask() {
+        lastRunUptime = ProcessInfo.processInfo.systemUptime
+        scheduledTask = nil
+    }
 }
 
 nonisolated enum ResourceCacheAutoTrim {

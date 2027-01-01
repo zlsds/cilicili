@@ -785,7 +785,16 @@ private nonisolated final class DLNALocalMediaProxyServer: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        let listener = self.listener
+        let tasks = Array(self.activeTasks.values)
+        let connections = Array(self.activeConnections.values)
+        let session = self.urlSession
+        queue.async {
+            listener?.cancel()
+            tasks.forEach { $0.cancel() }
+            connections.forEach { $0.cancel() }
+            session.invalidateAndCancel()
+        }
     }
 
     nonisolated func start() async throws -> URL {
@@ -1030,7 +1039,19 @@ private nonisolated final class DLNASSDPDiscoveryEngine: @unchecked Sendable {
     private var resendTimers: [DispatchWorkItem] = []
     private var seenLocations = Set<String>()
 
-    deinit { stop() }
+    deinit {
+        let timers = self.resendTimers
+        let source = self.readSource
+        let fd = self.socketFD
+        queue.async {
+            timers.forEach { $0.cancel() }
+            if let source {
+                source.cancel()
+            } else if fd >= 0 {
+                Darwin.close(fd)
+            }
+        }
+    }
 
     nonisolated func start(
         onLocationFound: @escaping @Sendable (URL) -> Void,

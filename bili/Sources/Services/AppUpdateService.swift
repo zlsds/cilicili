@@ -571,11 +571,27 @@ nonisolated enum AppUpdatePolicy {
     }
 }
 
-nonisolated final class GitHubReleaseUpdateFetcher: AppUpdateFetching, Sendable {
-    private let session: URLSession
+nonisolated final class GitHubReleaseUpdateFetcher: AppUpdateFetching, @unchecked Sendable {
+    private let sessionLock = NSLock()
+    private var sessionStorage: URLSession?
     private let endpointURL: URL
     private let fallbackPageURL: URL
     private let userAgent: String
+
+    private var session: URLSession {
+        sessionLock.withLock {
+            if let existing = sessionStorage {
+                return existing
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 12
+            configuration.timeoutIntervalForResource = 18
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            let created = URLSession(configuration: configuration)
+            sessionStorage = created
+            return created
+        }
+    }
 
     init(
         session: URLSession? = nil,
@@ -583,15 +599,7 @@ nonisolated final class GitHubReleaseUpdateFetcher: AppUpdateFetching, Sendable 
         fallbackPageURL: URL = AppUpdatePolicy.releasesFallbackPageURL,
         appVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0"
     ) {
-        if let session {
-            self.session = session
-        } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = 12
-            configuration.timeoutIntervalForResource = 18
-            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            self.session = URLSession(configuration: configuration)
-        }
+        self.sessionStorage = session
         self.endpointURL = endpointURL
         self.fallbackPageURL = fallbackPageURL
         self.userAgent = "cilicili-iOS/\(appVersion)"

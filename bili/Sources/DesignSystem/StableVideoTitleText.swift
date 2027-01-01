@@ -27,17 +27,6 @@ struct StableVideoTitleText: View {
             case .feedStory, .feedHeadline, .compactCard, .related: .label
             }
         }
-        var uiFont: UIFont {
-            switch self {
-            case .feedStory, .feedHeadline: FeedTypography.titleUIFont
-            case .compactCard:
-                UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14.5, weight: .semibold))
-            case .related:
-                UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14, weight: .medium))
-            case .homeCompact: AppTypography.Role.homeCardTitle.uiFont(contentSizeCategory: .large)
-            case .homeHeadline: AppTypography.Role.homeSingleTitle.uiFont(contentSizeCategory: .large)
-            }
-        }
     }
     let title: String
     let typographyRole: AppTypography.Role
@@ -79,7 +68,7 @@ struct StableVideoTitleText: View {
         StableVideoTitleLabel(
             title: title, font: typographyRole.uiFont(contentSizeCategory: dynamicTypeSize.uiContentSizeCategory),
             textColor: textColor, colorScheme: colorScheme, lineLimit: lineLimit, lineSpacing: lineSpacing,
-            preferredWidth: preferredWidth, adjustsFontForContentSizeCategory: true, allowsNaturalHeight: true
+            preferredWidth: preferredWidth
         ).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel(title)
     }
     static func minimumTwoLineHeight(for style: Style, dynamicTypeSize: DynamicTypeSize, lineSpacing: CGFloat? = nil)
@@ -178,7 +167,7 @@ final class StableTitleTextKitView: UIView {
     override func draw(_ rect: CGRect) {
         super.draw(rect)
         guard textStorage.length > 0, bounds.width > 1 else { return }
-        configureTextContainer(width: bounds.width)
+        configureTextContainer(width: ceil(bounds.width))
         let glyphRange = layoutManager.glyphRange(for: textContainer)
         layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: .zero)
     }
@@ -233,9 +222,16 @@ final class StableTitleTextKitView: UIView {
     }
 
     private func configureTextContainer(width: CGFloat) {
-        textContainer.size = CGSize(width: max(width, 0), height: .greatestFiniteMagnitude)
-        textContainer.maximumNumberOfLines = numberOfLines
-        textContainer.lineBreakMode = lineBreakMode
+        let targetWidth = max(width, 0)
+        if abs(textContainer.size.width - targetWidth) > 0.5 || textContainer.size.height != .greatestFiniteMagnitude {
+            textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
+        }
+        if textContainer.maximumNumberOfLines != numberOfLines {
+            textContainer.maximumNumberOfLines = numberOfLines
+        }
+        if textContainer.lineBreakMode != lineBreakMode {
+            textContainer.lineBreakMode = lineBreakMode
+        }
     }
 
     private func refreshResolvedColorAndRedraw() {
@@ -310,7 +306,6 @@ private struct StableVideoTitleLabel: UIViewRepresentable {
     let lineLimit: Int?
     let lineSpacing: CGFloat
     let preferredWidth: CGFloat?
-    let adjustsFontForContentSizeCategory, allowsNaturalHeight: Bool
     final class Coordinator {
         var lastSignature: Signature?
         var lastMeasuredWidth: CGFloat?
@@ -336,7 +331,6 @@ private struct StableVideoTitleLabel: UIViewRepresentable {
         let lineLimit: Int?
         let lineSpacing: CGFloat
         let preferredWidth: CGFloat?
-        let adjustsFontForContentSizeCategory, allowsNaturalHeight: Bool
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> StableTitleTextKitView {
@@ -350,9 +344,7 @@ private struct StableVideoTitleLabel: UIViewRepresentable {
         let isDarkMode = colorScheme == .dark
         let signature = Signature(
             title: title, fontName: font.fontName, pointSize: font.pointSize, textColor: textColor,
-            isDarkMode: isDarkMode, lineLimit: lineLimit, lineSpacing: lineSpacing, preferredWidth: preferredWidth,
-            adjustsFontForContentSizeCategory: adjustsFontForContentSizeCategory,
-            allowsNaturalHeight: allowsNaturalHeight)
+            isDarkMode: isDarkMode, lineLimit: lineLimit, lineSpacing: lineSpacing, preferredWidth: preferredWidth)
         guard context.coordinator.lastSignature != signature else { return }
         context.coordinator.lastSignature = signature
         view.apply(
@@ -376,11 +368,6 @@ private struct StableVideoTitleLabel: UIViewRepresentable {
         }
         context.coordinator.lastMeasuredWidth = width
         let measured = uiView.measuredSize(fittingWidth: width)
-        if let lineLimit, !allowsNaturalHeight {
-            let maxHeight = ceil(
-                font.lineHeight * CGFloat(max(lineLimit, 1)) + lineSpacing * CGFloat(max(lineLimit - 1, 0)) + 2)
-            return CGSize(width: width, height: min(ceil(measured.height), maxHeight))
-        }
         return CGSize(width: width, height: ceil(measured.height))
     }
     private var titleLineBreakMode: NSLineBreakMode {

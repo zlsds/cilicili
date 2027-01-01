@@ -267,21 +267,82 @@ struct PlayerNativeEdgeTimestampLabel: View {
         case current
         case duration
     }
-    @ObservedObject var clock: NativeControlClock
+    let clock: NativeControlClock
     let metrics: PlayerNativeControlMetrics
     let kind: Kind
     let isEmphasized: Bool
-    private var displayText: String {
+    var body: some View {
         switch kind {
-        case .current: return BiliFormatters.duration(Int(clock.displayCurrentTime.rounded()))
-        case .duration: guard let duration = clock.nativeControlDuration, duration > 0 else { return "--:--" }
-            return BiliFormatters.duration(Int(duration.rounded()))
+        case .current:
+            PlayerNativeCurrentTimestampLabel(clock: clock, metrics: metrics, isEmphasized: isEmphasized)
+        case .duration:
+            PlayerNativeDurationTimestampLabel(clock: clock, metrics: metrics, isEmphasized: isEmphasized)
         }
     }
+}
+
+private struct PlayerNativeCurrentTimestampLabel: View {
+    @ObservedObject var clock: NativeControlClock
+    let metrics: PlayerNativeControlMetrics
+    let isEmphasized: Bool
     var body: some View {
-        SharedPlayerEdgeTimeLabel(text: displayText, current: kind == .current, emphasized: isEmphasized, metrics: metrics)
+        SharedPlayerEdgeTimeLabel(
+            text: BiliFormatters.duration(Int(clock.displayCurrentTime.rounded())),
+            current: true,
+            emphasized: isEmphasized,
+            metrics: metrics
+        )
     }
 }
+
+#if os(iOS)
+private struct PlayerNativeDurationTimestampLabel: View {
+    let clock: NativeControlClock
+    let metrics: PlayerNativeControlMetrics
+    let isEmphasized: Bool
+    @State private var durationText: String
+
+    init(clock: NativeControlClock, metrics: PlayerNativeControlMetrics, isEmphasized: Bool) {
+        self.clock = clock
+        self.metrics = metrics
+        self.isEmphasized = isEmphasized
+        let text: String
+        if let duration = clock.nativeControlDuration, duration > 0 {
+            text = BiliFormatters.duration(Int(duration.rounded()))
+        } else {
+            text = "--:--"
+        }
+        _durationText = State(initialValue: text)
+    }
+
+    var body: some View {
+        SharedPlayerEdgeTimeLabel(text: durationText, current: false, emphasized: isEmphasized, metrics: metrics)
+            .onReceive(
+                clock.$duration
+                    .map { duration -> String in
+                        guard let duration, duration > 0 else { return "--:--" }
+                        return BiliFormatters.duration(Int(duration.rounded()))
+                    }
+                    .removeDuplicates()
+            ) { next in
+                if durationText != next { durationText = next }
+            }
+    }
+}
+#else
+private struct PlayerNativeDurationTimestampLabel: View {
+    @ObservedObject var clock: NativeControlClock
+    let metrics: PlayerNativeControlMetrics
+    let isEmphasized: Bool
+    private var displayText: String {
+        guard let duration = clock.nativeControlDuration, duration > 0 else { return "--:--" }
+        return BiliFormatters.duration(Int(duration.rounded()))
+    }
+    var body: some View {
+        SharedPlayerEdgeTimeLabel(text: displayText, current: false, emphasized: isEmphasized, metrics: metrics)
+    }
+}
+#endif
 
 extension EnvironmentValues {
     @Entry var playerFullscreenToggleOverride: PlayerFullscreenToggleOverride? = nil
@@ -380,8 +441,6 @@ struct PlayerNativeControlButtonRow: View {
     let isPlaying, isDanmakuEnabled, showsDanmakuButton, canToggleFullscreen, isFullscreenActive: Bool
     var controlsLeadingAccessory: AnyView? = nil
     let controlsAccessory, controlsCenterAccessory: AnyView?
-    var gapAccessory: AnyView? = nil
-    var onGapWidthChanged: ((CGFloat) -> Void)? = nil
     var hidesTimeLabel = false
     let actions: PlayerNativePlaybackControlsActions
     private var showsPortraitFeedEntry: Bool {
@@ -390,8 +449,7 @@ struct PlayerNativeControlButtonRow: View {
     var body: some View {
         SharedVideoTransportControls(metrics: metrics, spacing: PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
             controlSpacing: metrics.controlSpacing, showsEntry: showsPortraitFeedEntry),
-            yieldsWidth: leadingAccessoryYieldsWidth, gapAccessory: gapAccessory,
-            gapAccessoryMinimumWidth: PlayerSeekUndoPlacementPolicy.minimumGapWidth, onGapWidthChanged: onGapWidthChanged,
+            yieldsWidth: leadingAccessoryYieldsWidth,
             isPlaying: isPlaying, showsPlay: layout.showsPlaybackToggle,
             allowsPlay: allowsPlay, isFullscreen: isFullscreenActive, showsFullscreen: canToggleFullscreen && !hidesFullscreenToggle,
             fullscreenOverride: fullscreenToggleOverride, togglePlay: actions.onTogglePlayback,
@@ -1313,16 +1371,6 @@ extension PlayerPlaybackClock {
 }
 private typealias NativePlayerTactile = Haptics
 #endif
-
-struct NativePlayerGlassGroup<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: () -> Content
-    @ViewBuilder var body: some View {
-        if #available(macOS 26, iOS 26, *) {
-            GlassEffectContainer(spacing: spacing, content: content)
-        } else { content() }
-    }
-}
 
 enum VideoDetailFullscreenShelfSection: String, CaseIterable, Identifiable {
     case info = "简介", watching = "继续观看", chapters = "章节", episodes = "选集"

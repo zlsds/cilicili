@@ -345,7 +345,6 @@ struct PlayerVideoDisplaySelectorsSection: View {
 
 struct PlayerFullscreenScreenLockOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.playerNativeControlMetrics) private var metrics
     let isFullscreenActive: Bool
     let isLocked: Bool
@@ -354,15 +353,16 @@ struct PlayerFullscreenScreenLockOverlay: View {
     let playbackControlsOpacity: Double
     let playbackControlsAllowsHitTesting: Bool
     let onToggleLock: () -> Void
+    @State private var cachedTrailingSafeInset: CGFloat = 0
 
-    private var trailingSafeInset: CGFloat {
+    private func resolvedTrailingSafeInset() -> CGFloat {
         guard isFullscreenActive,
               let insets = UIApplication.shared.playbackDetailForegroundKeyWindow?.safeAreaInsets
         else { return 0 }
         return max(insets.right, 0)
     }
 
-    private var shouldRenderButton: Bool {
+    private var isButtonVisible: Bool {
         guard isFullscreenActive else { return false }
         if isLocked {
             return isUnlockButtonVisible || UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
@@ -371,45 +371,49 @@ struct PlayerFullscreenScreenLockOverlay: View {
     }
 
     private var buttonOpacity: Double {
-        if isLocked { return shouldRenderButton ? 1 : 0 }
-        return playbackControlsOpacity
+        if isLocked { return isButtonVisible ? 1 : 0 }
+        return showsPlaybackControls ? playbackControlsOpacity : 0
     }
 
     private var buttonAllowsHitTesting: Bool {
-        if isLocked { return shouldRenderButton }
+        if isLocked { return isButtonVisible }
         return showsPlaybackControls && playbackControlsAllowsHitTesting
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let isLandscape = proxy.size.width > proxy.size.height
-            let trailingPadding = PlayerFullscreenScreenLockPolicy.trailingInset(
-                containerSize: proxy.size,
-                trailingSafeInset: trailingSafeInset,
-                isLandscape: isLandscape
-            )
-            ZStack(alignment: .trailing) {
-                if shouldRenderButton {
-                    Button(action: onToggleLock) {
-                        Image(systemName: isLocked ? "lock.fill" : "lock.open")
-                            .font(.system(size: max(metrics.iconSize + 1, 15), weight: .semibold))
-                            .foregroundStyle(Color.white)
-                            .frame(width: max(metrics.controlHeight, 40), height: max(metrics.controlHeight, 40))
+        Group {
+            if isFullscreenActive {
+                GeometryReader { proxy in
+                    let isLandscape = proxy.size.width > proxy.size.height
+                    let trailingPadding = PlayerFullscreenScreenLockPolicy.trailingInset(
+                        containerSize: proxy.size,
+                        trailingSafeInset: max(proxy.safeAreaInsets.trailing, cachedTrailingSafeInset),
+                        isLandscape: isLandscape
+                    )
+                    ZStack(alignment: .trailing) {
+                        Button(action: onToggleLock) {
+                            Image(systemName: isLocked ? "lock.fill" : "lock.open")
+                                .font(.system(size: max(metrics.iconSize + 1, 15), weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .frame(width: max(metrics.controlHeight, 40), height: max(metrics.controlHeight, 40))
+                        }
+                        .biliPlayerCompactGlassCircle(metrics: metrics)
+                        .padding(.trailing, trailingPadding)
+                        .opacity(buttonOpacity)
+                        .allowsHitTesting(buttonAllowsHitTesting)
+                        .accessibilityHidden(!buttonAllowsHitTesting)
+                        .accessibilityLabel(isLocked ? "解除屏幕锁定" : "锁定屏幕")
+                        .accessibilityHint(isLocked ? "轻点恢复全屏控制与手势" : "轻点锁定全屏，防止误触")
+                        .accessibilityValue(isLocked ? "已锁定" : "未锁定")
+                        .accessibilityIdentifier("ui.player.fullscreenLock")
                     }
-                    .biliPlayerCompactGlassCircle(metrics: metrics)
-                    .padding(.trailing, trailingPadding)
-                    .opacity(buttonOpacity)
-                    .allowsHitTesting(buttonAllowsHitTesting)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92)))
-                    .accessibilityLabel(isLocked ? "解除屏幕锁定" : "锁定屏幕")
-                    .accessibilityHint(isLocked ? "轻点恢复全屏控制与手势" : "轻点锁定全屏，防止误触")
-                    .accessibilityValue(isLocked ? "已锁定" : "未锁定")
-                    .accessibilityIdentifier("ui.player.fullscreenLock")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    .onAppear { cachedTrailingSafeInset = resolvedTrailingSafeInset() }
+                    .onChange(of: proxy.size) { _, _ in cachedTrailingSafeInset = resolvedTrailingSafeInset() }
                 }
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isLocked)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isButtonVisible)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isLocked)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: shouldRenderButton)
     }
 }

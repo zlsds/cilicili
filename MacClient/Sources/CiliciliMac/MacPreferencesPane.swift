@@ -329,7 +329,13 @@ struct MacPreferencesPane: View {
                     Picker("最低点赞率", selection: normalizedFilter($minimumLikeRatio, values: VideoRecommendationFilterStorage.likeRatios)) {
                         ForEach(VideoRecommendationFilterStorage.likeRatios, id: \.self) { Text($0 == 0 ? "不过滤" : "\($0)%").tag($0) }
                     }
-                    Toggle("应用到相关推荐", isOn: $appliesToRelated)
+                    Toggle("应用到相关推荐", isOn: Binding(
+                        get: { appliesToRelated },
+                        set: {
+                            appliesToRelated = $0
+                            NotificationCenter.default.post(name: .macContentFiltersDidChange, object: nil)
+                        }
+                    ))
                     Text("按共用推荐过滤规则从原始内容重筛；屏蔽充电视频独立应用于首页、动态、搜索及相关推荐。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -357,7 +363,10 @@ struct MacPreferencesPane: View {
     }
     private func normalizedFilter(_ value: Binding<Int>, values: [Int]) -> Binding<Int> {
         Binding(get: { VideoRecommendationFilterStorage.normalized(value.wrappedValue, supported: values) },
-            set: { value.wrappedValue = VideoRecommendationFilterStorage.normalized($0, supported: values) })
+            set: {
+                value.wrappedValue = VideoRecommendationFilterStorage.normalized($0, supported: values)
+                NotificationCenter.default.post(name: .macContentFiltersDidChange, object: nil)
+            })
     }
 }
 
@@ -490,7 +499,7 @@ private struct MacKeywordSections: View {
             Button("清空全部", role: .destructive) { update { $0.removeAll() } }
             Button("取消", role: .cancel) {}
         }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .macContentFiltersDidChange)) { _ in
             let next = storedKeywords()
             if keywords != next { keywords = next }
         }
@@ -506,7 +515,12 @@ private struct MacKeywordSections: View {
         let normalized = CiliKeywordPreferencePolicy.normalized(values)
         UserDefaults.standard.set(normalized, forKey: storageKey)
         keywords = normalized
+        NotificationCenter.default.post(name: .macContentFiltersDidChange, object: nil)
     }
+}
+
+extension Notification.Name {
+    static let macContentFiltersDidChange = Notification.Name("cc.bili.mac.contentFiltersDidChange")
 }
 
 private struct MacLocalBlockedUPSection: View {
@@ -522,12 +536,13 @@ private struct MacLocalBlockedUPSection: View {
                     Button("解除屏蔽") {
                         VideoRecommendationFilterStorage.removeBlockedMID(mid)
                         reload()
+                        NotificationCenter.default.post(name: .macContentFiltersDidChange, object: nil)
                     }.buttonStyle(.borderless)
                 }
             }
             Text("仅修改本机首页推荐屏蔽，不解除 Bilibili 服务器拉黑。")
                 .font(.caption).foregroundStyle(.secondary)
-        }.onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in reload() }
+        }.onReceive(NotificationCenter.default.publisher(for: .macContentFiltersDidChange)) { _ in reload() }
     }
     private func reload() {
         let updatedMIDs = VideoRecommendationFilterStorage.blockedMIDs()

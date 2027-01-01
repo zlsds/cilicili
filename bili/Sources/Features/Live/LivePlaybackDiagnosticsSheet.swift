@@ -1069,51 +1069,6 @@ nonisolated enum LiveStreamCandidateFastProber {
         let demotedCachedWinner: LiveStreamURLCandidate?
     }
 
-    private static func probePrefixEvent(
-        index: Int,
-        candidate: LiveStreamURLCandidate,
-        headers: [String: String],
-        session: URLSession,
-        requestTimeout: TimeInterval
-    ) async -> RaceEvent {
-        let host = candidate.normalizedStartupHost ?? "-"
-        let request = makePrefixProbeRequest(
-            url: candidate.url, headers: headers, requestTimeout: requestTimeout)
-        do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                bytes.task.cancel()
-                return .probeFailure(index: index)
-            }
-            var prefix = Data()
-            prefix.reserveCapacity(prefixProbeByteLimit)
-            for try await byte in bytes {
-                if Task.isCancelled {
-                    bytes.task.cancel()
-                    return .probeCancelled(index: index)
-                }
-                prefix.append(byte)
-                if prefix.count >= prefixProbeByteLimit
-                    || (prefix.count >= 7 && isValidHLSPlaylistData(prefix))
-                {
-                    bytes.task.cancel()
-                    break
-                }
-            }
-            guard isValidHLSPlaylistData(prefix) else {
-                return .probeFailure(index: index)
-            }
-            return .probeSuccess(index: index, host: host)
-        } catch {
-            if Task.isCancelled || error is CancellationError
-                || (error as? URLError)?.code == .cancelled
-            {
-                return .probeCancelled(index: index)
-            }
-            return .probeFailure(index: index)
-        }
-    }
-
     private static func probeFullPlaylistEvent(
         index: Int,
         candidate: LiveStreamURLCandidate,

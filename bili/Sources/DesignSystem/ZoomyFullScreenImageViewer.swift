@@ -1366,7 +1366,7 @@ nonisolated enum ZoomyTemporaryMediaMaintenance {
     }
 }
 
-private enum ZoomyViewerMediaLoader {
+private nonisolated enum ZoomyViewerMediaLoader {
     static func exportSnapshot(_ snapshot: ZoomyViewerMediaSnapshot?, for item: ZoomyImagePreviewItem) async
         -> ZoomyViewerMediaSnapshot?
     {

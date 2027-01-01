@@ -55,12 +55,6 @@ nonisolated struct PlayerFormatChipInfo: Equatable, Sendable {
         audioCodec
     }
 
-    var changeToken: String {
-        [resolution, dynamicRangeTitle, codec, frameRate, bitrateText, audioCodec]
-            .map { $0 ?? "-" }
-            .joined(separator: "|")
-    }
-
     var accessibilitySummary: String {
         [headline, detailLine, audioBadge.map { "音频 \($0)" }]
             .compactMap { $0?.isEmpty == false ? $0 : nil }
@@ -128,115 +122,5 @@ nonisolated struct PlayerFormatChipInfo: Equatable, Sendable {
             return nil
         }
         return trimmed
-    }
-}
-
-/// Lightweight 3-stage media format chip (0 hidden, 1 glyph circle, 2 expanded capsule) that
-/// briefly announces codec, resolution/bitrate, and audio badge when the stream format changes.
-struct PlayerFormatChip: View {
-    let info: PlayerFormatChipInfo
-    @State private var stage = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        HStack(spacing: 8) {
-            PlayerFormatChipGlyph(isShown: stage > 0)
-                .frame(width: 20, height: 20)
-            if stage == 2 {
-                details
-                    .fixedSize()
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .asymmetric(
-                                insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.08)),
-                                removal: .opacity.animation(.easeOut(duration: 0.1))
-                            )
-                    )
-            }
-        }
-        .biliLiquidGlassForeground(shadowOpacity: 0.24)
-        .padding(.leading, 9)
-        .padding(.trailing, stage == 2 ? 14 : 9)
-        .padding(.vertical, 6)
-        .background {
-            Color.clear
-                .biliPlayerLegibleClearGlass(interactive: false, in: Capsule())
-                .opacity(stage == 0 ? 0 : 1)
-        }
-        .clipShape(Capsule())
-        .lineLimit(1)
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(info.accessibilitySummary)
-        .accessibilityIdentifier("ui.player.formatChip")
-        .task(id: info.changeToken) {
-            guard !info.isEmpty else {
-                stage = 0
-                return
-            }
-            if reduceMotion {
-                withAnimation(.easeOut(duration: 0.14)) { stage = 2 }
-                guard await pause(3.2) else { return }
-                withAnimation(.easeOut(duration: 0.14)) { stage = 0 }
-                return
-            }
-            stage = 0
-            withAnimation(.easeOut(duration: 0.16)) { stage = 1 }
-            guard await pause(0.22) else { return }
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { stage = 2 }
-            guard await pause(3.6) else { return }
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.92)) { stage = 1 }
-            guard await pause(0.45) else { return }
-            withAnimation(.easeOut(duration: 0.14)) { stage = 0 }
-        }
-    }
-
-    private func pause(_ seconds: Double) async -> Bool {
-        do {
-            try await Task.sleep(for: .seconds(seconds))
-            return !Task.isCancelled
-        } catch {
-            return false
-        }
-    }
-
-    private var details: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(info.headline)
-                    .font(.caption.weight(.semibold))
-                if let detailLine = info.detailLine {
-                    Text(detailLine)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .monospacedDigit()
-                }
-            }
-            if let audioBadge = info.audioBadge, info.headline != audioBadge {
-                Color.white.opacity(0.24)
-                    .frame(width: 1, height: 18)
-                    .accessibilityHidden(true)
-                Text(audioBadge)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-            }
-        }
-    }
-}
-
-private struct PlayerFormatChipGlyph: View {
-    let isShown: Bool
-
-    var body: some View {
-        let glyph = Image(systemName: "dot.radiowaves.forward")
-            .font(.system(size: 13.5, weight: .semibold))
-        if #available(iOS 26.0, *) {
-            glyph.symbolEffect(.drawOn, isActive: !isShown)
-        } else {
-            glyph
-                .opacity(isShown ? 1 : 0)
-                .scaleEffect(isShown ? 1 : 0.6)
-        }
     }
 }

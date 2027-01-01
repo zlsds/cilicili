@@ -55,9 +55,6 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
     var usesContainerWidth = false
     var explicitContainerWidth: CGFloat? = nil
     var isShelfExpanded = false
-    var gapAccessory: AnyView? = nil
-    var gapAccessoryMinimumWidth: CGFloat = 0
-    var onGapWidthChanged: ((CGFloat) -> Void)? = nil
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let center: () -> Center
@@ -67,18 +64,6 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
             HStack(spacing: isShelfExpanded ? 0 : spacing) {
                 leading()
                 Spacer(minLength: 0).layoutPriority(yieldsWidth ? -2 : 0)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
-                        onGapWidthChanged?($0)
-                    }
-                    .overlay {
-                        if let gapAccessory {
-                            GeometryReader { proxy in
-                                if proxy.size.width >= gapAccessoryMinimumWidth {
-                                    gapAccessory.frame(width: proxy.size.width, height: proxy.size.height)
-                                }
-                            }
-                        }
-                    }
                 trailing()
             }
             center()
@@ -127,16 +112,6 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
                             .frame(minWidth: yieldsWidth ? 0 : nil,
                                 maxWidth: (yieldsWidth || isShelfExpanded) ? .infinity : nil, alignment: .leading)
                         Color.clear
-                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { onGapWidthChanged?($0) }
-                            .overlay {
-                                if let gapAccessory {
-                                    GeometryReader { proxy in
-                                        if proxy.size.width >= gapAccessoryMinimumWidth {
-                                            gapAccessory.frame(width: proxy.size.width, height: proxy.size.height)
-                                        }
-                                    }
-                                }
-                            }
                         embeddedTrailing
                     }
                     center()
@@ -164,9 +139,6 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
     let metrics: PlayerNativeControlMetrics
     let spacing: CGFloat
     var yieldsWidth = false
-    var gapAccessory: AnyView? = nil
-    var gapAccessoryMinimumWidth: CGFloat = 0
-    var onGapWidthChanged: ((CGFloat) -> Void)? = nil
     let isPlaying, showsPlay, allowsPlay, isFullscreen, showsFullscreen: Bool
     var fullscreenOverride: PlayerFullscreenToggleOverride? = nil
     let togglePlay, toggleFullscreen: () -> Void
@@ -182,9 +154,7 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
         SharedPlayerTransportRow(spacing: spacing, height: metrics.controlHeight, yieldsWidth: yieldsWidth,
             usesContainerWidth: metrics.alignsEmbeddedTransportToContainer,
             explicitContainerWidth: metrics.embeddedTransportContentWidth,
-            isShelfExpanded: shelfHidesOtherActions,
-            gapAccessory: gapAccessory, gapAccessoryMinimumWidth: gapAccessoryMinimumWidth,
-            onGapWidthChanged: onGapWidthChanged) {
+            isShelfExpanded: shelfHidesOtherActions) {
             HStack(spacing: 0) {
                 if showsPlay {
                     // Keep the circular play control mounted at its true size while its

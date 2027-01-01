@@ -191,28 +191,20 @@ struct VideoCoverDurationBadge: View {
                 ).frame(maxWidth: effectiveMaxWidth, alignment: .trailing).clipped()
                     .accessibilityLabel("视频时长 \(duration)")
             case .lightweight:
-                if VideoCoverLegibilityPolicy.usesMicroCapsuleInStandardMode || forcesHighContrast {
-                    let backing = VideoCoverLegibilityPolicy.resolvedCapsuleBackingOpacity(
-                        forcesHighContrast: forcesHighContrast)
-                    let stroke = VideoCoverLegibilityPolicy.resolvedCapsuleStrokeOpacity(
-                        forcesHighContrast: forcesHighContrast)
-                    base.font(.caption2.weight(.semibold)).foregroundStyle(Color.white)
-                        .padding(.horizontal, 6).padding(.vertical, 2.5)
-                        .background(Color.black.opacity(backing), in: Capsule())
-                        .overlay {
-                            Capsule().strokeBorder(
-                                Color.white.opacity(stroke), lineWidth: forcesHighContrast ? 0.75 : 0.5)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .frame(maxWidth: effectiveMaxWidth, alignment: .trailing).clipped()
-                        .accessibilityLabel("视频时长 \(duration)")
-                } else {
-                    base.font(.caption2.weight(.semibold)).foregroundStyle(Color.white).shadow(
-                        color: .black.opacity(0.50), radius: 2, x: 0, y: 1
-                    ).fixedSize(horizontal: true, vertical: false)
-                        .frame(maxWidth: effectiveMaxWidth, alignment: .trailing).clipped()
-                        .accessibilityLabel("视频时长 \(duration)")
-                }
+                let backing = VideoCoverLegibilityPolicy.resolvedCapsuleBackingOpacity(
+                    forcesHighContrast: forcesHighContrast)
+                let stroke = VideoCoverLegibilityPolicy.resolvedCapsuleStrokeOpacity(
+                    forcesHighContrast: forcesHighContrast)
+                base.font(.caption2.weight(.semibold)).foregroundStyle(Color.white)
+                    .padding(.horizontal, 6).padding(.vertical, 2.5)
+                    .background(Color.black.opacity(backing), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(
+                            Color.white.opacity(stroke), lineWidth: forcesHighContrast ? 0.75 : 0.5)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: effectiveMaxWidth, alignment: .trailing).clipped()
+                    .accessibilityLabel("视频时长 \(duration)")
             }
         }
     }
@@ -252,26 +244,15 @@ struct VideoCoverBottomScrim: View {
 
 enum VideoCoverBadgeGlassStyle { case clear, regular }
 
-private struct VideoCoverBadgeBackgroundModifier<BadgeShape: InsettableShape>: ViewModifier {
-    let shape: BadgeShape
-    let style: VideoCoverBadgeGlassStyle
-    func body(content: Content) -> some View {
-        content.videoCoverReadableBacking(style: style, in: shape)
-    }
-}
-
 private struct VideoCoverReadableBackingModifier<BadgeShape: InsettableShape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @AppStorage(VideoCoverBadgeContrastBacking.storageKey) private var contrastOpacity = VideoCoverBadgeContrastBacking
-        .defaultOpacity
     let shape: BadgeShape
     let style: VideoCoverBadgeGlassStyle
     func body(content: Content) -> some View {
-        let normalized = VideoCoverBadgeContrastBacking.normalized(contrastOpacity)
-        let baseBacking = VideoCoverBadgeContrastBacking.normalized(normalized + (style == .clear ? 0.08 : 0.02))
+        let baseBacking: Double = style == .clear ? 0.43 : 0.37
         let forcesHighContrast = reduceTransparency || colorSchemeContrast == .increased
-        let backing = forcesHighContrast ? max(baseBacking, 0.86) : baseBacking
+        let backing = forcesHighContrast ? 0.86 : baseBacking
         let stroke = forcesHighContrast ? 0.32 : (style == .clear ? 0.20 : 0.14)
         content.background { shape.fill(Color.black.opacity(backing)) }.overlay {
             shape.strokeBorder(Color.white.opacity(stroke), lineWidth: forcesHighContrast ? 0.75 : 0.5)
@@ -281,7 +262,7 @@ private struct VideoCoverReadableBackingModifier<BadgeShape: InsettableShape>: V
 
 extension View {
     func videoCoverBadgeBackground<S: InsettableShape>(style: VideoCoverBadgeGlassStyle, in shape: S) -> some View {
-        modifier(VideoCoverBadgeBackgroundModifier(shape: shape, style: style))
+        modifier(VideoCoverReadableBackingModifier(shape: shape, style: style))
     }
     func videoCoverBadgeForeground(opacity _: Double) -> some View { biliLiquidGlassForeground(shadowOpacity: 0) }
     func videoCoverReadableBacking<S: InsettableShape>(style: VideoCoverBadgeGlassStyle, in shape: S) -> some View {

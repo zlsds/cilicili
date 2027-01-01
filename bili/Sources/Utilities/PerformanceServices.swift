@@ -3504,7 +3504,6 @@ actor RemoteImageCache {
     }
     private var inFlight: [ImageCacheKey: InFlightImageLoad] = [:]
     private var inFlightKeysByIdentity: [String: Set<ImageCacheKey>] = [:]
-    private var diskRequests = BoundedLRUDictionary<ImageCacheKey, URLRequest>()
     private var hits = 0, misses = 0, stores = 0, evictions = 0, inFlightReuseCount = 0, loadTaskCount = 0
     private var failedLoads: [ImageCacheKey: Date] = [:]
     private var avifUnsupportedBaseIdentities = Set<String>()
@@ -3607,7 +3606,6 @@ actor RemoteImageCache {
         diskTrimTask?.cancel()
         diskTrimTask = nil
         BiliURLSessionFactory.imageURLCache.removeAllCachedResponses()
-        diskRequests.removeAll()
         avifUnsupportedBaseIdentities.removeAll()
         await fastDiskCache?.clear()
         let legacyURL = BiliURLSessionFactory.legacyImageURLCacheDirectoryURL
@@ -3816,7 +3814,6 @@ actor RemoteImageCache {
                     ResourceLoadingDiagnostics.shared.record(.visibleImagePromoted)
                 }
                 inFlight[targetKey] = load
-                diskRequests.touch(targetKey)
                 return
             }
             insertInFlight(makeLoadTask(key: key, url: url, originalURL: originalURL, scale: scale,
@@ -3869,7 +3866,6 @@ actor RemoteImageCache {
         guard var load = inFlight[resolvedKey], let waiter = load.waiters.removeValue(forKey: waiterID) else { return }
         if load.waiters.isEmpty {
             removeInFlight(for: resolvedKey)
-            diskRequests.removeValue(forKey: resolvedKey)
             load.task.cancel()
         } else {
             let remainingPriority: RemoteImageLoadPriority =
@@ -3894,14 +3890,10 @@ actor RemoteImageCache {
                 if RemoteImageDiagnosticsSettings.isRecordingEnabled { stores += 1 }
                 scheduleDiskTrimIfNeeded()
                 ResourceCacheAutoTrim.schedule()
-            } else {
-                diskRequests.removeValue(forKey: key)
             }
         case .cancelled:
-            diskRequests.removeValue(forKey: key)
             failedLoads[key] = nil
         case .failed(let formatUnsupported):
-            diskRequests.removeValue(forKey: key)
             if !formatUnsupported { failedLoads[key] = Date() }
         }
         for waiter in load.waiters.values { waiter.continuation.resume(returning: result) }
@@ -3930,7 +3922,6 @@ actor RemoteImageCache {
         }
         let retryPolicy: BiliNetworkRetryPolicy =
             RemoteImageCDNFailoverPolicy.isEligible(url) ? .imageFailover : .image
-        if cachePolicy == .standard { recordDiskRequest(key: key, request: request) }
         if RemoteImageDiagnosticsSettings.isRecordingEnabled { loadTaskCount += 1 }
         let loadID = UUID()
         let networkPriority = priority.networkTaskPriority
@@ -4071,29 +4062,6 @@ actor RemoteImageCache {
             fastDiskCache.currentDiskUsage > budget.diskCapacity + budget.diskTrimSlackBytes
         {
             fastDiskCache.trim(to: max(0, budget.diskCapacity - budget.diskTrimSlackBytes / 2))
-        }
-        guard budget.trimsDiskWhenOverBudget,
-            BiliURLSessionFactory.imageURLCache.diskCapacity > 0,
-            BiliURLSessionFactory.imageURLCache.currentDiskUsage > budget.diskCapacity + budget.diskTrimSlackBytes
-        else { return }
-        let targetUsage = max(0, budget.diskCapacity - budget.diskTrimSlackBytes / 2)
-        while BiliURLSessionFactory.imageURLCache.currentDiskUsage > targetUsage,
-            let (_, request) = diskRequests.removeOldest()
-        {
-            BiliURLSessionFactory.imageURLCache.removeCachedResponse(for: request)
-            if RemoteImageDiagnosticsSettings.isRecordingEnabled { evictions += 1 }
-        }
-        guard BiliURLSessionFactory.imageURLCache.currentDiskUsage > budget.diskCapacity + budget.diskTrimSlackBytes
-        else { return }
-        BiliURLSessionFactory.imageURLCache.removeAllCachedResponses()
-        if RemoteImageDiagnosticsSettings.isRecordingEnabled { evictions += diskRequests.count }
-        diskRequests.removeAll()
-    }
-    private func recordDiskRequest(key: ImageCacheKey, request: URLRequest) {
-        guard BiliURLSessionFactory.imageURLCache.diskCapacity > 0 else { return }
-        diskRequests.setValue(request, forKey: key)
-        if diskRequests.count > 2_400 {
-            diskRequests.evictOldest(untilCountAtMost: 1_800)
         }
     }
     private func effectiveTargetPixelSize(_ targetPixelSize: Int?, scale: CGFloat,

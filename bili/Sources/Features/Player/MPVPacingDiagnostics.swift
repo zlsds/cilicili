@@ -186,7 +186,6 @@ nonisolated struct MPVPacingDiagnostics {
 /// advances and mpv clock proxies so callers never conflate redraw cadence with new frames.
 nonisolated enum MPVPresentationEvidenceKind: String, Sendable {
     case drawablePresentedTime
-    case verifiedVideoPTS
     case mpvTimePosProxy
     case unavailable
 }
@@ -217,8 +216,6 @@ nonisolated struct MPVPresentationWindowSummary: Equatable, Sendable {
     let windowDurationMs: Double
     let evidenceKind: MPVPresentationEvidenceKind
     let drawablePresentCount: Int
-    /// `nil` means decoded/presented video PTS advancement was not independently verified.
-    let distinctVideoPTSCount: Int?
     let timePosProxyDeltaSeconds: Double?
     let intervalCount: Int
     let unpresentedCount: Int
@@ -239,14 +236,13 @@ nonisolated struct MPVPresentationWindowSummary: Equatable, Sendable {
             guard let value, value.isFinite else { return "na" }
             return String(format: "%.2f", value)
         }
-        let ptsText = distinctVideoPTSCount.map(String.init) ?? "unknown"
         let proxyDeltaText = timePosProxyDeltaSeconds.map {
             $0.isFinite ? String(format: "%.3f", $0) : "na"
         } ?? "na"
         return "event=mpvPresWindow trigger=\(trigger.rawValue)"
             + " gen=\(fence.playbackGeneration) seekGen=\(fence.seekGeneration)"
             + " winMs=\(ms(windowDurationMs)) evidence=\(evidenceKind.rawValue)"
-            + " drawablePresents=\(drawablePresentCount) verifiedPTS=\(ptsText)"
+            + " drawablePresents=\(drawablePresentCount) verifiedPTS=unknown"
             + " timePosProxyDeltaS=\(proxyDeltaText)"
             + " intervals=\(intervalCount) unpresented=\(unpresentedCount) nonMono=\(nonMonotonicCount)"
             + " p50Ms=\(ms(p50Ms)) p95Ms=\(ms(p95Ms)) maxMs=\(ms(maxMs))"
@@ -279,9 +275,6 @@ nonisolated struct MPVPresentationWindowTracker: Sendable {
         var unpresentedCount: Int = 0
         var nonMonotonicCount: Int = 0
         var intervalsMs: [Double] = []
-        var lastVerifiedVideoPTS: Double?
-        var distinctVideoPTSCount: Int = 0
-        var hasVerifiedVideoPTS: Bool = false
         var firstTimePosProxy: Double?
         var lastTimePosProxy: Double?
         var excludedInactiveTransitions: Int = 0
@@ -376,23 +369,6 @@ nonisolated struct MPVPresentationWindowTracker: Sendable {
         return nil
     }
 
-    /// Records an independently verified video frame PTS advance. Never inferred from drawable presents.
-    mutating func recordVideoPTS(_ pts: Double, fence: MPVPresentationFence) {
-        guard var window = active, window.fence == fence else { return }
-        guard window.activity.isActiveForGapSampling, pts.isFinite, pts >= 0 else { return }
-        window.hasVerifiedVideoPTS = true
-        if let last = window.lastVerifiedVideoPTS {
-            if pts > last {
-                window.distinctVideoPTSCount += 1
-                window.lastVerifiedVideoPTS = pts
-            }
-        } else {
-            window.distinctVideoPTSCount = 1
-            window.lastVerifiedVideoPTS = pts
-        }
-        active = window
-    }
-
     /// Records mpv `time-pos` / `playback-time` progress proxy separately from drawable presentation time.
     mutating func recordTimePosProxy(_ timePos: Double, fence: MPVPresentationFence) {
         guard var window = active, window.fence == fence else { return }
@@ -429,8 +405,6 @@ nonisolated struct MPVPresentationWindowTracker: Sendable {
         let evidenceKind: MPVPresentationEvidenceKind
         if window.drawablePresentCount > 0 {
             evidenceKind = .drawablePresentedTime
-        } else if window.hasVerifiedVideoPTS {
-            evidenceKind = .verifiedVideoPTS
         } else if proxyDelta != nil {
             evidenceKind = .mpvTimePosProxy
         } else {
@@ -442,7 +416,6 @@ nonisolated struct MPVPresentationWindowTracker: Sendable {
             windowDurationMs: boundedDurationSeconds * 1000.0,
             evidenceKind: evidenceKind,
             drawablePresentCount: window.drawablePresentCount,
-            distinctVideoPTSCount: window.hasVerifiedVideoPTS ? window.distinctVideoPTSCount : nil,
             timePosProxyDeltaSeconds: proxyDelta,
             intervalCount: sorted.count,
             unpresentedCount: window.unpresentedCount,

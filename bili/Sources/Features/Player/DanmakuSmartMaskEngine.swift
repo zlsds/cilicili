@@ -33,7 +33,6 @@ nonisolated struct DanmakuMaskDecodedFrame: @unchecked Sendable {
     let ptsMilliseconds: UInt64
     let content: Content
 
-    var ptsSeconds: Double { Double(ptsMilliseconds) / 1000.0 }
     var isFullOpaque: Bool {
         switch content {
         case .vector(_, _, let opaque), .bitmap(_, _, let opaque):
@@ -870,7 +869,9 @@ nonisolated enum DanmakuWebMaskBinaryParser {
                 var headData = try await fetcher(url, 0...(Self.initialHeaderProbeBytes - 1))
                 let parsedHeader = try DanmakuWebMaskBinaryParser.parseHeader(headData)
                 if headData.count < parsedHeader.headerTotalBytes {
-                    headData = try await fetcher(url, 0...UInt64(parsedHeader.headerTotalBytes - 1))
+                    let tailData = try await fetcher(
+                        url, UInt64(headData.count)...UInt64(parsedHeader.headerTotalBytes - 1))
+                    headData.append(tailData)
                 }
                 let parsedSegments = try DanmakuWebMaskBinaryParser.parseSegmentTable(headData, header: parsedHeader)
                 guard let self, self.loadGeneration == generation, !Task.isCancelled else { return }

@@ -317,9 +317,14 @@ private actor OfflineManifestWriter {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    func localCoverURL(for entry: OfflineVideoEntry) -> URL? {
+    /// Pure path builder for list rows — avoids synchronous `FileManager.fileExists` on `@MainActor`.
+    func expectedCoverURL(for entry: OfflineVideoEntry) -> URL? {
         guard let relative = entry.coverRelativePath, !relative.isEmpty else { return nil }
-        let url = entryDirectory(for: entry).appendingPathComponent(relative, isDirectory: false)
+        return entryDirectory(for: entry).appendingPathComponent(relative, isDirectory: false)
+    }
+
+    func localCoverURL(for entry: OfflineVideoEntry) -> URL? {
+        guard let url = expectedCoverURL(for: entry) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
@@ -356,6 +361,20 @@ private actor OfflineManifestWriter {
         return records.map { $0.toDanmakuItem() }
     }
 
+    func loadDanmakuSegmentAsync(cid: Int, segmentIndex: Int) async -> [DanmakuItem]? {
+        guard let entryID = cidToEntryID[cid],
+              let entry = entry(id: entryID),
+              entry.status == .completed
+        else { return nil }
+        let url = danmakuSegmentURL(for: entry, segmentIndex: segmentIndex)
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url),
+                  let records = try? JSONDecoder().decode([OfflineDanmakuRecord].self, from: data)
+            else { return nil }
+            return records.map { $0.toDanmakuItem() }
+        }.value
+    }
+
     // MARK: - Mutations
 
     func upsertEntry(_ entry: OfflineVideoEntry, persist: Bool = true) {
@@ -383,27 +402,29 @@ private actor OfflineManifestWriter {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
         let previous = progressByID[id] ?? -1
-        if abs(clamped - previous) >= 0.01 || clamped == 0 || clamped == 1 {
-            progressByID[id] = clamped
-        }
+        let shouldPublish = abs(clamped - previous) >= 0.01 || clamped == 0 || clamped == 1
+        guard shouldPublish else { return }
+        progressByID[id] = clamped
+        var updated = entries[idx]
         if let downloadedVideoBytes {
-            entries[idx].videoTrack?.downloadedBytes = downloadedVideoBytes
+            updated.videoTrack?.downloadedBytes = downloadedVideoBytes
         }
         if let expectedVideoBytes {
-            entries[idx].videoTrack?.expectedBytes = expectedVideoBytes
+            updated.videoTrack?.expectedBytes = expectedVideoBytes
         }
         if let downloadedAudioBytes {
-            entries[idx].audioTrack?.downloadedBytes = downloadedAudioBytes
+            updated.audioTrack?.downloadedBytes = downloadedAudioBytes
         }
         if let expectedAudioBytes {
-            entries[idx].audioTrack?.expectedBytes = expectedAudioBytes
+            updated.audioTrack?.expectedBytes = expectedAudioBytes
         }
         if let totalBytes {
-            entries[idx].totalBytes = totalBytes
+            updated.totalBytes = totalBytes
         } else {
-            entries[idx].totalBytes = entries[idx].downloadedBytes
+            updated.totalBytes = updated.downloadedBytes
         }
-        entries[idx].updatedAt = Date()
+        updated.updatedAt = Date()
+        entries[idx] = updated
     }
 
     func updateStatus(id: String, status: OfflineCacheStatus, errorMessage: String? = nil) {
@@ -435,43 +456,52 @@ private actor OfflineManifestWriter {
         guard !ids.isEmpty else { return }
         loadAndReconcileFromDisk()
         guard hasLoadedManifest else { return }
-        let fm = FileManager.default
         let removedEntries = entries.filter { ids.contains($0.id) }
+        let directoriesToDelete = removedEntries.map { entryDirectory(for: $0) }
         for item in removedEntries {
-            let dir = entryDirectory(for: item)
-            try? fm.removeItem(at: dir)
             progressByID.removeValue(forKey: item.id)
             lastPositionPersistAtByID.removeValue(forKey: item.id)
         }
         entries.removeAll { ids.contains($0.id) }
         rebuildIndexes()
         scheduleManifestWrite()
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            for dir in directoriesToDelete {
+                try? fm.removeItem(at: dir)
+            }
+        }
     }
 
     func clearAll() {
         loadAndReconcileFromDisk()
         guard hasLoadedManifest else { return }
-        let fm = FileManager.default
-        for item in entries {
-            let dir = entryDirectory(for: item)
-            try? fm.removeItem(at: dir)
-        }
+        let root = rootDirectory
+        let directoriesToDelete = entries.map { entryDirectory(for: $0) }
+        let manifestName = Self.manifestFileName
+        let backupName = Self.manifestBackupFileName
         entries.removeAll()
         progressByID.removeAll()
         cidToEntryID.removeAll()
         lastPositionPersistAtByID.removeAll()
-        if let contents = try? fm.contentsOfDirectory(
-            at: rootDirectory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles])
-        {
-            for url in contents {
-                let name = url.lastPathComponent
-                if name == Self.manifestFileName || name == Self.manifestBackupFileName { continue }
-                try? fm.removeItem(at: url)
+        scheduleManifestWrite()
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            for dir in directoriesToDelete {
+                try? fm.removeItem(at: dir)
+            }
+            if let contents = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles])
+            {
+                for url in contents {
+                    let name = url.lastPathComponent
+                    if name == manifestName || name == backupName { continue }
+                    try? fm.removeItem(at: url)
+                }
             }
         }
-        scheduleManifestWrite()
     }
 
     // MARK: - Storage Accounting

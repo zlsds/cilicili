@@ -63,7 +63,7 @@ import Security
             let addStatus = operations.add(q.merging(attributes) { _, new in new })
             guard addStatus == errSecSuccess else { throw failure(addStatus) }
         } else if status != errSecSuccess { throw failure(status) }
-        if allowsLegacyDefaultsMigration, let defaults { defaults.removeObject(forKey: fallbackKey(key)) }
+        removeLegacyFallbackIfPresent(for: key)
     }
     func read(_ key: String) throws -> String? {
         var q = query(for: key)
@@ -82,13 +82,20 @@ import Security
             lastFailure = .invalidData
             throw KeychainError.invalidData
         }
-        if allowsLegacyDefaultsMigration, let defaults { defaults.removeObject(forKey: fallbackKey(key)) }
+        removeLegacyFallbackIfPresent(for: key)
         return value
     }
     func delete(_ key: String) throws {
         let status = operations.delete(query(for: key))
         guard status == errSecSuccess || status == errSecItemNotFound else { throw failure(status) }
-        if allowsLegacyDefaultsMigration, let defaults { defaults.removeObject(forKey: fallbackKey(key)) }
+        removeLegacyFallbackIfPresent(for: key)
+    }
+    private func removeLegacyFallbackIfPresent(for key: String) {
+        guard allowsLegacyDefaultsMigration, let defaults else { return }
+        let fbKey = fallbackKey(key)
+        if defaults.object(forKey: fbKey) != nil {
+            defaults.removeObject(forKey: fbKey)
+        }
     }
     private func query(for key: String) -> [String: Any] {
         var result:[String:Any] = [kSecClass as String:kSecClassGenericPassword,kSecAttrService as String:service,kSecAttrAccount as String:key]

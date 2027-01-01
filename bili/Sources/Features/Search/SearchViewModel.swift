@@ -115,7 +115,7 @@ extension BiliAPIClient: SearchAPIProviding {}
     private(set) var suggestionsRevision = 0
     private(set) var resultsRevision = 0
     static let maxSearchHistoryCount = 10
-    static let suggestionDebounceDelay: Duration = .milliseconds(200)
+    static let suggestionDebounceDelay: Duration = .milliseconds(120)
     static let maxDisplayedSuggestions = 8
     static let maxMatchedHistorySuggestions = 2
     private static let searchHistoryStorageKey = "bili.search.recentHistory"
@@ -197,7 +197,7 @@ extension BiliAPIClient: SearchAPIProviding {}
         query = ""
         resetSearchState(clearSuggestions: true)
     }
-    func search(_ keyword: String? = nil) async {
+    func search(_ keyword: String? = nil, preservesExistingResults: Bool = false) async {
         let term = (keyword ?? query).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
         recordSearchHistory(term)
@@ -209,7 +209,9 @@ extension BiliAPIClient: SearchAPIProviding {}
         lastKeyword = term
         hasMore = false
         updateSuggestions([])
-        updateResults([])
+        if !preservesExistingResults {
+            updateResults([])
+        }
         state = .loading
         let scope = selectedScope
         let order = selectedOrder
@@ -246,12 +248,12 @@ extension BiliAPIClient: SearchAPIProviding {}
     func selectScope(_ scope: SearchScope, animation: Animation? = nil) async {
         guard selectedScope != scope else { return }
         if let animation { withAnimation(animation) { selectedScope = scope } } else { selectedScope = scope }
-        if !lastKeyword.isEmpty { await search(lastKeyword) }
+        if !lastKeyword.isEmpty { await search(lastKeyword, preservesExistingResults: true) }
     }
     func selectOrder(_ order: SearchSortOrder) async {
         guard selectedOrder != order else { return }
         selectedOrder = order
-        if selectedScope.supportsOrder, !lastKeyword.isEmpty { await search(lastKeyword) }
+        if selectedScope.supportsOrder, !lastKeyword.isEmpty { await search(lastKeyword, preservesExistingResults: true) }
     }
     func retryLoadMore() async {
         await loadMoreIfNeeded(current: results.last)
@@ -407,21 +409,13 @@ extension BiliAPIClient: SearchAPIProviding {}
 
 @MainActor final class SearchViewModelHolder: ObservableObject {
     @Published var viewModel: SearchViewModel?
-    private var cancellable: AnyCancellable?
-    private var lastSnapshot: SearchRenderSnapshot?
+    private var scopeCancellable: AnyCancellable?
     func configure(api: BiliAPIClient) {
         guard viewModel == nil else { return }
         let viewModel = SearchViewModel(api: api)
         self.viewModel = viewModel
-        lastSnapshot = SearchRenderSnapshot(viewModel)
-        cancellable = viewModel.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor [weak self, weak viewModel] in
-                guard let self, let viewModel else { return }
-                let snapshot = SearchRenderSnapshot(viewModel)
-                guard snapshot != self.lastSnapshot else { return }
-                self.lastSnapshot = snapshot
-                self.objectWillChange.send()
-            }
+        scopeCancellable = viewModel.$selectedScope.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
     }
 }
@@ -431,34 +425,6 @@ extension BiliAPIClient: SearchAPIProviding {}
     @Published var isSearchFocused = false
     var usesKeyboardControls: Bool { isSearchFocused }
     func attach(_ viewModel: SearchViewModel) { if self.viewModel !== viewModel { self.viewModel = viewModel } }
-}
-
-private struct SearchRenderSnapshot: Equatable {
-    let query: String
-    let showsDiscovery: Bool
-    let selectedScope: SearchScope
-    let selectedOrder: SearchSortOrder
-    let state, hotSearchState: LoadingState
-    let hotSearchCount, hotSearchRevision, suggestionCount, suggestionRevision, resultCount, resultRevision: Int
-    let firstResultID, lastResultID: String?
-    let searchHistory: [String]
-    init(_ vm: SearchViewModel) {
-        query = vm.query
-        showsDiscovery = vm.showsDiscovery
-        selectedScope = vm.selectedScope
-        selectedOrder = vm.selectedOrder
-        state = vm.state
-        hotSearchState = vm.hotSearchState
-        hotSearchCount = vm.hotSearches.count
-        hotSearchRevision = vm.hotSearchesRevision
-        suggestionCount = vm.suggestions.count
-        suggestionRevision = vm.suggestionsRevision
-        resultCount = vm.results.count
-        resultRevision = vm.resultsRevision
-        firstResultID = vm.results.first?.id
-        lastResultID = vm.results.last?.id
-        searchHistory = vm.searchHistory
-    }
 }
 
 enum SearchSuggestionHighlightFormatter {

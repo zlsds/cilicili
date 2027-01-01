@@ -1,6 +1,8 @@
 import SwiftUI
 import Combine
+#if !canImport(Libmpv)
 import AVKit
+#endif
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import CoreText
@@ -472,7 +474,9 @@ nonisolated struct MacRelatedReturnStack {
         #endif
     }
     private var mpvSubmitClock:CFTimeInterval?
+#if !canImport(Libmpv)
     let player = AVPlayer()
+#endif
 #if canImport(Libmpv)
     private let native = MacMPVBackend()
     private weak var nativeSurface:MacMPVMetalHostView?
@@ -4266,7 +4270,9 @@ nonisolated struct MacRelatedReturnStack {
     private var accountScopes:[BiliAccountPurpose:BiliAccountCredentialSnapshot]=[:]
     init(){
         accountScopes=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
-        reloadHistory()
+        Task { @MainActor [weak self] in
+            self?.reloadHistory()
+        }
 #if canImport(Libmpv)
         reconnectConnectivityObserver=NotificationCenter.default.publisher(for:.biliPlaybackConnectivityDidChange)
             .receive(on:RunLoop.main).sink{[weak self] _ in Task{@MainActor in
@@ -5164,7 +5170,11 @@ nonisolated struct MacRelatedReturnStack {
 #if canImport(Libmpv)
         stopRelay();nativeSurface?.metalLayer.clear()
 #endif
-        generation=UUID();loadTask?.cancel();observation=nil;player.pause();player.replaceCurrentItem(with:nil)
+        generation=UUID();loadTask?.cancel();observation=nil
+#if !canImport(Libmpv)
+        player.pause();player.replaceCurrentItem(with:nil)
+#endif
+        localHistory.flushPendingWrites()
 #if canImport(Libmpv)
         if let plan=activePlan,catalog.isCurrent(plan),let movie=current,let cid=currentCID,
            let owner=closingHistoryOwner,catalog.historyWriteOwner()==owner,owner.scope==localHistory.writeScope{
@@ -5180,7 +5190,7 @@ nonisolated struct MacRelatedReturnStack {
                     if closingWasReady { self?.relatedReturnStack.updatePosition(mediaID:closingID,seconds:pos) }
                     guard let pos,let duration,catalog.isCurrent(plan),catalog.historyWriteOwner()==owner else{return stoppedAt}
                     if localHistory.saveProgress(bvid:movie.bvid,cid:cid,playbackID:closingID,
-                                                 elapsed:pos,duration:duration,scope:owner.scope){
+                                                 elapsed:pos,duration:duration,scope:owner.scope,immediate:true){
                         guard let self else{return stoppedAt}
                         self.reloadHistory()
                         // This snapshot belongs to exactly the retired media; the
@@ -5765,17 +5775,22 @@ nonisolated struct MacRelatedReturnStack {
         player.seek(to:CMTime(seconds:min(end,max(0,now+delta)),preferredTimescale:600))
 #endif
     }
-    func readControls(){
+    private static let diagLogEnabled: Bool = {
+        ProcessInfo.processInfo.environment["CILI_MAC_DIAG_LOG"] == "1"
+    }()
+
+    func readControls(includeDiagnostics:Bool=false){
 #if canImport(Libmpv)
         guard ready,!controlsPending,let attempt=nativeGeneration else{return};controlsPending=true
+        let wantsDiagLog = includeDiagnostics || Self.diagLogEnabled || startupTapIntent != nil
         // piggyback only on a normal diagnostics sample after drawable qualification
         let includeStartupMediaSnapshot=startupTapIntent != nil && startupMediaSnapshotEligibleNativeID==attempt
             && CACurrentMediaTime()-lastDiagLogClock>=1.0
-        native.readControls(expected:attempt,includeStartupMediaSnapshot:includeStartupMediaSnapshot){[weak self] observed,values in Task{@MainActor [weak self] in
+        native.readControls(expected:attempt,includeDiagnostics:wantsDiagLog,includeStartupMediaSnapshot:includeStartupMediaSnapshot){[weak self] observed,values in Task{@MainActor [weak self] in
             guard let self,self.nativeGeneration==observed else{return};self.controlsPending=false
             guard let values else{return}
             let priorMuted=self.nativeMuted || self.volume<=0
-            if let muted=values.muted{self.nativeMuted=muted}
+            if let muted=values.muted, muted != self.nativeMuted {self.nativeMuted=muted}
             if let v=values.position,abs(v-self.position)>0.08 {self.position=max(0,v)};if let v=values.duration,abs(v-self.duration)>0.01 {self.duration=max(0,v)}
             let becamePaused=values.paused==true && !self.playbackPaused
             if let v=values.speed,self.speedBoostPhase != .boosting,v != self.speed {self.speed=v};if let v=values.volume,v != self.volume {self.volume=v};if let v=values.paused {self.nativeResumePaused=v;if v != self.playbackPaused{self.playbackPaused=v}}
@@ -5798,24 +5813,26 @@ nonisolated struct MacRelatedReturnStack {
                     self.applySubtitlePreference()
                 }
             }
-            let stats=self.nativeSurface?.metalLayer.snapshot(for:observed)
+            let stats = wantsDiagLog ? self.nativeSurface?.metalLayer.snapshot(for:observed) : nil
             var snapshot=self.playbackDiagnostics
-            snapshot.voDrop=values.voDrop;snapshot.decDrop=values.decDrop
             if let pfc=values.pausedForCache {
                 if pfc && !snapshot.pausedForCache { snapshot.cacheStallCount += 1 }
                 snapshot.pausedForCache=pfc
             }
-            snapshot.cacheBuffering=values.cacheBuffering;snapshot.cacheDuration=values.cacheDuration
-            snapshot.avsyncMs=values.avsyncMs
-            if let av=values.avsyncMs {
-                let absAv=abs(av)
-                if snapshot.maxAvsyncMs==nil || absAv>(snapshot.maxAvsyncMs ?? 0) { snapshot.maxAvsyncMs=absAv }
+            if wantsDiagLog {
+                snapshot.voDrop=values.voDrop;snapshot.decDrop=values.decDrop
+                snapshot.cacheBuffering=values.cacheBuffering;snapshot.cacheDuration=values.cacheDuration
+                snapshot.avsyncMs=values.avsyncMs
+                if let av=values.avsyncMs {
+                    let absAv=abs(av)
+                    if snapshot.maxAvsyncMs==nil || absAv>(snapshot.maxAvsyncMs ?? 0) { snapshot.maxAvsyncMs=absAv }
+                }
+                snapshot.containerFps=values.containerFps;snapshot.estimatedVfFps=values.estimatedVfFps
+                snapshot.hwdecCurrent=values.hwdecCurrent;snapshot.presentStats=stats
             }
-            snapshot.containerFps=values.containerFps;snapshot.estimatedVfFps=values.estimatedVfFps
-            snapshot.hwdecCurrent=values.hwdecCurrent;snapshot.presentStats=stats
             if snapshot != self.playbackDiagnostics {self.playbackDiagnostics=snapshot}
             let now=CACurrentMediaTime()
-            if now-self.lastDiagLogClock>=1.0 {
+            if wantsDiagLog, now-self.lastDiagLogClock>=1.0 {
                 self.lastDiagLogClock=now
                 let variant=self.activePlan?.variant
                 var payload:[String:Any]=[
@@ -6117,7 +6134,7 @@ struct BrowserWindow: View {
         } message: { Text(state.searchResolveIssue ?? "") }
         .focusedSceneValue(\.ciliWindow,CommandTarget(model:state,canSeek:state.ready,isPlayerFullscreen:state.isPlayerFullscreen))
         .task(id:browseTaskKey){await state.loadBrowseForCurrentSelection()}
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .macContentFiltersDidChange)) { _ in
             let next = CiliKeywordPreferencePolicy.dynamicKeywords()
             if filterKeywords != next { filterKeywords = next }
             let configuration=VideoRecommendationFilterConfiguration.stored()
@@ -6138,7 +6155,7 @@ struct BrowserWindow: View {
                 }
             }
         }
-        .task(id:state.ready){while state.ready && !Task.isCancelled{state.readControls();try? await Task.sleep(for:.milliseconds(250))}}
+        .task(id:state.ready){while state.ready && !Task.isCancelled{state.readControls(includeDiagnostics:isDiagnosticsSheetPresented);try? await Task.sleep(for:.milliseconds(250))}}
         .sheet(item: $dynamicCommentSubject) { subject in
             MacDynamicCommentsSheet(subject: subject, catalog: state.catalog)
         }
@@ -6896,7 +6913,8 @@ struct BrowserWindow: View {
     }
 #endif
     static func clock(_ value:Double)->String{
-        let s=Int(max(0,min(value.isFinite ? value:0,864000)));return s>=3600 ? String(format:"%d:%02d:%02d",s/3600,(s/60)%60,s%60):String(format:"%d:%02d",s/60,s%60)
+        let s=Int(max(0,min(value.isFinite ? value:0,864000)))
+        return BiliFormatters.clockDuration(s, padLeadingMinutes: false)
     }
     private var diagnosticsPane: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -7389,6 +7407,7 @@ struct MacVideoCardContextMenuModifier: ViewModifier {
                 Divider()
                 Button("屏蔽 UP 主「\(movie.owner?.name ?? "该作者")」", systemImage: "hand.raised", role: .destructive) {
                     VideoRecommendationFilterStorage.addBlockedMID(Int64(mid), name: movie.owner?.name)
+                    NotificationCenter.default.post(name: .macContentFiltersDidChange, object: nil)
                     state.reapplyContentFilters()
                 }
             }
@@ -7410,7 +7429,7 @@ struct DesktopFeedCard:View{
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     private var typography = MacReadingTypography()
-    static func count(_ value:Int)->String{value>=10000 ? String(format:"%.1f万",Double(value)/10000):String(value)}
+    static func count(_ value:Int)->String{BiliFormatters.compactCount(value)}
     var body:some View{VStack(alignment:.leading,spacing:6){
         MovieCover(urlString:movie.pic, isHovered: isHovered).overlay(alignment:.bottomTrailing){
             if showsDuration, let duration=movie.duration,duration>0{Text(BrowserWindow.clock(Double(duration))).font(.caption2.monospacedDigit()).padding(.horizontal,5).padding(.vertical,3).background(.black.opacity(0.72),in:RoundedRectangle(cornerRadius:4)).foregroundStyle(.white).padding(6)}
@@ -7459,10 +7478,17 @@ private struct MovieCover:View {
         guard let value=urlString,let u=URL(string:value.normalizedBiliURL()),u.scheme=="https" else{return nil}
         return u
     }
+    private var thumbnailURL: URL? {
+        guard let url, url.query == nil,
+              let host = url.host?.lowercased(), host.contains("hdslb.com")
+        else { return url }
+        let base = url.absoluteString.biliImageBaseURL()
+        return URL(string: "\(base)@640w_360h_1c.webp") ?? url
+    }
     var body:some View{
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         Color.secondary.opacity(0.1).aspectRatio(ratio.ratio,contentMode:.fit).overlay {
-            if let url {MacPublicMediaImage(url:url,pixelLimit:1920){phase in
+            if let source = url {MacPublicMediaImage(url:thumbnailURL ?? source,fallback:source,pixelLimit:720){phase in
                 if let image=phase.image {
                     image.resizable().scaledToFill()
                         .scaleEffect(isHovered ? 1.02 : 1.0)
