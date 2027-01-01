@@ -28,14 +28,20 @@ struct VideoDetailSystemBackGestureBridge: UIViewControllerRepresentable {
             uiViewController.syncSystemBackGesturesIfNeeded()
         }
     }
+    static func dismantleUIViewController(_ uiViewController: Controller, coordinator _: ()) {
+        uiViewController.detachFromSystemBackGestures()
+        uiViewController.onNavigationGestureBegan = nil
+    }
     final class Controller: UIViewController, UIGestureRecognizerDelegate {
         var configuredContentPopID: ObjectIdentifier?
         var configuredScrollPans = NSHashTable<UIGestureRecognizer>.weakObjects()
         weak var attachedNavigationController: UINavigationController?
+        private let delegateLease = SystemBackGestureDelegateLease()
         private var lastSyncedNavID: ObjectIdentifier?
         private var lastSyncedTopControllerID: ObjectIdentifier?
         private var lastSyncedControllerCount: Int = -1
         private var lastSyncedPreservesDelegates: Bool?
+        private var pendingTransitionSyncCoordinatorID: ObjectIdentifier?
         var onNavigationGestureBegan: (() -> Void)?
         var allowsSingleControllerNavigation, preservesSystemGestureDelegates: Bool
         init(
@@ -64,9 +70,28 @@ struct VideoDetailSystemBackGestureBridge: UIViewControllerRepresentable {
             super.viewDidAppear(animated)
             syncSystemBackGesturesIfNeeded(force: true)
         }
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            detachFromSystemBackGestures()
+        }
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
-            if !preservesSystemGestureDelegates { syncSystemBackGesturesIfNeeded() }
+            guard !preservesSystemGestureDelegates, onNavigationGestureBegan != nil else { return }
+            if let nav = attachedNavigationController {
+                if nav.transitionCoordinator != nil { return }
+                if let topVC = nav.topViewController,
+                    lastSyncedNavID == ObjectIdentifier(nav),
+                    lastSyncedTopControllerID == ObjectIdentifier(topVC),
+                    lastSyncedControllerCount == nav.viewControllers.count,
+                    lastSyncedPreservesDelegates == false
+                {
+                    let popOK = nav.interactivePopGestureRecognizer.map { $0.delegate === self && $0.isEnabled } ?? true
+                    let contentPopOK =
+                        nav.interactiveContentPopGestureRecognizer.map { $0.delegate === self && $0.isEnabled } ?? true
+                    if popOK && contentPopOK { return }
+                }
+            }
+            syncSystemBackGesturesIfNeeded()
         }
         func scrollViews(in rootView: UIView) -> [UIScrollView] {
             var result = [UIScrollView]()
@@ -92,9 +117,35 @@ struct VideoDetailSystemBackGestureBridge: UIViewControllerRepresentable {
             }
             return nil
         }
+        private func belongsToTopViewController(of nav: UINavigationController) -> Bool {
+            guard let topVC = nav.topViewController else { return false }
+            var cursor: UIViewController? = self
+            while let current = cursor {
+                if current === topVC { return true }
+                if current === nav { return false }
+                cursor = current.parent
+            }
+            return false
+        }
+        private func isSystemBackGesture(
+            _ gestureRecognizer: UIGestureRecognizer, in nav: UINavigationController
+        ) -> Bool {
+            gestureRecognizer === nav.interactivePopGestureRecognizer
+                || gestureRecognizer === nav.interactiveContentPopGestureRecognizer
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var current = touch.view
+            while let candidate = current {
+                if candidate is UISlider { return false }
+                current = candidate.superview
+            }
+            return true
+        }
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let nav = attachedNavigationController ?? enclosingNavigationController(),
-                allowsSingleControllerNavigation || nav.viewControllers.count > 1, nav.transitionCoordinator == nil
+                belongsToTopViewController(of: nav),
+                allowsSingleControllerNavigation || nav.viewControllers.count > 1,
+                nav.transitionCoordinator == nil
             else { return false }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
             let velocity = pan.velocity(in: nav.view)
@@ -104,18 +155,45 @@ struct VideoDetailSystemBackGestureBridge: UIViewControllerRepresentable {
         }
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard let nav = attachedNavigationController ?? enclosingNavigationController() else { return false }
+            return isSystemBackGesture(gestureRecognizer, in: nav)
+                && isSystemBackGesture(otherGestureRecognizer, in: nav)
+        }
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             guard !preservesSystemGestureDelegates,
                 let nav = attachedNavigationController ?? enclosingNavigationController(),
-                gestureRecognizer === nav.interactiveContentPopGestureRecognizer,
+                isSystemBackGesture(gestureRecognizer, in: nav),
                 let scrollView = otherGestureRecognizer.view as? UIScrollView,
-                otherGestureRecognizer === scrollView.panGestureRecognizer
+                otherGestureRecognizer === scrollView.panGestureRecognizer,
+                scrollView.isDescendant(of: nav.view)
             else { return false }
-            return scrollView.isDescendant(of: nav.view)
+            let isHorizontallyScrollable = scrollView.contentSize.width > scrollView.bounds.width + 1
+            return !isHorizontallyScrollable
         }
         func syncSystemBackGesturesIfNeeded(force: Bool = false) {
-            guard parent != nil, let nav = enclosingNavigationController() else { return }
+            guard parent != nil, onNavigationGestureBegan != nil, let nav = enclosingNavigationController() else {
+                return
+            }
+            if let coordinator = nav.transitionCoordinator {
+                let coordinatorID = ObjectIdentifier(coordinator)
+                if pendingTransitionSyncCoordinatorID != coordinatorID {
+                    pendingTransitionSyncCoordinatorID = coordinatorID
+                    coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                        guard let self else { return }
+                        if self.pendingTransitionSyncCoordinatorID == coordinatorID {
+                            self.pendingTransitionSyncCoordinatorID = nil
+                        }
+                        self.syncSystemBackGesturesIfNeeded(force: true)
+                    }
+                }
+                return
+            }
+            guard belongsToTopViewController(of: nav) else { return }
             let navID = ObjectIdentifier(nav)
             let topControllerID = nav.topViewController.map(ObjectIdentifier.init)
             let controllerCount = nav.viewControllers.count
@@ -143,22 +221,23 @@ struct VideoDetailSystemBackGestureBridge: UIViewControllerRepresentable {
             restoreSystemBackGestures(for: nav)
         }
         func restoreSystemBackGestures() {
-            guard parent != nil, let nav = enclosingNavigationController() else { return }
+            guard parent != nil, onNavigationGestureBegan != nil, let nav = enclosingNavigationController(),
+                nav.transitionCoordinator == nil, belongsToTopViewController(of: nav)
+            else { return }
             restoreSystemBackGestures(for: nav)
         }
         private func restoreSystemBackGestures(for nav: UINavigationController) {
-            attachedNavigationController = nav
-            if !preservesSystemGestureDelegates, let pop = nav.interactivePopGestureRecognizer {
-                pop.isEnabled = true
-                pop.delegate = self
+            if let previousNav = attachedNavigationController, previousNav !== nav {
+                delegateLease.release()
             }
-            guard let contentPop = nav.interactiveContentPopGestureRecognizer else { return }
+            attachedNavigationController = nav
             if !preservesSystemGestureDelegates {
-                contentPop.isEnabled = true
-                contentPop.delegate = self
+                delegateLease.acquire(in: nav, owner: self)
                 // O(1) delegate hook `gestureRecognizer(_:shouldBeRequiredToFailBy:)` handles scroll-pan priority.
                 return
             }
+            delegateLease.release()
+            guard let contentPop = nav.interactiveContentPopGestureRecognizer else { return }
             prioritizeSystemContentPopGesture(contentPop, in: nav.topViewController?.view ?? nav.view)
         }
         func prioritizeSystemContentPopGesture(_ contentPopGesture: UIGestureRecognizer, in rootView: UIView) {
@@ -176,13 +255,7 @@ struct VideoDetailSystemBackGestureBridge: UIViewControllerRepresentable {
             }
         }
         func detachFromSystemBackGestures() {
-            guard let nav = attachedNavigationController else { return }
-            if nav.interactivePopGestureRecognizer?.delegate === self {
-                nav.interactivePopGestureRecognizer?.delegate = nil
-            }
-            if nav.interactiveContentPopGestureRecognizer?.delegate === self {
-                nav.interactiveContentPopGestureRecognizer?.delegate = nil
-            }
+            delegateLease.release()
             attachedNavigationController = nil
             configuredContentPopID = nil
             configuredScrollPans.removeAllObjects()
@@ -190,6 +263,7 @@ struct VideoDetailSystemBackGestureBridge: UIViewControllerRepresentable {
             lastSyncedTopControllerID = nil
             lastSyncedControllerCount = -1
             lastSyncedPreservesDelegates = nil
+            pendingTransitionSyncCoordinatorID = nil
         }
     }
 }

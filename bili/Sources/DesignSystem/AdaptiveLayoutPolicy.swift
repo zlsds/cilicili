@@ -532,8 +532,7 @@ nonisolated enum AdaptiveLayoutPolicy {
         return CGSize(width: safeWidth.rounded(.down), height: max(totalHeight, containerSize.height.rounded(.down)))
     }
     @MainActor static func gridViewportSize(for geometry: GeometryProxy) -> CGSize {
-        guard UIDevice.current.userInterfaceIdiom == .pad else { return safeContentSize(for: geometry) }
-        return gridViewportSize(
+        gridViewportSize(
             containerSize: geometry.size, safeAreaInsets: geometry.safeAreaInsets,
             safeWidth: safeContentWidth(for: geometry))
     }
@@ -749,6 +748,7 @@ struct DuoCoverTrailingSafeAreaNeutralizer: UIViewControllerRepresentable {
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
+            guard isActive || adjustedHost != nil else { return }
             reconcile(deferZeroDuringTransition: true)
             if let coordinator = activeTransitionCoordinator {
                 coordinator.animate(
@@ -837,15 +837,15 @@ private struct DuoCoverFullWidthContainerModifier: ViewModifier {
     @Environment(\.isDuoUnfoldedInnerDisplay) private var isDuoUnfoldedInnerDisplay
     @ViewBuilder func body(content: Content) -> some View {
         let isDuoFullWidthDisplay = isDuoFoldedCoverDisplay || isDuoUnfoldedInnerDisplay
-        let base = content.background {
-            DuoCoverTrailingSafeAreaNeutralizer(isActive: isDuoFullWidthDisplay)
-                .frame(width: 0, height: 0).allowsHitTesting(false)
-        }
         if isDuoFullWidthDisplay {
-            base.contentMargins(.trailing, 0, for: .scrollContent)
-                .ignoresSafeArea(.container, edges: .trailing)
+            content.background {
+                DuoCoverTrailingSafeAreaNeutralizer(isActive: true)
+                    .frame(width: 0, height: 0).allowsHitTesting(false)
+            }
+            .contentMargins(.trailing, 0, for: .scrollContent)
+            .ignoresSafeArea(.container, edges: .trailing)
         } else {
-            base
+            content
         }
     }
 }

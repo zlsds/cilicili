@@ -7,6 +7,24 @@ struct InAppMiniPlayerOverlayView: View {
     let isTabBarVisible: Bool
     let onRestore: (VideoItem) -> Void
 
+    var body: some View {
+        if let session = coordinator.activeSession {
+            InAppMiniPlayerActiveOverlayView(
+                session: session,
+                coordinator: coordinator,
+                isTabBarVisible: isTabBarVisible,
+                onRestore: onRestore
+            )
+        }
+    }
+}
+
+private struct InAppMiniPlayerActiveOverlayView: View {
+    let session: SystemMiniPlayerCoordinator.RetainedSession
+    @ObservedObject var coordinator: InAppMiniPlayerCoordinator
+    let isTabBarVisible: Bool
+    let onRestore: (VideoItem) -> Void
+
     @StateObject private var keyboardObserver = InAppMiniPlayerKeyboardObserver()
     @State private var measuredSafeAreaInsets = EdgeInsets()
 
@@ -31,19 +49,17 @@ struct InAppMiniPlayerOverlayView: View {
                 ZStack(alignment: .topLeading) {
                     Color.clear
                         .allowsHitTesting(false)
-                    if let session = coordinator.activeSession {
-                        InAppMiniPlayerCardView(
-                            session: session,
-                            player: session.playerViewModel,
-                            coordinator: coordinator,
-                            containerSize: fullProxy.size,
-                            safeAreaInsets: resolvedSafeAreaInsets(from: measuredSafeAreaInsets),
-                            isTabBarVisible: isTabBarVisible,
-                            keyboardHeight: keyboardObserver.height,
-                            onRestore: onRestore
-                        )
-                        .id(ObjectIdentifier(session.playerViewModel))
-                    }
+                    InAppMiniPlayerCardView(
+                        session: session,
+                        player: session.playerViewModel,
+                        coordinator: coordinator,
+                        containerSize: fullProxy.size,
+                        safeAreaInsets: resolvedSafeAreaInsets(from: measuredSafeAreaInsets),
+                        isTabBarVisible: isTabBarVisible,
+                        keyboardHeight: keyboardObserver.height,
+                        onRestore: onRestore
+                    )
+                    .id(ObjectIdentifier(session.playerViewModel))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
