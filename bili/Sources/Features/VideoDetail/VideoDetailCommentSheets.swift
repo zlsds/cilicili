@@ -349,65 +349,69 @@ private struct CommentSubReplyDismissGestureModifier: ViewModifier {
         case ignored
     }
 
-    func body(content: Content) -> some View {
-        content
-            .offset(x: dragOffset.width, y: dragOffset.height)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 10, coordinateSpace: .local)
-                    .onChanged { value in
-                        if gestureLock == .undecided {
-                            if enablesRightSwipe,
-                                CommentPanelDismissPolicy.canBeginRightSwipe(
-                                    startX: value.startLocation.x, translation: value.translation)
-                            {
-                                gestureLock = .rightSwipe
-                            } else if enablesPullDown,
-                                CommentPanelDismissPolicy.canBeginPullDown(
-                                    isScrollAtTop: isScrollAtTop, translation: value.translation)
-                            {
-                                gestureLock = .pullDown
-                            } else {
-                                // Lock out dismiss for the rest of this gesture so mid-list scrolls
-                                // reaching the top never hijack the scroll into a panel dismiss.
-                                gestureLock = .ignored
+    @ViewBuilder func body(content: Content) -> some View {
+        if !enablesPullDown && !enablesRightSwipe {
+            content
+        } else {
+            content
+                .offset(x: dragOffset.width, y: dragOffset.height)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10, coordinateSpace: .local)
+                        .onChanged { value in
+                            if gestureLock == .undecided {
+                                if enablesRightSwipe,
+                                    CommentPanelDismissPolicy.canBeginRightSwipe(
+                                        startX: value.startLocation.x, translation: value.translation)
+                                {
+                                    gestureLock = .rightSwipe
+                                } else if enablesPullDown,
+                                    CommentPanelDismissPolicy.canBeginPullDown(
+                                        isScrollAtTop: isScrollAtTop, translation: value.translation)
+                                {
+                                    gestureLock = .pullDown
+                                } else {
+                                    // Lock out dismiss for the rest of this gesture so mid-list scrolls
+                                    // reaching the top never hijack the scroll into a panel dismiss.
+                                    gestureLock = .ignored
+                                }
+                            }
+                            switch gestureLock {
+                            case .rightSwipe:
+                                dragOffset = CGSize(width: max(0, value.translation.width), height: 0)
+                            case .pullDown:
+                                dragOffset = CGSize(width: 0, height: max(0, value.translation.height))
+                            case .undecided, .ignored:
+                                break
                             }
                         }
-                        switch gestureLock {
-                        case .rightSwipe:
-                            dragOffset = CGSize(width: max(0, value.translation.width), height: 0)
-                        case .pullDown:
-                            dragOffset = CGSize(width: 0, height: max(0, value.translation.height))
-                        case .undecided, .ignored:
-                            break
-                        }
-                    }
-                    .onEnded { value in
-                        let locked = gestureLock
-                        gestureLock = .undecided
-                        let velocity = value.velocity
-                        let shouldDismiss: Bool
-                        switch locked {
-                        case .rightSwipe:
-                            shouldDismiss = CommentPanelDismissPolicy.shouldDismissRightSwipe(
-                                translationX: value.translation.width, velocityX: velocity.width)
-                        case .pullDown:
-                            shouldDismiss = CommentPanelDismissPolicy.shouldDismissPullDown(
-                                translationY: value.translation.height, velocityY: velocity.height)
-                        case .undecided, .ignored:
-                            shouldDismiss = false
-                        }
-                        if shouldDismiss {
-                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-                                dragOffset = .zero
+                        .onEnded { value in
+                            let locked = gestureLock
+                            gestureLock = .undecided
+                            let velocity = value.velocity
+                            let shouldDismiss: Bool
+                            switch locked {
+                            case .rightSwipe:
+                                shouldDismiss = CommentPanelDismissPolicy.shouldDismissRightSwipe(
+                                    translationX: value.translation.width, velocityX: velocity.width)
+                            case .pullDown:
+                                shouldDismiss = CommentPanelDismissPolicy.shouldDismissPullDown(
+                                    translationY: value.translation.height, velocityY: velocity.height)
+                            case .undecided, .ignored:
+                                shouldDismiss = false
                             }
-                            onDismiss()
-                        } else if dragOffset != .zero {
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88)) {
-                                dragOffset = .zero
+                            if shouldDismiss {
+                                withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                                    dragOffset = .zero
+                                }
+                                onDismiss()
+                            } else if dragOffset != .zero {
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88)) {
+                                    dragOffset = .zero
+                                }
                             }
                         }
-                    }
-            )
+                )
+        }
     }
 }
 

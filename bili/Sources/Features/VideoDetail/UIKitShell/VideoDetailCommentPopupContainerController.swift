@@ -302,6 +302,8 @@ enum VideoDetailCommentPopupPresentation {
     private var verticalDragOriginTranslationY: CGFloat = 0
     private var lastVerticalDragTranslationY: CGFloat = 0
     private var verticalDragOriginalBounces: Bool?
+    private var verticalDragScrollOffsetObservation: NSKeyValueObservation?
+    private var isClampingTrackedScrollOffset = false
     private weak var verticalDragTrackedScrollView: UIScrollView?
     private var horizontalDragTargetsNestedDialog = false
 
@@ -967,9 +969,8 @@ enum VideoDetailCommentPopupPresentation {
             if scrollView.bounces {
                 scrollView.bounces = false
             }
-            if abs(scrollView.contentOffset.y - topOffset) > 0.25 {
-                scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: topOffset), animated: false)
-            }
+            clampTrackedScrollViewToTop(scrollView)
+            installTrackedScrollOffsetClampIfNeeded(for: scrollView)
             if existingOverscroll > 0 {
                 popupCardView.transform = CGAffineTransform(translationX: 0, y: existingOverscroll)
             }
@@ -978,7 +979,29 @@ enum VideoDetailCommentPopupPresentation {
         }
     }
 
+    private func clampTrackedScrollViewToTop(_ scrollView: UIScrollView) {
+        guard !isClampingTrackedScrollOffset else { return }
+        let topOffset = -scrollView.adjustedContentInset.top
+        guard abs(scrollView.contentOffset.y - topOffset) > 0.25 else { return }
+        isClampingTrackedScrollOffset = true
+        scrollView.contentOffset.y = topOffset
+        isClampingTrackedScrollOffset = false
+    }
+
+    private func installTrackedScrollOffsetClampIfNeeded(for scrollView: UIScrollView) {
+        verticalDragScrollOffsetObservation?.invalidate()
+        verticalDragScrollOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) {
+            [weak self, weak scrollView] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isVerticalDragEngaged, let scrollView else { return }
+                self.clampTrackedScrollViewToTop(scrollView)
+            }
+        }
+    }
+
     private func cancelActiveVerticalDragAndRestoreScrollView(resetTransform: Bool = true) {
+        verticalDragScrollOffsetObservation?.invalidate()
+        verticalDragScrollOffsetObservation = nil
         restoreTrackedScrollViewBouncesIfNeeded()
         verticalDragTrackedScrollView = nil
         isVerticalDragEngaged = false
@@ -991,6 +1014,8 @@ enum VideoDetailCommentPopupPresentation {
     }
 
     private func restoreTrackedScrollViewBouncesIfNeeded() {
+        verticalDragScrollOffsetObservation?.invalidate()
+        verticalDragScrollOffsetObservation = nil
         if let scrollView = verticalDragTrackedScrollView, let originalBounces = verticalDragOriginalBounces {
             if scrollView.bounces != originalBounces {
                 scrollView.bounces = originalBounces
@@ -1003,8 +1028,8 @@ enum VideoDetailCommentPopupPresentation {
         processVerticalDismissPan(
             state: gesture.state,
             location: gesture.location(in: popupCardView),
-            translation: gesture.translation(in: popupCardView),
-            velocity: gesture.velocity(in: popupCardView)
+            translation: gesture.translation(in: clipContainerView),
+            velocity: gesture.velocity(in: clipContainerView)
         )
     }
 
@@ -1125,8 +1150,8 @@ enum VideoDetailCommentPopupPresentation {
 
     @objc private func handleHorizontalEdgePan(_ gesture: UIPanGestureRecognizer) {
         guard hasActivePopup else { return }
-        let translation = gesture.translation(in: popupCardView)
-        let velocity = gesture.velocity(in: popupCardView)
+        let translation = gesture.translation(in: clipContainerView)
+        let velocity = gesture.velocity(in: clipContainerView)
 
         switch gesture.state {
         case .began:
@@ -1242,6 +1267,18 @@ enum VideoDetailCommentPopupPresentation {
 
     // MARK: - UIGestureRecognizerDelegate
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard hasActivePopup else { return false }
+        if gestureRecognizer === horizontalEdgePanGestureRecognizer {
+            let canHandleNestedDialog = embeddedNavigationState?.isShowingDialog == true
+            let canHandleSplitRootDismiss = resolvedGeometry.allowsHorizontalSwipeDismissAtRoot
+            guard canHandleNestedDialog || canHandleSplitRootDismiss else { return false }
+            let location = touch.location(in: popupCardView)
+            return location.x >= 0 && location.x <= CommentPanelDismissPolicy.leadingEdgeThreshold
+        }
+        return true
+    }
+
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard hasActivePopup else { return false }
 
@@ -1251,12 +1288,12 @@ enum VideoDetailCommentPopupPresentation {
             guard canHandleNestedDialog || canHandleSplitRootDismiss else { return false }
             let location = horizontalEdgePanGestureRecognizer.location(in: popupCardView)
             guard location.x >= 0, location.x <= CommentPanelDismissPolicy.leadingEdgeThreshold else { return false }
-            let velocity = horizontalEdgePanGestureRecognizer.velocity(in: popupCardView)
+            let velocity = horizontalEdgePanGestureRecognizer.velocity(in: clipContainerView)
             return velocity.x > 0 && velocity.x > abs(velocity.y) * 1.15
         }
 
         if gestureRecognizer === verticalDismissPanGestureRecognizer {
-            let velocity = verticalDismissPanGestureRecognizer.velocity(in: popupCardView)
+            let velocity = verticalDismissPanGestureRecognizer.velocity(in: clipContainerView)
             guard abs(velocity.y) > abs(velocity.x) * 1.15 else { return false }
             // Allow beginning on any vertical drag inside the popup so continuous
             // scroll-to-top pull-down seamlessly hands off to moving the entire card.
@@ -1273,14 +1310,25 @@ enum VideoDetailCommentPopupPresentation {
         guard gestureRecognizer === verticalDismissPanGestureRecognizer else { return false }
         let location = verticalDismissPanGestureRecognizer.location(in: popupCardView)
         guard location.y > CommentEmbeddedHeaderMetrics.totalHeaderHeight else { return false }
-        guard let scrollView = otherGestureRecognizer.view as? UIScrollView,
+        if let scrollView = otherGestureRecognizer.view as? UIScrollView,
             otherGestureRecognizer === scrollView.panGestureRecognizer,
             scrollView.isDescendant(of: cardSurfaceView)
-        else { return false }
-        if let tracked = verticalDragTrackedScrollView {
-            return scrollView === tracked
+        {
+            if let tracked = verticalDragTrackedScrollView {
+                return scrollView === tracked
+            }
+            return isVerticalScrollCandidate(scrollView)
         }
-        return isVerticalScrollCandidate(scrollView) && scrollView === findVerticalScrollView(at: location)
+        // Allow SwiftUI's internal hosting gesture recognizers inside cardSurfaceView
+        // to coexist so they never starve verticalDismissPanGestureRecognizer.
+        if let otherView = otherGestureRecognizer.view,
+            otherView.isDescendant(of: cardSurfaceView),
+            !(otherGestureRecognizer is UIPanGestureRecognizer),
+            !(otherGestureRecognizer is UIScreenEdgePanGestureRecognizer)
+        {
+            return true
+        }
+        return false
     }
 
     func gestureRecognizer(
