@@ -1762,7 +1762,22 @@ struct VideoDetailVerticalToolbarTabButton: View {
     }
 }
 
-@MainActor private struct VideoDetailSplitVerticalScrollHost<Content: View>: UIViewRepresentable {
+extension EnvironmentValues {
+    @Entry var videoDetailDescriptionCollapseAction: VideoDetailDescriptionCollapseAction? = nil
+}
+
+@MainActor final class VideoDetailDescriptionCollapseAction {
+    weak var scrollView: UIScrollView?
+
+    func scrollToTop() {
+        guard let scrollView else { return }
+        let top = -scrollView.adjustedContentInset.top
+        guard scrollView.contentOffset.y != top else { return }
+        scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: top), animated: false)
+    }
+}
+
+@MainActor private struct VideoDetailSplitVerticalScrollHost: UIViewRepresentable {
     struct ContentConfiguration: Equatable {
         let contentIdentity: String
         let layoutWidth: CGFloat
@@ -1781,18 +1796,18 @@ struct VideoDetailVerticalToolbarTabButton: View {
     }
     let contentConfiguration: ContentConfiguration
     let onNearBottom: (() -> Void)?
-    let content: () -> Content
+    let content: (VideoDetailDescriptionCollapseAction) -> AnyView
     init(
         contentConfiguration: ContentConfiguration,
         onNearBottom: (() -> Void)? = nil,
-        @ViewBuilder content: @escaping () -> Content
+        content: @escaping (VideoDetailDescriptionCollapseAction) -> AnyView
     ) {
         self.contentConfiguration = contentConfiguration
         self.onNearBottom = onNearBottom
         self.content = content
     }
     func makeCoordinator() -> Coordinator {
-        Coordinator(rootView: content(), contentConfiguration: contentConfiguration, onNearBottom: onNearBottom)
+        Coordinator(makeRootView: content, contentConfiguration: contentConfiguration, onNearBottom: onNearBottom)
     }
     func makeUIView(context: Context) -> VideoDetailEdgeEffectScrollView {
         let scrollView = VideoDetailEdgeEffectScrollView(frame: .zero)
@@ -1802,6 +1817,7 @@ struct VideoDetailVerticalToolbarTabButton: View {
         scrollView.showsVerticalScrollIndicator = true
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.contentInsetAdjustmentBehavior = .never
+        context.coordinator.collapseAction.scrollView = scrollView
         scrollView.delegate = context.coordinator
         scrollView.topEdgeEffect.style = .automatic
         scrollView.topEdgeEffect.isHidden = false
@@ -1828,14 +1844,20 @@ struct VideoDetailVerticalToolbarTabButton: View {
         coordinator.hostingController.view.removeFromSuperview()
     }
     @MainActor final class Coordinator: NSObject, UIScrollViewDelegate {
-        let hostingController: UIHostingController<Content>
+        let hostingController: UIHostingController<AnyView>
+        let collapseAction: VideoDetailDescriptionCollapseAction
         var onNearBottom: (() -> Void)?
         private var contentConfiguration: ContentConfiguration
         private var hasUserScrolled = false
         private var isUpdatingView = false
         private var lastNearBottomTriggerContentHeight: CGFloat?
-        init(rootView: Content, contentConfiguration: ContentConfiguration, onNearBottom: (() -> Void)?) {
-            let controller = UIHostingController(rootView: rootView)
+        init(
+            makeRootView: (VideoDetailDescriptionCollapseAction) -> AnyView,
+            contentConfiguration: ContentConfiguration, onNearBottom: (() -> Void)?
+        ) {
+            let collapseAction = VideoDetailDescriptionCollapseAction()
+            self.collapseAction = collapseAction
+            let controller = UIHostingController(rootView: makeRootView(collapseAction))
             controller.sizingOptions = [.intrinsicContentSize]
             controller.safeAreaRegions = []
             controller.view.backgroundColor = .clear
@@ -1847,7 +1869,7 @@ struct VideoDetailVerticalToolbarTabButton: View {
         func update(
             contentConfiguration: ContentConfiguration,
             onNearBottom: (() -> Void)?,
-            makeRootView: () -> Content
+            makeRootView: (VideoDetailDescriptionCollapseAction) -> AnyView
         ) {
             isUpdatingView = true
             defer { isUpdatingView = false }
@@ -1858,7 +1880,7 @@ struct VideoDetailVerticalToolbarTabButton: View {
                 lastNearBottomTriggerContentHeight = nil
             }
             self.contentConfiguration = contentConfiguration
-            hostingController.rootView = makeRootView()
+            hostingController.rootView = makeRootView(collapseAction)
             hostingController.view.invalidateIntrinsicContentSize()
         }
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
@@ -1916,7 +1938,7 @@ struct VideoDetailSplitDetailPane: View {
         let contentRevision = updateGate.revision
         let mountsSecondaryContent =
             !runtimeSettings.defersVideoDetailSecondaryContent || state.mountsSecondaryContent
-        let contentConfiguration = VideoDetailSplitVerticalScrollHost<AnyView>.ContentConfiguration(
+        let contentConfiguration = VideoDetailSplitVerticalScrollHost.ContentConfiguration(
             contentIdentity: viewModel.detail.bvid,
             layoutWidth: layoutWidth,
             bottomInset: bottomInset,
@@ -1934,7 +1956,7 @@ struct VideoDetailSplitDetailPane: View {
         VideoDetailSplitVerticalScrollHost(
             contentConfiguration: contentConfiguration,
             onNearBottom: { [weak viewModel] in viewModel?.loadMoreRelatedIfNeeded() }
-        ) {
+        ) { collapseAction in
             AnyView(VStack(alignment: .leading, spacing: PlaybackDetailContentMetrics.spacing) {
                 VideoDetailLoadedDetailContentPage(
                     viewModel: viewModel, detail: viewModel.detail, layoutWidth: layoutWidth,
@@ -1957,6 +1979,7 @@ struct VideoDetailSplitDetailPane: View {
             .environment(\.markRelatedVideoNavigation, markRelatedVideoNavigation)
             .environment(\.openAppURLAction, openAppURL)
             .environment(\.videoDetailStandardHorizontalInset, standardHorizontalInset)
+            .environment(\.videoDetailDescriptionCollapseAction, collapseAction)
             .environment(\.videoCoverAspectRatio, dependencies.libraryStore.videoCoverAspectRatio)
             .environment(\.shouldAllowVideoRouteTap, { allowsContentTap })
             .environment(\.openVideoOwnerRouteAction, openVideoOwnerRoute)

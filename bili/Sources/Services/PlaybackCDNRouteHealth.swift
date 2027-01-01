@@ -354,6 +354,12 @@ nonisolated struct PlaybackCDNRouteHealthSummary: Equatable, Sendable {
     let isTrustedCandidate: Bool
     // Derived from the existing bounded sample ring; not persisted or scored separately.
     var totalFailures: Int? = nil
+    var medianRecentNativeRangeBodyMilliseconds: Int? = nil
+
+    var hasHealthyRangeEvidence: Bool {
+        !isDegraded && recentFailures == 0 && recentBufferingEvents == 0
+            && (goodStartups > 0 || medianRecentNativeRangeBodyMilliseconds != nil)
+    }
 
     static func empty(host: String) -> PlaybackCDNRouteHealthSummary {
         PlaybackCDNRouteHealthSummary(
@@ -493,6 +499,7 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         let bufferingEvents = samples.filter { $0.succeeded && $0.buffered }.count
         let recentBuffering = recent.filter { $0.succeeded && $0.buffered }.count
         let durations = startups.compactMap(\.startupMilliseconds)
+        let nativeRangeDurations = recent.compactMap(\.nativeVideoLegToFirstObservedBodyMilliseconds).sorted()
         let averageStartup =
             durations.isEmpty ? nil : Int((Double(durations.reduce(0, +)) / Double(durations.count)).rounded())
         let count = Double(samples.count)
@@ -516,7 +523,9 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             host: host, trustedSamples: samples.count, recentFailures: recentFailures, goodStartups: goodStartups,
             slowStartups: slowStartups, bufferingEvents: bufferingEvents, recentBufferingEvents: recentBuffering,
             averageStartupMilliseconds: averageStartup, score: score, isDegraded: isDegraded,
-            isTrustedCandidate: recentCandidates.count >= Self.minimumCandidateSamples,totalFailures: failures)
+            isTrustedCandidate: recentCandidates.count >= Self.minimumCandidateSamples, totalFailures: failures,
+            medianRecentNativeRangeBodyMilliseconds: nativeRangeDurations.isEmpty
+                ? nil : nativeRangeDurations[(nativeRangeDurations.count - 1) / 2])
     }
 
     mutating func orderedURLs(
@@ -889,6 +898,17 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
     {
         loadStoreIfNeeded()
         return lock.withLock { model.summary(host: host, scope: scope, now: now) }
+    }
+
+    func currentRangeHealth(hosts: Set<String>) -> [String: PlaybackCDNRouteHealthSummary] {
+        let scope = PlaybackCDNRouteHealthScope.current()
+        guard !scope.isUnknown else { return [:] }
+        loadStoreIfNeeded()
+        return lock.withLock {
+            guard scope.isCurrent() else { return [:] }
+            let now = Date()
+            return Dictionary(uniqueKeysWithValues: hosts.map { ($0, model.summary(host: $0, scope: scope, now: now)) })
+        }
     }
 
     func orderedURLs(

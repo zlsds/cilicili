@@ -5092,6 +5092,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             let now: @MainActor () -> CFTimeInterval
             let makeEntryHandle: @MainActor (MPVStandbyHandlePolicy.Config) -> (hostView: MPVMetalHostView?, bridge: any MPVStandbyBridgeHandle)
             let registerSystemObservers: Bool
+            var homeScrollActivity: HomeScrollActivity? = nil
 
             static func production() -> Environment {
                 Environment(
@@ -5114,7 +5115,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                             displayFPSOverride: config.displayFPSOverride)
                         return (hostView, bridge)
                     },
-                    registerSystemObservers: true)
+                    registerSystemObservers: true, homeScrollActivity: .shared)
             }
         }
 
@@ -5136,6 +5137,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         private nonisolated let drainObserverLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
         private var entry: Entry?
         private var postCloseWarmTask: Task<Void, Never>?
+        private var postCloseIdleTask: Task<Void, Never>?
+        private var isPostCloseWarmPending = false
         private var pendingStandbyShutdownCount = 0
         private var needsDeferredWarmRefill = false
         private var deferredWarmRefillReason: String?
@@ -5204,6 +5207,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         private func clearDeferredRefill() {
             needsDeferredWarmRefill = false
             deferredWarmRefillReason = nil
+            isPostCloseWarmPending = false
+            postCloseWarmTask?.cancel()
+            postCloseWarmTask = nil
+            postCloseIdleTask?.cancel()
+            postCloseIdleTask = nil
         }
 
         func warmIfNeeded(
@@ -5254,8 +5262,18 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 pendingStandbyShutdownCount: pendingStandbyShutdownCount)
             else { return }
 
-            postCloseWarmTask?.cancel()
-            postCloseWarmTask = nil
+            if entry == nil, isPostCloseWarmPending, let activity = environment.homeScrollActivity, activity.isScrolling {
+                if postCloseIdleTask == nil {
+                    postCloseIdleTask = Task { @MainActor [weak self] in
+                        await activity.waitUntilIdle()
+                        guard !Task.isCancelled, let self else { return }
+                        self.postCloseIdleTask = nil
+                        self.warmAfterClose()
+                    }
+                }
+                return
+            }
+
             clearDeferredRefill()
 
             let config = environment.currentConfig()
@@ -5303,8 +5321,6 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         ) -> (hostView: MPVMetalHostView?, bridge: (any MPVStandbyBridgeHandle)?, telemetry: MPVStandbyHandlePolicy.TakeTelemetry) {
             // A new playback is taking either the standby slot or ownership of a cold start;
             // consume any pending deferred refill so we never warm concurrently with startup.
-            postCloseWarmTask?.cancel()
-            postCloseWarmTask = nil
             clearDeferredRefill()
 
             guard let existing = entry else {
@@ -5378,6 +5394,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 markDeferredRefill(reason: "postClosePendingShutdown")
                 if entry == nil { lastEmptyReason = "pendingShutdown" }
             }
+            isPostCloseWarmPending = true
+            postCloseIdleTask?.cancel()
+            postCloseIdleTask = nil
             postCloseWarmTask?.cancel()
             postCloseWarmTask = Task { @MainActor [weak self] in
                 do {
@@ -5387,15 +5406,17 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
                 guard let self, !Task.isCancelled else { return }
                 self.postCloseWarmTask = nil
-                self.warmIfNeeded(
-                    enginePreference: self.environment.enginePreference(),
-                    hasActivePlayer: self.environment.hasActivePlayer())
+                self.warmAfterClose()
             }
         }
 
+        private func warmAfterClose() {
+            warmIfNeeded(
+                enginePreference: environment.enginePreference(),
+                hasActivePlayer: environment.hasActivePlayer())
+        }
+
         func invalidate(reason: String = "explicit") {
-            postCloseWarmTask?.cancel()
-            postCloseWarmTask = nil
             clearDeferredRefill()
             lastEmptyReason = reason
             discardEntry()

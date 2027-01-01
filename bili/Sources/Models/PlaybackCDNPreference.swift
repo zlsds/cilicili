@@ -483,8 +483,8 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
     static func canPreferSparseHealth(_ health:PlaybackCDNRouteHealthSummary)->Bool {
         !health.isTrustedCandidate && (0...2).contains(health.trustedSamples) && canPreferCleanHealth(health)
     }
-    // With all other score terms equal, 6 points is 100ms of observed startup
-    // latency at the existing 0.06 coefficient. Not a measured physical RTT.
+    // At the 0.60 startup latency weight, 6 points corresponds to 10 ms
+    // of average startup time when the other score terms are equal.
     static let cleanTrustedScoreBand=6.0
 
     /// Counts distinct parsed URLs in the already-decoded response and exact

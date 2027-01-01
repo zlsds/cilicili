@@ -206,6 +206,7 @@ struct HomeFeedScrollView<FeedContent: View>: View {
     let layout: HomeFeedLayout
     var horizontalSwipeConfiguration: HomeFeedHorizontalSwipeConfiguration? = nil
     var allowsPagination = true
+    var onScrollPhaseChange: (ScrollPhase) -> Void = { _ in }
     private struct PaginationSample: Equatable {
         let offset: Double
         let nearBottom: Bool
@@ -270,6 +271,7 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                         isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing)
                 }
             }.onScrollPhaseChange { _, phase in
+                onScrollPhaseChange(phase)
                 paginationGate.setUserMotion(isPagerPageActive && allowsPagination
                     && (phase == .interacting || phase == .decelerating))
             }.onScrollGeometryChange(for: PaginationSample.self) { geometry in

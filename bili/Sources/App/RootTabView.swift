@@ -99,6 +99,7 @@ struct RootTabView: View {
     @State private var isPortraitFeedDarkChromeRequested = false
     @State private var hidesPlaybackStatusBar = false
     @State private var videoStatusBarContrastClearTask: Task<Void, Never>?
+    @State private var videoStatusBarContrastClearID: UUID?
     @State private var observedSystemColorScheme: ColorScheme? = RootTabView.initialObservedSystemColorScheme()
     @State private var isDuoInnerFullscreenActive = RootTabView.initialDuoDisplayState().isInner
     @State private var isDuoFoldedCoverActive = RootTabView.initialDuoDisplayState().isCover
@@ -178,67 +179,69 @@ struct RootTabView: View {
         }
         return nil
     }
+    private func cancelVideoStatusBarContrastClear() {
+        videoStatusBarContrastClearID = nil
+        videoStatusBarContrastClearTask?.cancel()
+        videoStatusBarContrastClearTask = nil
+    }
     private func handleVideoStatusBarContrastPreferenceChange(_ requested: Bool) {
         if requested {
-            videoStatusBarContrastClearTask?.cancel()
-            videoStatusBarContrastClearTask = nil
+            cancelVideoStatusBarContrastClear()
             if !isVideoStatusBarContrastRequested { isVideoStatusBarContrastRequested = true }
             return
         }
         guard isVideoStatusBarContrastRequested else { return }
         if activeRootNavigationPathIsEmpty,
-            let coordinator = Self.activeRootNavigationTransitionCoordinator(
-                in: UIApplication.shared.playbackDetailForegroundKeyWindow)
-        {
+           let coordinator = Self.activeRootNavigationTransitionCoordinator(
+               in: UIApplication.shared.playbackDetailForegroundKeyWindow) {
+            scheduleVideoStatusBarContrastClearIfNeeded(coordinator: coordinator)
+        } else {
+            cancelVideoStatusBarContrastClear()
+            isVideoStatusBarContrastRequested = false
+        }
+    }
+    private func scheduleVideoStatusBarContrastClearIfNeeded(
+        coordinator: UIViewControllerTransitionCoordinator? = nil
+    ) {
+        guard isVideoStatusBarContrastRequested, activeRootNavigationPathIsEmpty else { return }
+        let transition = coordinator ?? Self.activeRootNavigationTransitionCoordinator(
+            in: UIApplication.shared.playbackDetailForegroundKeyWindow)
+        if videoStatusBarContrastClearID != nil,
+           videoStatusBarContrastClearTask == nil || transition == nil { return }
+        let clearID = videoStatusBarContrastClearID ?? UUID()
+        videoStatusBarContrastClearID = clearID
+
+        func finish(cancelled: Bool) {
+            guard videoStatusBarContrastClearID == clearID else { return }
+            cancelVideoStatusBarContrastClear()
+            if !cancelled, activeRootNavigationPathIsEmpty {
+                isVideoStatusBarContrastRequested = false
+            }
+        }
+        func waitForTransition(_ coordinator: UIViewControllerTransitionCoordinator?) -> Bool {
+            guard let coordinator else { return false }
+            return coordinator.animate(alongsideTransition: nil) { context in
+                let cancelled = context.isCancelled
+                Task { @MainActor in finish(cancelled: cancelled) }
+            }
+        }
+        if waitForTransition(transition) {
             videoStatusBarContrastClearTask?.cancel()
             videoStatusBarContrastClearTask = nil
-            let registered = coordinator.animate(alongsideTransition: nil) { context in
-                guard !context.isCancelled else { return }
-                Task { @MainActor in
-                    if activeRootNavigationPathIsEmpty {
-                        isVideoStatusBarContrastRequested = false
-                    }
-                }
-            }
-            if !registered {
-                scheduleVideoStatusBarContrastFallbackClearIfNeeded()
-            }
             return
         }
-        videoStatusBarContrastClearTask?.cancel()
-        videoStatusBarContrastClearTask = nil
-        isVideoStatusBarContrastRequested = false
-    }
-    private func scheduleVideoStatusBarContrastFallbackClearIfNeeded() {
-        guard isVideoStatusBarContrastRequested, activeRootNavigationPathIsEmpty else { return }
-        videoStatusBarContrastClearTask?.cancel()
-        if let coordinator = Self.activeRootNavigationTransitionCoordinator(
-            in: UIApplication.shared.playbackDetailForegroundKeyWindow)
-        {
-            let registered = coordinator.animate(alongsideTransition: nil) { context in
-                guard !context.isCancelled else { return }
-                Task { @MainActor in
-                    if activeRootNavigationPathIsEmpty {
-                        isVideoStatusBarContrastRequested = false
-                    }
-                }
-            }
-            if registered { return }
-        }
+        guard videoStatusBarContrastClearTask == nil else { return }
         videoStatusBarContrastClearTask = Task { @MainActor in
             do {
                 try await Task.sleep(for: .milliseconds(350))
             } catch {
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, videoStatusBarContrastClearID == clearID else { return }
             videoStatusBarContrastClearTask = nil
-            if activeRootNavigationPathIsEmpty,
-                Self.activeRootNavigationTransitionCoordinator(
-                    in: UIApplication.shared.playbackDetailForegroundKeyWindow) == nil
-            {
-                isVideoStatusBarContrastRequested = false
-            }
+            let transition = Self.activeRootNavigationTransitionCoordinator(
+                in: UIApplication.shared.playbackDetailForegroundKeyWindow)
+            if !waitForTransition(transition) { finish(cancelled: false) }
         }
     }
     private static func activeRootNavigationTransitionCoordinator(in window: UIWindow?)
@@ -493,12 +496,13 @@ struct RootTabView: View {
                 if count == 0 {
                     repairSelectedTabIfNeeded(visibleTabs: visibleRootTabs)
                     hostedRootTabs = visibleRootTabs
-                    scheduleVideoStatusBarContrastFallbackClearIfNeeded()
+                    scheduleVideoStatusBarContrastClearIfNeeded()
+                } else if oldCount == 0 {
+                    cancelVideoStatusBarContrastClear()
                 }
             }.onChange(of: selectedTab) { oldTab, tab in
                 if activeRootNavigationPathIsEmpty {
-                    videoStatusBarContrastClearTask?.cancel()
-                    videoStatusBarContrastClearTask = nil
+                    cancelVideoStatusBarContrastClear()
                     if isVideoStatusBarContrastRequested { isVideoStatusBarContrastRequested = false }
                 }
                 PrecreatedVideoDetailRouteStore.shared.discardUnclaimed()
