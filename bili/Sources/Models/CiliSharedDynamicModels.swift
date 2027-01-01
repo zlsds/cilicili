@@ -2274,6 +2274,7 @@ nonisolated struct DynamicImageItem: Decodable, Hashable, Sendable {
     }
     var normalizedLiveVideoURL: String? { liveVideoURL?.trimmedNil?.normalizedBiliURL().emptyToNil }
     var normalizedAnimatedImageURL: String? { animatedImageURL?.trimmedNil?.normalizedBiliURL().emptyToNil }
+    var preferredDisplayURL: String? { normalizedAnimatedImageURL ?? normalizedURL }
     var isLongImage: Bool {
         let text = (mediaType ?? "").lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
         return text.contains("long") || text.contains("长图") || aspectRatio < 0.62

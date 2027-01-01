@@ -30,11 +30,12 @@ enum DynamicImageDisplayItems {
     }
     static func previewItems(from displayItems: [DynamicImageDisplayItem]) -> [ZoomyImagePreviewItem] {
         displayItems.compactMap { item in
-            guard let normalizedURLString = item.image.normalizedURL, let url = URL(string: normalizedURLString) else {
+            guard let displayString = item.image.preferredDisplayURL, let url = URL(string: displayString) else {
                 return nil
             }
+            let fallback = item.image.normalizedURL.flatMap(URL.init(string:)) ?? url
             return ZoomyImagePreviewItem(
-                id: item.id, fallbackURL: url,
+                id: item.id, fallbackURL: fallback,
                 viewerURL: item.image.normalizedAnimatedImageURL.flatMap(URL.init(string:)) ?? url,
                 mediaBadgeText: item.image.mediaBadgeText,
                 liveVideoURL: item.image.normalizedLiveVideoURL.flatMap(URL.init(string:)),
@@ -131,7 +132,7 @@ nonisolated enum DynamicImageThumbnailSizing {
     static func prefetchRequest(for image: DynamicImageItem, imageCount: Int, usesCompactImages: Bool)
         -> DynamicImagePrefetchRequest?
     {
-        guard let sourceURLString = image.normalizedURL, let sourceURL = URL(string: sourceURLString) else {
+        guard let sourceURLString = image.preferredDisplayURL, let sourceURL = URL(string: sourceURLString) else {
             return nil
         }
         let targetPixelSize = targetPixelSize(usesExpandedImage: imageCount == 1, usesCompactImages: usesCompactImages)
@@ -245,7 +246,7 @@ struct DynamicImageCell: View {
         self.previewItemID = previewItemID
         self.previewGroup = previewGroup
         self.displayMode = displayMode
-        let normalizedURLString = image.normalizedURL
+        let normalizedURLString = image.preferredDisplayURL
         self.normalizedURLString = normalizedURLString
         self.imageAspectRatio = DynamicImageDisplayItems.aspectRatio(
             for: image, normalizedURLString: normalizedURLString)

@@ -674,23 +674,12 @@ nonisolated extension String {
         return ((maxSide + 159) / 160) * 160
     }
     private func biliResizeSuffixURL(dimensions: String) -> String {
+        if let originalGIF = SharedBiliImageTransport.preservedGIFOrBaseURL(self) {
+            return originalGIF
+        }
         let base = biliImageBaseURL()
         let qualitySuffix = RemoteImageClarityPreset.stored().quality.map { "_\($0)q" } ?? ""
-        let formatExtension = Self.asciiHasGIFSuffix(base) ? "webp" : "avif"
-        return "\(base)@\(dimensions)\(qualitySuffix).\(formatExtension)"
-    }
-    @inline(__always) private static func asciiHasGIFSuffix(_ text: String) -> Bool {
-        let utf8 = text.utf8
-        guard utf8.count >= 4 else { return false }
-        let i3 = utf8.index(before: utf8.endIndex)
-        let i2 = utf8.index(before: i3)
-        let i1 = utf8.index(before: i2)
-        let i0 = utf8.index(before: i1)
-        let b0 = utf8[i0], b1 = utf8[i1], b2 = utf8[i2], b3 = utf8[i3]
-        return b0 == 0x2E
-            && (b1 == 0x67 || b1 == 0x47)
-            && (b2 == 0x69 || b2 == 0x49)
-            && (b3 == 0x66 || b3 == 0x46)
+        return "\(base)@\(dimensions)\(qualitySuffix).avif"
     }
     private static func biliThumbnailPixelLength(_ points: CGFloat, scale: CGFloat, minimum: Int = 96, maximum: Int)
         -> Int {

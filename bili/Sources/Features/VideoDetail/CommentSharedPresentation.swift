@@ -186,7 +186,7 @@ extension String {
             if pictureSources.count < pictureLimit, let pictures = comment.content?.pictures {
                 for picture in pictures {
                     guard pictureSources.count < pictureLimit else { break }
-                    let rawPic = picture.url.normalizedBiliURL()
+                    let rawPic = picture.preferredDisplayURL ?? picture.url.normalizedBiliURL()
                     guard seenPictures.insert(rawPic).inserted,
                         let source = CommentMediaThumbnailSizing.pictureSource(
                             from: rawPic, usesCompactImages: conservative)
@@ -1476,13 +1476,16 @@ struct CommentEmotePreviewSheet: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: BiliEmotePreviewItem
     let onToast: (String) -> Void
     @State private var loadedImage: UIImage?
+    @State private var animatedAsset: RemoteImageAnimatedAsset?
     @State private var didFinishAttempt = false
     @State private var reloadToken = 0
     private var loadPhase: CommentEmotePreviewPhase {
-        CommentEmotePreviewPhase.resolve(hasLoadedImage: loadedImage != nil, didFinishAttempt: didFinishAttempt)
+        CommentEmotePreviewPhase.resolve(
+            hasLoadedImage: (animatedAsset?.image ?? loadedImage) != nil, didFinishAttempt: didFinishAttempt)
     }
     var body: some View {
         NavigationStack {
@@ -1493,8 +1496,29 @@ struct CommentEmotePreviewSheet: View {
                     ).frame(width: 112, height: 112)
                     switch loadPhase {
                     case .loaded:
-                        if let loadedImage {
-                            Image(uiImage: loadedImage).resizable().scaledToFit().frame(width: 88, height: 88)
+                        let canAnimateEmote: Bool = {
+                            guard let asset = animatedAsset, asset.canAutoplay, !reduceMotion,
+                                  asset.fileURL != nil
+                            else { return false }
+                            let meta = AnimatedImageMetadata(
+                                frameCount: asset.frameCount,
+                                width: Int(asset.sourcePixelSize?.width ?? asset.image.size.width),
+                                height: Int(asset.sourcePixelSize?.height ?? asset.image.size.height))
+                            return AnimatedImageAutoplayPolicy.allowsInlineAutoplay(
+                                metadata: meta, isConstrained: AnimatedImageAutoplayPolicy.isCurrentlyConstrained)
+                        }()
+                        if canAnimateEmote, let asset = animatedAsset, let fileURL = asset.fileURL {
+                            StreamingAnimatedImageRepresentable(
+                                fileURL: fileURL,
+                                fallbackImage: asset.image,
+                                maxPixelSize: 264,
+                                contentMode: .scaleAspectFit,
+                                isActive: true
+                            )
+                            .frame(width: 88, height: 88)
+                            .accessibilityLabel("动态表情图片 \(item.token)")
+                        } else if let displayImage = animatedAsset?.image ?? loadedImage {
+                            Image(uiImage: displayImage).resizable().scaledToFit().frame(width: 88, height: 88)
                                 .accessibilityLabel("表情图片 \(item.token)")
                         }
                     case .loading:
@@ -1527,8 +1551,16 @@ struct CommentEmotePreviewSheet: View {
                 dismiss()
             }.task(id: "\(item.id)-\(reloadToken)") {
                 didFinishAttempt = false
+                animatedAsset = nil
                 let targetURL = item.animatedURL ?? item.imageURL
-                if let image = await RemoteImageCache.shared.load(url: targetURL, scale: 3, targetPixelSize: 264) {
+                if let asset = await RemoteImageCache.shared.loadAnimatedAsset(
+                    url: targetURL, scale: 3, targetPixelSize: 264, priority: .visible)
+                {
+                    animatedAsset = asset
+                    loadedImage = asset.image
+                } else if let image = await RemoteImageCache.shared.load(
+                    url: targetURL, scale: 3, targetPixelSize: 264)
+                {
                     loadedImage = image
                 } else {
                     loadedImage = BiliEmoteImageStore.shared.cachedImage(for: item.imageURL)

@@ -813,6 +813,7 @@ private final class ZoomyImagePagerController<PageContent: View>: UIPageViewCont
 }
 
 private struct ZoomyViewerImagePage: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let item: ZoomyImagePreviewItem
     let initialImage: UIImage?
     let targetPixelSize: Int
@@ -877,7 +878,7 @@ private struct ZoomyViewerImagePage: View {
                     image: image,
                     animatedFileURL: streamingURL,
                     animatedMaxPixelSize: ZoomyAnimatedImageDecodeBudget.current(targetPixelSize: targetPixelSize).maximumPixelSize,
-                    isAnimationActive: isSelected && isPresented && isSceneActive,
+                    isAnimationActive: isSelected && isPresented && isSceneActive && !reduceMotion,
                     isAtFirstPage: isAtFirstPage,
                     isDismissGestureEnabled: isDismissGestureEnabled, onTapExit: onSingleTap,
                     onLongPress: onLongPress, onDismissDragChanged: { onDismissDragChanged(item.id, $0) },
@@ -1072,13 +1073,13 @@ private struct ZoomyViewerMediaSnapshot {
     var image: UIImage?
     var imageFileURL, liveVideoFileURL: URL?
     var livePhoto: PHLivePhoto?
-    var isAnimatedGIF, isLivePhoto, isFinal, isOriginalQuality: Bool
+    var isAnimatedGIF, isLivePhoto, isFinal, isOriginalQuality, ownsTemporaryFile: Bool
     var animatedFrameCount: Int
     var sourcePixelSize: CGSize?
     init(
         image: UIImage?, imageFileURL: URL? = nil, liveVideoFileURL: URL? = nil, livePhoto: PHLivePhoto? = nil,
         isAnimatedGIF: Bool = false, isLivePhoto: Bool = false, isFinal: Bool = true, isOriginalQuality: Bool = false,
-        animatedFrameCount: Int = 0, sourcePixelSize: CGSize? = nil
+        ownsTemporaryFile: Bool = true, animatedFrameCount: Int = 0, sourcePixelSize: CGSize? = nil
     ) {
         self.image = image
         self.imageFileURL = imageFileURL
@@ -1088,12 +1089,14 @@ private struct ZoomyViewerMediaSnapshot {
         self.isLivePhoto = isLivePhoto || liveVideoFileURL != nil
         self.isFinal = isFinal
         self.isOriginalQuality = isOriginalQuality
+        self.ownsTemporaryFile = ownsTemporaryFile
         self.animatedFrameCount = animatedFrameCount
         self.sourcePixelSize = sourcePixelSize
     }
-    func replacingImageFileURL(_ url: URL) -> Self {
+    func replacingImageFileURL(_ url: URL, ownsTemporaryFile: Bool = true) -> Self {
         var copy = self
         copy.imageFileURL = url
+        copy.ownsTemporaryFile = ownsTemporaryFile
         copy.isFinal = true
         return copy
     }
@@ -1198,129 +1201,6 @@ private enum ZoomyShareItemBuilder {
     }
 }
 
-nonisolated enum AnimatedImageFrameTiming {
-    static let defaultDelay: TimeInterval = 0.1
-    static let minimumValidDelay: TimeInterval = 0.011
-    static let maximumDelay: TimeInterval = 60.0
-    static let singleFrameMaxPixelCap = 8_192
-    static let animatedFrameMaxPixelCap = 1_600
-
-    static func normalizedDelay(rawSeconds: Double?) -> TimeInterval {
-        guard let rawSeconds, rawSeconds.isFinite, rawSeconds >= minimumValidDelay else {
-            return defaultDelay
-        }
-        return min(maximumDelay, rawSeconds)
-    }
-
-    static func normalizedDelay(from properties: [CFString: Any]?) -> TimeInterval {
-        guard let properties else { return defaultDelay }
-        let gifDict = properties[kCGImagePropertyGIFDictionary] as? [CFString: Any]
-        let webpDict = properties[kCGImagePropertyWebPDictionary] as? [CFString: Any]
-        let rawDelay =
-            (gifDict?[kCGImagePropertyGIFUnclampedDelayTime] as? NSNumber)?.doubleValue
-            ?? (gifDict?[kCGImagePropertyGIFDelayTime] as? NSNumber)?.doubleValue
-            ?? (webpDict?[kCGImagePropertyWebPUnclampedDelayTime] as? NSNumber)?.doubleValue
-            ?? (webpDict?[kCGImagePropertyWebPDelayTime] as? NSNumber)?.doubleValue
-        return normalizedDelay(rawSeconds: rawDelay)
-    }
-
-    static func targetMaxPixelSize(frameCount: Int, requestedMaxPixelSize: Int) -> Int {
-        let clampedRequested = max(requestedMaxPixelSize, 1)
-        let cap = frameCount > 1 ? animatedFrameMaxPixelCap : singleFrameMaxPixelCap
-        return min(clampedRequested, cap)
-    }
-}
-
-/// Bounded streaming single-frame GIF/WebP decoder inspired by LiLite's GalleryFrames actor.
-/// Serializes ImageIO access per file and keeps only one decoded frame in memory at a time.
-actor StreamingAnimatedImageDecoder {
-    struct DecodedFrame: Sendable {
-        let image: CGImage
-        let count: Int
-        let delay: TimeInterval
-    }
-
-    let fileURL: URL
-    let maxPixelSize: Int
-    private var source: CGImageSource?
-    private var didOpenSource = false
-
-    init(fileURL: URL, maxPixelSize: Int = AnimatedImageFrameTiming.animatedFrameMaxPixelCap) {
-        self.fileURL = fileURL
-        self.maxPixelSize = max(maxPixelSize, 1)
-    }
-
-    private func openSourceIfNeeded() -> CGImageSource? {
-        if didOpenSource { return source }
-        didOpenSource = true
-        let opts: [CFString: Any] = [
-            kCGImageSourceShouldCache: false,
-            kCGImageSourceShouldCacheImmediately: false,
-        ]
-        source = CGImageSourceCreateWithURL(fileURL as CFURL, opts as CFDictionary)
-        return source
-    }
-
-    func frameCount() -> Int {
-        guard let source = openSourceIfNeeded() else { return 0 }
-        return CGImageSourceGetCount(source)
-    }
-
-    func decodeFrame(at index: Int) -> DecodedFrame? {
-        guard !Task.isCancelled, let source = openSourceIfNeeded() else { return nil }
-        let count = CGImageSourceGetCount(source)
-        guard index >= 0, index < count else { return nil }
-        let effectiveCap = AnimatedImageFrameTiming.targetMaxPixelSize(
-            frameCount: count, requestedMaxPixelSize: maxPixelSize)
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
-        let delay = count > 1 ? AnimatedImageFrameTiming.normalizedDelay(from: properties) : 0
-        let width = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-        let height = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        let fitsWithinBudget = width > 0 && height > 0 && max(width, height) <= effectiveCap
-        let cgImage: CGImage?
-        if fitsWithinBudget {
-            let imageOptions: [CFString: Any] = [
-                kCGImageSourceShouldCache: false,
-                kCGImageSourceShouldCacheImmediately: false,
-            ]
-            cgImage = CGImageSourceCreateImageAtIndex(source, index, imageOptions as CFDictionary)
-        } else {
-            let thumbnailOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: effectiveCap,
-                kCGImageSourceShouldCache: false,
-                kCGImageSourceShouldCacheImmediately: false,
-            ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, thumbnailOptions as CFDictionary)
-        }
-        guard let cgImage else { return nil }
-        return DecodedFrame(image: cgImage, count: count, delay: delay)
-    }
-}
-
-struct ZoomyAnimatedImageDecodeBudget: Equatable {
-    let maximumFrameCount, maximumPixelSize, maximumDecodedPixels: Int
-    static func current(targetPixelSize: Int) -> Self {
-        let info = ProcessInfo.processInfo
-        let isConstrained = info.isLowPowerModeEnabled || (info.thermalState != .nominal && info.thermalState != .fair)
-        return make(targetPixelSize: targetPixelSize, isConstrained: isConstrained)
-    }
-    static func make(targetPixelSize: Int, isConstrained: Bool) -> Self {
-        let target = max(targetPixelSize, 1)
-        return isConstrained
-            ? Self(maximumFrameCount: 14, maximumPixelSize: min(target, 900), maximumDecodedPixels: 9_000_000)
-            : Self(maximumFrameCount: 24, maximumPixelSize: min(target, 1_280), maximumDecodedPixels: 18_000_000)
-    }
-    func sampledFrameIndices(frameCount: Int, maximumFrameCount: Int? = nil) -> [Int] {
-        guard frameCount > 0 else { return [] }
-        let selected = min(frameCount, max(maximumFrameCount ?? self.maximumFrameCount, 1))
-        guard selected > 1 else { return [0] }
-        guard selected < frameCount else { return Array(0..<frameCount) }
-        return (0..<selected).map { $0 * (frameCount - 1) / (selected - 1) }
-    }
-}
-
 nonisolated enum ZoomyTemporaryMediaMaintenance {
     static let temporaryDirectoryName = "ZoomyMedia"
     static let maximumTemporaryFileAge: TimeInterval = 6 * 60 * 60
@@ -1370,13 +1250,29 @@ private nonisolated enum ZoomyViewerMediaLoader {
     static func exportSnapshot(_ snapshot: ZoomyViewerMediaSnapshot?, for item: ZoomyImagePreviewItem) async
         -> ZoomyViewerMediaSnapshot?
     {
-        if item.needsOriginalMedia { return snapshot?.isFinal == true ? snapshot : nil }
+        if item.needsOriginalMedia {
+            guard let snapshot, snapshot.isFinal else { return nil }
+            // Fast disk cache entries have no extension; copy to a .gif temp URL before Photos/Share export.
+            if item.isAnimatedGIF, let sourceURL = snapshot.imageFileURL, sourceURL.pathExtension.isEmpty {
+                do {
+                    let directory = ZoomyTemporaryMediaMaintenance.defaultDirectory()
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                    ZoomyTemporaryMediaMaintenance.cleanupTemporaryFiles(in: directory)
+                    let exportURL = directory.appending(path: "\(UUID().uuidString).gif")
+                    try FileManager.default.copyItem(at: sourceURL, to: exportURL)
+                    return snapshot.replacingImageFileURL(exportURL, ownsTemporaryFile: true)
+                } catch {
+                    return snapshot
+                }
+            }
+            return snapshot
+        }
         if let snapshot, snapshot.isFinal, snapshot.imageFileURL != nil { return snapshot }
         guard let url = item.displayURL else { return snapshot?.isFinal == true ? snapshot : nil }
         do {
             let fileURL = try await downloadTemporaryFile(from: url, acceptsVideo: false, fallbackExtension: "jpg")
-            return snapshot?.replacingImageFileURL(fileURL)
-                ?? ZoomyViewerMediaSnapshot(image: nil, imageFileURL: fileURL, isFinal: true)
+            return snapshot?.replacingImageFileURL(fileURL, ownsTemporaryFile: true)
+                ?? ZoomyViewerMediaSnapshot(image: nil, imageFileURL: fileURL, isFinal: true, ownsTemporaryFile: true)
         } catch { return nil }
     }
     static func loadStaticImage(
@@ -1409,12 +1305,27 @@ private nonisolated enum ZoomyViewerMediaLoader {
         return ZoomyViewerMediaSnapshot(image: refined, isFinal: true, sourcePixelSize: sourcePixelSize)
     }
     static func loadAnimatedGIF(url: URL, targetPixelSize: Int) async -> ZoomyViewerMediaSnapshot? {
-        var fileURL: URL?
+        let maxBytes = AnimatedImageAutoplayPolicy.fullscreenMaxBytes
+        let budget = ZoomyAnimatedImageDecodeBudget.current(targetPixelSize: targetPixelSize)
+        if let cachedFileURL = await RemoteImageCache.shared.existingDiskFileURL(for: url) {
+            let cachedBytes = (try? cachedFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if cachedBytes > 0, cachedBytes <= maxBytes {
+                let decoder = StreamingAnimatedImageDecoder(fileURL: cachedFileURL, maxPixelSize: budget.maximumPixelSize)
+                if let firstFrame = await decoder.decodeFrame(at: 0), !Task.isCancelled {
+                    let image = UIImage(cgImage: firstFrame.image, scale: 1, orientation: .up)
+                    return ZoomyViewerMediaSnapshot(
+                        image: image, imageFileURL: cachedFileURL, isAnimatedGIF: firstFrame.count > 1, isFinal: true,
+                        ownsTemporaryFile: false, animatedFrameCount: firstFrame.count)
+                }
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        var ownedTempFileURL: URL?
         do {
-            let downloaded = try await downloadTemporaryFile(from: url, acceptsVideo: false, fallbackExtension: "gif")
-            fileURL = downloaded
+            let downloaded = try await downloadTemporaryFile(
+                from: url, acceptsVideo: false, fallbackExtension: "gif", maxBytes: maxBytes)
+            ownedTempFileURL = downloaded
             try Task.checkCancellation()
-            let budget = ZoomyAnimatedImageDecodeBudget.current(targetPixelSize: targetPixelSize)
             let decoder = StreamingAnimatedImageDecoder(fileURL: downloaded, maxPixelSize: budget.maximumPixelSize)
             guard let firstFrame = await decoder.decodeFrame(at: 0) else {
                 throw URLError(.cannotDecodeContentData)
@@ -1423,9 +1334,9 @@ private nonisolated enum ZoomyViewerMediaLoader {
             let image = UIImage(cgImage: firstFrame.image, scale: 1, orientation: .up)
             return ZoomyViewerMediaSnapshot(
                 image: image, imageFileURL: downloaded, isAnimatedGIF: firstFrame.count > 1, isFinal: true,
-                animatedFrameCount: firstFrame.count)
+                ownsTemporaryFile: true, animatedFrameCount: firstFrame.count)
         } catch {
-            if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
+            if let ownedTempFileURL { try? FileManager.default.removeItem(at: ownedTempFileURL) }
             return nil
         }
     }
@@ -1456,28 +1367,49 @@ private nonisolated enum ZoomyViewerMediaLoader {
             return await loadStaticImage(url: imageURL, targetPixelSize: targetPixelSize)
         }
     }
-    private static func downloadTemporaryFile(from url: URL, acceptsVideo: Bool, fallbackExtension: String) async throws
-        -> URL
-    {
+    private static func downloadTemporaryFile(
+        from url: URL, acceptsVideo: Bool, fallbackExtension: String, maxBytes: Int? = nil
+    ) async throws -> URL {
         var request = URLRequest(url: url)
         var headers = BiliURLSessionFactory.imageHeaders()
         if acceptsVideo { headers["Accept"] = "*/*" }
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         let (temporaryURL, response) = try await BiliURLSessionFactory.sharedMediaDownloadSession.download(for: request)
         if let response = response as? HTTPURLResponse, !(200..<300).contains(response.statusCode) {
+            try? FileManager.default.removeItem(at: temporaryURL)
             throw URLError(.badServerResponse)
+        }
+        if let maxBytes {
+            if response.expectedContentLength > 0 && response.expectedContentLength > Int64(maxBytes) {
+                try? FileManager.default.removeItem(at: temporaryURL)
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            let fileSize = (try? temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if fileSize > maxBytes {
+                try? FileManager.default.removeItem(at: temporaryURL)
+                throw URLError(.dataLengthExceedsMaximum)
+            }
         }
         try Task.checkCancellation()
         let directory = ZoomyTemporaryMediaMaintenance.defaultDirectory()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         ZoomyTemporaryMediaMaintenance.cleanupTemporaryFiles(in: directory)
-        let ext =
-            ["gif", "jpg", "jpeg", "png", "heic", "heif", "webp", "mov", "mp4"].first {
-                url.absoluteString.lowercased().contains(".\($0)")
-            } ?? fallbackExtension
+        let ext = resolvedFileExtension(for: url, fallback: fallbackExtension)
         let destination = directory.appending(path: "\(UUID().uuidString).\(ext)")
         try FileManager.default.moveItem(at: temporaryURL, to: destination)
         return destination
+    }
+    private static func resolvedFileExtension(for url: URL, fallback: String) -> String {
+        if SharedBiliImageTransport.isGIFURLPath(url.absoluteString) { return "gif" }
+        let pathExt = url.pathExtension.lowercased()
+        let known: Set<String> = ["gif", "jpg", "jpeg", "png", "heic", "heif", "webp", "mov", "mp4"]
+        if known.contains(pathExt) { return pathExt }
+        if let atIndex = url.path.lastIndex(of: "@") {
+            let trimmedPath = String(url.path[..<atIndex])
+            let innerExt = URL(fileURLWithPath: trimmedPath).pathExtension.lowercased()
+            if known.contains(innerExt) { return innerExt }
+        }
+        return fallback
     }
     private static func downsampledImage(fileURL: URL, targetPixelSize: Int) -> UIImage? {
         makeImageSource(fileURL: fileURL).flatMap { thumbnailImage(from: $0, at: 0, maxPixelSize: targetPixelSize) }

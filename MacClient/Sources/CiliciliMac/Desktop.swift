@@ -7494,6 +7494,7 @@ private struct MovieCover:View {
             basePath = path
         }
         guard !basePath.isEmpty, !basePath.hasSuffix("/") else { return url }
+        if SharedBiliImageTransport.isGIFURLPath(basePath) { return url }
         components.path = "\(basePath)@640w_360h_1c.webp"
         return components.url ?? url
     }

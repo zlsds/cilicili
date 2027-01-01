@@ -32,8 +32,10 @@ import XCTest
         let legacy = "https://i0.hdslb.com/bfs/archive/pic.jpg?imageView2/2/w/480/h/270/format/webp"
         XCTAssertEqual(legacy.biliImageCacheIdentityURLString(), "https://i0.hdslb.com/bfs/archive/pic.jpg#crop-56#src-480")
 
-        // Case-insensitive .GIF suffix check without full-string lowercased() copy
-        XCTAssertTrue("https://i0.hdslb.com/bfs/new_dyn/ANIM.GIF".biliImageThumbnailURL(maxSide: 480).hasSuffix(".webp"))
+        // Case-insensitive .GIF suffix check preserves original animated GIF URL
+        XCTAssertEqual(
+            "https://i0.hdslb.com/bfs/new_dyn/ANIM.GIF".biliImageThumbnailURL(maxSide: 480),
+            "https://i0.hdslb.com/bfs/new_dyn/ANIM.GIF")
 
         // Pure-Swift removingHTMLTags matches <[^>]+> identically
         XCTAssertEqual(#"<em class="keyword">Swift</em> 1 < 2 ok"#.removingHTMLTags(), "Swift 1 < 2 ok")

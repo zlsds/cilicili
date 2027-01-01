@@ -765,6 +765,13 @@ struct RichCommentComposerPresenter: UIViewControllerRepresentable {
             activeSplitOverlay = nil
             pendingPresentationTask?.cancel()
             pendingPresentationTask = nil
+            if let presented = presentedController {
+                presentedController = nil
+                presentedTargetID = nil
+                if presented.presentingViewController != nil || presented.isBeingPresented {
+                    presented.dismiss(animated: false)
+                }
+            }
         }
         func update(
             target: DynamicCommentComposerTarget?, colorScheme: ColorScheme,

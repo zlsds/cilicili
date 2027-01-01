@@ -1,6 +1,308 @@
 import Foundation
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var isEmbeddedInVideoDetailCommentPopup = false
+    @Entry var commentEmbeddedNavigationState: CommentEmbeddedNavigationState? = nil
+}
+
+private struct EmbeddedCommentOwnerProfileRoute: Identifiable {
+    let owner: VideoOwner
+    var id: Int { owner.mid }
+}
+
+private struct EmbeddedCommentOwnerProfileSheetContent: View {
+    let item: EmbeddedCommentOwnerProfileRoute
+    let onClose: () -> Void
+    @State private var path = NavigationPath()
+    var body: some View {
+        NavigationStack(path: $path) {
+            UploaderView(owner: item.owner, horizontalInset: 20, isPresentedInSheet: true)
+                .environment(\.openVideoOwnerRouteAction, nil)
+                .environment(\.openVideoAction, nil)
+                .environment(\.openLiveRoomAction, nil)
+                .environment(\.openPgcSeasonRouteAction, nil)
+                .navigationHistoryTitle(item.owner.name)
+                .videoDestinations()
+                .appNativeSheetRootChrome(
+                    title: item.owner.name,
+                    closeAccessibilityIdentifier: "comment.profile.close"
+                ) { onClose() }
+        }
+        .navigationHistoryStack(path: $path, rootTitle: item.owner.name)
+        .softTopScrollEdgeContainer()
+        .appNativeNonVideoSheetSizing(kind: .detailContent, wideSizing: .page)
+        .accessibilityIdentifier("comment.profile.sheet")
+    }
+}
+
+struct CommentEmbeddedHeaderBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let title: String
+    let showsBackButton: Bool
+    let refreshAccessibilityLabel: String
+    let onLeadingAction: () -> Void
+    let onRefresh: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(Color.secondary.opacity(0.42))
+                .frame(width: 36, height: 5)
+                .frame(maxWidth: .infinity)
+                .frame(height: CommentEmbeddedHeaderMetrics.grabberAreaHeight)
+                .accessibilityHidden(true)
+
+            GlassEffectContainer(spacing: 10) {
+                ZStack {
+                    Text(title)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 58)
+                        .id(title)
+                        .transition(.opacity)
+                        .accessibilityAddTraits(.isHeader)
+
+                    HStack(spacing: 10) {
+                        Button(action: onLeadingAction) {
+                            Image(systemName: showsBackButton ? "chevron.backward" : "xmark")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 38, height: 38)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .biliGlassEffect(interactive: true, in: Circle())
+                        .accessibilityLabel(showsBackButton ? "返回" : "关闭")
+                        .accessibilityIdentifier(showsBackButton ? "comment.popup.back" : "comment.popup.close")
+
+                        Spacer(minLength: 8)
+
+                        Button(action: onRefresh) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 38, height: 38)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .biliGlassEffect(interactive: true, in: Circle())
+                        .accessibilityLabel(refreshAccessibilityLabel)
+                        .accessibilityIdentifier("comment.popup.refresh")
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: CommentEmbeddedHeaderMetrics.barRowHeight)
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: showsBackButton)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: CommentEmbeddedHeaderMetrics.totalHeaderHeight)
+    }
+}
+
+private struct CommentEmbeddedSinglePageContainer<Content: View>: View {
+    @Environment(\.openAppURLAction) private var openAppURL
+    @State private var profileRoute: EmbeddedCommentOwnerProfileRoute?
+    let title: String
+    let onDismiss: () -> Void
+    let onRefresh: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .environment(\.openVideoOwnerRouteAction, openProfile)
+            .environment(\.openAppURLAction) { url in
+                if let owner = AppLinkRouter.userOwner(from: url) {
+                    openProfile(owner)
+                } else {
+                    openAppURL?(url)
+                }
+            }
+            .environment(\.openVideoAction, nil)
+            .environment(\.openLiveRoomAction, nil)
+            .environment(\.openPgcSeasonRouteAction, nil)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                CommentEmbeddedHeaderBar(
+                    title: title,
+                    showsBackButton: false,
+                    refreshAccessibilityLabel: "刷新对话",
+                    onLeadingAction: onDismiss,
+                    onRefresh: onRefresh
+                )
+            }
+            .softTopScrollEdgeContainer()
+            .nativeBottomScrollEdgeBlur(isEnabled: false)
+            .sheet(item: $profileRoute) { item in
+                EmbeddedCommentOwnerProfileSheetContent(item: item) { profileRoute = nil }
+            }
+    }
+
+    private func openProfile(_ owner: VideoOwner) {
+        if owner.mid > 0 { profileRoute = EmbeddedCommentOwnerProfileRoute(owner: owner) }
+    }
+}
+
+private struct CommentEmbeddedDialogSlideOverlay<DestinationContent: View>: View {
+    @ObservedObject var navState: CommentEmbeddedNavigationState
+    let backgroundColor: Color
+    @ViewBuilder let content: () -> DestinationContent
+
+    var body: some View {
+        content()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(backgroundColor)
+            .offset(x: max(navState.interactiveDialogPopOffset, 0))
+    }
+}
+
+private struct CommentEmbeddedRootParallaxModifier: ViewModifier {
+    @ObservedObject var navState: CommentEmbeddedNavigationState
+    let isShowingDestination: Bool
+    let containerWidth: CGFloat
+
+    func body(content: Content) -> some View {
+        let progress =
+            containerWidth > 1
+            ? min(max(navState.interactiveDialogPopOffset / containerWidth, 0), 1) : 0
+        let parallaxOffset = isShowingDestination ? -min(containerWidth * 0.22, 72) * (1 - progress) : 0
+        content.offset(x: parallaxOffset)
+    }
+}
+
+struct CommentEmbeddedThreadContainer<Destination: Hashable, RootContent: View, DestinationContent: View>: View {
+    @Environment(\.openAppURLAction) private var openAppURL
+    @Environment(\.commentEmbeddedNavigationState) private var embeddedNavigationState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.oledPureBlackEnabled) private var oledPureBlackEnabled
+    @Binding var path: [Destination]
+    var rootTitle: String = "评论回复"
+    var destinationTitle: String = "查看对话"
+    let onDismiss: () -> Void
+    let onRefreshRoot: () -> Void
+    let onRefreshDestination: (Destination) -> Void
+    @ViewBuilder let rootContent: () -> RootContent
+    @ViewBuilder let destinationContent: (Destination) -> DestinationContent
+    @State private var profileRoute: EmbeddedCommentOwnerProfileRoute?
+
+    private var activeDestination: Destination? { path.last }
+
+    private var surfaceBackgroundColor: Color {
+        AppOLEDBackgroundPolicy.usesPureBlack(enabled: oledPureBlackEnabled, colorScheme: colorScheme)
+            ? .black : VideoDetailTheme.background
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .top) {
+                let rootPage = wrappedPage(rootContent())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityHidden(activeDestination != nil)
+                    .allowsHitTesting(activeDestination == nil)
+                if let navState = embeddedNavigationState {
+                    rootPage.modifier(
+                        CommentEmbeddedRootParallaxModifier(
+                            navState: navState,
+                            isShowingDestination: activeDestination != nil,
+                            containerWidth: proxy.size.width
+                        )
+                    )
+                } else {
+                    rootPage
+                }
+
+                if let destination = activeDestination {
+                    Group {
+                        if let navState = embeddedNavigationState {
+                            CommentEmbeddedDialogSlideOverlay(
+                                navState: navState,
+                                backgroundColor: surfaceBackgroundColor
+                            ) {
+                                wrappedPage(destinationContent(destination))
+                            }
+                        } else {
+                            wrappedPage(destinationContent(destination))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(surfaceBackgroundColor)
+                        }
+                    }
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+                    .zIndex(1)
+                }
+            }
+            .clipped()
+            .animation(reduceMotion ? nil : .snappy(duration: 0.28, extraBounce: 0), value: activeDestination != nil)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            CommentEmbeddedHeaderBar(
+                title: activeDestination != nil ? destinationTitle : rootTitle,
+                showsBackButton: activeDestination != nil,
+                refreshAccessibilityLabel: activeDestination != nil ? "刷新对话" : "刷新评论",
+                onLeadingAction: {
+                    if !path.isEmpty {
+                        popDialog()
+                    } else {
+                        onDismiss()
+                    }
+                },
+                onRefresh: {
+                    if let destination = activeDestination {
+                        onRefreshDestination(destination)
+                    } else {
+                        onRefreshRoot()
+                    }
+                }
+            )
+        }
+        .softTopScrollEdgeContainer()
+        .nativeBottomScrollEdgeBlur(isEnabled: false)
+        .sheet(item: $profileRoute) { item in
+            EmbeddedCommentOwnerProfileSheetContent(item: item) { profileRoute = nil }
+        }
+        .onAppear { syncNavigationState() }
+        .onChange(of: path.isEmpty) { _, _ in syncNavigationState() }
+    }
+
+    @ViewBuilder
+    private func wrappedPage<Page: View>(_ page: Page) -> some View {
+        page
+            .environment(\.openVideoOwnerRouteAction, openProfile)
+            .environment(\.openAppURLAction) { url in
+                if let owner = AppLinkRouter.userOwner(from: url) {
+                    openProfile(owner)
+                } else {
+                    openAppURL?(url)
+                }
+            }
+            .environment(\.openVideoAction, nil)
+            .environment(\.openLiveRoomAction, nil)
+            .environment(\.openPgcSeasonRouteAction, nil)
+    }
+
+    private func popDialog() {
+        guard !path.isEmpty else { return }
+        if reduceMotion {
+            _ = path.popLast()
+        } else {
+            withAnimation(.snappy(duration: 0.26, extraBounce: 0)) {
+                _ = path.popLast()
+            }
+        }
+    }
+
+    private func syncNavigationState() {
+        guard let navState = embeddedNavigationState else { return }
+        navState.isShowingDialog = !path.isEmpty
+        navState.onPopDialog = { popDialog() }
+    }
+
+    private func openProfile(_ owner: VideoOwner) {
+        if owner.mid > 0 { profileRoute = EmbeddedCommentOwnerProfileRoute(owner: owner) }
+    }
+}
+
 nonisolated enum CommentPanelDismissPolicy {
     static let leadingEdgeThreshold: CGFloat = 32
     static let pullDownDistanceThreshold: CGFloat = 110
@@ -259,6 +561,7 @@ struct CommentDialogSheet: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.dismiss) private var dismiss
     @Environment(\.videoDetailSplitSheetDismiss) private var splitSheetDismiss
+    @Environment(\.isEmbeddedInVideoDetailCommentPopup) private var isEmbeddedInVideoDetailCommentPopup
     @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
         false
     let rootComment: Comment
@@ -278,25 +581,44 @@ struct CommentDialogSheet: View {
     @StateObject private var richCommentDrafts = RichCommentDraftStore()
     @StateObject private var commentActionCoordinator = CommentActionCoordinator()
     var body: some View {
-        CommentOwnerProfileNavigationContainer(title: "查看对话") {
-            CommentDialogPageView(
-                rootComment: rootComment, focusReply: focusReply, store: store, loadDialog: loadDialog,
-                reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
-                enablesPullDownDismiss: splitSheetDismiss != nil,
-                onPanelDismiss: { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } })
-        }.environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
+        dialogHostContainer
+            .environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
             .environment(\.commentLongPressActionsEnabled, longPressCommentActionsEnabled)
             .environment(\.commentReplyChainProvider) {
                 dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: focusReply)
             }.commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
-            .commentSheetPresentation(
-                onDismiss: { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } },
-                onRefresh: { Task { await reloadDialog(rootComment, focusReply) } }
-            ).richCommentReplyComposer(
+            .richCommentReplyComposer(
                 target: $composerTarget, drafts: richCommentDrafts, dependencies: dependencies, extras: composerExtras,
                 submitReply: submitReply, submitReplyWithMetadata: submitReplyWithMetadata,
                 wrapSubmit: submitAndReloadDialog)
     }
+    @ViewBuilder private var dialogHostContainer: some View {
+        if isEmbeddedInVideoDetailCommentPopup {
+            CommentEmbeddedSinglePageContainer(
+                title: "查看对话",
+                onDismiss: dismissDialog,
+                onRefresh: { Task { await reloadDialog(rootComment, focusReply) } }
+            ) {
+                CommentDialogPageView(
+                    rootComment: rootComment, focusReply: focusReply, store: store, loadDialog: loadDialog,
+                    reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
+                    enablesPullDownDismiss: false,
+                    onPanelDismiss: nil)
+            }
+        } else {
+            CommentOwnerProfileNavigationContainer(title: "查看对话") {
+                CommentDialogPageView(
+                    rootComment: rootComment, focusReply: focusReply, store: store, loadDialog: loadDialog,
+                    reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
+                    enablesPullDownDismiss: splitSheetDismiss != nil,
+                    onPanelDismiss: dismissDialog)
+            }.commentSheetPresentation(
+                onDismiss: dismissDialog,
+                onRefresh: { Task { await reloadDialog(rootComment, focusReply) } }
+            )
+        }
+    }
+    private func dismissDialog() { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } }
     private func submitAndReloadDialog(_ action: () async throws -> Void) async throws {
         let previousIDs = store.dialogSnapshot(for: rootComment, reply: focusReply).items.map(\.id)
         try await action()
@@ -443,6 +765,7 @@ struct CommentRepliesSheet: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.dismiss) private var dismiss
     @Environment(\.videoDetailSplitSheetDismiss) private var splitSheetDismiss
+    @Environment(\.isEmbeddedInVideoDetailCommentPopup) private var isEmbeddedInVideoDetailCommentPopup
     @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
         false
     let rootComment: Comment
@@ -502,19 +825,39 @@ struct CommentRepliesSheet: View {
         self.submitReplyWithMetadata = submitReplyWithMetadata
     }
     var body: some View {
-        CommentThreadNavigationContainer(
-            path: $dialogPath, onDismiss: dismissSheet, onRefreshRoot: { Task { await reloadReplies(rootComment) } },
-            onRefreshDestination: { reply in Task { await reloadDialog(rootComment, reply) } },
-            rootContent: {
-                repliesRootContent
-            },
-            destinationContent: { reply in
-                repliesDestinationContent(for: reply)
-            }
-        ).environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
+        threadContainer
+            .environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
             .environment(\.commentLongPressActionsEnabled, longPressCommentActionsEnabled)
             .commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
-            .commentSheetPresentation(
+            .richCommentReplyComposer(
+                target: $composerTarget, drafts: richCommentDrafts, dependencies: dependencies, extras: composerExtras,
+                submitReply: submitReply, submitReplyWithMetadata: submitReplyWithMetadata, wrapSubmit: submitAndReload)
+    }
+    @ViewBuilder private var threadContainer: some View {
+        if isEmbeddedInVideoDetailCommentPopup {
+            CommentEmbeddedThreadContainer(
+                path: $dialogPath, onDismiss: dismissSheet,
+                onRefreshRoot: { Task { await reloadReplies(rootComment) } },
+                onRefreshDestination: { reply in Task { await reloadDialog(rootComment, reply) } },
+                rootContent: {
+                    repliesRootContent
+                },
+                destinationContent: { reply in
+                    repliesDestinationContent(for: reply)
+                }
+            )
+        } else {
+            CommentThreadNavigationContainer(
+                path: $dialogPath, onDismiss: dismissSheet,
+                onRefreshRoot: { Task { await reloadReplies(rootComment) } },
+                onRefreshDestination: { reply in Task { await reloadDialog(rootComment, reply) } },
+                rootContent: {
+                    repliesRootContent
+                },
+                destinationContent: { reply in
+                    repliesDestinationContent(for: reply)
+                }
+            ).commentSheetPresentation(
                 onDismiss: dismissSheet,
                 onRefresh: {
                     if let activeReply = dialogPath.last {
@@ -523,12 +866,12 @@ struct CommentRepliesSheet: View {
                         Task { await reloadReplies(rootComment) }
                     }
                 }
-            ).richCommentReplyComposer(
-                target: $composerTarget, drafts: richCommentDrafts, dependencies: dependencies, extras: composerExtras,
-                submitReply: submitReply, submitReplyWithMetadata: submitReplyWithMetadata, wrapSubmit: submitAndReload)
+            )
+        }
     }
     @ViewBuilder private var repliesRootContent: some View {
-        let onDismissAction: (() -> Void)? = splitSheetDismiss != nil ? { dismissSheet() } : nil
+        let usesSwiftUIDismissGesture = !isEmbeddedInVideoDetailCommentPopup && splitSheetDismiss != nil
+        let onDismissAction: (() -> Void)? = usesSwiftUIDismissGesture ? { dismissSheet() } : nil
         CommentRepliesSheetContentHost(
             rootComment: rootComment, store: store, highlightedReplyID: initialReplyID,
             isActiveScreen: dialogPath.isEmpty,
@@ -536,7 +879,7 @@ struct CommentRepliesSheet: View {
             reloadReplies: reloadReplies, loadMoreReplies: loadMoreReplies,
             loadFoldedReplies: loadFoldedReplies, selectReplySort: selectReplySort,
             showDialog: { dialogPath.append($0) }, loadReplies: loadReplies,
-            enablesPullDownDismiss: splitSheetDismiss != nil,
+            enablesPullDownDismiss: usesSwiftUIDismissGesture,
             onPanelDismiss: onDismissAction
         ).environment(\.commentReplyChainProvider) { target in
             CommentReplyTreeBuilder.replyChain(
@@ -544,17 +887,18 @@ struct CommentRepliesSheet: View {
         }
     }
     @ViewBuilder private func repliesDestinationContent(for reply: Comment) -> some View {
+        let usesSwiftUIDismissGesture = !isEmbeddedInVideoDetailCommentPopup
         CommentDialogPageView(
             rootComment: rootComment, focusReply: reply, store: store, loadDialog: loadDialog,
             reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
-            enablesPullDownDismiss: splitSheetDismiss != nil,
-            onPanelDismiss: {
+            enablesPullDownDismiss: usesSwiftUIDismissGesture && splitSheetDismiss != nil,
+            onPanelDismiss: usesSwiftUIDismissGesture ? {
                 if !dialogPath.isEmpty {
                     _ = dialogPath.popLast()
                 } else {
                     dismissSheet()
                 }
-            }
+            } : nil
         ).environment(\.commentReplyChainProvider) {
             dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: reply)
         }

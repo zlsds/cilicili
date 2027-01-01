@@ -761,8 +761,6 @@ struct VideoDetailCommentThreadSheetPresentation: Identifiable {
 }
 
 private struct VideoDetailSheetHostModifier: ViewModifier {
-    @EnvironmentObject private var dependencies: AppDependencies
-    @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     let viewModel: VideoDetailViewModel
     let libraryStore: LibraryStore
     @ObservedObject var splitColumnOverlay: VideoDetailSplitColumnOverlayController
@@ -772,12 +770,6 @@ private struct VideoDetailSheetHostModifier: ViewModifier {
     var route: Binding<VideoDetailSheetRoute?>
     var isShowingFavoriteFolders, isShowingCoinPicker, isShowingDanmakuSettings,
         isShowingNetworkDiagnostics: Binding<Bool>
-    let submitReply: (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void
-    let submitReplyWithMetadata:
-        (
-            (DynamicCommentComposerTarget, String, [DynamicCommentImage]?, RichCommentSubmissionMetadata) async throws
-                -> Void
-        )?
     func body(content: Content) -> some View {
         let sheetContext = splitColumnOverlay.videoSheetContext
         let maxHeight = sheetContext.belowVideoDetentHeight
@@ -788,53 +780,6 @@ private struct VideoDetailSheetHostModifier: ViewModifier {
             .environment(\.videoDetailBelowPlayerSheetMaxHeight, maxHeight)
 
         applySplitInspectorIfNeeded(base, usesInspector: usesInspector, sheetContext: sheetContext, maxHeight: maxHeight)
-            .appFullWidthVideoSheet(
-                item: commentThreadRouteBinding,
-                context: sheetContext,
-                kind: .mediumOrLarge,
-                anchorsToSplitCommentsColumn: true,
-                splitCommentsAnchorView: splitColumnOverlay.splitCommentsAnchorView
-            ) { presentation in
-                commentThreadSheetContent(presentation, maxHeight: maxHeight)
-            }
-            .appFullWidthVideoSheet(
-                item: $splitColumnOverlay.commentDialogSheet,
-                context: sheetContext,
-                kind: .mediumOrLarge,
-                anchorsToSplitCommentsColumn: true,
-                splitCommentsAnchorView: splitColumnOverlay.splitCommentsAnchorView
-            ) { dialog in
-                CommentDialogSheet(
-                    rootComment: dialog.rootComment,
-                    focusReply: dialog.focusReply,
-                    store: dialog.store,
-                    loadDialog: dialog.loadDialog,
-                    reloadDialog: dialog.reloadDialog,
-                    loadMoreDialog: dialog.loadMoreDialog,
-                    composerExtras: dialog.composerExtras ?? viewModel.makeRichCommentComposerExtras(),
-                    submitReply: dialog.submitReply,
-                    submitReplyWithMetadata: dialog.submitReplyWithMetadata
-                )
-                .environmentObject(dependencies)
-                .environmentObject(libraryStore)
-                .environmentObject(dependencies.sessionStore)
-                .environment(\.openVideoOwnerRouteAction, openVideoOwnerRoute)
-                .environment(
-                    \.videoDetailStandardHorizontalInset,
-                    sheetContext.adaptiveMode == .twoColumnSplit ? 14 : libraryStore.standardPageHorizontalInset
-                )
-                .environment(\.commentContentOwnerMID, viewModel.detail.owner?.mid)
-                .commentLikeTarget(
-                    oid: viewModel.commentTarget?.oid,
-                    type: viewModel.commentTarget?.type,
-                    referer: viewModel.detail.bvid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? "https://www.bilibili.com"
-                        : "https://www.bilibili.com/video/\(viewModel.detail.bvid.trimmingCharacters(in: .whitespacesAndNewlines))"
-                )
-                .environment(\.commentTimestampJumpContext, viewModel.commentTimestampJumpContext)
-                .environment(\.commentModerationContext, viewModel.makeCommentModerationContext())
-                .environment(\.commentActionCoordinator, viewModel.commentActionCoordinator)
-            }
             .appFullWidthVideoSheet(
                 item: $splitColumnOverlay.selectionSheet,
                 context: sheetContext,
@@ -1026,29 +971,6 @@ private struct VideoDetailSheetHostModifier: ViewModifier {
         }
     }
 
-    private func commentThreadSheetContent(
-        _ presentation: VideoDetailCommentThreadSheetPresentation, maxHeight: CGFloat?
-    ) -> some View {
-        let bvid = viewModel.detail.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let referer = bvid.isEmpty ? "https://www.bilibili.com" : "https://www.bilibili.com/video/\(bvid)"
-        let sheetHorizontalInset =
-            splitColumnOverlay.videoSheetContext.adaptiveMode == .twoColumnSplit
-            ? 14 : libraryStore.standardPageHorizontalInset
-        return viewModel.makeCommentRepliesSheet(
-            presentation: presentation, submitReply: submitReply,
-            submitReplyWithMetadata: submitReplyWithMetadata
-        ).environmentObject(dependencies).environmentObject(libraryStore).environmentObject(dependencies.sessionStore)
-            .environment(\.openVideoOwnerRouteAction, openVideoOwnerRoute)
-            .environment(\.videoDetailStandardHorizontalInset, sheetHorizontalInset)
-            .environment(\.videoDetailBelowPlayerSheetMaxHeight, maxHeight).environment(
-                \.commentContentOwnerMID, viewModel.detail.owner?.mid
-            ).commentLikeTarget(
-                oid: viewModel.commentTarget?.oid, type: viewModel.commentTarget?.type, referer: referer
-            ).environment(\.commentTimestampJumpContext, viewModel.commentTimestampJumpContext).environment(
-                \.commentModerationContext, viewModel.makeCommentModerationContext()
-            ).environment(\.commentActionCoordinator, viewModel.commentActionCoordinator)
-    }
-
     private func moreControlsSheetContent(
         _ presentation: VideoDetailMoreControlsSheetPresentation, maxHeight: CGFloat?
     ) -> some View {
@@ -1125,12 +1047,6 @@ private struct VideoDetailSheetHostModifier: ViewModifier {
                     route.wrappedValue = nil
                 }
             })
-    }
-    private var commentThreadRouteBinding: Binding<VideoDetailCommentThreadSheetPresentation?> {
-        routeBinding(
-            extract: { if case .commentThread(let presentation) = $0 { presentation } else { nil } },
-            wrap: VideoDetailSheetRoute.commentThread,
-            onDismiss: { _ in viewModel.clearDeepLinkCommentThreadAnchor() })
     }
     private var moreControlsRouteBinding: Binding<VideoDetailMoreControlsSheetPresentation?> {
         routeBinding(
@@ -1212,6 +1128,9 @@ private struct VideoDetailViewContentResolver: View {
             splitColumnOverlay: splitColumnOverlay,
             submitReply: {
                 try await viewModel.submitCommentDraft(target: $0, message: $1, pictures: $2, metadata: .empty)
+            },
+            submitReplyWithMetadata: {
+                try await viewModel.submitCommentDraft(target: $0, message: $1, pictures: $2, metadata: $3)
             }, onOpenCommentComposer: openCommentComposer(for:), onOpenDanmakuComposer: openDanmakuComposer,
             onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
         ).ignoresSafeArea().onChange(of: commentComposerRequestID) { _, _ in openCommentComposer(for: nil) }.onChange(
@@ -1221,6 +1140,14 @@ private struct VideoDetailViewContentResolver: View {
             viewModel.setCommentsVisibility(isVisible)
             if isVisible {
                 viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
+            } else {
+                if case .commentThread = sheetRoute {
+                    sheetRoute = nil
+                    viewModel.clearDeepLinkCommentThreadAnchor()
+                }
+                if splitColumnOverlay.commentDialogSheet != nil {
+                    splitColumnOverlay.commentDialogSheet = nil
+                }
             }
         }.onChange(of: splitColumnOverlay.isSplitColumnMode) { _, isSplit in
             let isVisible = selectedContentTab == .comments || isSplit
@@ -1263,13 +1190,7 @@ private struct VideoDetailViewContentResolver: View {
                 viewModel: viewModel, libraryStore: dependencies.libraryStore, splitColumnOverlay: splitColumnOverlay,
                 route: $sheetRoute, isShowingFavoriteFolders: $isShowingFavoriteFolders,
                 isShowingCoinPicker: $isShowingCoinPicker, isShowingDanmakuSettings: $isShowingDanmakuSettings,
-                isShowingNetworkDiagnostics: $isShowingNetworkDiagnostics,
-                submitReply: {
-                    try await viewModel.submitCommentDraft(target: $0, message: $1, pictures: $2, metadata: .empty)
-                },
-                submitReplyWithMetadata: {
-                    try await viewModel.submitCommentDraft(target: $0, message: $1, pictures: $2, metadata: $3)
-                })
+                isShowingNetworkDiagnostics: $isShowingNetworkDiagnostics)
         ).commentActionModals(
             coordinator: viewModel.commentActionCoordinator, libraryStore: dependencies.libraryStore,
             forcedColorScheme: isPortraitFeedActive ? .dark : nil,

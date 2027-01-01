@@ -145,8 +145,7 @@ nonisolated enum CommentShortPullRefreshPolicy {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
         guard isDecelerating else { return }
-        let offset = contentOffset
-        setContentOffset(CGPoint(x: offset.x, y: offset.y + 1), animated: false)
+        setContentOffset(contentOffset, animated: false)
         onStopDecelerating?()
     }
 }
@@ -466,7 +465,10 @@ private struct VideoDetailCommentRowHostView: View {
             tableView = view
             view.prefetchDataSource = self
             view.onLayout = { [weak self] in self?.scheduleLayoutAdjustment() }
-            view.onStopDecelerating = { [weak self] in self?.reportPhase(.idle) }
+            view.onStopDecelerating = { [weak self] in
+                self?.containerView?.sheetChrome.handleInnerDidEndScroll()
+                self?.reportPhase(.idle)
+            }
             view.register(VideoDetailCommentContentCell.self, forCellReuseIdentifier: Self.cellReuseIdentifier)
             view.register(
                 VideoDetailCommentContentCell.self, forCellReuseIdentifier: Self.unavailableCellReuseIdentifier)
@@ -2287,7 +2289,7 @@ nonisolated enum VideoDetailCommentTablePrefetchPolicy {
             if pictureSources.count < maxPicturesPerBatch, let pictures = comment.content?.pictures {
                 for picture in pictures {
                     guard pictureSources.count < maxPicturesPerBatch else { break }
-                    let rawPic = picture.url.normalizedBiliURL()
+                    let rawPic = picture.preferredDisplayURL ?? picture.url.normalizedBiliURL()
                     guard seenPictures.insert(rawPic).inserted,
                         let source = CommentMediaThumbnailSizing.pictureSource(
                             from: rawPic, usesCompactImages: usesCompactImages)

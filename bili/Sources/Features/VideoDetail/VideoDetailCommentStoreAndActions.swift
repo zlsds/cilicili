@@ -643,7 +643,7 @@ nonisolated struct VideoDetailCommentSignature: Equatable, Sendable {
         isUpReplied = comment.isUpReplied
         message = comment.content?.message
         replyIDs = (comment.replies ?? []).map(\.id)
-        pictureURLs = (comment.content?.pictures ?? []).compactMap(\.url)
+        pictureURLs = (comment.content?.pictures ?? []).compactMap { $0.preferredDisplayURL ?? $0.url }
     }
 }
 
