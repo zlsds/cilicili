@@ -2291,6 +2291,36 @@ nonisolated private struct MPVLoadRequest: Sendable {
             return .adoptedStandby
         }
 
+        #if DEBUG
+        func debugSeedStandbyStateForTesting(
+            initState: MPVStandbyHandlePolicy.StandbyBridgeInitState,
+            widValue: Int64?,
+            forceHardwareDecode: Bool = true,
+            displayFPSOverride: String = "120"
+        ) {
+            let config = widValue.map {
+                HandleConfiguration(
+                    widValue: $0,
+                    forceHardwareDecode: forceHardwareDecode,
+                    displayFPSOverride: displayFPSOverride)
+            }
+            standbyInitStateLock.withLock { state in
+                state.initState = initState
+                state.readyConfig = (initState == .ready) ? config : nil
+            }
+            queue.sync {
+                self.handleConfig = config
+                self.standbyHandleAvailableForAdoption = (initState == .ready && config != nil)
+            }
+        }
+
+        func debugQueueStateSnapshot() -> (currentGeneration: Int, standbyHandleAvailableForAdoption: Bool) {
+            queue.sync {
+                (self.currentGeneration, self.standbyHandleAvailableForAdoption)
+            }
+        }
+        #endif
+
         func initializeIfNeeded(
             layerBox: RetainedMPVLayerBox,
             widValue: Int64,
@@ -5872,6 +5902,86 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
         private(set) var lastEmittedPresentationWindowSummary: MPVPresentationWindowSummary?
         private(set) var lastEmittedPresentationWindowOwner: MPVPresentationWindowOwnerContext?
+        var debugPresentationWindowSummarySink: (@MainActor (MPVPresentationWindowSummary) -> Void)?
+        var debugPresentationWindowEmissionSink: (@MainActor (MPVPresentationWindowSummary, MPVPresentationWindowOwnerContext?) -> Void)?
+        var debugAcceptsPositionEventForTests = false
+
+        func debugConfigurePresentationPlaybackState(
+            source: PlayerStreamSource? = nil,
+            isStopped: Bool = false,
+            hasFileLoaded: Bool = true,
+            wantsPlayback: Bool = true,
+            isMPVPaused: Bool = false,
+            isPausedForCache: Bool = false,
+            isCoreIdle: Bool = false,
+            isEOFReached: Bool = false,
+            didReportFirstFrame: Bool = true
+        ) {
+            if let source { self.source = source }
+            self.isStopped = isStopped
+            self.hasLoadedOrLoadingMedia = !isStopped
+            self.hasFileLoaded = hasFileLoaded
+            self.wantsPlayback = wantsPlayback
+            self.isMPVPaused = isMPVPaused
+            self.isPausedForCache = isPausedForCache
+            self.isCoreIdle = isCoreIdle
+            self.isEOFReached = isEOFReached
+            self.didReportFirstFrame = didReportFirstFrame
+        }
+
+        func debugTriggerStartMPVPlaybackNow() {
+            startMPVPlaybackNow()
+        }
+
+        func debugTriggerRuntimeEvents(_ events: [MPVRuntimeEventForDebug], generation: Int? = nil) {
+            let resolvedGeneration = generation ?? playbackGeneration
+            handleRuntimeEventBatch(
+                generation: resolvedGeneration,
+                events: events.map(\.runtimeEvent))
+        }
+
+        enum MPVRuntimeEventForDebug {
+            case fileLoaded
+            case playbackRestart(UInt64)
+            case endFileEOF
+            case pause(Bool)
+            case pausedForCache(Bool)
+            case eofReached(Bool)
+            case coreIdle(Bool)
+            case timePos(TimeInterval, UInt64)
+            case acceptedLocalAudioSeekRetired(target: TimeInterval, rawURL: String, isRefreshPausedFrame: Bool)
+
+            fileprivate var runtimeEvent: MPVRuntimeEvent {
+                switch self {
+                case .fileLoaded: .fileLoaded
+                case let .playbackRestart(epoch): .playbackRestart(epoch)
+                case .endFileEOF: .endFileEOF
+                case let .pause(paused): .pause(paused)
+                case let .pausedForCache(buffering): .pausedForCache(buffering)
+                case let .eofReached(reached): .eofReached(reached)
+                case let .coreIdle(idle): .coreIdle(idle)
+                case let .timePos(seconds, epoch): .timePos(seconds, epoch)
+                case let .acceptedLocalAudioSeekRetired(target, rawURL, isRefreshPausedFrame):
+                    .acceptedLocalAudioSeekRetired(target: target, rawURL: rawURL, isRefreshPausedFrame: isRefreshPausedFrame)
+                }
+            }
+        }
+
+        #if canImport(Libmpv)
+            func debugPrepareExternalAudioWait(wantsPlayback: Bool, hasFileLoaded: Bool = true) {
+                isStopped = false
+                hasLoadedOrLoadingMedia = true
+                self.hasFileLoaded = hasFileLoaded
+                hasFailedCurrentMedia = false
+                isWaitingForExternalAudio = true
+                isMPVPaused = true
+                isPausedForCache = false
+                isCoreIdle = false
+                self.wantsPlayback = wantsPlayback
+                isAwaitingAudioSessionActivation = false
+                lastPlaybackState = wantsPlayback ? .buffering : .paused
+            }
+        #endif
     #endif
 
     var isCurrentVideoSurfaceHealthyForDisplay: Bool {
@@ -8962,6 +9072,36 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     cancelPresentationWindow()
                     return
                 }
+                if isRefreshPausedFrame {
+                    observedAudioURLHost = nil
+                    isWaitingForExternalAudio = false
+                    isWaitingForInitialExternalAudioOpen = false
+                    externalAudioWaitDeadline = nil
+                    wantsPlayback = false
+                    isMPVPaused = true
+                    immediateUnpauseInFlight = nil
+                    #if canImport(Libmpv)
+                        runtime?.setPaused(true)
+                    #endif
+                    cancelPresentationWindow()
+                    updatePresentationActivity()
+                    if !isStopped, !hasFailedCurrentMedia {
+                        publishPlaybackState(.paused)
+                    }
+                    if let source {
+                        let diagMessage = "mpvAudioRecovery=acceptedLocalSeekRetiredDeferred source=pausedRedraw host=\(hostLabel) target=\(String(format: "%.2f", safeTarget)) generation=\(generation) handoffAccepted=0 outcome=pausedKeepFrame"
+                        PlayerMetricsLog.record(
+                            .manifestStage,
+                            metricsID: source.metricsID,
+                            title: source.title,
+                            message: diagMessage)
+                        PlayerMetricsLog.recordReleaseTerminalDiagnostic(
+                            event: "localAudioSeekRetired",
+                            metricsID: source.metricsID,
+                            message: diagMessage)
+                    }
+                    return
+                }
                 let fallbackReport = MPVAudioRecoveryReport(.exhausted, url: rawURL, reason: "localAudioInconclusive")
                 if let source {
                     PlayerMetricsLog.record(
@@ -9980,6 +10120,9 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     private func acceptsPositionEvent(_ epoch: UInt64) -> Bool {
+        #if DEBUG
+            if debugAcceptsPositionEventForTests { return true }
+        #endif
         #if canImport(Libmpv)
             guard let state = runtime?.latestPositionSnapshot(forGeneration: playbackGeneration) else { return false }
             return state.seekGeneration == epoch && state.requestedSeekTarget == nil
@@ -10379,6 +10522,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #if DEBUG
             lastEmittedPresentationWindowSummary = summary
             lastEmittedPresentationWindowOwner = ownerContext
+            debugPresentationWindowSummarySink?(summary)
+            debugPresentationWindowEmissionSink?(summary, ownerContext)
         #endif
         guard let ownerContext, !ownerContext.metricsID.isEmpty else { return }
         PlayerMetricsLog.record(

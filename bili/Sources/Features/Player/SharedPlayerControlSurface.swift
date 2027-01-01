@@ -1380,7 +1380,7 @@ enum VideoDetailFullscreenShelfSection: String, CaseIterable, Identifiable {
 nonisolated enum PlayerShelfTabAlignmentPolicy {
     static let showsInlineCloseButton = false
     static let tabSpacing: CGFloat = 10
-    static let tabHeight: CGFloat = 38
+    static let tabHeight: CGFloat = PlayerFullscreenChromeMetricsPolicy.unifiedControlHeight
     static let tabHorizontalPadding: CGFloat = 16
     static let tabToContentSpacing: CGFloat = 16
     static let chapterTabMaxTitleWidth: CGFloat = 132
@@ -1388,6 +1388,15 @@ nonisolated enum PlayerShelfTabAlignmentPolicy {
     static let cardCornerRadius: CGFloat = 14
     static let cardAspectRatio: CGFloat = 16.0 / 9.0
     static let usesOuterTabWrapper = false
+    static func resolvedTabHeight(controlHeight: CGFloat) -> CGFloat {
+        guard controlHeight.isFinite, controlHeight > 0 else { return tabHeight }
+        return controlHeight
+    }
+    static func resolvedTabHorizontalPadding(for height: CGFloat) -> CGFloat {
+        if height >= PlayerFullscreenChromeMetricsPolicy.unifiedControlHeight { return 18 }
+        if height >= 36 { return tabHorizontalPadding }
+        return 14
+    }
     static func cardWidth(for height: CGFloat) -> CGFloat {
         (max(0, height) * cardAspectRatio).rounded()
     }
@@ -1596,6 +1605,7 @@ private struct PlayerShelfTabGlassModifier: ViewModifier {
 
 struct PlayerNativeShelfTabs: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.playerNativeControlMetrics) private var controlMetrics
     let availableSections: [VideoDetailFullscreenShelfSection]
     let selection: VideoDetailFullscreenShelfSection?
     let chapterTitle: String?
@@ -1606,6 +1616,9 @@ struct PlayerNativeShelfTabs: View {
         reduceMotion ? nil : .snappy(duration: 0.22)
     }
     var body: some View {
+        let tabHeight = PlayerShelfTabAlignmentPolicy.resolvedTabHeight(controlHeight: controlMetrics.controlHeight)
+        let horizontalPadding = PlayerShelfTabAlignmentPolicy.resolvedTabHorizontalPadding(for: tabHeight)
+        let verticalHalo = max((44 - tabHeight) / 2, 0)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: PlayerShelfTabAlignmentPolicy.tabSpacing) {
                 ForEach(availableSections) { section in
@@ -1621,9 +1634,9 @@ struct PlayerNativeShelfTabs: View {
                             .fixedSize(horizontal: section != .chapters, vertical: false)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.92))
-                            .padding(.horizontal, PlayerShelfTabAlignmentPolicy.tabHorizontalPadding)
-                            .frame(minWidth: 44, minHeight: PlayerShelfTabAlignmentPolicy.tabHeight)
-                            .contentShape(Capsule().inset(by: -3))
+                            .padding(.horizontal, horizontalPadding)
+                            .frame(minWidth: max(44, tabHeight), minHeight: tabHeight)
+                            .contentShape(Capsule().inset(by: -verticalHalo))
                     }
                     .buttonStyle(.plain)
                     .modifier(PlayerShelfTabGlassModifier(isSelected: isSelected))
@@ -1635,11 +1648,11 @@ struct PlayerNativeShelfTabs: View {
                 }
             }
             .animation(tabAnimation, value: selection)
-            // Keep the 44pt press area inside the scroll viewport.
-            .padding(.vertical, 3)
+            // Keep the 44pt press area inside the scroll viewport when controlHeight < 44.
+            .padding(.vertical, verticalHalo)
         }
         .defaultScrollAnchor(.leading)
-        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: max(44, tabHeight), alignment: .leading)
         .clipped()
     }
 }

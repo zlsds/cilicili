@@ -551,11 +551,7 @@ struct VideoDetailContentPage: View {
     let onShowNetworkDiagnostics: () -> Void
     let onShowFavoriteFolders: () -> Void
     let onShowCoinPicker: () -> Void
-    let onReply: (Comment) -> Void
-    var onReplyInThread: ((Comment, Comment) -> Void)? = nil
     var showsSummary = true
-    var onComposeReply: ((Comment) -> Void)? = nil
-    var onOpenCommentComposer: (() -> Void)? = nil
     var body: some View {
         let bvid = viewModel.detail.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
         let referer = bvid.isEmpty ? "https://www.bilibili.com" : "https://www.bilibili.com/video/\(bvid)"
@@ -571,13 +567,7 @@ struct VideoDetailContentPage: View {
                     onShowNetworkDiagnostics: onShowNetworkDiagnostics, onShowFavoriteFolders: onShowFavoriteFolders,
                     onShowCoinPicker: onShowCoinPicker, showsSummary: showsSummary)
             case .comments:
-                if mountsSecondaryContent {
-                    VideoDetailLoadedCommentsContentPage(
-                        viewModel: viewModel, onReply: onReply, onReplyInThread: onReplyInThread,
-                        onComposeReply: onComposeReply, onOpenCommentComposer: onOpenCommentComposer)
-                } else {
-                    Color.clear.frame(minHeight: 320).accessibilityHidden(true)
-                }
+                EmptyView()
             }
         }.commentLikeTarget(oid: viewModel.commentTarget?.oid, type: viewModel.commentTarget?.type, referer: referer)
             .environment(\.commentTimestampJumpContext, viewModel.commentTimestampJumpContext).environment(
@@ -1193,13 +1183,11 @@ private struct VideoDetailViewContentResolver: View {
     @Binding var hidesSystemChrome: Bool
     @Binding var hidesBottomToolbarForInlineOverlay: Bool
     @Binding var usesAdaptiveStatusBarStyle: Bool
-    @Binding var isPausedCollapsedToolbarVisible: Bool
     @Binding var isPortraitFeedDarkChromeActive: Bool
     @Binding var isShowingDanmakuSettings: Bool
     @Binding var isShowingFavoriteFolders: Bool
     @Binding var isShowingCoinPicker: Bool
     @Binding var isShowingNetworkDiagnostics: Bool
-    let collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge
     let commentComposerRequestID: Int
     let danmakuComposerRequestID: Int
     let onNavigateBack: () -> Void
@@ -1218,11 +1206,10 @@ private struct VideoDetailViewContentResolver: View {
             selectedContentTab: $selectedContentTab, sheetRoute: $sheetRoute, hidesSystemChrome: $hidesSystemChrome,
             hidesBottomToolbarForInlineOverlay: $hidesBottomToolbarForInlineOverlay,
             usesAdaptiveStatusBarStyle: $usesAdaptiveStatusBarStyle,
-            isPausedCollapsedToolbarVisible: $isPausedCollapsedToolbarVisible,
             isPortraitFeedDarkChromeActive: $isPortraitFeedDarkChromeActive,
             isShowingDanmakuSettings: $isShowingDanmakuSettings, isShowingFavoriteFolders: $isShowingFavoriteFolders,
             isShowingCoinPicker: $isShowingCoinPicker, isShowingNetworkDiagnostics: $isShowingNetworkDiagnostics,
-            collapsedHeaderBridge: collapsedHeaderBridge, splitColumnOverlay: splitColumnOverlay,
+            splitColumnOverlay: splitColumnOverlay,
             submitReply: {
                 try await viewModel.submitCommentDraft(target: $0, message: $1, pictures: $2, metadata: .empty)
             }, onOpenCommentComposer: openCommentComposer(for:), onOpenDanmakuComposer: openDanmakuComposer,
@@ -1527,10 +1514,10 @@ struct VideoDetailView: View {
     private let returnsToPortraitSwipeFeedOnPop: Bool
     private let initialPortraitDetailResumeTime: TimeInterval?
     private let startupRouteMeasurement:StartupRouteMeasurementReceipt?
-    @StateObject private var holder = VideoDetailViewModelHolder()
-    @StateObject private var runtimeSettings = VideoDetailRuntimeSettingsStore()
+    @StateObject private var holder: VideoDetailViewModelHolder
     @StateObject private var historyCaller = NavigationHistoryCallerReference()
     @State private var presentationState: VideoDetailViewPresentationState
+    @State private var hasConfiguredInitial = false
     @State private var hasAppliedInitialDefaultTab = false
     @State private var pendingCommentAnchor: VideoCommentAnchor?
     @State private var hidesSystemChrome = false
@@ -1539,10 +1526,8 @@ struct VideoDetailView: View {
     @State private var isPortraitSwipeFeedBottomBarVisible = false
     @State private var hidesBottomToolbarForInlineOverlay = false
     @State private var usesAdaptiveStatusBarStyle = false
-    @State private var isPausedCollapsedToolbarVisible = false
     @State private var commentComposerRequestID = 0
     @State private var danmakuComposerRequestID = 0
-    @State private var collapsedHeaderBridge = VideoDetailCollapsedHeaderBridge()
     init(
         seedVideo: VideoItem, playbackOptions: VideoDetailPlaybackOptions = VideoDetailPlaybackOptions(),
         initialCommentAnchor: VideoCommentAnchor? = nil, initialContentTab: VideoDetailContentTab? = nil,
@@ -1557,6 +1542,14 @@ struct VideoDetailView: View {
         self.returnsToPortraitSwipeFeedOnPop = returnsToPortraitSwipeFeedOnPop
         self.initialPortraitDetailResumeTime = initialPortraitDetailResumeTime
         self.startupRouteMeasurement=startupRouteMeasurement
+        let precreatedRouteID = portraitFeed == nil ? startupRouteMeasurement?.routeID : nil
+        let seedVideoCID = seedVideo.cid
+        _holder = StateObject(
+            wrappedValue: VideoDetailViewModelHolder(
+                claimingPrecreatedRouteID: precreatedRouteID,
+                seedVideoCID: seedVideoCID,
+                returnsToPortraitSwipeFeedOnPop: returnsToPortraitSwipeFeedOnPop,
+                initialPortraitDetailResumeTime: initialPortraitDetailResumeTime))
         _hidesSystemChrome = State(initialValue: portraitFeed != nil)
         _isPortraitFeedTopToolbarActive = State(initialValue: portraitFeed != nil)
         _isPortraitFeedDarkChromeActive = State(initialValue: portraitFeed != nil)
@@ -1574,6 +1567,46 @@ struct VideoDetailView: View {
     }
     private var resolvedSeedVideo: VideoItem {
         dependencies.libraryStore.enrichedVideoWithLocalPGCIdentity(seedVideo)
+    }
+    @ViewBuilder
+    private func loadedContentView(for viewModel: VideoDetailViewModel, resolvedSeed: VideoItem) -> some View {
+        VideoDetailViewContentResolver(
+            seedVideo: resolvedSeed, runtimeSettings: holder.runtimeSettings, viewModel: viewModel,
+            isPortraitFeedActive: isPortraitFeedTopToolbarActive,
+            baseContentColorScheme: appContentColorScheme ?? inheritedColorScheme,
+            selectedContentTab: $presentationState.selectedContentTab,
+            sheetRoute: $presentationState.sheetRoute, pendingCommentAnchor: $pendingCommentAnchor,
+            hidesSystemChrome: $hidesSystemChrome,
+            hidesBottomToolbarForInlineOverlay: $hidesBottomToolbarForInlineOverlay,
+            usesAdaptiveStatusBarStyle: $usesAdaptiveStatusBarStyle,
+            isPortraitFeedDarkChromeActive: $isPortraitFeedDarkChromeActive,
+            isShowingDanmakuSettings: $presentationState.isShowingDanmakuSettings,
+            isShowingFavoriteFolders: $presentationState.isShowingFavoriteFolders,
+            isShowingCoinPicker: $presentationState.isShowingCoinPicker,
+            isShowingNetworkDiagnostics: $presentationState.isShowingNetworkDiagnostics,
+            commentComposerRequestID: commentComposerRequestID,
+            danmakuComposerRequestID: danmakuComposerRequestID, onNavigateBack: popOneVideoLevel,
+            onReturnToOrigin: returnToVideoOrigin)
+            .modifier(
+                PortraitFeedTopToolbarModifier(
+                    model: viewModel.portraitFeedTopToolbarModel,
+                    interactionStore: viewModel.interactionRenderStore)
+            )
+            .onReceive(viewModel.portraitFeedTopToolbarModel.$isPortraitFeedActive.removeDuplicates()) { active in
+                if isPortraitFeedTopToolbarActive != active {
+                    isPortraitFeedTopToolbarActive = active
+                }
+            }
+            .onReceive(
+                viewModel.portraitFeedTopToolbarModel.$isSwipeFeedMode
+                    .combineLatest(viewModel.portraitFeedTopToolbarModel.$isVisible)
+                    .map { $0 && $1 }
+                    .removeDuplicates()
+            ) { visible in
+                if isPortraitSwipeFeedBottomBarVisible != visible {
+                    isPortraitSwipeFeedBottomBarVisible = visible
+                }
+            }
     }
     var body: some View {
         let resolvedSeed = resolvedSeedVideo
@@ -1606,99 +1639,66 @@ struct VideoDetailView: View {
                     clearPerformanceTestCache(bvid: resolvedSeed.bvid, mediaURLs: mediaURLs)
                 })
         ) {
-            PlaybackDetailLoadedStatePage(holder.viewModel, performanceContext: .video(resolvedSeed)) { viewModel in
-                VideoDetailViewContentResolver(
-                    seedVideo: resolvedSeed, runtimeSettings: runtimeSettings, viewModel: viewModel,
-                    isPortraitFeedActive: isPortraitFeedTopToolbarActive,
-                    baseContentColorScheme: appContentColorScheme ?? inheritedColorScheme,
-                    selectedContentTab: $presentationState.selectedContentTab,
-                    sheetRoute: $presentationState.sheetRoute, pendingCommentAnchor: $pendingCommentAnchor,
-                    hidesSystemChrome: $hidesSystemChrome,
-                    hidesBottomToolbarForInlineOverlay: $hidesBottomToolbarForInlineOverlay,
-                    usesAdaptiveStatusBarStyle: $usesAdaptiveStatusBarStyle,
-                    isPausedCollapsedToolbarVisible: $isPausedCollapsedToolbarVisible,
-                    isPortraitFeedDarkChromeActive: $isPortraitFeedDarkChromeActive,
-                    isShowingDanmakuSettings: $presentationState.isShowingDanmakuSettings,
-                    isShowingFavoriteFolders: $presentationState.isShowingFavoriteFolders,
-                    isShowingCoinPicker: $presentationState.isShowingCoinPicker,
-                    isShowingNetworkDiagnostics: $presentationState.isShowingNetworkDiagnostics,
-                    collapsedHeaderBridge: collapsedHeaderBridge, commentComposerRequestID: commentComposerRequestID,
-                    danmakuComposerRequestID: danmakuComposerRequestID, onNavigateBack: popOneVideoLevel,
-                    onReturnToOrigin: returnToVideoOrigin)
-                    .modifier(
-                        PortraitFeedTopToolbarModifier(
-                            model: viewModel.portraitFeedTopToolbarModel,
-                            interactionStore: viewModel.interactionRenderStore)
-                    )
-                    .onReceive(viewModel.portraitFeedTopToolbarModel.$isPortraitFeedActive.removeDuplicates()) { active in
-                        if isPortraitFeedTopToolbarActive != active {
-                            isPortraitFeedTopToolbarActive = active
+            Group {
+                if holder.startedWithPrecreatedViewModel, let viewModel = holder.viewModel {
+                    loadedContentView(for: viewModel, resolvedSeed: resolvedSeed)
+                        .onAppear {
+                            configureInitial()
+                            PlaybackDetailPerformanceMonitor.shared.mark(
+                                .loadedContentAppeared, context: .video(resolvedSeed))
                         }
-                    }
-                    .onReceive(
-                        viewModel.portraitFeedTopToolbarModel.$isSwipeFeedMode
-                            .combineLatest(viewModel.portraitFeedTopToolbarModel.$isVisible)
-                            .map { $0 && $1 }
-                            .removeDuplicates()
-                    ) { visible in
-                        if isPortraitSwipeFeedBottomBarVisible != visible {
-                            isPortraitSwipeFeedBottomBarVisible = visible
-                        }
-                    }
-            } initialContent: {
-                if portraitFeed != nil {
-                    PortraitFeedInitialContent(video: resolvedSeed).onAppear { configureInitial() }
                 } else {
-                    let prefersBlack = VideoDetailInitialPlaybackCoverPolicy.prefersBlack(
-                        isPhone: UIDevice.current.userInterfaceIdiom == .phone,
-                        autoplay: dependencies.libraryStore.videoDetailAutoplayEnabled,
-                        hasStableBVID: resolvedSeed.bvid.hasPrefix("BV"),
-                        isPGC: resolvedSeed.usesPGCPlaceholderPresentation, isPortraitFeed: false,
-                        hasRetainedSession: InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed)
-                            || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed))
-                    let hasPrecreatedRoute = startupRouteMeasurement.map {
-                        PrecreatedVideoDetailRouteStore.shared.unclaimedRouteID == $0.routeID
-                    } ?? false
-                    VideoDetailInitialContent(
-                        seedVideo: resolvedSeed, selectedContentTab: $presentationState.selectedContentTab,
-                        runtimeSettings: runtimeSettings.snapshot,
-                        portraitVideoDefaultStandardAspectEnabled: runtimeSettings.isBound
-                            ? runtimeSettings.portraitVideoDefaultStandardAspectEnabled
-                            : dependencies.libraryStore.videoDetailPortraitDefaultStandardAspectEnabled,
-                        prefersBlackInitialPlayback: prefersBlack,
-                        isLightweightPrecreatedTransition: VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(
-                            hasPrecreatedRoute: hasPrecreatedRoute,
-                            prefersBlackInitialPlayback: prefersBlack,
-                            isPortraitFeed: false)
-                    ).environment(
-                        \.videoDetailStandardHorizontalInset, dependencies.libraryStore.standardPageHorizontalInset
-                    ).environment(
-                        \.videoCoverAspectRatio, dependencies.libraryStore.videoCoverAspectRatio
-                    ).environment(
-                        \.videoDetailActionButtonStyle, dependencies.libraryStore.videoDetailActionButtonStyle
-                    )
-                    .environment(\.showsVideoDetailActionCounts, runtimeSettings.showsActionCounts)
-                    .ignoresSafeArea(.container, edges: .trailing)
-                    .playbackUnderTransparentNavigationBar(usesTransparentNavigationBar).onAppear { configureInitial() }
+                    PlaybackDetailLoadedStatePage(holder.viewModel, performanceContext: .video(resolvedSeed)) { viewModel in
+                        loadedContentView(for: viewModel, resolvedSeed: resolvedSeed)
+                    } initialContent: {
+                        if portraitFeed != nil {
+                            PortraitFeedInitialContent(video: resolvedSeed).onAppear { configureInitial() }
+                        } else {
+                            let prefersBlack = VideoDetailInitialPlaybackCoverPolicy.prefersBlack(
+                                isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+                                autoplay: dependencies.libraryStore.videoDetailAutoplayEnabled,
+                                hasStableBVID: resolvedSeed.bvid.hasPrefix("BV"),
+                                isPGC: resolvedSeed.usesPGCPlaceholderPresentation, isPortraitFeed: false,
+                                hasRetainedSession: InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed)
+                                    || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed))
+                            let hasPrecreatedRoute = startupRouteMeasurement.map {
+                                PrecreatedVideoDetailRouteStore.shared.unclaimedRouteID == $0.routeID
+                            } ?? false
+                            VideoDetailInitialContent(
+                                seedVideo: resolvedSeed, selectedContentTab: $presentationState.selectedContentTab,
+                                runtimeSettings: holder.runtimeSettings.snapshot,
+                                portraitVideoDefaultStandardAspectEnabled: holder.runtimeSettings.isBound
+                                    ? holder.runtimeSettings.portraitVideoDefaultStandardAspectEnabled
+                                    : dependencies.libraryStore.videoDetailPortraitDefaultStandardAspectEnabled,
+                                prefersBlackInitialPlayback: prefersBlack,
+                                isLightweightPrecreatedTransition: VideoDetailInitialPushOptimizationPolicy.shouldUseLightweightInitialPlaceholder(
+                                    hasPrecreatedRoute: hasPrecreatedRoute,
+                                    prefersBlackInitialPlayback: prefersBlack,
+                                    isPortraitFeed: false)
+                            ).environment(
+                                \.videoDetailStandardHorizontalInset, dependencies.libraryStore.standardPageHorizontalInset
+                            ).environment(
+                                \.videoCoverAspectRatio, dependencies.libraryStore.videoCoverAspectRatio
+                            ).environment(
+                                \.videoDetailActionButtonStyle, dependencies.libraryStore.videoDetailActionButtonStyle
+                            )
+                            .environment(\.showsVideoDetailActionCounts, holder.runtimeSettings.showsActionCounts)
+                            .ignoresSafeArea(.container, edges: .trailing)
+                            .playbackUnderTransparentNavigationBar(usesTransparentNavigationBar).onAppear { configureInitial() }
+                        }
+                    }
                 }
             }.environment(\.videoDetailHasOuterBottomBar, true).modifier(
                 VideoDetailBottomToolbarModifier(
                     isHidden: hidesSystemChrome || hidesBottomToolbarForInlineOverlay,
                     preservesExternalBottomBar: isPortraitSwipeFeedBottomBarVisible,
-                    isPausedCollapsedToolbarVisible: false, selection: $presentationState.selectedContentTab,
+                    selection: $presentationState.selectedContentTab,
                     onOpenCommentComposer: { commentComposerRequestID += 1 },
                     onOpenDanmakuComposer: { danmakuComposerRequestID += 1 },
-                    hidesVerticalRailDanmakuButton: runtimeSettings.isBound
-                        ? runtimeSettings.hidesDuoVerticalRailDanmakuButton
+                    hidesVerticalRailDanmakuButton: holder.runtimeSettings.isBound
+                        ? holder.runtimeSettings.hidesDuoVerticalRailDanmakuButton
                         : dependencies.libraryStore.hidesDuoVerticalRailDanmakuButton,
-                    collapsedToolbarTitleStore: holder.viewModel?.descriptionRenderStore,
-                    collapsedToolbarFallbackTitle: seedVideo.title,
-                    collapsedToolbarPlaybackClock: holder.viewModel?.stablePlayerViewModel?.playbackClock,
-                    onResumeFromCollapsedToolbar: { collapsedHeaderBridge.onResumePlayback?() },
-                    onExpandFromCollapsedToolbar: { collapsedHeaderBridge.onExpandPausedPlayer?() },
                     returnToPortraitSwipeFeedAction: portraitReturnAction)
-            ).environment(\.navigationHistoryBackAction, popOneVideoLevel).environment(
-                \.navigationHistoryReturnToOriginAction, returnToVideoOrigin
             ).environment(\.markRelatedVideoNavigation) { video in
                 #if DEBUG
                     if let cid = video.cid { PlayerMetricsLog.markRelatedCandidateClicked(bvid: video.bvid, cid: cid) }
@@ -1736,9 +1736,11 @@ struct VideoDetailView: View {
             adaptiveEnabled: true) == .twoColumnSplit
     }
     private func configureInitial() {
+        guard !hasConfiguredInitial else { return }
+        hasConfiguredInitial = true
         let signpostState = PlayerMetricsLog.beginSignpostedInterval("VideoDetailConfigureInitial")
         defer { PlayerMetricsLog.endSignpostedInterval("VideoDetailConfigureInitial", signpostState) }
-        runtimeSettings.bind(dependencies.libraryStore)
+        holder.runtimeSettings.bind(dependencies.libraryStore)
         if !hasAppliedInitialDefaultTab {
             hasAppliedInitialDefaultTab = true
             let resolvedTab = VideoDetailViewPresentationState.resolveInitialContentTab(

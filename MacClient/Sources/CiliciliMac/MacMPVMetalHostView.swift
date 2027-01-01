@@ -124,6 +124,35 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     func cancelRaw(id: UUID) {
         observationLock.withLock { if rawObservation?.state.ticket.id == id { rawObservation = nil } }
     }
+    #if DEBUG
+    func debugRawObservationTicket() -> MacRawDrawableObservation.Ticket? {
+        observationLock.withLock { rawObservation?.state.ticket }
+    }
+    func debugCheckoutQualifiedOwnerID() -> UUID? {
+        observationLock.withLock { qualifiedObservation?.0 ?? prearmedQualifiedID }
+    }
+    @discardableResult
+    func debugDeliverQualifiedPresentation(checkoutOwnerID: UUID, presentedAt: Double, observedAt: Double) -> Bool {
+        guard presentedAt.isFinite, presentedAt > 0 else { return false }
+        let qualified: (UUID, @Sendable (UUID, Double, Double) -> Void)? = observationLock.withLock {
+            guard let current = self.qualifiedObservation,
+                  current.0 == checkoutOwnerID,
+                  StartupDrawableQualification.acceptsDrawable(
+                      presentedAt: presentedAt,
+                      armedAt: current.1,
+                      observedAt: observedAt)
+            else { return nil }
+            self.qualifiedObservation = nil
+            if self.prearmedQualifiedID == checkoutOwnerID { self.prearmedQualifiedID = nil }
+            return (current.0, current.2)
+        }
+        if let (id, callback) = qualified {
+            callback(id, presentedAt, observedAt)
+            return true
+        }
+        return false
+    }
+    #endif
     func cancelQualified(){
         observationLock.withLock{prearmedQualifiedID=nil;qualifiedObservation=nil;rawObservation=nil}
     }

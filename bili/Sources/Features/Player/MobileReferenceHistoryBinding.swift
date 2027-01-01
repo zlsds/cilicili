@@ -115,9 +115,12 @@ import Foundation
         var savedLocal=false
         if let duration, duration.isFinite, duration > 0 {
             savedLocal = local.saveProgress(bvid: movie.bvid, cid: cid, playbackID: mediaID,
-                                   elapsed: time, duration: duration, scope: owner.scope)
+                                   elapsed: time, duration: duration, scope: owner.scope, immediate: closing)
         }
-        if closing && !savedLocal{return}
+        if closing && !savedLocal {
+            local.flushPendingWrites()
+            return
+        }
         let report = SharedPlaybackHistoryReport(aid: movie.aid, cid: cid, progress: time,
             duration: duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }, bvid: movie.bvid,
             pgcSeasonID: movie.pgcSeasonID, pgcEpisodeID: movie.pgcEpisodeID)

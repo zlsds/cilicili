@@ -450,12 +450,18 @@ nonisolated enum MacPlaybackDiagLogger {
     private static let maximumFileBytes = 2 * 1024 * 1024
     private static let retainedFileBytes = 1024 * 1024
     private static let trimCheckByteInterval = 64 * 1024
-    private static let envOptIn: Bool? = {
-        switch ProcessInfo.processInfo.environment["CILICILI_MAC_PLAYBACK_DIAG"]?.lowercased() {
+    private static func parseEnvFlag(_ value: String?) -> Bool? {
+        switch value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "1", "true", "yes": return true
         case "0", "false", "no": return false
         default: return nil
         }
+    }
+    private static let envOptIn: Bool? = {
+        let env = ProcessInfo.processInfo.environment
+        if let primary = parseEnvFlag(env["CILICILI_MAC_PLAYBACK_DIAG"]) { return primary }
+        if let legacy = parseEnvFlag(env["CILI_MAC_DIAG_LOG"]) { return legacy }
+        return nil
     }()
     private static let enabledCache: OSAllocatedUnfairLock<Bool> = {
         let initial = computeEnabled()

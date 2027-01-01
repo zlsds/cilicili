@@ -265,6 +265,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
     @StateObject private var loader = CachedRemoteImageLoader()
     @StateObject private var sourceAnchor = ZoomySourceAnchor()
     @State private var isViewerPresented = false
+    @State private var hasMountedPresenter = false
     @State private var isSourceContentHidden = false
     @State private var reportedImageIdentifier: ObjectIdentifier?
     @State private var viewerLoadTask: Task<Void, Never>?
@@ -348,7 +349,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                 onViewerPresentationChange?(false)
                 if loader.image == nil { loader.reset() }
             }.background {
-                if isViewerPresented {
+                if hasMountedPresenter {
                     ZoomyImageViewerPresenter(
                         isPresented: $isViewerPresented, initialImage: displayedImage, url: viewerURL ?? url,
                         items: resolvedViewerItems, initialItemID: resolvedViewerItemID, viewerGroup: viewerGroup,
@@ -356,6 +357,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                         sourceCornerRadius: cornerRadius, sourceContentMode: contentMode.uiViewContentMode,
                         onDismissed: {
                             isSourceContentHidden = false
+                            hasMountedPresenter = false
                             if viewerGroup?.activeItemID != nil { viewerGroup?.activeItemID = nil }
                             onViewerPresentationChange?(false)
                         }
@@ -423,6 +425,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
         onViewerPresentationChange?(true)
         viewerGroup?.activeItemID = resolvedViewerItemID
         isSourceContentHidden = true
+        hasMountedPresenter = true
         isViewerPresented = true
     }
     private func registerWithViewerGroup() {
@@ -467,10 +470,35 @@ private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
             from: controller, binding: $isPresented)
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
+    static func dismantleUIViewController(_ uiViewController: PresenterViewController, coordinator: Coordinator) {
+        coordinator.cleanupOnDismantle()
+    }
     final class PresenterViewController: UIViewController {}
     final class Coordinator {
         private weak var presentedController: UIViewController?
+        private weak var presenterController: UIViewController?
+        private weak var activeViewerGroup: ZoomyImagePreviewGroup?
         private var transitionDelegate: ZoomyImageViewerTransitioningDelegate?
+        private var deferredPresentTask: Task<Void, Never>?
+        private var lastOnDismissed: (() -> Void)?
+        @MainActor func cleanupOnDismantle() {
+            deferredPresentTask?.cancel()
+            deferredPresentTask = nil
+            let viewerGroup = activeViewerGroup
+            let onDismissed = lastOnDismissed
+            activeViewerGroup = nil
+            lastOnDismissed = nil
+            if let presentedController {
+                self.presentedController = nil
+                presentedController.dismiss(animated: false) { [weak self] in
+                    viewerGroup?.releaseViewerImages()
+                    self?.transitionDelegate = nil
+                    onDismissed?()
+                }
+            } else {
+                transitionDelegate = nil
+            }
+        }
         @MainActor func update(
             isPresented: Bool, initialImage: UIImage?, url: URL?, items: [ZoomyImagePreviewItem], initialItemID: String,
             viewerGroup: ZoomyImagePreviewGroup?, targetPixelSize: Int, sourceAnchor: ZoomySourceAnchor,
@@ -478,6 +506,9 @@ private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
             liquidGlassStylePreference: AppLiquidGlassStylePreference, onDismissed: @escaping () -> Void,
             from presenter: UIViewController, binding: Binding<Bool>
         ) {
+            presenterController = presenter
+            activeViewerGroup = viewerGroup
+            lastOnDismissed = onDismissed
             if isPresented {
                 if presentedController != nil {
                     transitionDelegate?.sourceAnchor = sourceAnchor
@@ -485,6 +516,35 @@ private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
                     transitionDelegate?.sourceContentMode = sourceContentMode
                     return
                 }
+                if presenter.view.window == nil {
+                    guard deferredPresentTask == nil else { return }
+                    deferredPresentTask = Task { @MainActor [weak self, weak presenter] in
+                        for _ in 0..<10 {
+                            await Task.yield()
+                            guard let self, !Task.isCancelled, let presenter else { return }
+                            guard binding.wrappedValue, self.presentedController == nil else {
+                                self.deferredPresentTask = nil
+                                return
+                            }
+                            if presenter.view.window != nil {
+                                self.deferredPresentTask = nil
+                                self.update(
+                                    isPresented: true, initialImage: initialImage, url: url, items: items,
+                                    initialItemID: initialItemID, viewerGroup: viewerGroup,
+                                    targetPixelSize: targetPixelSize, sourceAnchor: sourceAnchor,
+                                    sourceCornerRadius: sourceCornerRadius, sourceContentMode: sourceContentMode,
+                                    liquidGlassStylePreference: liquidGlassStylePreference, onDismissed: onDismissed,
+                                    from: presenter, binding: binding)
+                                return
+                            }
+                            try? await Task.sleep(nanoseconds: 16_000_000)
+                        }
+                        self?.deferredPresentTask = nil
+                    }
+                    return
+                }
+                deferredPresentTask?.cancel()
+                deferredPresentTask = nil
                 let resolvedItems =
                     items.isEmpty
                     ? [ZoomyImagePreviewItem(id: initialItemID, thumbnailURL: url, fallbackURL: url, viewerURL: url)]
@@ -521,12 +581,18 @@ private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
                 presentedController = hosting
                 transitionDelegate = delegate
                 presenter.present(hosting, animated: !UIAccessibility.isReduceMotionEnabled)
-            } else if let presentedController {
-                self.presentedController = nil
-                presentedController.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
-                    viewerGroup?.releaseViewerImages()
-                    self?.transitionDelegate = nil
-                    onDismissed()
+            } else {
+                deferredPresentTask?.cancel()
+                deferredPresentTask = nil
+                if let presentedController {
+                    self.presentedController = nil
+                    presentedController.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in
+                        viewerGroup?.releaseViewerImages()
+                        self?.transitionDelegate = nil
+                        onDismissed()
+                    }
+                } else {
+                    transitionDelegate = nil
                 }
             }
         }

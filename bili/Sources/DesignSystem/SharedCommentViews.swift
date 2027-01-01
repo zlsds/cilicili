@@ -982,12 +982,17 @@ enum MacPublicImageStore {
         decodedCache.removeAllObjects()
         cache.removeAllCachedResponses()
     }
-    private static func decodedCacheKey(url: URL, limit: Int) -> NSString {
-        "\(url.absoluteString)|\(limit)" as NSString
+    private static func decodedCacheKey(url: URL, limit: Int, strictPublicAvatar: Bool = false) -> NSString {
+        "\(url.absoluteString)|\(limit)|\(strictPublicAvatar ? 1 : 0)" as NSString
     }
-    static func cachedImage(at url: URL?, limit: Int) -> CGImage? {
-        guard let url else { return nil }
-        return decodedCache.object(forKey: decodedCacheKey(url: url, limit: limit))
+    static func cachedImage(at url: URL?, limit: Int, strictPublicAvatar: Bool = false) -> CGImage? {
+        guard let url, url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
+            return nil
+        }
+        if strictPublicAvatar, !SharedBiliImageTransport.isEligibleAvatarURL(url) {
+            return nil
+        }
+        return decodedCache.object(forKey: decodedCacheKey(url: url, limit: limit, strictPublicAvatar: strictPublicAvatar))
     }
     private static func bitmapByteCost(_ image: CGImage) -> Int {
         max(1, image.bytesPerRow * image.height)
@@ -997,11 +1002,11 @@ enum MacPublicImageStore {
             throw URLError(.unsupportedURL)
         }
         if strictPublicAvatar,!SharedBiliImageTransport.isEligibleAvatarURL(url){throw URLError(.unsupportedURL)}
-        let cacheKey = decodedCacheKey(url: url, limit: limit)
+        let cacheKey = decodedCacheKey(url: url, limit: limit, strictPublicAvatar: strictPublicAvatar)
         if let cached = decodedCache.object(forKey: cacheKey) {
             return cached
         }
-        let coalescingKey = "\(cacheKey)|\(strictPublicAvatar ? 1 : 0)"
+        let coalescingKey = cacheKey as String
         let decoded = try await inFlight.run(key: coalescingKey) {
             let (data, response) = try await session.data(
                 from: url,
@@ -1073,8 +1078,8 @@ struct MacPublicMediaImage<Content: View>: View {
     private struct Key:Hashable{let url,fallback:URL?;let limit:Int;let strict:Bool}
     var body:some View{
         let key=Key(url:url,fallback:fallback,limit:pixelLimit,strict:strictPublicAvatar)
-        let syncCached: CGImage? = MacPublicImageStore.cachedImage(at: url, limit: pixelLimit)
-            ?? MacPublicImageStore.cachedImage(at: fallback, limit: pixelLimit)
+        let syncCached: CGImage? = MacPublicImageStore.cachedImage(at: url, limit: pixelLimit, strictPublicAvatar: strictPublicAvatar)
+            ?? MacPublicImageStore.cachedImage(at: fallback, limit: pixelLimit, strictPublicAvatar: strictPublicAvatar)
         let activePhase: AsyncImagePhase = {
             if let syncCached { return .success(Image(decorative: syncCached, scale: 1)) }
             return presentedKey == key ? phase : .empty

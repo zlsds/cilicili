@@ -150,7 +150,6 @@ enum PlaybackNetworkDiagnosticFormat {
     nonisolated static let shortPrefixProbeHostRowTitle = "当前 Host 短前缀探测历史"
     nonisolated static let shortPrefixProbeNoticeText =
         "来自 PlaybackURLPreferenceScores 的 512KB/256KB（视频）及 128KB（音频）短前缀 Range 探测与历史记录，并非 MPV 长流真实播放；仅作候选排序参考。"
-    nonisolated static let liveRouteHealthRowTitle = "当前 Host 实时播放健康"
     nonisolated static let historicalHLSBridgeSectionTitle = "历史 HLSBridge 线路"
     nonisolated static let historicalHLSBridgeNoticeText = "来自 HLSSourceScores-v2 历史记录，不代表当前 MPV 实时长流状态。"
     nonisolated static let historicalEntryStalenessThreshold: TimeInterval = 30 * 60

@@ -996,6 +996,19 @@ enum PlayerMetricsLog {
         defer { endSignpostedInterval(name, state) }
         return try await operation()
     }
+    private nonisolated static let releaseTerminalDiagnosticBudget = OSAllocatedUnfairLock(initialState: 0)
+    private nonisolated static let maximumReleaseTerminalDiagnosticLinesPerLaunch = 64
+    private nonisolated static let bundleBuildVersion: String = {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "-"
+    }()
+    private nonisolated static func consumeReleaseTerminalDiagnosticBudget() -> Bool {
+        releaseTerminalDiagnosticBudget.withLock { count in
+            guard count < maximumReleaseTerminalDiagnosticLinesPerLaunch else { return false }
+            count += 1
+            return true
+        }
+    }
     @MainActor static func record(
         _ event: PlayerPerformanceEvent.Kind, metricsID: String, title: String? = nil, message: String? = nil) {
         #if DEBUG
@@ -1017,26 +1030,49 @@ enum PlayerMetricsLog {
                 startupTraceOrder.removeAll { $0 == metricsID }
             }
         #endif
-        guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else { return }
+        let fileLoggingEnabled = PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled
+        let allowReleaseTerminalWrite = !fileLoggingEnabled
+            && event == .failed
+            && consumeReleaseTerminalDiagnosticBudget()
+        guard fileLoggingEnabled || allowReleaseTerminalWrite else { return }
         let safeTitle = title.map {
             PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(shortTitle($0))
         }
         let safeMetricsID = metricsID.contains("://")
             ? PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(metricsID) : metricsID
         var diagnosticFields = [
-            "event=\(event.title)", "metricsID=\(safeMetricsID)", safeTitle.map { "title=\($0)" },
-            safeEnrichedMessage.map { "message=\($0)" }, ]
+            "event=\(event.title)",
+            allowReleaseTerminalWrite ? "build=\(bundleBuildVersion)" : nil,
+            "metricsID=\(safeMetricsID)",
+            safeTitle.map { "title=\($0)" },
+            safeEnrichedMessage.map { "message=\($0)" },
+        ]
         #if DEBUG
             diagnosticFields.insert(traceField, at: 2)
         #endif
-        diagnosticRedacted(diagnosticFields.compactMap { $0 }.joined(separator: " "))
+        diagnosticRedacted(
+            diagnosticFields.compactMap { $0 }.joined(separator: " "),
+            allowReleaseTerminalWrite: allowReleaseTerminalWrite)
+    }
+    nonisolated static func recordReleaseTerminalDiagnostic(event: String, metricsID: String, message: String) {
+        guard !PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled,
+              consumeReleaseTerminalDiagnosticBudget()
+        else { return }
+        let safeMetricsID = metricsID.contains("://")
+            ? PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(metricsID) : metricsID
+        let safeMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
+        let summary = "event=\(event) build=\(bundleBuildVersion) metricsID=\(safeMetricsID) message=\(safeMessage)"
+        diagnosticRedacted(summary, allowReleaseTerminalWrite: true)
     }
     nonisolated static func diagnostic(_ message: String) {
         guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else { return }
         diagnosticRedacted(PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message))
     }
-    nonisolated private static func diagnosticRedacted(_ alreadyRedactedMessage: String) {
-        guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else { return }
+    nonisolated private static func diagnosticRedacted(
+        _ alreadyRedactedMessage: String,
+        allowReleaseTerminalWrite: Bool = false
+    ) {
+        guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled || allowReleaseTerminalWrite else { return }
         let line = "\(PlayerDiagnosticsTimestampFormatter.iso8601UTCString()) \(alreadyRedactedMessage)"
         PlayerDiagnosticsFileWriter.shared.enqueueCoalesced(line)
     }

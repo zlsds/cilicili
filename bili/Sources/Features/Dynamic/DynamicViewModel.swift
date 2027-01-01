@@ -954,6 +954,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
     private(set) var followingListStore: DynamicFollowingListStore?
     private(set) var selectionState = DynamicFeedSelectionCoordinatorState()
     private var followingEntriesCancellable: AnyCancellable?
+    private var activeModelPrefetchCancellable: AnyCancellable?
     private var viewModels: [DynamicFeedQuery: DynamicViewModel] = [:]
     private var recentHostMIDs: [Int] = []
     private var recentPagerHostMIDs: [Int] = []
@@ -1006,6 +1007,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         activeAPI = api
         activeLibraryStore = libraryStore
         activeSessionStore = sessionStore
+        activeModelPrefetchCancellable = nil
         viewModel = nil
         viewModels.values.forEach { $0.invalidateAccount() }
         viewModels.removeAll()
@@ -1144,5 +1146,14 @@ private struct DynamicImageLookaheadRequest: Equatable {
     private func observe(_ viewModel: DynamicViewModel) {
         viewModels[viewModel.query] = viewModel
         self.viewModel = viewModel
+        activeModelPrefetchCancellable = Publishers.CombineLatest(
+            viewModel.$state.map { $0 == .loaded }.removeDuplicates(),
+            viewModel.$isRefreshing.removeDuplicates()
+        )
+        .dropFirst()
+        .sink { [weak self, weak viewModel] _, _ in
+            guard let self, let viewModel else { return }
+            self.scheduleAdjacentAuthorPrefetchIfEligible(for: viewModel)
+        }
     }
 }

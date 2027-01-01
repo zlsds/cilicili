@@ -248,7 +248,7 @@ extension BiliAPIClient: SearchAPIProviding {}
     func selectScope(_ scope: SearchScope, animation: Animation? = nil) async {
         guard selectedScope != scope else { return }
         if let animation { withAnimation(animation) { selectedScope = scope } } else { selectedScope = scope }
-        if !lastKeyword.isEmpty { await search(lastKeyword, preservesExistingResults: true) }
+        if !lastKeyword.isEmpty { await search(lastKeyword, preservesExistingResults: false) }
     }
     func selectOrder(_ order: SearchSortOrder) async {
         guard selectedOrder != order else { return }
@@ -315,7 +315,11 @@ extension BiliAPIClient: SearchAPIProviding {}
             hasMore = !fetched.isEmpty
             state = .loaded
         } catch is CancellationError { if generation == searchGeneration { state = .idle } } catch {
-            if generation == searchGeneration { state = .failed(error.localizedDescription) }
+            if generation == searchGeneration {
+                updateResults([])
+                hasMore = false
+                state = .failed(error.localizedDescription)
+            }
         }
     }
     private func fetchResults(keyword: String, page: Int, scope: SearchScope, order: SearchSortOrder) async throws
@@ -410,11 +414,15 @@ extension BiliAPIClient: SearchAPIProviding {}
 @MainActor final class SearchViewModelHolder: ObservableObject {
     @Published var viewModel: SearchViewModel?
     private var scopeCancellable: AnyCancellable?
+    private var queryCancellable: AnyCancellable?
     func configure(api: BiliAPIClient) {
         guard viewModel == nil else { return }
         let viewModel = SearchViewModel(api: api)
         self.viewModel = viewModel
         scopeCancellable = viewModel.$selectedScope.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        queryCancellable = viewModel.$query.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.objectWillChange.send()
         }
     }

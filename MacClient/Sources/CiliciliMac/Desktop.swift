@@ -5775,9 +5775,9 @@ nonisolated struct MacRelatedReturnStack {
         player.seek(to:CMTime(seconds:min(end,max(0,now+delta)),preferredTimescale:600))
 #endif
     }
-    private static let diagLogEnabled: Bool = {
-        ProcessInfo.processInfo.environment["CILI_MAC_DIAG_LOG"] == "1"
-    }()
+    private static var diagLogEnabled: Bool {
+        MacPlaybackDiagLogger.isEnabled
+    }
 
     func readControls(includeDiagnostics:Bool=false){
 #if canImport(Libmpv)
@@ -5832,7 +5832,7 @@ nonisolated struct MacRelatedReturnStack {
             }
             if snapshot != self.playbackDiagnostics {self.playbackDiagnostics=snapshot}
             let now=CACurrentMediaTime()
-            if wantsDiagLog, now-self.lastDiagLogClock>=1.0 {
+            if wantsDiagLog, MacPlaybackDiagLogger.isEnabled, now-self.lastDiagLogClock>=1.0 {
                 self.lastDiagLogClock=now
                 let variant=self.activePlan?.variant
                 var payload:[String:Any]=[
@@ -7480,10 +7480,22 @@ private struct MovieCover:View {
     }
     private var thumbnailURL: URL? {
         guard let url, url.query == nil,
-              let host = url.host?.lowercased(), host.contains("hdslb.com")
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = components.host?.lowercased(),
+              host == "hdslb.com" || host.hasSuffix(".hdslb.com"),
+              !components.path.isEmpty
         else { return url }
-        let base = url.absoluteString.biliImageBaseURL()
-        return URL(string: "\(base)@640w_360h_1c.webp") ?? url
+        let path = components.path
+        let lastSlash = path.lastIndex(of: "/") ?? path.startIndex
+        let basePath: String
+        if let suffixStart = path[lastSlash...].firstIndex(of: "@") {
+            basePath = String(path[..<suffixStart])
+        } else {
+            basePath = path
+        }
+        guard !basePath.isEmpty, !basePath.hasSuffix("/") else { return url }
+        components.path = "\(basePath)@640w_360h_1c.webp"
+        return components.url ?? url
     }
     var body:some View{
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)

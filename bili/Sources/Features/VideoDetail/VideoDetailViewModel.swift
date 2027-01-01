@@ -178,7 +178,33 @@ extension UIApplication {
 
 @MainActor final class VideoDetailViewModelHolder: ObservableObject {
     @Published var viewModel: VideoDetailViewModel?
+    let runtimeSettings = VideoDetailRuntimeSettingsStore()
+    let startedWithPrecreatedViewModel: Bool
     private var cleanupPlayback: (@Sendable () -> Void)?
+    init(
+        claimingPrecreatedRouteID routeID: UUID? = nil,
+        seedVideoCID: Int? = nil,
+        returnsToPortraitSwipeFeedOnPop: Bool = false,
+        initialPortraitDetailResumeTime: TimeInterval? = nil
+    ) {
+        if let routeID,
+           let precreated = PrecreatedVideoDetailRouteStore.shared.claim(routeID: routeID),
+           !precreated.isPlaybackInvalidatedForNavigation
+        {
+            precreated.returnsToPortraitSwipeFeedOnPop = returnsToPortraitSwipeFeedOnPop
+            if let initialPortraitDetailResumeTime, initialPortraitDetailResumeTime > 0.25 {
+                precreated.pendingPlaybackHistoryResumeTime = initialPortraitDetailResumeTime
+                precreated.pendingPlaybackHistoryResumeCID = seedVideoCID
+            }
+            runtimeSettings.bind(precreated.libraryStore)
+            viewModel = precreated
+            startedWithPrecreatedViewModel = true
+            VideoDetailPlaybackLocator.currentViewModel = precreated
+            cleanupPlayback = VideoDetailViewModelHolderCleanupActions(viewModel: precreated).makeCleanupPlayback()
+        } else {
+            startedWithPrecreatedViewModel = false
+        }
+    }
     func configure(
         seedVideo: VideoItem, api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore,
         sponsorBlockService: SponsorBlockService,
@@ -188,6 +214,7 @@ extension UIApplication {
         initialPortraitDetailResumeTime: TimeInterval? = nil,
         startupRouteMeasurement:StartupRouteMeasurementReceipt?=nil
     ) {
+        runtimeSettings.bind(libraryStore)
         guard viewModel == nil else { return }
         if let routeID = startupRouteMeasurement?.routeID,
            let precreated = PrecreatedVideoDetailRouteStore.shared.claim(routeID: routeID),

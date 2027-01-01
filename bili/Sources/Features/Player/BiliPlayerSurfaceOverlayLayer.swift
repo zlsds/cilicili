@@ -540,7 +540,8 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                 PlayerSeekPreviewOverlayHost(
                     seekPreviewModel: seekPreviewModel,
                     isFullscreen: state.isFullscreenActive || state.presentation == .fullScreen,
-                    bottomClearance: max(0, state.contentInsets.bottom) + state.controlsBottomLift + 42,
+                    bottomInset: max(0, state.contentInsets.bottom),
+                    controlsBottomLift: state.controlsBottomLift,
                     chapterTimeline: chapterTimeline,
                     transition: overlayTransition
                 ).zIndex(6)
@@ -724,9 +725,35 @@ private struct PlayerSpeedBoostOverlayHost: View {
 private struct PlayerSeekPreviewOverlayHost: View {
     @ObservedObject var seekPreviewModel: PlayerSeekPreviewModel
     let isFullscreen: Bool
-    let bottomClearance: CGFloat
+    let bottomInset: CGFloat
+    let controlsBottomLift: CGFloat
     let chapterTimeline: VideoChapterTimeline?
     let transition: AnyTransition
+
+    static func inlineBottomClearance(
+        containerSize: CGSize,
+        activeScrubSource: PlayerScrubInteractionSource?,
+        bottomInset: CGFloat,
+        controlsBottomLift: CGFloat
+    ) -> CGFloat {
+        let baseBottom = max(0, bottomInset) + controlsBottomLift
+        if activeScrubSource == .pinnedProgress {
+            // Clear the flush-bottom idle hairline bar (22pt hit height / 21pt dragging halo) by 12pt.
+            return baseBottom + PlayerBottomEdgeIdleProgressBar.hitHeight + 12
+        }
+        // In progress-only scrubbing, the transport button row stays mounted at opacity 0
+        // (1184) to avoid rebuilding Liquid Glass layers. Clear the full bottom-edge stack:
+        // edge inset + button row height + stack spacing + 28pt progress row + 4pt breathing room
+        // (= 11.5pt clear gap above the 13pt expanded scrubber track).
+        let edgeInset: CGFloat = bottomInset > 0 ? 2 : 6
+        let controlHeight = PlayerNativeControlMetrics.adaptive(
+            for: containerSize, isFullscreen: false, isLandscapeFullscreen: false, isLive: false
+        ).controlHeight
+        let stackSpacing: CGFloat = 8
+        let progressSectionHeight = PlayerNativeProgressSlider.bottomEdgeLayoutHeight
+        let gapAboveProgressSection: CGFloat = 4
+        return baseBottom + edgeInset + controlHeight + stackSpacing + progressSectionHeight + gapAboveProgressSection
+    }
 
     var body: some View {
         if let presentation = seekPreviewModel.presentation {
@@ -748,6 +775,11 @@ private struct PlayerSeekPreviewOverlayHost: View {
                 .transition(transition)
             } else {
                 GeometryReader { proxy in
+                    let bottomClearance = Self.inlineBottomClearance(
+                        containerSize: proxy.size,
+                        activeScrubSource: seekPreviewModel.scrubState.activeSource,
+                        bottomInset: bottomInset,
+                        controlsBottomLift: controlsBottomLift)
                     let placement = PlayerSeekPreviewLayoutGeometry.resolve(
                         containerWidth: proxy.size.width,
                         progress: presentation.progress,
@@ -755,12 +787,21 @@ private struct PlayerSeekPreviewOverlayHost: View {
                         aspectRatio: presentation.imageAspectRatio,
                         bottomClearance: bottomClearance)
                     let leadingInset = max(0, placement.centerX - placement.cardWidth / 2)
-                    PlayerSeekPreviewOverlay(
-                        presentation: presentation,
-                        isCompactNonFullscreen: true,
-                        chapterTitle: chapterTitle)
+                    // Clamp vertically so short inline players or tall chapter+hint cards never clip off the top.
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0).layoutPriority(-2)
+                        PlayerSeekPreviewOverlay(
+                            presentation: presentation,
+                            isCompactNonFullscreen: true,
+                            chapterTitle: chapterTitle)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutPriority(1)
+                        Color.clear
+                            .frame(minHeight: 0, idealHeight: placement.bottomOffset, maxHeight: placement.bottomOffset)
+                            .layoutPriority(0)
+                    }
+                    .padding(.top, 6)
                     .padding(.leading, leadingInset)
-                    .padding(.bottom, placement.bottomOffset)
                     .frame(width: proxy.size.width, height: proxy.size.height, alignment: .bottomLeading)
                 }
                 .transition(transition)
@@ -818,17 +859,13 @@ private struct PlayerOfflineNoticeHostModifier: ViewModifier {
             .onReceive(NotificationCenter.default.publisher(for: .biliPlaybackConnectivityDidChange)) { _ in
                 updateConnectivityState()
             }
-            .overlay {
+            .overlayPreferenceValue(PlayerProgressBoundsPreferenceKey.self) { progressBounds in
                 if isPresented && networkUnavailable {
-                    Color.clear
-                        .overlayPreferenceValue(PlayerProgressBoundsPreferenceKey.self) { progressBounds in
-                            GeometryReader { proxy in
-                                let bottomPadding = progressBounds.map { max(8, proxy.size.height - proxy[$0].minY + 8) }
-                                    ?? (bottomInset + PlayerBottomEdgeIdleProgressBar.idleTrackHeight + 10)
-                                PlayerOfflineNoticeOverlay(isBuffering: isBuffering, bottomPadding: bottomPadding)
-                            }.allowsHitTesting(false)
-                        }
-                        .allowsHitTesting(false)
+                    GeometryReader { proxy in
+                        let bottomPadding = progressBounds.map { max(8, proxy.size.height - proxy[$0].minY + 8) }
+                            ?? (bottomInset + PlayerBottomEdgeIdleProgressBar.idleTrackHeight + 10)
+                        PlayerOfflineNoticeOverlay(isBuffering: isBuffering, bottomPadding: bottomPadding)
+                    }.allowsHitTesting(false)
                 }
             }
     }
