@@ -116,6 +116,9 @@ struct ZoomyThumbnailImageView: UIViewRepresentable {
     let contentMode: UIView.ContentMode
     let contentAlignment: ZoomyImageContentAlignment
     var sourceAnchor: ZoomySourceAnchor? = nil
+    var animatedFileURL: URL? = nil
+    var animatedMaxPixelSize: Int = AnimatedImageAutoplayPolicy.normalInlineMaxPixelSize
+    var isAnimationActive: Bool = false
     func makeUIView(context _: Context) -> ZoomyThumbnailUIImageView {
         let imageView = ZoomyThumbnailUIImageView()
         imageView.backgroundColor = .clear
@@ -138,9 +141,14 @@ struct ZoomyThumbnailImageView: UIViewRepresentable {
         imageView.displayContentMode = contentMode
         imageView.contentAlignment = contentAlignment
         imageView.layer.cornerRadius = cornerRadius
+        imageView.configureStreamingAnimation(
+            fileURL: animatedFileURL, maxPixelSize: animatedMaxPixelSize, isActive: isAnimationActive)
         if let sourceAnchor, sourceAnchor.view !== imageView {
             sourceAnchor.view = imageView
         }
+    }
+    static func dismantleUIView(_ imageView: ZoomyThumbnailUIImageView, coordinator _: ()) {
+        imageView.stopStreamingAnimation()
     }
 }
 
@@ -155,10 +163,24 @@ final class ZoomyThumbnailUIImageView: UIView {
         return view
     }()
 
+    private let leaseID = UUID()
+    private var animatedFileURL: URL?
+    private var animatedMaxPixelSize: Int = AnimatedImageAutoplayPolicy.normalInlineMaxPixelSize
+    private var wantsAnimation = false
+    private var hasLease = false
+    private var animatedDecoder: StreamingAnimatedImageDecoder?
+    private var animationTask: Task<Void, Never>?
+    private var animationFrameIndex = 0
+    private var animationFrameDelay: TimeInterval = AnimatedImageFrameTiming.defaultDelay
+
     var image: UIImage? {
         didSet {
             guard image !== oldValue else { return }
-            imageView.image = image
+            if animationTask == nil {
+                imageView.image = image
+            } else if imageView.image == nil {
+                imageView.image = image
+            }
             updateImageViewLayout()
         }
     }
@@ -193,13 +215,95 @@ final class ZoomyThumbnailUIImageView: UIView {
         updateImageViewLayout()
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            stopPlaybackAndReleaseLease()
+        } else {
+            updatePlaybackState()
+        }
+    }
+
+    func configureStreamingAnimation(fileURL: URL?, maxPixelSize: Int, isActive: Bool) {
+        if animatedFileURL != fileURL || animatedMaxPixelSize != max(maxPixelSize, 1) {
+            stopPlaybackAndReleaseLease()
+            animatedFileURL = fileURL
+            animatedMaxPixelSize = max(maxPixelSize, 1)
+            animatedDecoder = fileURL.map {
+                StreamingAnimatedImageDecoder(fileURL: $0, maxPixelSize: self.animatedMaxPixelSize)
+            }
+            animationFrameIndex = 0
+            animationFrameDelay = AnimatedImageFrameTiming.defaultDelay
+            if fileURL == nil {
+                imageView.image = image
+            }
+        }
+        wantsAnimation = isActive && fileURL != nil
+        updatePlaybackState()
+    }
+
+    func stopStreamingAnimation() {
+        wantsAnimation = false
+        stopPlaybackAndReleaseLease()
+        animatedDecoder = nil
+        animatedFileURL = nil
+        animationFrameIndex = 0
+    }
+
+    private func updatePlaybackState() {
+        guard wantsAnimation, window != nil, let decoder = animatedDecoder else {
+            stopPlaybackAndReleaseLease()
+            return
+        }
+        if !hasLease {
+            hasLease = AnimatedImagePlaybackCoordinator.shared.acquire(id: leaseID) { [weak self] in
+                self?.hasLease = false
+                self?.animationTask?.cancel()
+                self?.animationTask = nil
+            }
+        }
+        guard hasLease, animationTask == nil else { return }
+        animationTask = Task { [weak self] in
+            let total = await decoder.frameCount()
+            guard total > 1, !Task.isCancelled else { return }
+            while !Task.isCancelled {
+                guard let self, self.window != nil else { return }
+                if RemoteImageLoadSuppressionGate.isFastScrollingNow {
+                    do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                    continue
+                }
+                let delay = self.animationFrameDelay
+                let deadline = ContinuousClock.now + .seconds(delay)
+                let nextIndex = (self.animationFrameIndex + 1) % total
+                guard let decoded = await decoder.decodeFrame(at: nextIndex), !Task.isCancelled else { return }
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                guard !Task.isCancelled, self.window != nil else { return }
+                self.imageView.image = UIImage(cgImage: decoded.image, scale: 1, orientation: .up)
+                self.animationFrameIndex = nextIndex
+                self.animationFrameDelay = decoded.delay
+            }
+        }
+    }
+
+    private func stopPlaybackAndReleaseLease() {
+        animationTask?.cancel()
+        animationTask = nil
+        if hasLease {
+            AnimatedImagePlaybackCoordinator.shared.release(id: leaseID)
+            hasLease = false
+        }
+    }
+
     private func updateImageViewLayout() {
-        guard let image, image.size.width > 0, image.size.height > 0, bounds.width > 0, bounds.height > 0 else {
+        let activeImage = image ?? imageView.image
+        guard let activeImage, activeImage.size.width > 0, activeImage.size.height > 0,
+              bounds.width > 0, bounds.height > 0
+        else {
             imageView.frame = bounds
             return
         }
-        let widthScale = bounds.width / image.size.width
-        let heightScale = bounds.height / image.size.height
+        let widthScale = bounds.width / activeImage.size.width
+        let heightScale = bounds.height / activeImage.size.height
         let scale: CGFloat
         switch displayContentMode {
         case .scaleAspectFit:
@@ -213,7 +317,7 @@ final class ZoomyThumbnailUIImageView: UIView {
             imageView.frame = bounds
             return
         }
-        let scaledSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let scaledSize = CGSize(width: activeImage.size.width * scale, height: activeImage.size.height * scale)
         let originY = contentAlignment == .center ? bounds.midY - scaledSize.height / 2 : bounds.minY
         imageView.frame = CGRect(
             origin: CGPoint(x: bounds.midX - scaledSize.width / 2, y: originY),
@@ -262,8 +366,10 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
     let onImageLoaded: ((UIImage) -> Void)?
     let onViewerPresentationChange: ((Bool) -> Void)?
     @ViewBuilder let placeholder: (RemoteImageLoadingPhase) -> Placeholder
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var loader = CachedRemoteImageLoader()
     @StateObject private var sourceAnchor = ZoomySourceAnchor()
+    @State private var animatedAsset: RemoteImageAnimatedAsset?
     @State private var isViewerPresented = false
     @State private var hasMountedPresenter = false
     @State private var isSourceContentHidden = false
@@ -310,11 +416,29 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
     var body: some View {
         let cacheIdentity =
             [url, fallbackURL].compactMap { $0?.absoluteString }.joined(separator: "|") + "|\(targetPixelSize ?? 0)"
-        let displayedImage = currentDisplayImage
+        let displayedImage = animatedAsset?.image ?? currentDisplayImage
         let shouldHide = viewerGroup?.isItemHidden(resolvedViewerItemID) ?? isSourceContentHidden
         let items = resolvedViewerItems
         let currentIndex = items.firstIndex(where: { $0.id == resolvedViewerItemID })
         let currentItem = currentIndex.map { items[$0] } ?? items.first
+        let isGIFCandidate = currentItem?.isAnimatedGIF == true
+            || [url, fallbackURL, viewerURL].compactMap { $0 }.contains {
+                SharedBiliImageTransport.isGIFURLPath($0.absoluteString)
+            }
+        let isConstrained = AnimatedImageAutoplayPolicy.isCurrentlyConstrained
+        let streamingFileURL: URL? = {
+            guard isGIFCandidate, !reduceMotion, let asset = animatedAsset, asset.canAutoplay,
+                  let fileURL = asset.fileURL
+            else { return nil }
+            let meta = AnimatedImageMetadata(
+                frameCount: asset.frameCount,
+                width: Int(asset.sourcePixelSize?.width ?? asset.image.size.width),
+                height: Int(asset.sourcePixelSize?.height ?? asset.image.size.height))
+            return AnimatedImageAutoplayPolicy.allowsInlineAutoplay(metadata: meta, isConstrained: isConstrained)
+                ? fileURL : nil
+        }()
+        let streamingMaxPixelSize = AnimatedImageAutoplayPolicy.inlineMaxPixelSize(
+            requested: targetPixelSize, isConstrained: isConstrained)
         let isFailedLoad: Bool = {
             if case .failed = loader.phase, displayedImage == nil { return true }
             return false
@@ -324,7 +448,10 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
             ZStack {
                 ZoomyThumbnailImageView(
                     image: displayedImage, cornerRadius: cornerRadius, contentMode: contentMode.uiViewContentMode,
-                    contentAlignment: contentAlignment, sourceAnchor: sourceAnchor
+                    contentAlignment: contentAlignment, sourceAnchor: sourceAnchor,
+                    animatedFileURL: streamingFileURL,
+                    animatedMaxPixelSize: streamingMaxPixelSize,
+                    isAnimationActive: streamingFileURL != nil && !shouldHide && !isViewerPresented
                 ).frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
                 if displayedImage == nil {
                     placeholder(loader.phase).frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
@@ -333,7 +460,28 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                 nil, value: shouldHide
             ).contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }.buttonStyle(.plain).task(id: cacheIdentity) {
+            animatedAsset = nil
             registerWithViewerGroup()
+            if isGIFCandidate {
+                let candidateURLs = [viewerURL, url, fallbackURL].compactMap { $0 }.removingDuplicates()
+                var loadedAsset: RemoteImageAnimatedAsset?
+                for candidate in candidateURLs {
+                    guard !Task.isCancelled else { return }
+                    if let asset = await RemoteImageCache.shared.loadAnimatedAsset(
+                        url: candidate, scale: 1, targetPixelSize: targetPixelSize, priority: .visible)
+                    {
+                        loadedAsset = asset
+                        break
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                if let loadedAsset {
+                    animatedAsset = loadedAsset
+                    viewerGroup?.setImage(loadedAsset.image, for: resolvedViewerItemID)
+                    onImageLoaded?(loadedAsset.image)
+                    return
+                }
+            }
             await loader.load(
                 url: url, fallbackURL: fallbackURL, scale: 1, targetPixelSize: targetPixelSize,
                 displayCachePolicy: .transient)
@@ -343,6 +491,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                 loader.cancel()
                 viewerLoadTask?.cancel()
                 viewerLoadTask = nil
+                animatedAsset = nil
                 viewerGroup?.unregister(anchor: sourceAnchor, itemID: resolvedViewerItemID)
                 isSourceContentHidden = false
                 if isViewerPresented { viewerGroup?.activeItemID = nil }

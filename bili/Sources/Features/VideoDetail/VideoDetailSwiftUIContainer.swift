@@ -560,7 +560,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private(set) var pausedContentCoverState = VideoDetailPausedContentCoverState()
     private(set) var isStatusBarCoveredBySheet = false
     private(set) var isPausedCollapsedToolbarVisible = false
-    private(set) var collapsedNavigationBarHeight: CGFloat = VideoDetailShellLayout.pausedCollapsedBarHeight
+    @Published private(set) var collapsedNavigationBarHeight: CGFloat = VideoDetailShellLayout.pausedCollapsedBarHeight
     private var pausedPlayerHeight: CGFloat?
     private(set) var playerFrame = CGRect.zero
     private(set) var contentFrame = CGRect.zero
@@ -569,6 +569,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private(set) var inlineSheetHeightFraction: CGFloat = 0.94
     private(set) var stackedBelowPlayerSheetMaxHeight: CGFloat?
     private(set) var videoSheetContext: AppVideoSheetContext = .defaultCompact
+    private(set) var commentPopupGeometrySnapshot = VideoDetailCommentPopupGeometrySnapshot.empty
     private var lastHorizontalSizeClass: UserInterfaceSizeClass?
     private var hasActiveInlineOverlay = false
     private var lastAdaptiveMode: VideoDetailAdaptiveMode = .compactStacked
@@ -576,6 +577,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private var lastUsesDuoFoldedHorizontalBounds = false
     private var lastHidesBottomToolbarForInlineOverlay = false
     var onSplitContentGeometryChange: ((CGRect, Bool, CGFloat, CGFloat?, AppVideoSheetContext) -> Void)?
+    var onCommentPopupGeometryChange: ((VideoDetailCommentPopupGeometrySnapshot) -> Void)?
     var onInlineOverlayBottomToolbarHiddenChange: ((Bool) -> Void)?
     var onStatusBarCoveredBySheetChange: ((Bool) -> Void)?
     var onPausedCollapsedToolbarVisibilityChange: ((Bool) -> Void)?
@@ -705,8 +707,51 @@ struct VideoRotationFrameReportFloatingWindow: View {
         let player = activePlayerViewModel ?? surfacePlayerViewModel
         player?.playFromUserInteraction()
         if !contentState.sheetDriver.isAnimating, contentState.sheetDriver.outerOffset > 0.5 {
-            contentState.sheetDriver.animate(to: 0, duration: 0.24)
+            let targetPausedOffset = resolvedResumeIntermediatePausedOffsetForCurrentState()
+            contentState.sheetDriver.animate(to: targetPausedOffset, duration: 0.24)
         }
+    }
+    private func resolvedResumeIntermediatePausedOffsetForCurrentState() -> CGFloat {
+        let currentPausedConfig = contentState.sheetDriver.configuration
+        guard currentPausedConfig.isCompactStacked, currentPausedConfig.isPausedCoverMode,
+            currentPausedConfig.maxTravel > 0.5
+        else { return 0 }
+        let willCollapseWhilePlaying = VideoDetailShellLayout.supportsInteractiveCollapse(
+            videoAspectRatio: videoAspectRatio, isPlaybackActive: true)
+        guard willCollapseWhilePlaying else { return 0 }
+        let bounds = compactStageBoundsSize
+        let expanded = bounds.width > 0 ? expandedPlayerHeight(bounds: bounds) : playerFrame.height
+        let minimum = bounds.width > 0 ? minimumPlayerHeight(forWidth: bounds.width) : expanded
+        let playingConfig = makeCompactSheetConfig(
+            resting: expanded, minimum: minimum, width: bounds.width, isPausedCoverMode: false, isCompact: true)
+        let activeOffset = max(
+            scrollOffsets[activeContentTab] ?? interactiveScrollOffsets[activeContentTab] ?? lastScrollOffset, 0)
+        let targetPlayingOffset = resolvedResumeTargetPlayingOffset(
+            playingConfig: playingConfig, bounds: bounds, expanded: expanded, activeOffset: activeOffset,
+            previousPausedHeight: pausedPlayerHeight, consumeInitialPortraitCollapse: false)
+        let targetPlayingHeight = playingConfig.sheetTopY(forOuterOffset: targetPlayingOffset)
+        return min(max(currentPausedConfig.restingTopY - targetPlayingHeight, 0), currentPausedConfig.maxTravel)
+    }
+    private func resolvedResumeTargetPlayingOffset(
+        playingConfig: VideoDetailContentSheetConfiguration, bounds: CGSize, expanded: CGFloat,
+        activeOffset: CGFloat, previousPausedHeight: CGFloat?, consumeInitialPortraitCollapse: Bool
+    ) -> CGFloat {
+        if activeOffset > 0.5 {
+            if consumeInitialPortraitCollapse, playingConfig.maxTravel > 0.5 {
+                needsInitialPortraitStandardAspectCollapse = false
+            }
+            return playingConfig.maxTravel
+        }
+        if needsInitialPortraitStandardAspectCollapse, prefersPortraitStandardAspectByDefault {
+            if consumeInitialPortraitCollapse, bounds.width > 0, playingConfig.maxTravel > 0.5 {
+                needsInitialPortraitStandardAspectCollapse = false
+            }
+            return playingConfig.maxTravel
+        }
+        if let previousPausedHeight, previousPausedHeight > 0, bounds.width > 0 {
+            return min(max(expanded - previousPausedHeight, 0), playingConfig.maxTravel)
+        }
+        return 0
     }
     func expandPausedPlayerFromCollapsedHeader() { contentState.sheetDriver.animate(to: 0, duration: 0.24) }
     func setSecondaryContentMounted(_ mounted: Bool) {
@@ -834,7 +879,14 @@ struct VideoRotationFrameReportFloatingWindow: View {
         let appliesPendingInitialPortraitCollapse =
             targetMode == .compactStacked && !isFullscreenLayoutActive
             && needsInitialPortraitStandardAspectCollapse && prefersPortraitStandardAspectByDefault
-        if targetMode == .compactStacked {
+        if targetMode == .compactStacked, contentState.sheetDriver.isAnimating,
+            contentState.sheetDriver.configuration.isPausedCoverMode,
+            contentState.sheetDriver.configuration.restingTopY > 0.5
+        {
+            // Hold playerFrame at the paused sheet's restingTopY while a paused-cover resume spring is in flight
+            // so vertical videos never shrink prematurely and expose a black void above the animating sheet.
+            effectivePlayerHeight = contentState.sheetDriver.configuration.restingTopY
+        } else if targetMode == .compactStacked {
             if isPlaybackActiveSnapshot {
                 if isInteractiveScrollCollapseActive {
                     let resolvedOffset: CGFloat
@@ -992,6 +1044,22 @@ struct VideoRotationFrameReportFloatingWindow: View {
             onSplitContentGeometryChange?(
                 nextInlineFrame, nextInlineActive, nextInlineHeightFraction,
                 nextStackedBelowPlayerHeight, nextVideoSheetContext)
+        }
+        let nextPopupSnapshot = VideoDetailCommentPopupGeometrySnapshot(
+            containerSize: CGSize(width: containerWidth, height: containerHeight),
+            adaptiveMode: layout.adaptiveMode,
+            usesFullscreenLayout: effectiveSheetUsesFullscreen,
+            playerFrame: layout.playerFrame,
+            contentFrame: layout.contentFrame,
+            topSafeAreaInset: max(rootSafeAreaInsets.top, 0),
+            bottomSafeAreaInset: max(rootSafeAreaInsets.bottom, 0),
+            videoAspectRatio: videoAspectRatio,
+            collapsedBarHeight: collapsedNavigationBarHeight,
+            liveCommentsTopY: nil
+        )
+        if commentPopupGeometrySnapshot != nextPopupSnapshot {
+            commentPopupGeometrySnapshot = nextPopupSnapshot
+            onCommentPopupGeometryChange?(nextPopupSnapshot)
         }
         lastAdaptiveMode = layout.adaptiveMode
         lastUsesFullscreenLayout = layout.usesFullscreenLayout
@@ -1398,6 +1466,10 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 splitContentFrame, isTwoColumnSplitActive, inlineSheetHeightFraction,
                 nextStackedHeight, nextContext)
         }
+        if abs(commentPopupGeometrySnapshot.videoAspectRatio - videoAspectRatio) > 0.001 {
+            commentPopupGeometrySnapshot.videoAspectRatio = videoAspectRatio
+            onCommentPopupGeometryChange?(commentPopupGeometrySnapshot)
+        }
     }
     private func bindPlaybackState(to player: PlayerStateViewModel?) {
         playbackStateCancellables.removeAll()
@@ -1454,7 +1526,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             self?.handleSheetOuterOffsetChange(outerOffset, configuration: config)
         }
         contentState.sheetDriver.onInteractionSettled = { [weak self] outerOffset, config in
-            self?.commitPausedToolbarStateIfNeeded(outerOffset: outerOffset, configuration: config)
+            self?.handleSheetInteractionSettled(outerOffset: outerOffset, configuration: config)
         }
     }
     private func updateStatusBarCoveredBySheet(_ isCovered: Bool) {
@@ -1506,12 +1578,36 @@ struct VideoRotationFrameReportFloatingWindow: View {
             if needsInitialPortraitStandardAspectCollapse, contentState.sheetDriver.isActivelyTransitioning {
                 needsInitialPortraitStandardAspectCollapse = false
             }
+            if contentState.sheetDriver.isActivelyTransitioning {
+                // 120Hz interactive drag/spring: VideoDetailShellSurfaceHost drives playerClipContainerView
+                // and GPU surfaceHostView transform synchronously on the same frame as outerScrollView.
+                // Defer SwiftUI body re-evaluation & MoltenVK swapchain resize to onInteractionSettled.
+                interactiveScrollOffsets[activeContentTab] = max(0, outerOffset)
+                return
+            }
             let bounds = compactStageBoundsSize
             let previousHeight = interactivePlayerHeight(forOffset: interactiveScrollOffset, bounds: bounds)
             let nextHeight = interactivePlayerHeight(forOffset: outerOffset, bounds: bounds)
             setInteractiveScrollOffset(
                 outerOffset, for: activeContentTab, updatesLayout: abs(previousHeight - nextHeight) > 0.5)
         }
+    }
+    private func handleSheetInteractionSettled(
+        outerOffset: CGFloat, configuration: VideoDetailContentSheetConfiguration
+    ) {
+        if configuration.isPausedCoverMode {
+            commitPausedToolbarStateIfNeeded(outerOffset: outerOffset, configuration: configuration)
+            return
+        }
+        guard configuration.isCompactStacked, isInteractiveScrollCollapseActive,
+            !rotationCoordinator.isTransitioning, !rotationCoordinator.layoutLandscape,
+            !rotationCoordinator.isPortraitFullscreen
+        else { return }
+        let bounds = compactStageBoundsSize
+        let previousHeight = interactivePlayerHeight(forOffset: interactiveScrollOffset, bounds: bounds)
+        let nextHeight = interactivePlayerHeight(forOffset: outerOffset, bounds: bounds)
+        setInteractiveScrollOffset(
+            outerOffset, for: activeContentTab, updatesLayout: abs(previousHeight - nextHeight) > 0.5)
     }
     private func commitPausedToolbarStateIfNeeded(
         outerOffset: CGFloat, configuration: VideoDetailContentSheetConfiguration
@@ -1628,14 +1724,25 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if wasInteractive { lastScrollOffset = interactiveScrollOffset }
         let isCompact = lastAdaptiveMode == .compactStacked && !lastUsesFullscreenLayout && !isFullscreenStageActive
         if !isActive {
+            let currentSheetConfig = contentState.sheetDriver.configuration
+            let livePlayingOffset = contentState.sheetDriver.outerOffset
+            let liveInteractiveHeight: CGFloat? =
+                (isCompact && wasInteractive && currentSheetConfig.isCompactStacked
+                    && !currentSheetConfig.isPausedCoverMode && currentSheetConfig.maxTravel > 0.5)
+                ? contentState.sheetDriver.sheetTopY : nil
             contentState.sheetDriver.cancelActiveAnimation(applyPendingConfiguration: false)
+            if liveInteractiveHeight != nil {
+                setInteractiveScrollOffset(livePlayingOffset, for: activeContentTab, updatesLayout: true)
+            }
             updateStatusBarCoveredBySheet(false)
             updatePausedCollapsedToolbarVisible(false)
             if isCompact {
                 let maxExpanded =
                     compactStageBoundsSize.width > 0
                     ? expandedPlayerHeight(bounds: compactStageBoundsSize) : playerFrame.height
-                if playerFrame.height > 0 {
+                if let liveInteractiveHeight, liveInteractiveHeight > 0 {
+                    pausedPlayerHeight = maxExpanded > 0 ? min(liveInteractiveHeight, maxExpanded) : liveInteractiveHeight
+                } else if playerFrame.height > 0 {
                     pausedPlayerHeight = maxExpanded > 0 ? min(playerFrame.height, maxExpanded) : playerFrame.height
                 } else if let currentPlayerHeight {
                     pausedPlayerHeight = maxExpanded > 0 ? min(currentPlayerHeight, maxExpanded) : currentPlayerHeight
@@ -1671,31 +1778,36 @@ struct VideoRotationFrameReportFloatingWindow: View {
             resting: expanded, minimum: minimum, width: bounds.width, isPausedCoverMode: false, isCompact: isCompact)
         let targetPlayingOuterOffset: CGFloat
         if isCompact, isInteractiveScrollCollapseActive {
-            if activeOffset > 0.5 {
-                targetPlayingOuterOffset = playingConfig.maxTravel
-                if playingConfig.maxTravel > 0.5 { needsInitialPortraitStandardAspectCollapse = false }
-            } else if needsInitialPortraitStandardAspectCollapse, prefersPortraitStandardAspectByDefault {
-                targetPlayingOuterOffset = playingConfig.maxTravel
-                if bounds.width > 0, playingConfig.maxTravel > 0.5 {
-                    needsInitialPortraitStandardAspectCollapse = false
-                }
-            } else if let previousPausedHeight, previousPausedHeight > 0, bounds.width > 0 {
-                targetPlayingOuterOffset = min(max(expanded - previousPausedHeight, 0), playingConfig.maxTravel)
-            } else {
-                targetPlayingOuterOffset = 0
-            }
+            targetPlayingOuterOffset = resolvedResumeTargetPlayingOffset(
+                playingConfig: playingConfig, bounds: bounds, expanded: expanded, activeOffset: activeOffset,
+                previousPausedHeight: previousPausedHeight, consumeInitialPortraitCollapse: true)
         } else {
             targetPlayingOuterOffset = 0
         }
-        if isCompact,
-            contentState.sheetDriver.enqueuePostAnimationConfiguration(
-                playingConfig, targetOuterOffset: targetPlayingOuterOffset)
-        {
+        let currentSheetConfig = contentState.sheetDriver.configuration
+        let targetPlayingHeight = playingConfig.sheetTopY(forOuterOffset: targetPlayingOuterOffset)
+        let intermediatePausedOffset: CGFloat =
+            currentSheetConfig.isPausedCoverMode
+            ? min(max(currentSheetConfig.restingTopY - targetPlayingHeight, 0), currentSheetConfig.maxTravel)
+            : 0
+        if isCompact, contentState.sheetDriver.isAnimating {
+            if currentSheetConfig.isPausedCoverMode,
+                let activeTarget = contentState.sheetDriver.activeSpringTargetOffset,
+                abs(activeTarget - intermediatePausedOffset) > 0.5
+            {
+                contentState.sheetDriver.animate(
+                    to: intermediatePausedOffset, nextConfiguration: playingConfig,
+                    nextConfigurationOffset: targetPlayingOuterOffset)
+            } else {
+                _ = contentState.sheetDriver.enqueuePostAnimationConfiguration(
+                    playingConfig, targetOuterOffset: targetPlayingOuterOffset)
+            }
         } else {
             contentState.sheetDriver.cancelActiveAnimation(applyPendingConfiguration: false)
             if previousCoverOffset > 0.5, isCompact {
                 contentState.sheetDriver.animate(
-                    to: 0, nextConfiguration: playingConfig, nextConfigurationOffset: targetPlayingOuterOffset)
+                    to: intermediatePausedOffset, nextConfiguration: playingConfig,
+                    nextConfigurationOffset: targetPlayingOuterOffset)
             } else {
                 contentState.sheetDriver.updateConfiguration(playingConfig, targetOuterOffset: targetPlayingOuterOffset)
             }
@@ -1705,7 +1817,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
             publishContentCoverUpdate(contentFrame: contentFrame, coverOffset: 0, visibleTopY: visibleTopY)
         #endif
         if isInteractiveScrollCollapseActive {
-            setInteractiveScrollOffset(targetPlayingOuterOffset, for: activeContentTab, updatesLayout: true)
+            if !contentState.sheetDriver.isAnimating {
+                setInteractiveScrollOffset(targetPlayingOuterOffset, for: activeContentTab, updatesLayout: true)
+            }
         } else {
             lastScrollOffset = activeOffset
         }
@@ -2154,7 +2268,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                             rotationCoordinator.isTransitioning || layout.usesFullscreenLayout
                         ).zIndex(3)
                     }
-                    let collapsedBarHeight = topSafeArea + VideoDetailShellLayout.pausedCollapsedBarHeight
+                    let collapsedBarHeight = topSafeArea + model.collapsedNavigationBarHeight
                     VideoDetailPausedCollapsedBarRepresentable(
                         sheetDriver: model.contentState.sheetDriver,
                         pageColorScheme: pageScheme,
@@ -2235,7 +2349,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private var lastSheetRouteID: UUID?
     private let splitColumnOverlay: VideoDetailSplitColumnOverlayController
     private let submitReply: (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void
+    private let submitReplyWithMetadata:
+        (
+            (DynamicCommentComposerTarget, String, [DynamicCommentImage]?, RichCommentSubmissionMetadata) async throws
+                -> Void
+        )?
     private let openVideoOwnerRoute: ((VideoOwner) -> Void)?
+    private let openAppURL: ((URL) -> Void)?
     private let onShowNetworkDiagnostics: () -> Void
     private let onShowFavoriteFolders: () -> Void
     private let onShowCoinPicker: () -> Void
@@ -2268,6 +2388,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 return self.runtimeSettings.swipeTabSwitchEnabled && !self.rotationCoordinator.isAnyFullscreen
                     && !self.contentModel.isTwoColumnSplitActive
                     && !self.hasActiveSplitColumnOverlay
+                    && !self.hasActiveCommentPopup
                     && !self.contentModel.contentState.suppressesInteractiveContentActions
                     && !self.contentModel.contentState.contentTapGuard.isSystemBackGestureActive
             }, currentTab: { [weak self] in self?.currentSelectedContentTab ?? .detail },
@@ -2279,6 +2400,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             }, onCommitTab: { [weak self] targetTab in self?.commitHorizontalTabSwipe(to: targetTab) })
     }()
     private var isSplitSheetContainerInstalled = false
+    private var isCommentPopupContainerInstalled = false
     private var lastReportedInlineOverlayActive = false
     private var didTraceFirstLayoutPass = false
     private lazy var splitSheetContainer: VideoDetailSplitColumnSheetContainerController = {
@@ -2289,15 +2411,40 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 if case .commentThread = self.sheetRoute.wrappedValue { self.sheetRoute.wrappedValue = nil }
             })
     }()
+    private lazy var commentPopupContainer: VideoDetailCommentPopupContainerController = {
+        let controller = VideoDetailCommentPopupContainerController(
+            viewModel: viewModel,
+            dependencies: dependencies,
+            splitColumnOverlay: splitColumnOverlay,
+            sheetDriver: contentModel.contentState.sheetDriver,
+            openVideoOwnerRoute: openVideoOwnerRoute,
+            openAppURL: openAppURL,
+            submitReply: submitReply,
+            submitReplyWithMetadata: submitReplyWithMetadata
+        )
+        controller.onDidDismiss = { [weak self] dismissedID in
+            self?.handleCommentPopupDidDismiss(dismissedID: dismissedID)
+        }
+        controller.onPopupVisibilityChange = { [weak self] _ in
+            self?.syncInlineOverlayVisibility()
+        }
+        return controller
+    }()
     init(
         initialVideo: VideoItem, viewModel: VideoDetailViewModel, runtimeSettings: VideoDetailRuntimeSettingsStore,
         dependencies: AppDependencies, rotationCoordinator: PlaybackRotationCoordinator,
-        openVideoOwnerRoute: ((VideoOwner) -> Void)?, selectedContentTab: Binding<VideoDetailContentTab>,
+        openVideoOwnerRoute: ((VideoOwner) -> Void)?, openAppURL: ((URL) -> Void)? = nil,
+        selectedContentTab: Binding<VideoDetailContentTab>,
         sheetRoute: Binding<VideoDetailSheetRoute?> = .constant(nil),
         splitColumnOverlay: VideoDetailSplitColumnOverlayController = VideoDetailSplitColumnOverlayController(),
         submitReply: @escaping (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void = {
             _, _, _ in
-        }, onShowNetworkDiagnostics: @escaping () -> Void, onShowFavoriteFolders: @escaping () -> Void,
+        },
+        submitReplyWithMetadata: (
+            (DynamicCommentComposerTarget, String, [DynamicCommentImage]?, RichCommentSubmissionMetadata) async throws
+                -> Void
+        )? = nil,
+        onShowNetworkDiagnostics: @escaping () -> Void, onShowFavoriteFolders: @escaping () -> Void,
         onShowCoinPicker: @escaping () -> Void, onOpenCommentComposer: @escaping (Comment?) -> Void,
         onOpenDanmakuComposer: @escaping () -> Void = {}, onShowDanmakuSettings: @escaping () -> Void,
         onPresentPlayerMoreControls: @escaping (PlayerStateViewModel, @escaping () -> Void) -> Void,
@@ -2318,7 +2465,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
         self.lastSheetRouteID = sheetRoute.wrappedValue?.id
         self.splitColumnOverlay = splitColumnOverlay
         self.submitReply = submitReply
+        self.submitReplyWithMetadata = submitReplyWithMetadata
         self.openVideoOwnerRoute = openVideoOwnerRoute
+        self.openAppURL = openAppURL
         self.onShowNetworkDiagnostics = onShowNetworkDiagnostics
         self.onShowFavoriteFolders = onShowFavoriteFolders
         self.onShowCoinPicker = onShowCoinPicker
@@ -2383,7 +2532,12 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     frame: frame, isSplitActive: isSplitActive, sheetHeightFraction: heightFraction)
             }
         }
+        contentModel.onCommentPopupGeometryChange = { [weak self] snapshot in
+            guard let self, self.isCommentPopupContainerInstalled else { return }
+            self.commentPopupContainer.updateGeometry(snapshot)
+        }
         syncSplitSheetCommentThread()
+        syncCommentPopupPresentation(animated: false)
         bindCompactOverlayVisibility()
         horizontalTabSwipeController.attach(to: view)
         runtimeSettings.$snapshot.map(\.swipeTabSwitchEnabled).removeDuplicates().receive(on: RunLoop.main).sink {
@@ -2606,6 +2760,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if isViewLoaded, hostingController.overrideUserInterfaceStyle != effectiveStyle {
             hostingController.overrideUserInterfaceStyle = effectiveStyle
         }
+        if isCommentPopupContainerInstalled {
+            commentPopupContainer.updatePageColorScheme(colorScheme)
+        }
         contentModel.contentState.sheetDriver.setPageColorScheme(colorScheme)
         guard contentModel.pageColorScheme != colorScheme else { return }
         if isViewLoaded {
@@ -2618,7 +2775,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     private func bindCompactOverlayVisibility() {
         splitColumnOverlay.$commentDialogSheet.receive(on: RunLoop.main).sink { [weak self] _ in
-            self?.syncInlineOverlayVisibility()
+            guard let self else { return }
+            self.syncCommentPopupPresentation(animated: true)
+            self.syncInlineOverlayVisibility()
         }.store(in: &cancellables)
         splitColumnOverlay.$hasActiveModalCommentComposer.receive(on: RunLoop.main).sink { [weak self] _ in
             self?.syncInlineOverlayVisibility()
@@ -2643,7 +2802,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             hasInstalledSplitInlineComposer: isSplitSheetContainerInstalled && splitSheetContainer.hasVisibleOverlay,
             hasActiveModalCommentComposer: splitColumnOverlay.hasActiveModalCommentComposer,
             hasCommentDialogSheet: splitColumnOverlay.commentDialogSheet != nil,
-            hasCommentThreadSheet: hasCommentThreadSheet)
+            hasCommentThreadSheet: hasCommentThreadSheet || hasActiveCommentPopup)
         guard isActive != lastReportedInlineOverlayActive else { return }
         lastReportedInlineOverlayActive = isActive
         contentModel.setHasActiveInlineOverlay(isActive)
@@ -2659,6 +2818,96 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         view.addSubview(splitSheetContainer.view)
         splitSheetContainer.didMove(toParent: self)
+        if isCommentPopupContainerInstalled {
+            view.bringSubviewToFront(commentPopupContainer.view)
+        }
+    }
+    private func ensureCommentPopupContainerInstalledIfNeeded() {
+        guard !isCommentPopupContainerInstalled else { return }
+        isCommentPopupContainerInstalled = true
+        addChild(commentPopupContainer)
+        commentPopupContainer.view.frame = view.bounds
+        commentPopupContainer.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(commentPopupContainer.view)
+        commentPopupContainer.didMove(toParent: self)
+        commentPopupContainer.updatePageColorScheme(contentModel.pageColorScheme)
+        commentPopupContainer.updateGeometry(contentModel.commentPopupGeometrySnapshot)
+    }
+    private func syncCommentPopupPresentation(animated: Bool) {
+        let activePresentation: VideoDetailCommentPopupPresentation?
+        if let dialog = splitColumnOverlay.commentDialogSheet {
+            activePresentation = .commentDialog(dialog)
+        } else if case .commentThread(let thread) = sheetRoute.wrappedValue {
+            activePresentation = .commentThread(thread)
+        } else {
+            activePresentation = nil
+        }
+        if let activePresentation {
+            ensureCommentPopupContainerInstalledIfNeeded()
+            commentPopupContainer.updateGeometry(contentModel.commentPopupGeometrySnapshot)
+            commentPopupContainer.updatePresentation(activePresentation, animated: animated)
+        } else if isCommentPopupContainerInstalled {
+            commentPopupContainer.updatePresentation(nil, animated: animated)
+        }
+    }
+    private func handleCommentPopupDidDismiss(dismissedID: UUID) {
+        if case .commentThread(let current) = sheetRoute.wrappedValue, current.id == dismissedID {
+            lastSheetRouteID = nil
+            sheetRoute.wrappedValue = nil
+            viewModel.clearDeepLinkCommentThreadAnchor()
+        }
+        if splitColumnOverlay.commentDialogSheet?.id == dismissedID {
+            splitColumnOverlay.commentDialogSheet = nil
+        }
+        if isSplitSheetContainerInstalled {
+            splitSheetContainer.updateCommentThreadPresentation(nil)
+        }
+        syncInlineOverlayVisibility()
+    }
+    func dismissCommentPopup(animated: Bool) {
+        if animated {
+            if isCommentPopupContainerInstalled, commentPopupContainer.hasActivePopup {
+                commentPopupContainer.dismiss(animated: true)
+                return
+            }
+        } else if isCommentPopupContainerInstalled {
+            commentPopupContainer.tearDownImmediately()
+        }
+        if case .commentThread = sheetRoute.wrappedValue {
+            lastSheetRouteID = nil
+            sheetRoute.wrappedValue = nil
+            viewModel.clearDeepLinkCommentThreadAnchor()
+        }
+        if splitColumnOverlay.commentDialogSheet != nil {
+            splitColumnOverlay.commentDialogSheet = nil
+        }
+        if isSplitSheetContainerInstalled {
+            splitSheetContainer.updateCommentThreadPresentation(nil)
+        }
+        syncInlineOverlayVisibility()
+    }
+    func tearDownCommentPopupImmediately() {
+        guard isCommentPopupContainerInstalled else { return }
+        commentPopupContainer.tearDownImmediately()
+    }
+    var hasActiveCommentPopup: Bool {
+        isCommentPopupContainerInstalled && commentPopupContainer.hasActivePopup
+    }
+    var isCommentPopupAtNestedDialogLevel: Bool {
+        isCommentPopupContainerInstalled && commentPopupContainer.isAtNestedDialogLevel
+    }
+    var commentPopupCardFrameInView: CGRect {
+        isCommentPopupContainerInstalled ? commentPopupContainer.popupCardFrameInContainerView : .zero
+    }
+    var commentPopupVerticalDismissPanGestureRecognizer: UIPanGestureRecognizer? {
+        isCommentPopupContainerInstalled ? commentPopupContainer.verticalDismissPanGestureRecognizer : nil
+    }
+    var hasBlockingOverlayForSystemBack: Bool {
+        (isSplitSheetContainerInstalled && splitSheetContainer.hasVisibleOverlay)
+            || splitColumnOverlay.selectionSheet != nil
+            || splitColumnOverlay.utilitySheet != nil
+            || splitColumnOverlay.inlineComposer != nil
+            || splitColumnOverlay.hasActiveModalCommentComposer
     }
     var hasActiveSplitColumnOverlay: Bool {
         (isSplitSheetContainerInstalled && splitSheetContainer.hasVisibleOverlay) || splitColumnOverlay.hasActiveOverlay
@@ -2688,6 +2937,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     func prepareForDismantle() {
         horizontalTabSwipeController.cancelActiveTransition()
+        tearDownCommentPopupImmediately()
         onDismissPlayerMoreControls()
         contentModel.setBackgroundRenderFreezeActive(false)
         playbackDiagnostics.markPageDisappeared()
@@ -2712,6 +2962,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if !isSwipeSync, contentModel.contentState.tabSwipeDriver.isTransitionActive {
             horizontalTabSwipeController.cancelActiveTransition()
         }
+        if selection != .comments, !contentModel.isTwoColumnSplitActive, hasActiveCommentPopup {
+            dismissCommentPopup(animated: false)
+        }
         contentModel.contentState.tabSwipeDriver.syncSteadyStateVisibility(selectedTab: selection)
         hostingController.rootView = makeRootView()
     }
@@ -2724,11 +2977,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     private func syncSplitSheetCommentThread() {
         if case .commentThread(let presentation) = sheetRoute.wrappedValue {
-            ensureSplitSheetContainerInstalledIfNeeded()
-            splitSheetContainer.updateCommentThreadPresentation(presentation)
+            if isSplitSheetContainerInstalled {
+                splitSheetContainer.updateCommentThreadPresentation(presentation)
+            }
         } else if isSplitSheetContainerInstalled {
             splitSheetContainer.updateCommentThreadPresentation(nil)
         }
+        syncCommentPopupPresentation(animated: true)
         syncInlineOverlayVisibility()
     }
     private func makeRootView() -> VideoDetailSwiftUIContainer {
@@ -2755,7 +3010,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             })
     }
     override var keyCommands: [UIKeyCommand]? {
-        let specs: [(input: String, title: String, action: Selector)] = [
+        var specs: [(input: String, title: String, action: Selector)] = [
             (" ", "播放/暂停", #selector(handleKeyboardTogglePlayPause)),
             (UIKeyCommand.inputLeftArrow, "快退 5 秒", #selector(handleKeyboardSeekBackward)),
             (UIKeyCommand.inputRightArrow, "快进 5 秒", #selector(handleKeyboardSeekForward)),
@@ -2763,11 +3018,18 @@ struct VideoRotationFrameReportFloatingWindow: View {
             ("m", "静音/取消静音", #selector(handleKeyboardToggleMute)),
             ("d", "显示/隐藏弹幕", #selector(handleKeyboardToggleDanmaku)),
         ]
+        if hasActiveCommentPopup {
+            specs.insert((UIKeyCommand.inputEscape, "关闭评论回复", #selector(handleKeyboardEscape)), at: 0)
+        }
         return specs.map { spec in
             let command = UIKeyCommand(title: spec.title, action: spec.action, input: spec.input)
             command.wantsPriorityOverSystemBehavior = false
             return command
         }
+    }
+    @objc private func handleKeyboardEscape() {
+        guard !Self.isTextInputFirstResponder(in: view.window), isCommentPopupContainerInstalled else { return }
+        _ = commentPopupContainer.handleEscapeAction()
     }
     private func canExecuteHardwareKeyboardShortcut() -> Bool {
         PlayerHardwareKeyboardPolicy.shouldHandleCommand(
@@ -2817,56 +3079,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             else { return }
             rotationDiagnosticsAccessibilityView.accessibilityValue = value
         #endif
-    }
-}
-
-@MainActor private final class VideoDetailCollapsedBarDragController: NSObject, UIGestureRecognizerDelegate {
-    private weak var navigationBar: UINavigationBar?
-    private weak var driver: VideoDetailContentSheetDriver?
-    private var panGesture: UIPanGestureRecognizer?
-    func attach(to navigationBar: UINavigationBar?, driver: VideoDetailContentSheetDriver) {
-        self.driver = driver
-        guard let navigationBar else {
-            detach()
-            return
-        }
-        if self.navigationBar === navigationBar, panGesture != nil {
-            panGesture?.isEnabled = true
-            return
-        }
-        detach()
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.delegate = self
-        navigationBar.addGestureRecognizer(pan)
-        self.navigationBar = navigationBar
-        self.panGesture = pan
-    }
-    func detach() {
-        if let panGesture { panGesture.view?.removeGestureRecognizer(panGesture) }
-        panGesture = nil
-        navigationBar = nil
-    }
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer === panGesture, let pan = gestureRecognizer as? UIPanGestureRecognizer,
-            let bar = navigationBar
-        else { return false }
-        let velocity = pan.velocity(in: bar)
-        return velocity.y > 0 && abs(velocity.y) > abs(velocity.x)
-    }
-    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-        guard let bar = navigationBar, let driver else { return }
-        let translationY = gesture.translation(in: bar).y
-        switch gesture.state {
-        case .began:
-            driver.beginHeaderDrag()
-            driver.updateHeaderDrag(translationY: translationY)
-        case .changed: driver.updateHeaderDrag(translationY: translationY)
-        case .ended, .cancelled, .failed:
-            let velocityY = gesture.velocity(in: bar).y
-            driver.endHeaderDrag(translationY: translationY, velocityY: velocityY)
-        default: break
-        }
     }
 }
 
@@ -2924,7 +3136,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private let usesTransparentNavigationBar: Bool
     private let libraryStore: LibraryStore
     private let navigationBarTouchPassthrough = PlaybackNavigationBarTouchPassthrough()
-    private let collapsedBarDragController = VideoDetailCollapsedBarDragController()
     private var pendingFullscreenCommentsBVID: String?
     private lazy var fullscreenStage: VideoFullscreenStageController = VideoFullscreenStageController(
         bridgeController: self,
@@ -2964,12 +3175,18 @@ struct VideoRotationFrameReportFloatingWindow: View {
     init(
         initialVideo: VideoItem, viewModel: VideoDetailViewModel, runtimeSettings: VideoDetailRuntimeSettingsStore,
         dependencies: AppDependencies, openVideoOwnerRoute: ((VideoOwner) -> Void)?,
+        openAppURL: ((URL) -> Void)? = nil,
         selectedContentTab: Binding<VideoDetailContentTab>,
         sheetRoute: Binding<VideoDetailSheetRoute?> = .constant(nil),
         splitColumnOverlay: VideoDetailSplitColumnOverlayController = VideoDetailSplitColumnOverlayController(),
         submitReply: @escaping (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void = {
             _, _, _ in
-        }, onShowNetworkDiagnostics: @escaping () -> Void, onShowFavoriteFolders: @escaping () -> Void,
+        },
+        submitReplyWithMetadata: (
+            (DynamicCommentComposerTarget, String, [DynamicCommentImage]?, RichCommentSubmissionMetadata) async throws
+                -> Void
+        )? = nil,
+        onShowNetworkDiagnostics: @escaping () -> Void, onShowFavoriteFolders: @escaping () -> Void,
         onShowCoinPicker: @escaping () -> Void, onOpenCommentComposer: @escaping (Comment?) -> Void,
         onOpenDanmakuComposer: @escaping () -> Void = {}, onShowDanmakuSettings: @escaping () -> Void,
         onPresentPlayerMoreControls: @escaping (PlayerStateViewModel, @escaping () -> Void) -> Void,
@@ -2991,8 +3208,10 @@ struct VideoRotationFrameReportFloatingWindow: View {
         contentController = VideoDetailSwiftUIContainerViewController(
             initialVideo: initialVideo, viewModel: viewModel, runtimeSettings: runtimeSettings,
             dependencies: dependencies, rotationCoordinator: rotationCoordinator,
-            openVideoOwnerRoute: openVideoOwnerRoute, selectedContentTab: selectedContentTab, sheetRoute: sheetRoute,
+            openVideoOwnerRoute: openVideoOwnerRoute, openAppURL: openAppURL,
+            selectedContentTab: selectedContentTab, sheetRoute: sheetRoute,
             splitColumnOverlay: splitColumnOverlay, submitReply: submitReply,
+            submitReplyWithMetadata: submitReplyWithMetadata,
             onShowNetworkDiagnostics: onShowNetworkDiagnostics, onShowFavoriteFolders: onShowFavoriteFolders,
             onShowCoinPicker: onShowCoinPicker, onOpenCommentComposer: onOpenCommentComposer,
             onOpenDanmakuComposer: onOpenDanmakuComposer, onShowDanmakuSettings: onShowDanmakuSettings,
@@ -3582,7 +3801,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         pendingAdaptiveRotationGeneration = nil
         cancelStartupTransitionObservation()
         let isInteractiveTransition = transitionCoordinator?.isInteractive == true
-        collapsedBarDragController.detach()
         navigationBarTouchPassthrough.end()
         if !isInteractiveTransition {
             releasePortraitFeedDarkBarAppearance()
@@ -3730,6 +3948,16 @@ struct VideoRotationFrameReportFloatingWindow: View {
             return
         }
         contentController.markPageDisappeared()
+        let isCoveredByPushedRoute =
+            navigationController.flatMap { nav in
+                resolveDestinationHostingController(in: nav).map { nav.topViewController !== $0 }
+            } ?? false
+        if isLeavingHierarchy || isCoveredByPushedRoute {
+            contentController.dismissCommentPopup(animated: false)
+            if contentController.viewModel.portraitComments.subject != nil {
+                contentController.viewModel.portraitComments.subject = nil
+            }
+        }
         isViewActive = false
         setImmersivePlayback(false)
         cancelRotationTasks()
@@ -3746,6 +3974,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     func prepareForDismantle() {
         guard !didPrepareForDismantle else { return }
         didPrepareForDismantle = true
+        contentController.tearDownCommentPopupImmediately()
         NativeFullscreenOrientationLease.shared.cancel()
         let viewModel = contentController.viewModel
         viewModel.portraitFeedDetailActions = nil
@@ -3760,7 +3989,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             viewModel.markExitingVideoDetailRoute()
         }
         let dismantleGeneration = viewModel.navigationLifecycleGeneration
-        collapsedBarDragController.detach()
         navigationBarTouchPassthrough.end()
         releasePortraitFeedDarkBarAppearance()
         cancelRotationTasks()
@@ -3849,6 +4077,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
            let surfaceHost = contentController.contentModel.activeSurfaceHost
         {
             contentController.dismissPlayerMoreControls()
+            contentController.dismissCommentPopup(animated: false)
             let wasHidden = prefersStatusBarHidden
             isInsideViewWillTransition = true
             fullscreenStage.handlePhysicalRotationToLandscape(
@@ -3894,7 +4123,10 @@ struct VideoRotationFrameReportFloatingWindow: View {
             scheduleRotationWatchdog(
                 generation: generation, coordinatorDuration: transitionCoordinator.transitionDuration)
         }
-        if toLandscape || rotationCoordinator.isInPlaceFullscreen { contentController.dismissPlayerMoreControls() }
+        if toLandscape || rotationCoordinator.isInPlaceFullscreen {
+            contentController.dismissPlayerMoreControls()
+            contentController.dismissCommentPopup(animated: false)
+        }
         transitionCoordinator.animate(
             alongsideTransition: { [weak self] _ in
                 if statusBarChanged { self?.setNeedsStatusBarAppearanceUpdate() }
@@ -3973,6 +4205,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     private func requestFullscreen() {
         fullscreenIntentGeneration &+= 1
+        contentController.dismissCommentPopup(animated: false)
         if !libraryStore.usesSystemNativePlaybackControlsUI,
            let surfaceHost = contentController.contentModel.activeSurfaceHost
         {
@@ -4415,6 +4648,7 @@ extension VideoDetailRotationBridgeViewController {
         else { return }
         viewModel.enterPortraitFeedPresentation()
         guard isPortraitFeedPresentationActive else { return }
+        contentController.dismissCommentPopup(animated: false)
         let surfaceHost = contentController.contentModel.activeSurfaceHost
         surfaceHost?.attachPortraitFeedPagingIfNeeded()
         setImmersivePlayback(true)
@@ -4453,10 +4687,33 @@ extension VideoDetailRotationBridgeViewController: VideoDetailRotationBridgeDele
 
 extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
     private var effectiveSwipeTabSwitchEnabledForSystemBack: Bool {
-        contentController.isSwipeTabSwitchEnabled && !contentController.isTwoColumnSplitActive
+        contentController.isSwipeTabSwitchEnabled
+            && !contentController.isTwoColumnSplitActive
+            && !contentController.hasActiveCommentPopup
     }
     private var allowsCommentsLeftEdgeSystemBack: Bool {
         contentController.allowsCommentsLeftEdgeSystemBack && !fullscreenStage.isActive
+    }
+    private func allowsSystemBackGestureForCommentPopup(
+        isEdgeBackGesture: Bool,
+        touchLocationInView: CGPoint?
+    ) -> Bool {
+        guard !contentController.hasBlockingOverlayForSystemBack else { return false }
+        guard contentController.hasActiveCommentPopup else { return true }
+        let cardFrame = contentController.commentPopupCardFrameInView
+        if isEdgeBackGesture {
+            if contentController.isCommentPopupAtNestedDialogLevel {
+                if let loc = touchLocationInView {
+                    return !cardFrame.contains(loc)
+                }
+                return contentController.isTwoColumnSplitActive
+            }
+            return true
+        }
+        if let loc = touchLocationInView {
+            return !cardFrame.contains(loc)
+        }
+        return contentController.isTwoColumnSplitActive
     }
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard isSystemBackGesture(gestureRecognizer) else { return true }
@@ -4466,7 +4723,6 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
             return allows
         }
         guard !rotationCoordinator.isAnyFullscreen else { return false }
-        guard !contentController.hasActiveSplitColumnOverlay else { return false }
         guard let navigationController, navigationController.viewControllers.count > 1,
             navigationController.transitionCoordinator == nil
         else { return false }
@@ -4474,6 +4730,13 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
         let velocity = pan?.velocity(in: navigationController.view)
         let translation = pan?.translation(in: navigationController.view)
         let isEdgeBackGesture = gestureRecognizer === navigationController.interactivePopGestureRecognizer
+        let touchLocation = pan?.location(in: view)
+        guard
+            allowsSystemBackGestureForCommentPopup(
+                isEdgeBackGesture: isEdgeBackGesture,
+                touchLocationInView: touchLocation
+            )
+        else { return false }
         guard
             VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
                 swipeTabSwitchEnabled: effectiveSwipeTabSwitchEnabledForSystemBack,
@@ -4489,8 +4752,14 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
         guard isSystemBackGesture(gestureRecognizer) else { return true }
         if isPortraitFeedPresentationActive { return portraitFeedAllowsSystemBackGesture(gestureRecognizer) }
         guard !rotationCoordinator.isAnyFullscreen else { return false }
-        guard !contentController.hasActiveSplitColumnOverlay else { return false }
         let isEdgeBackGesture = gestureRecognizer === navigationController?.interactivePopGestureRecognizer
+        let touchLocation = touch.location(in: view)
+        guard
+            allowsSystemBackGestureForCommentPopup(
+                isEdgeBackGesture: isEdgeBackGesture,
+                touchLocationInView: touchLocation
+            )
+        else { return false }
         let selectedTab = contentController.currentSelectedContentTab
         guard
             VideoDetailTabSwipeNavigationPolicy.allowsSystemBackGesture(
@@ -4505,13 +4774,14 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
             selectedTab: selectedTab,
             isEdgeBackGesture: isEdgeBackGesture,
             allowsCommentsEdgeBackGesture: allowsCommentsLeftEdgeSystemBack)
-        return !excludedPlayerFrame.contains(touch.location(in: view))
+        return !excludedPlayerFrame.contains(touchLocation)
     }
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         guard let navigationController, gestureRecognizer === navigationController.interactivePopGestureRecognizer,
-            !rotationCoordinator.isAnyFullscreen, !contentController.hasActiveSplitColumnOverlay,
+            !rotationCoordinator.isAnyFullscreen,
+            allowsSystemBackGestureForCommentPopup(isEdgeBackGesture: true, touchLocationInView: nil),
             VideoDetailTabSwipeNavigationPolicy.allowsSystemBackGesture(
                 swipeTabSwitchEnabled: effectiveSwipeTabSwitchEnabledForSystemBack,
                 selectedTab: contentController.currentSelectedContentTab,
@@ -4520,6 +4790,11 @@ extension VideoDetailRotationBridgeViewController: UIGestureRecognizerDelegate {
         else { return false }
         if let tabSwipePan = contentController.horizontalTabSwipePanGestureRecognizer,
             otherGestureRecognizer === tabSwipePan
+        {
+            return true
+        }
+        if let popupVerticalPan = contentController.commentPopupVerticalDismissPanGestureRecognizer,
+            otherGestureRecognizer === popupVerticalPan
         {
             return true
         }

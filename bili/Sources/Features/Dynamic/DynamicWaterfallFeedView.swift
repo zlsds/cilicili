@@ -159,12 +159,12 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         return nil
     }
     static func primaryImageItem(for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel) -> DynamicImageItem? {
-        display.imageItems.first ?? item.original?.imageItems.first(where: { $0.normalizedURL != nil })
+        display.imageItems.first ?? item.original?.imageItems.first(where: { $0.preferredDisplayURL != nil })
     }
     static func resolveCoverSource(
         for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel
     ) -> (rawURL: String, isDrawPhoto: Bool)? {
-        if let normalized = primaryImageItem(for: item, display: display)?.normalizedURL {
+        if let normalized = primaryImageItem(for: item, display: display)?.preferredDisplayURL {
             return (normalized, true)
         }
         let rawCovers: [String?] = [
@@ -588,7 +588,7 @@ private struct DynamicWaterfallCard: View, Equatable {
         if display.imageItems.count > 1 { return "1/\(display.imageItems.count)" }
         if let first = display.imageItems.first {
             if first.isLivePhotoFlag { return "实况" }
-            if first.isAnimatedGIFFlag { return "GIF" }
+            if first.isAnimatedGIF { return "GIF" }
         }
         if display.live != nil { return "直播中" }
         if display.pgc != nil { return "番剧" }

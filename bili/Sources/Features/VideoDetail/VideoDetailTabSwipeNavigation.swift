@@ -185,6 +185,7 @@ import UIKit
     static let snapFlickVelocityThreshold: CGFloat = 0.35
     static let nativeFastFlickVelocityThreshold: CGFloat = 0.45
     static let snapProjectionMilliseconds: CGFloat = 140
+    static let playingSnapProjectionMilliseconds: CGFloat = 180
     static let maxNormalizedSpringVelocity: CGFloat = 18
 
     static func snapTargetOffset(
@@ -192,10 +193,10 @@ import UIKit
     ) -> CGFloat {
         guard maxTravel > 0.5 else { return 0 }
         let clamped = min(max(currentOffset, 0), maxTravel)
-        guard isPausedCoverMode else { return clamped }
         if velocityY >= snapFlickVelocityThreshold { return maxTravel }
         if velocityY <= -snapFlickVelocityThreshold { return 0 }
-        let projected = clamped + velocityY * snapProjectionMilliseconds
+        let projectionMilliseconds = isPausedCoverMode ? snapProjectionMilliseconds : playingSnapProjectionMilliseconds
+        let projected = clamped + velocityY * projectionMilliseconds
         return projected >= maxTravel * 0.5 ? maxTravel : 0
     }
 

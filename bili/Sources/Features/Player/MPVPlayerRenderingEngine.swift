@@ -709,6 +709,14 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
 
     var onDrawableSizeChanged: ((CGSize) -> Void)?
     var onWindowChanged: (() -> Void)?
+    /// Defers `CAMetalLayer.drawableSize` mutation and MoltenVK swapchain recreation during active
+    /// 120Hz interactive vertical video drag/spring transitions; commits cleanly on settle.
+    var defersDrawableSizeReconfiguration = false {
+        didSet {
+            guard oldValue != defersDrawableSizeReconfiguration, !defersDrawableSizeReconfiguration else { return }
+            syncMetalLayerGeometry()
+        }
+    }
 
     var metalLayer: MPVMetalLayer {
         // Guaranteed by `layerClass`.
@@ -751,7 +759,7 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
             contentScaleFactor = scale
         }
         metalLayer.contentsScale = scale
-        if bounds.width > 1, bounds.height > 1 {
+        if !defersDrawableSizeReconfiguration, bounds.width > 1, bounds.height > 1 {
             let targetDrawableSize = CGSize(
                 width: trunc(bounds.width * scale),
                 height: trunc(bounds.height * scale))
@@ -6356,7 +6364,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             hostView.syncMetalLayerGeometry()
             CATransaction.commit()
         }
-        if hasValidSuperviewBounds {
+        if hasValidSuperviewBounds, !hostView.defersDrawableSizeReconfiguration {
             handleMetalDrawableSizeChanged(hostView.currentDrawablePixelSize)
         }
         if referenceAudioAdmission?.token.permitsConsumption == true {

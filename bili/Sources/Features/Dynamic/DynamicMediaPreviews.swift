@@ -104,7 +104,7 @@ struct DynamicOriginalPreview: View {
         self.paidContentRendersAsTextOnly = item.paidContent?.isChargeArticleLike == true
         self.paidChargeURL = item.paidContent?.chargePageURL(author: item.author)
         self.authorOwner = item.author?.owner
-        self.imageItems = item.imageItems.filter { $0.normalizedURL != nil }
+        self.imageItems = item.imageItems.filter { $0.preferredDisplayURL != nil }
         self.textSegments = item.textSegments
         self.textInput = .dynamicFeedBody(segments: item.textSegments, emoteSize: 20, maxLines: maxTextLines)
         self.topLevelDisplayText = DynamicTextSegment.displayText(from: item.textSegments)

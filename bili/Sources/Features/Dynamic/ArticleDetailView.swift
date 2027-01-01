@@ -157,13 +157,16 @@ private struct ArticleDetailView: View {
         var items: [ZoomyImagePreviewItem] = []
         if let coverURL = detail.coverURL, !bodyContainsImageURL(coverURL) {
             items.append(
-                ZoomyImagePreviewItem(id: coverURL.absoluteString, thumbnailURL: coverURL, viewerURL: coverURL))
+                ZoomyImagePreviewItem(
+                    id: coverURL.absoluteString, thumbnailURL: coverURL, viewerURL: coverURL,
+                    mediaBadgeText: SharedBiliImageTransport.isGIFURLPath(coverURL.absoluteString) ? "GIF" : nil))
         }
         for case .image(_, let url, _, let width, let height) in detail.blocks {
             let validSize = (width ?? 0) > 0 && (height ?? 0) > 0
             items.append(
                 ZoomyImagePreviewItem(
                     id: url.absoluteString, thumbnailURL: url, viewerURL: url,
+                    mediaBadgeText: SharedBiliImageTransport.isGIFURLPath(url.absoluteString) ? "GIF" : nil,
                     aspectRatio: validSize ? width! / height! : nil,
                     originalPixelSize: validSize ? CGSize(width: width!, height: height!) : nil))
         }
@@ -533,7 +536,9 @@ private struct ArticleRemoteImageBlockView: View {
     var body: some View {
         VStack(alignment: .center, spacing: 6) {
             DynamicImageCellRemoteContent(
-                normalizedURLString: url.absoluteString, mediaBadgeText: nil, showsLongImage: false,
+                normalizedURLString: url.absoluteString,
+                mediaBadgeText: SharedBiliImageTransport.isGIFURLPath(url.absoluteString) ? "GIF" : nil,
+                showsLongImage: false,
                 previewItems: previewItems, previewItemID: url.absoluteString, previewGroup: nil, targetPixelSize: 1200,
                 cornerRadius: 10, contentMode: .fit, contentAlignment: .center,
                 onViewerPresentationChange: { isViewerPresented = $0 }

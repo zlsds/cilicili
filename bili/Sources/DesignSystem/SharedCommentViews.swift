@@ -869,6 +869,7 @@ struct ZoomyImagePreviewItem: Identifiable, Equatable {
     private var preferredURL: URL? { viewerURL ?? fallbackURL ?? thumbnailURL }
     var displayURL: URL? {
         guard let preferredURL else { return nil }
+        if preferredURL.query != nil { return preferredURL }
         return URL(string: preferredURL.absoluteString.biliImageOriginalURL()) ?? preferredURL
     }
     func loadingURL(targetPixelSize: Int, requestsOriginal: Bool = false) -> URL? {
@@ -887,7 +888,7 @@ struct ZoomyImagePreviewItem: Identifiable, Equatable {
     }
     var isAnimatedGIF: Bool {
         mediaBadgeText?.caseInsensitiveCompare("GIF") == .orderedSame
-            || preferredURL?.absoluteString.lowercased().contains(".gif") == true
+            || preferredURL.map { SharedBiliImageTransport.isGIFURLPath($0.absoluteString) } == true
     }
     var isLiveImage: Bool { mediaBadgeText?.caseInsensitiveCompare("LIVE") == .orderedSame || liveVideoURL != nil }
     var needsOriginalMedia: Bool { isAnimatedGIF || isLiveImage }
@@ -925,9 +926,12 @@ enum CompactDynamicImageDisplayItems {
     }
     static func previewItems(from displayItems: [CompactDynamicImageDisplayItem]) -> [ZoomyImagePreviewItem] {
         displayItems.compactMap { item in
-            guard let normalized = item.image.normalizedURL, let url = URL(string: normalized) else { return nil }
+            guard let displayString = item.image.preferredDisplayURL, let url = URL(string: displayString) else {
+                return nil
+            }
+            let fallback = item.image.normalizedURL.flatMap(URL.init(string:)) ?? url
             return ZoomyImagePreviewItem(
-                id: item.id, fallbackURL: url,
+                id: item.id, fallbackURL: fallback,
                 viewerURL: item.image.normalizedAnimatedImageURL.flatMap(URL.init(string:)) ?? url,
                 mediaBadgeText: item.image.mediaBadgeText,
                 liveVideoURL: item.image.normalizedLiveVideoURL.flatMap(URL.init(string:)),
@@ -971,6 +975,12 @@ enum MacPublicImageStore {
         store.countLimit = 400
         return store
     }()
+    private static let animatedDataCache: NSCache<NSString, NSData> = {
+        let store = NSCache<NSString, NSData>()
+        store.totalCostLimit = 48 * 1024 * 1024
+        store.countLimit = 32
+        return store
+    }()
     private static let inFlight = MacPublicImageInFlight()
     static let session = URLSession(configuration: SharedBiliImageTransport.configuration(cache: cache))
     static func cacheUsage() -> (memoryBytes: Int, diskBytes: Int) {
@@ -980,7 +990,78 @@ enum MacPublicImageStore {
     /// authorized image response may populate this cache again after clearing.
     static func clearCache() {
         decodedCache.removeAllObjects()
+        animatedDataCache.removeAllObjects()
         cache.removeAllCachedResponses()
+    }
+    private final class BoundedMacImageDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let maxBytes: Int
+        private let lock = NSLock()
+        private var exceededLimit = false
+        private var receivedBytes = 0
+        init(maxBytes: Int) { self.maxBytes = maxBytes }
+        var didExceedLimit: Bool { lock.withLock { exceededLimit } }
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                completionHandler(.cancel)
+                return
+            }
+            if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+                lock.withLock { exceededLimit = true }
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if exceededLimit || receivedBytes + data.count > maxBytes {
+                    exceededLimit = true
+                    return true
+                }
+                receivedBytes += data.count
+                return false
+            }
+            if shouldCancel { dataTask.cancel() }
+        }
+    }
+    static func cachedAnimatedData(
+        at url: URL?, maxBytes: Int = SharedBiliImageTransport.inlineGIFAutoplayMaxBytes
+    ) -> Data? {
+        guard let url, url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil,
+              let data = animatedDataCache.object(forKey: url.absoluteString as NSString) as Data?,
+              data.count <= maxBytes
+        else { return nil }
+        return data
+    }
+    static func animatedData(
+        at url: URL, maxBytes: Int = SharedBiliImageTransport.inlineGIFAutoplayMaxBytes
+    ) async throws -> Data? {
+        guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
+            throw URLError(.unsupportedURL)
+        }
+        let cacheKey = url.absoluteString as NSString
+        if let cached = animatedDataCache.object(forKey: cacheKey) as Data? {
+            return cached.count <= maxBytes ? cached : nil
+        }
+        let delegate = BoundedMacImageDelegate(maxBytes: maxBytes)
+        do {
+            let (data, response) = try await session.data(from: url, delegate: delegate)
+            try Task.checkCancellation()
+            if delegate.didExceedLimit || data.count > maxBytes { return nil }
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  CGImageSourceGetCount(source) > 1
+            else { return nil }
+            animatedDataCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
+            return data
+        } catch {
+            if delegate.didExceedLimit { return nil }
+            throw error
+        }
     }
     private static func decodedCacheKey(url: URL, limit: Int, strictPublicAvatar: Bool = false) -> NSString {
         "\(url.absoluteString)|\(limit)|\(strictPublicAvatar ? 1 : 0)" as NSString
@@ -1066,26 +1147,82 @@ private nonisolated final class MacPublicAvatarRedirectFence:NSObject,URLSession
     }
 }
 
+struct MacAnimatedImageView: NSViewRepresentable {
+    let data: Data
+    var scaling: NSImageScaling = .scaleProportionallyUpOrDown
+    final class Coordinator { var loadedData: Data? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView()
+        view.imageScaling = scaling
+        view.animates = true
+        view.canDrawSubviewsIntoLayer = true
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        view.image = NSImage(data: data)
+        context.coordinator.loadedData = data
+        return view
+    }
+    func updateNSView(_ view: NSImageView, context: Context) {
+        view.imageScaling = scaling
+        view.animates = true
+        if context.coordinator.loadedData != data {
+            view.image = NSImage(data: data)
+            context.coordinator.loadedData = data
+        }
+    }
+}
+
 struct MacPublicMediaImage<Content: View>: View {
     let url: URL?
     var fallback: URL? = nil
     let pixelLimit: Int
     var strictPublicAvatar=false
     @ViewBuilder let content: (AsyncImagePhase) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase=AsyncImagePhase.empty
+    @State private var animatedData: Data?
     @State private var presentedKey:Key?
     @State private var loadedKey:Key?
     private struct Key:Hashable{let url,fallback:URL?;let limit:Int;let strict:Bool}
+    private var isGIFCandidate: Bool {
+        [url, fallback].compactMap { $0 }.contains { SharedBiliImageTransport.isGIFURLPath($0.absoluteString) }
+    }
     var body:some View{
         let key=Key(url:url,fallback:fallback,limit:pixelLimit,strict:strictPublicAvatar)
         let syncCached: CGImage? = MacPublicImageStore.cachedImage(at: url, limit: pixelLimit, strictPublicAvatar: strictPublicAvatar)
             ?? MacPublicImageStore.cachedImage(at: fallback, limit: pixelLimit, strictPublicAvatar: strictPublicAvatar)
+        let syncAnimated: Data? = (isGIFCandidate && !reduceMotion)
+            ? (MacPublicImageStore.cachedAnimatedData(at: url) ?? MacPublicImageStore.cachedAnimatedData(at: fallback))
+            : nil
+        let activeAnimated = (isGIFCandidate && !reduceMotion) ? (presentedKey == key ? animatedData : syncAnimated) : nil
         let activePhase: AsyncImagePhase = {
             if let syncCached { return .success(Image(decorative: syncCached, scale: 1)) }
             return presentedKey == key ? phase : .empty
         }()
         // Stable non-empty loader host, even when a caller's placeholder is EmptyView.
-        ZStack{content(activePhase)}.task(id:key){
+        ZStack{
+            if let activeAnimated {
+                MacAnimatedImageView(data: activeAnimated)
+            } else {
+                content(activePhase)
+            }
+        }.task(id:key){
+            if isGIFCandidate && !reduceMotion && !strictPublicAvatar {
+                presentedKey = key
+                if let cachedAnim = syncAnimated {
+                    animatedData = cachedAnim
+                } else {
+                    animatedData = nil
+                    let target = url ?? fallback
+                    if let target, let data = try? await MacPublicImageStore.animatedData(at: target) {
+                        guard !Task.isCancelled, presentedKey == key else { return }
+                        animatedData = data
+                    }
+                }
+            } else {
+                animatedData = nil
+            }
             if let syncCached {
                 presentedKey = key
                 loadedKey = key
@@ -1185,9 +1322,11 @@ private enum MacCommentImageViewerGeometry {
 
 private struct MacCommentImageViewer: View {
     @Environment(\.dismiss) var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let presentation: MacCommentImagePresentation
     @State private var page: Int
     @State private var bitmap: CGImage?
+    @State private var animatedData: Data?
     @State private var loadedID: String?
     @State private var failedID: String?
 
@@ -1215,7 +1354,10 @@ private struct MacCommentImageViewer: View {
             if presentation.items.indices.contains(page) {
                 let item = presentation.items[page]
                 Group {
-                    if let bitmap, loadedID == item.id {
+                    if let animatedData, loadedID == item.id, !reduceMotion {
+                        MacAnimatedImageView(data: animatedData).id(item.id)
+                            .accessibilityLabel("GIF 动图 \(page + 1)")
+                    } else if let bitmap, loadedID == item.id {
                         MacCommentMagnifiableImage(bitmap: bitmap).id(item.id)
                             .accessibilityLabel("图片 \(page + 1)")
                     } else if failedID == item.id {
@@ -1223,9 +1365,18 @@ private struct MacCommentImageViewer: View {
                     } else { ProgressView() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     .task(id: item.id) {
-                        bitmap = nil; loadedID = nil; failedID = nil
+                        bitmap = nil; animatedData = nil; loadedID = nil; failedID = nil
                         do {
                             guard let url = item.displayURL else { throw URLError(.badURL) }
+                            if item.isAnimatedGIF && !reduceMotion,
+                               let data = try? await MacPublicImageStore.animatedData(
+                                   at: url, maxBytes: SharedBiliImageTransport.fullscreenGIFMaxBytes),
+                               !Task.isCancelled
+                            {
+                                animatedData = data
+                                loadedID = item.id
+                                return
+                            }
                             // Identical authorized source, shared transport and decoded-size ceiling as before.
                             let decoded = try await MacPublicImageStore.image(at: url, limit: 4096)
                             try Task.checkCancellation()

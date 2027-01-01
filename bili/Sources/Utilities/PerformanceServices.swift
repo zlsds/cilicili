@@ -2943,19 +2943,41 @@ nonisolated final class RemoteImageFastDiskCache: @unchecked Sendable {
         let byteCount = data.count
         ioQueue.async { [weak self] in
             guard let self else { return }
-            self.ensureDirectoryOnIOQueue()
-            let fileURL = self.directoryURL.appending(path: fileKey)
-            do {
-                try data.write(to: fileURL, options: .atomic)
-                let now = Date().timeIntervalSinceReferenceDate
-                let trimTarget: Int? = self.state.withLock { s in
-                    if let previous = s.entries[fileKey] { s.totalBytes = max(0, s.totalBytes - previous.bytes) }
-                    s.entries[fileKey] = Entry(bytes: byteCount, lastAccess: now)
-                    s.totalBytes += byteCount
-                    return s.totalBytes > s.capacityBytes + 32 * 1024 * 1024 ? s.capacityBytes : nil
+            self.writeEntryOnIOQueue(data: data, fileKey: fileKey, byteCount: byteCount)
+        }
+    }
+    func storeAndReturnFileURL(_ data: Data, forIdentity identity: String) async -> URL? {
+        guard !data.isEmpty, data.count <= 24 * 1024 * 1024 else { return nil }
+        let fileKey = Self.fileKey(for: identity)
+        let byteCount = data.count
+        return await withCheckedContinuation { continuation in
+            ioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
                 }
-                if let trimTarget { self.trimIfNeededOnIOQueue(targetBytes: trimTarget) }
-            } catch {}
+                let url = self.writeEntryOnIOQueue(data: data, fileKey: fileKey, byteCount: byteCount)
+                continuation.resume(returning: url)
+            }
+        }
+    }
+    @discardableResult
+    private func writeEntryOnIOQueue(data: Data, fileKey: String, byteCount: Int) -> URL? {
+        ensureDirectoryOnIOQueue()
+        let fileURL = directoryURL.appending(path: fileKey)
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            let now = Date().timeIntervalSinceReferenceDate
+            let trimTarget: Int? = state.withLock { s in
+                if let previous = s.entries[fileKey] { s.totalBytes = max(0, s.totalBytes - previous.bytes) }
+                s.entries[fileKey] = Entry(bytes: byteCount, lastAccess: now)
+                s.totalBytes += byteCount
+                return s.totalBytes > s.capacityBytes + 32 * 1024 * 1024 ? s.capacityBytes : nil
+            }
+            if let trimTarget { trimIfNeededOnIOQueue(targetBytes: trimTarget) }
+            return fileURL
+        } catch {
+            return nil
         }
     }
     func trim(to targetBytes: Int) {
@@ -3131,22 +3153,27 @@ struct CachedRemoteImage<Content: View, Placeholder: View>: View {
     let cachePolicy: RemoteImageCachePolicy
     let displayCachePolicy: RemoteImageDisplayCachePolicy
     let animatesAppearance: Bool
+    let allowsAnimatedGIF: Bool
     private let resolvedURLs: [URL]
     private let cacheIdentity: String
+    private let mayBeAnimatedGIF: Bool
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let placeholder: (RemoteImageLoadingPhase, @escaping () -> Void) -> Placeholder
     init(url: URL?, fallbackURL: URL? = nil, scale: CGFloat = 1, targetPixelSize: Int? = nil,
         cachePolicy: RemoteImageCachePolicy = .standard, displayCachePolicy: RemoteImageDisplayCachePolicy = .retained,
-        animatesAppearance: Bool = true, @ViewBuilder content: @escaping (Image) -> Content,
+        animatesAppearance: Bool = true, allowsAnimatedGIF: Bool = true,
+        @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.init(
             url: url, fallbackURL: fallbackURL, scale: scale, targetPixelSize: targetPixelSize,
             cachePolicy: cachePolicy, displayCachePolicy: displayCachePolicy, animatesAppearance: animatesAppearance,
+            allowsAnimatedGIF: allowsAnimatedGIF,
             content: content, phasePlaceholder: { _, _ in placeholder() })
     }
     init(url: URL?, fallbackURL: URL? = nil, scale: CGFloat = 1, targetPixelSize: Int? = nil,
         cachePolicy: RemoteImageCachePolicy = .standard, displayCachePolicy: RemoteImageDisplayCachePolicy = .retained,
-        animatesAppearance: Bool = true, @ViewBuilder content: @escaping (Image) -> Content,
+        animatesAppearance: Bool = true, allowsAnimatedGIF: Bool = true,
+        @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder phasePlaceholder: @escaping (RemoteImageLoadingPhase, @escaping () -> Void) -> Placeholder) {
         self.url = url
         self.fallbackURL = fallbackURL
@@ -3155,15 +3182,19 @@ struct CachedRemoteImage<Content: View, Placeholder: View>: View {
         self.cachePolicy = cachePolicy
         self.displayCachePolicy = displayCachePolicy
         self.animatesAppearance = animatesAppearance
+        self.allowsAnimatedGIF = allowsAnimatedGIF
         let urls = Self.resolveUniquePair(url: url, fallbackURL: fallbackURL)
         self.resolvedURLs = urls
+        self.mayBeAnimatedGIF = allowsAnimatedGIF
+            && urls.contains { SharedBiliImageTransport.isGIFURLPath($0.absoluteString) }
         self.cacheIdentity = Self.makeCacheIdentity(
             urls: urls, targetPixelSize: targetPixelSize, scale: scale, cachePolicy: cachePolicy)
         self.content = content
         self.placeholder = phasePlaceholder
     }
     var body: some View {
-        if let cached = Self.syncMemoryCachedImage(
+        if !mayBeAnimatedGIF,
+           let cached = Self.syncMemoryCachedImage(
             urls: resolvedURLs, identity: cacheIdentity, scale: scale, targetPixelSize: targetPixelSize,
             cachePolicy: cachePolicy, displayCachePolicy: displayCachePolicy)
         {
@@ -3176,7 +3207,8 @@ struct CachedRemoteImage<Content: View, Placeholder: View>: View {
             CachedRemoteImageAsyncLoaderView(
                 resolvedURLs: resolvedURLs, cacheIdentity: cacheIdentity, scale: scale,
                 targetPixelSize: targetPixelSize, cachePolicy: cachePolicy, displayCachePolicy: displayCachePolicy,
-                animatesAppearance: animatesAppearance, content: content, placeholder: placeholder)
+                animatesAppearance: animatesAppearance, mayBeAnimatedGIF: mayBeAnimatedGIF,
+                content: content, placeholder: placeholder)
         }
     }
     nonisolated static func resolveUniquePair(url: URL?, fallbackURL: URL?) -> [URL] {
@@ -3238,6 +3270,15 @@ nonisolated struct RemoteImageLoadResult: Sendable {
     let source: RemoteImageDeliverySource
 }
 
+nonisolated struct RemoteImageAnimatedAsset: Sendable {
+    let image: UIImage
+    let fileURL: URL?
+    let frameCount: Int
+    let sourcePixelSize: CGSize?
+    let didFallbackToStatic: Bool
+    var canAutoplay: Bool { fileURL != nil && frameCount > 1 && !didFallbackToStatic }
+}
+
 nonisolated enum RemoteImageAppearancePolicy {
     /// Crisp ease-out opacity fade reserved strictly for cold network fetches.
     static let coldNetworkFadeDuration: Double = 0.085
@@ -3267,15 +3308,19 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
     let cachePolicy: RemoteImageCachePolicy
     let displayCachePolicy: RemoteImageDisplayCachePolicy
     let animatesAppearance: Bool
+    let mayBeAnimatedGIF: Bool
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let placeholder: (RemoteImageLoadingPhase, @escaping () -> Void) -> Placeholder
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var loader = CachedRemoteImageLoader()
+    @State private var animatedAsset: RemoteImageAnimatedAsset?
+    @State private var animatedAssetIdentity: String?
     @State private var reloadToken = 0
     @State private var automaticRetryTask: Task<Void, Never>?
     var body: some View {
+        let activeAnimatedAsset = animatedAssetIdentity == cacheIdentity ? animatedAsset : nil
         let displayed = displayedImageWithFadePolicy
-        let image = displayed?.image
+        let image = activeAnimatedAsset?.image ?? displayed?.image
         let needsLoad = image == nil
         let taskKey = LoadTaskKey(identity: cacheIdentity, reloadToken: reloadToken, needsLoad: needsLoad)
         let shouldAnimateColdLoad = RemoteImageAppearancePolicy.shouldAnimateAppearance(
@@ -3283,8 +3328,27 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
             reduceMotion: reduceMotion,
             isFastScrolling: displayed.map { !$0.allowsColdNetworkFade } ?? false,
             deliverySource: displayed?.source)
+        let shouldStreamGIF: Bool = {
+            guard mayBeAnimatedGIF, !reduceMotion, let asset = activeAnimatedAsset, asset.canAutoplay,
+                  asset.fileURL != nil
+            else { return false }
+            let meta = AnimatedImageMetadata(
+                frameCount: asset.frameCount,
+                width: Int(asset.sourcePixelSize?.width ?? asset.image.size.width),
+                height: Int(asset.sourcePixelSize?.height ?? asset.image.size.height))
+            return AnimatedImageAutoplayPolicy.allowsInlineAutoplay(
+                metadata: meta, isConstrained: AnimatedImageAutoplayPolicy.isCurrentlyConstrained)
+        }()
         Group {
-            if let image {
+            if shouldStreamGIF, let asset = activeAnimatedAsset, let fileURL = asset.fileURL {
+                StreamingAnimatedImageRepresentable(
+                    fileURL: fileURL,
+                    fallbackImage: asset.image,
+                    maxPixelSize: AnimatedImageAutoplayPolicy.inlineMaxPixelSize(
+                        requested: targetPixelSize, isConstrained: AnimatedImageAutoplayPolicy.isCurrentlyConstrained),
+                    contentMode: .scaleAspectFill,
+                    isActive: true)
+            } else if let image {
                 content(Image(uiImage: image)).transition(shouldAnimateColdLoad ? .opacity : .identity)
             } else { placeholder(loader.phase == .failed && reloadToken == 0 ? .loading : loader.phase, retry) }
         }.animation(
@@ -3293,6 +3357,24 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
         ).onChange(
             of: loader.phase
         ) { _, phase in scheduleAutomaticRetryIfNeeded(for: phase) }.task(id: taskKey) {
+            if mayBeAnimatedGIF && activeAnimatedAsset == nil {
+                var loadedAsset: RemoteImageAnimatedAsset?
+                for candidateURL in resolvedURLs {
+                    guard !Task.isCancelled else { return }
+                    if let asset = await RemoteImageCache.shared.loadAnimatedAsset(
+                        url: candidateURL, scale: scale, targetPixelSize: targetPixelSize, priority: .visible)
+                    {
+                        loadedAsset = asset
+                        break
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                if let loadedAsset {
+                    animatedAsset = loadedAsset
+                    animatedAssetIdentity = cacheIdentity
+                    return
+                }
+            }
             guard needsLoad else {
                 if loader.cachedImage(for: cacheIdentity) == nil {
                     RemoteImageDisplayMemoryCache.shared.recordSyncDisplayHitIfRecording()
@@ -3305,6 +3387,8 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
         }.onDisappear {
             automaticRetryTask?.cancel()
             automaticRetryTask = nil
+            animatedAsset = nil
+            animatedAssetIdentity = nil
             loader.cancel()
             if loader.image == nil && loader.phase != .idle { loader.reset() }
         }
@@ -3674,6 +3758,170 @@ actor RemoteImageCache {
     }
     func sourcePixelSize(for url: URL) -> CGSize? {
         decodedMemoryStore.sourcePixelSize(forIdentity: url.absoluteString.biliImageCacheIdentityURLString())
+    }
+    func existingDiskFileURL(for url: URL) -> URL? {
+        let rawURL = url.absoluteString
+        let identity = rawURL.biliImageCacheIdentityURLString()
+        let exactIdentity = RemoteImageDecodedMemoryStore.exactScopedIdentity(
+            identity: identity, sourceMaxSide: rawURL.biliImageSourceMaxPixelSide)
+        if let found = fastDiskCache?.existingFileURL(forIdentity: exactIdentity) {
+            return found
+        }
+        if rawURL.biliImageSourceMaxPixelSide != nil {
+            let unscopedIdentity = RemoteImageDecodedMemoryStore.exactScopedIdentity(
+                identity: identity, sourceMaxSide: nil)
+            return fastDiskCache?.existingFileURL(forIdentity: unscopedIdentity)
+        }
+        return nil
+    }
+    func loadAnimatedAsset(
+        url: URL,
+        scale: CGFloat = 1,
+        targetPixelSize: Int? = nil,
+        maxBytes: Int? = nil,
+        priority: RemoteImageLoadPriority = .visible
+    ) async -> RemoteImageAnimatedAsset? {
+        let isConstrained = AnimatedImageAutoplayPolicy.isCurrentlyConstrained
+        let resolvedMaxBytes = maxBytes ?? AnimatedImageAutoplayPolicy.inlineMaxBytes(isConstrained: isConstrained)
+        let effectiveTargetPixelSize = effectiveTargetPixelSize(
+            targetPixelSize, scale: scale, decodePolicy: .standard)
+        let rawURL = url.absoluteString
+        let identity = rawURL.biliImageCacheIdentityURLString()
+        let diskIdentity = RemoteImageDecodedMemoryStore.exactScopedIdentity(
+            identity: identity, sourceMaxSide: rawURL.biliImageSourceMaxPixelSide)
+        if let existingURL = fastDiskCache?.existingFileURL(forIdentity: diskIdentity) {
+            let fileBytes = (try? existingURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if let decoded = await RemoteImageDecodePool.readAndDecodeFromDisk(
+                fileURL: existingURL, scale: scale, targetPixelSize: effectiveTargetPixelSize, priority: priority)
+            {
+                let metadata = AnimatedImageMetadata.inspect(fileURL: existingURL)
+                let frameCount = metadata?.frameCount ?? 1
+                let withinLimit = fileBytes <= 0 || fileBytes <= resolvedMaxBytes
+                return RemoteImageAnimatedAsset(
+                    image: decoded.image,
+                    fileURL: withinLimit ? existingURL : nil,
+                    frameCount: frameCount,
+                    sourcePixelSize: decoded.sourcePixelSize,
+                    didFallbackToStatic: !withinLimit)
+            }
+            guard !Task.isCancelled else { return nil }
+        }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .returnCacheDataElseLoad
+        for (headerKey, headerValue) in BiliURLSessionFactory.imageHeaders() {
+            request.setValue(headerValue, forHTTPHeaderField: headerKey)
+        }
+        let outcome = await Self.fetchDataWithByteLimit(
+            session: session, request: request, maxBytes: resolvedMaxBytes, priority: priority.networkTaskPriority)
+        switch outcome {
+        case .oversized:
+            guard !Task.isCancelled,
+                  let fallbackString = SharedBiliImageTransport.staticThumbnailFallbackURL(
+                    for: rawURL, maxSide: targetPixelSize ?? 480),
+                  let fallbackURL = URL(string: fallbackString),
+                  fallbackURL != url,
+                  let fallbackImage = await load(
+                    url: fallbackURL, scale: scale, targetPixelSize: targetPixelSize, priority: priority)
+            else { return nil }
+            return RemoteImageAnimatedAsset(
+                image: fallbackImage, fileURL: nil, frameCount: 1,
+                sourcePixelSize: sourcePixelSize(for: fallbackURL), didFallbackToStatic: true)
+        case .cancelled, .failed:
+            return nil
+        case .data(let data, let response):
+            guard !Task.isCancelled else { return nil }
+            let metadata = AnimatedImageMetadata.inspect(data: data)
+            guard let decoded = await RemoteImageDecodePool.decode(
+                data: data, scale: scale, targetPixelSize: effectiveTargetPixelSize, priority: priority)
+            else { return nil }
+            let allowsCaching = RemoteImageResponseCachePolicy.allowsDiskPersistence(
+                response: response, byteCount: data.count, maxBytes: max(resolvedMaxBytes, 24 * 1024 * 1024))
+            var persistedURL: URL?
+            if allowsCaching {
+                persistedURL = await fastDiskCache?.storeAndReturnFileURL(data, forIdentity: diskIdentity)
+                if let persistedURL, let metadata {
+                    AnimatedImageMetadata.storeCached(metadata, forFileURL: persistedURL)
+                }
+            }
+            let key = cacheKey(for: url, scale: scale, targetPixelSize: targetPixelSize)
+            decodedMemoryStore.store(
+                decoded.image, forCacheKey: key.stringKey, identity: key.identity,
+                sourcePixelSize: decoded.sourcePixelSize)
+            return RemoteImageAnimatedAsset(
+                image: decoded.image,
+                fileURL: persistedURL,
+                frameCount: metadata?.frameCount ?? 1,
+                sourcePixelSize: decoded.sourcePixelSize,
+                didFallbackToStatic: false)
+        }
+    }
+    private enum StreamingImageDownloadOutcome: Sendable {
+        case data(Data, HTTPURLResponse)
+        case oversized
+        case failed
+        case cancelled
+    }
+    private final class BoundedImageDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let maxBytes: Int
+        private let lock = NSLock()
+        private var exceededLimit = false
+        private var receivedBytes = 0
+
+        init(maxBytes: Int) { self.maxBytes = maxBytes }
+
+        var didExceedLimit: Bool { lock.withLock { exceededLimit } }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                completionHandler(.cancel)
+                return
+            }
+            let expected = http.expectedContentLength
+            if expected > 0 && expected > Int64(maxBytes) {
+                lock.withLock { exceededLimit = true }
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if exceededLimit || receivedBytes + data.count > maxBytes {
+                    exceededLimit = true
+                    return true
+                }
+                receivedBytes += data.count
+                return false
+            }
+            if shouldCancel { dataTask.cancel() }
+        }
+    }
+    private static func fetchDataWithByteLimit(
+        session: URLSession, request: URLRequest, maxBytes: Int, priority: Float
+    ) async -> StreamingImageDownloadOutcome {
+        let delegate = BoundedImageDataDelegate(maxBytes: maxBytes)
+        do {
+            let (data, response) = try await session.data(for: request, delegate: delegate)
+            if delegate.didExceedLimit { return .oversized }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                return .failed
+            }
+            guard data.count <= maxBytes else { return .oversized }
+            guard !data.isEmpty else { return .failed }
+            return .data(data, http)
+        } catch {
+            if delegate.didExceedLimit { return .oversized }
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                return .cancelled
+            }
+            return .failed
+        }
     }
     func clearDiskCache() async {
         diskTrimTask?.cancel()

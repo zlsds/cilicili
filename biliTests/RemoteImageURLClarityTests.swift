@@ -107,11 +107,11 @@ final class RemoteImageURLClarityTests: XCTestCase {
                     width: 480, height: 270), "https://i0.hdslb.com/bfs/archive/abc.jpg@480w_270h_90q.avif")
         }
     }
-    func testGIFSourceKeepsWebPResizeSuffixAndAVIFProducesWebPFallback() {
+    func testGIFSourcePreservesOriginalGIFAndAVIFProducesWebPFallback() {
         withPreset(.automatic) {
             XCTAssertEqual(
                 "https://i0.hdslb.com/bfs/new_dyn/anim.gif".biliImageThumbnailURL(maxSide: 480),
-                "https://i0.hdslb.com/bfs/new_dyn/anim.gif@480w.webp")
+                "https://i0.hdslb.com/bfs/new_dyn/anim.gif")
             let avifURL = hdslbSource.biliCoverThumbnailURL(width: 480, height: 270)
             XCTAssertEqual(
                 avifURL.biliResizeWebPFallbackURLString(),

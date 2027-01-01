@@ -33,6 +33,8 @@ extension UIView {
     private var showsNativePlaybackControls, showsNativePlaybackSpeeds, enablesNativeSurfaceGestures: Bool
     private var nativeAllowsPictureInPicturePlayback: Bool?
     private let surfaceView = VideoSurfaceContainerView()
+    private weak var cachedMetalHostView: MPVMetalHostView?
+    private var isInteractiveMetalResizeDeferred = false
     private var hasBoundSurface = false
     private var isTornDown = false
     private let allowsAutomaticPlaybackActivation: (PlayerStateViewModel) -> Bool
@@ -123,8 +125,29 @@ extension UIView {
         applyReclaimedPlayerBounds(contentBounds)
         surfaceView.applyReclaimedPlayerBounds(bounds)
     }
+    func setInteractiveMetalResizeDeferred(_ deferred: Bool) {
+        guard !isTornDown, isInteractiveMetalResizeDeferred != deferred else { return }
+        isInteractiveMetalResizeDeferred = deferred
+        if let metalHost = resolveMetalHostView() {
+            metalHost.defersDrawableSizeReconfiguration = deferred
+        }
+    }
+    private func resolveMetalHostView() -> MPVMetalHostView? {
+        if let cached = cachedMetalHostView, cached.isDescendant(of: surfaceView) { return cached }
+        func find(in view: UIView) -> MPVMetalHostView? {
+            if let host = view as? MPVMetalHostView { return host }
+            for subview in view.subviews {
+                if let found = find(in: subview) { return found }
+            }
+            return nil
+        }
+        let found = find(in: surfaceView)
+        cachedMetalHostView = found
+        return found
+    }
     func refreshLayoutImmediately() {
         guard !isTornDown else { return }
+        setInteractiveMetalResizeDeferred(false)
         UIView.performWithoutAnimation {
             setNeedsLayout()
             layoutIfNeeded()
@@ -139,6 +162,9 @@ extension UIView {
     func tearDown() {
         guard !isTornDown else { return }
         isTornDown = true
+        cachedMetalHostView?.defersDrawableSizeReconfiguration = false
+        cachedMetalHostView = nil
+        isInteractiveMetalResizeDeferred = false
         surfaceView.detachPlayerSurface()
         surfaceView.removeFromSuperview()
     }
@@ -633,6 +659,9 @@ extension UIView {
     private weak var sheetDriver: VideoDetailContentSheetDriver?
     private var pausedHeaderSlideOffset: CGFloat = 0
     private var pausedCollapsedHeaderRatio: CGFloat = 0
+    private var interactivePlayingVisibleHeight: CGFloat?
+    private var isInteractivePlayingResizeActive = false
+    private var interactivePlayingResizeOverlayAlpha: CGFloat = 1
     var pausedHeaderClipContainerForTesting: UIView { playerClipContainerView }
     var pausedHeaderContentContainerForTesting: UIView { playerContentContainerView }
     var pausedHeaderFadeCoverForTesting: UIView { playerFadeCoverView }
@@ -1836,6 +1865,9 @@ extension UIView {
         if !rotationCoordinator.layoutLandscape, !rotationCoordinator.isPortraitFullscreen,
             !rotationCoordinator.isInPlaceFullscreen
         {
+            if let targetPlayingHeight = interactivePlayingVisibleHeight, point.y > targetPlayingHeight {
+                return nil
+            }
             if pausedCollapsedHeaderRatio >= 0.82 { return nil }
             if pausedHeaderSlideOffset > 0.5 {
                 let visibleHeight = max(bounds.height - pausedHeaderSlideOffset, 0)
@@ -1850,9 +1882,12 @@ extension UIView {
         sheetDriver = driver
         if let driver {
             driver.registerHeaderObserver(self)
-        } else if pausedHeaderSlideOffset != 0 || pausedCollapsedHeaderRatio != 0 {
+        } else if pausedHeaderSlideOffset != 0 || pausedCollapsedHeaderRatio != 0
+            || interactivePlayingVisibleHeight != nil || isInteractivePlayingResizeActive
+        {
             pausedHeaderSlideOffset = 0
             pausedCollapsedHeaderRatio = 0
+            interactivePlayingVisibleHeight = nil
             updatePausedHeaderClipLayout()
         }
     }
@@ -1882,11 +1917,26 @@ extension UIView {
             configuration.collapsedHeaderRatio(forOuterOffset: outerOffset)
         )
     }
+    private func resolvedPlayingVisibleHeight(
+        outerOffset: CGFloat, configuration: VideoDetailContentSheetConfiguration
+    ) -> CGFloat? {
+        guard configuration.isCompactStacked, !configuration.isPausedCoverMode, configuration.maxTravel > 0.5 else {
+            return nil
+        }
+        return configuration.sheetTopY(forOuterOffset: outerOffset)
+    }
     func applyPausedHeaderState(outerOffset: CGFloat, configuration: VideoDetailContentSheetConfiguration) {
         let (nextSlide, nextRatio) = resolvedPausedMetrics(outerOffset: outerOffset, configuration: configuration)
-        let expectedHidden = nextRatio >= 0.98
+        let nextPlayingHeight = resolvedPlayingVisibleHeight(outerOffset: outerOffset, configuration: configuration)
+        let playingHeightChanged: Bool = switch (interactivePlayingVisibleHeight, nextPlayingHeight) {
+        case (nil, nil): false
+        case let (lhs?, rhs?): abs(lhs - rhs) > 0.01
+        default: true
+        }
+        let expectedHidden = nextRatio >= 0.995
         guard
-            abs(pausedHeaderSlideOffset - nextSlide) > 0.01 || abs(pausedCollapsedHeaderRatio - nextRatio) > 0.002
+            playingHeightChanged || abs(pausedHeaderSlideOffset - nextSlide) > 0.01
+                || abs(pausedCollapsedHeaderRatio - nextRatio) > 0.002
                 || (nextSlide == 0 && pausedHeaderSlideOffset != 0)
                 || (nextRatio == 0 && pausedCollapsedHeaderRatio != 0)
                 || (nextRatio >= 1 && pausedCollapsedHeaderRatio < 1)
@@ -1894,19 +1944,73 @@ extension UIView {
         else { return }
         pausedHeaderSlideOffset = nextSlide
         pausedCollapsedHeaderRatio = nextRatio
+        interactivePlayingVisibleHeight = nextPlayingHeight
         updatePausedHeaderClipLayout(isAnimatedStep: false)
     }
     func animatePausedHeaderStep(outerOffset: CGFloat, configuration: VideoDetailContentSheetConfiguration) {
         let (nextSlide, nextRatio) = resolvedPausedMetrics(outerOffset: outerOffset, configuration: configuration)
         pausedHeaderSlideOffset = nextSlide
         pausedCollapsedHeaderRatio = nextRatio
+        interactivePlayingVisibleHeight = resolvedPlayingVisibleHeight(
+            outerOffset: outerOffset, configuration: configuration)
         updatePausedHeaderClipLayout(isAnimatedStep: true)
+    }
+    private func resetInteractivePlayingResizeIfNeeded() {
+        guard isInteractivePlayingResizeActive else { return }
+        isInteractivePlayingResizeActive = false
+        surfaceHostView.setInteractiveMetalResizeDeferred(false)
+        if surfaceHostView.transform != .identity { surfaceHostView.transform = .identity }
+        if playbackTransitionImageView.transform != .identity { playbackTransitionImageView.transform = .identity }
+        if playerClipContainerView.backgroundColor != .clear { playerClipContainerView.backgroundColor = .clear }
+        if interactivePlayingResizeOverlayAlpha != 1 {
+            interactivePlayingResizeOverlayAlpha = 1
+            applyEffectiveOverlayAlpha()
+        }
     }
     private func updatePausedHeaderClipLayout(isAnimatedStep: Bool = false) {
         if isContentLoanedToFullscreenStage { return }
         let isFullscreenOrRotating =
             rotationCoordinator.isTransitioning || rotationCoordinator.layoutLandscape
             || rotationCoordinator.isPortraitFullscreen || rotationCoordinator.isInPlaceFullscreen
+        let targetPlayingHeight = isFullscreenOrRotating ? nil : interactivePlayingVisibleHeight
+        if let visibleHeight = targetPlayingHeight, bounds.width > 1, bounds.height > 1,
+            abs(visibleHeight - bounds.height) > 0.5
+        {
+            if !isInteractivePlayingResizeActive {
+                isInteractivePlayingResizeActive = true
+                surfaceHostView.setInteractiveMetalResizeDeferred(true)
+            }
+            if playerClipContainerView.isHidden { playerClipContainerView.isHidden = false }
+            if playerClipContainerView.alpha != 1 { playerClipContainerView.alpha = 1 }
+            if playerClipContainerView.backgroundColor != .black { playerClipContainerView.backgroundColor = .black }
+            if !playerFadeCoverView.isHidden { playerFadeCoverView.isHidden = true }
+            if playerFadeCoverView.alpha != 0 { playerFadeCoverView.alpha = 0 }
+            let targetClipFrame = CGRect(x: 0, y: 0, width: bounds.width, height: max(visibleHeight, 0))
+            if playerClipContainerView.frame != targetClipFrame { playerClipContainerView.frame = targetClipFrame }
+            if playerContentContainerView.bounds != bounds { playerContentContainerView.bounds = bounds }
+            let targetCenter = CGPoint(x: bounds.midX, y: bounds.midY)
+            if playerContentContainerView.center != targetCenter { playerContentContainerView.center = targetCenter }
+            if playerContentContainerView.transform != .identity { playerContentContainerView.transform = .identity }
+            let aspect =
+                state.videoAspectRatio.isFinite && state.videoAspectRatio > 0.05
+                ? state.videoAspectRatio : (9.0 / 16.0)
+            let baseFitH = min(bounds.height, bounds.width / aspect)
+            let targetFitH = min(max(visibleHeight, 1), bounds.width / aspect)
+            let scale = baseFitH > 1 ? (targetFitH / baseFitH) : (max(visibleHeight, 1) / max(bounds.height, 1))
+            let dy = (visibleHeight - bounds.height) * 0.5
+            let videoTransform = CGAffineTransform(translationX: 0, y: dy).scaledBy(x: scale, y: scale)
+            surfaceHostView.transform = videoTransform
+            playbackTransitionImageView.transform = videoTransform
+            let nextOverlayAlpha = max(0, 1 - min(abs(visibleHeight - bounds.height) / 28, 1))
+            if abs(interactivePlayingResizeOverlayAlpha - nextOverlayAlpha) > 0.005
+                || (nextOverlayAlpha == 0 && interactivePlayingResizeOverlayAlpha != 0)
+            {
+                interactivePlayingResizeOverlayAlpha = nextOverlayAlpha
+                applyEffectiveOverlayAlpha()
+            }
+            return
+        }
+        resetInteractivePlayingResizeIfNeeded()
         let clampedSlide: CGFloat = isFullscreenOrRotating ? 0 : min(max(pausedHeaderSlideOffset, 0), bounds.height)
         let effectiveHeaderRatio: CGFloat = isFullscreenOrRotating ? 0 : pausedCollapsedHeaderRatio
         let isInteracting = isAnimatedStep || (sheetDriver?.isActivelyTransitioning == true)
@@ -1919,9 +2023,17 @@ extension UIView {
         }
         let rawFade = min(max((effectiveHeaderRatio - 0.68) / 0.30, 0), 1)
         let fadeAlpha = rawFade * rawFade * (3 - 2 * rawFade)
-        let hidesFullyObscuredPlayer = !isAnimatedStep && effectiveHeaderRatio >= 0.98
+        let clipFadeRaw = min(max((effectiveHeaderRatio - 0.94) / 0.055, 0), 1)
+        let targetClipAlpha = 1 - clipFadeRaw * clipFadeRaw * (3 - 2 * clipFadeRaw)
+        let hidesFullyObscuredPlayer = !isAnimatedStep && effectiveHeaderRatio >= 0.995
         if playerClipContainerView.isHidden != hidesFullyObscuredPlayer {
             playerClipContainerView.isHidden = hidesFullyObscuredPlayer
+        }
+        if abs(playerClipContainerView.alpha - targetClipAlpha) > 0.002
+            || (targetClipAlpha >= 1 && playerClipContainerView.alpha != 1)
+            || (targetClipAlpha <= 0 && playerClipContainerView.alpha != 0)
+        {
+            playerClipContainerView.alpha = targetClipAlpha
         }
         let shouldShowFadeCover = fadeAlpha > 0.002 || (isInteracting && !playerFadeCoverView.isHidden)
         if playerFadeCoverView.isHidden != !shouldShowFadeCover { playerFadeCoverView.isHidden = !shouldShowFadeCover }
@@ -1984,9 +2096,11 @@ extension UIView {
         detailViewModel?.portraitFeedTopToolbarModel.update(
             isPortraitFeedActive: false, isSwipeFeedMode: false, showsHomePageSwitcher: false, isVisible: false,
             interactionCounts: nil)
+        resetInteractivePlayingResizeIfNeeded()
         playerContentContainerView.layer.removeAllAnimations()
         playerContentContainerView.transform = .identity
         resetPortraitFeedVideoLift()
+        playerClipContainerView.alpha = 1
         playerContentContainerView.isHidden = false
         playerContentContainerView.alpha = 1
         syncNativeDanmakuLayoutContext()
@@ -2000,8 +2114,10 @@ extension UIView {
         UIView.performWithoutAnimation {
             isContentLoanedToFullscreenStage = false
             if state.isFullscreenStageLoaned { state.isFullscreenStageLoaned = false }
+            resetInteractivePlayingResizeIfNeeded()
             playerClipContainerView.applyReclaimedPlayerBounds(bounds)
             playerClipContainerView.isHidden = false
+            playerClipContainerView.alpha = 1
             playerContentContainerView.autoresizingMask = []
             playerContentContainerView.transform = .identity
             playerContentContainerView.isHidden = false
@@ -2023,9 +2139,10 @@ extension UIView {
         }
     }
     private func applyEffectiveOverlayAlpha() {
-        overlayHostingController.view.alpha = PortraitFeedPagingOverlayFadePolicy.effectiveOverlayAlpha(
+        let baseAlpha = PortraitFeedPagingOverlayFadePolicy.effectiveOverlayAlpha(
             isTransitionChromeHidden: isTransitionChromeHidden,
             pagingOverlayAlpha: portraitFeedPagingOverlayAlpha)
+        overlayHostingController.view.alpha = baseAlpha * interactivePlayingResizeOverlayAlpha
     }
     private func resetPortraitFeedPagingOverlayAlpha(animated: Bool = false) {
         portraitFeedPagingOverlayFadeGeneration &+= 1
