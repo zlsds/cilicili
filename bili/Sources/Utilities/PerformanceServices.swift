@@ -3226,6 +3226,34 @@ struct CachedRemoteImage<Content: View, Placeholder: View>: View {
     }
 }
 
+nonisolated enum RemoteImageDeliverySource: Equatable, Sendable {
+    case displayMemory
+    case decodedMemory
+    case disk
+    case network
+}
+
+nonisolated struct RemoteImageLoadResult: Sendable {
+    let image: UIImage
+    let source: RemoteImageDeliverySource
+}
+
+nonisolated enum RemoteImageAppearancePolicy {
+    /// Crisp ease-out opacity fade reserved strictly for cold network fetches.
+    static let coldNetworkFadeDuration: Double = 0.085
+
+    static func shouldAnimateAppearance(
+        animatesAppearance: Bool,
+        reduceMotion: Bool,
+        isFastScrolling: Bool,
+        deliverySource: RemoteImageDeliverySource?
+    ) -> Bool {
+        guard animatesAppearance, !reduceMotion, !isFastScrolling,
+              deliverySource == .network else { return false }
+        return true
+    }
+}
+
 private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View>: View {
     private struct LoadTaskKey: Equatable {
         let identity: String
@@ -3246,15 +3274,23 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
     @State private var reloadToken = 0
     @State private var automaticRetryTask: Task<Void, Never>?
     var body: some View {
-        let image = displayedImage
+        let displayed = displayedImageWithFadePolicy
+        let image = displayed?.image
         let needsLoad = image == nil
         let taskKey = LoadTaskKey(identity: cacheIdentity, reloadToken: reloadToken, needsLoad: needsLoad)
-        let shouldAnimateColdLoad = animatesAppearance && !reduceMotion
+        let shouldAnimateColdLoad = RemoteImageAppearancePolicy.shouldAnimateAppearance(
+            animatesAppearance: animatesAppearance,
+            reduceMotion: reduceMotion,
+            isFastScrolling: displayed.map { !$0.allowsColdNetworkFade } ?? false,
+            deliverySource: displayed?.source)
         Group {
             if let image {
                 content(Image(uiImage: image)).transition(shouldAnimateColdLoad ? .opacity : .identity)
             } else { placeholder(loader.phase == .failed && reloadToken == 0 ? .loading : loader.phase, retry) }
-        }.animation(shouldAnimateColdLoad ? .easeOut(duration: 0.16) : nil, value: image != nil).onChange(
+        }.animation(
+            shouldAnimateColdLoad ? .easeOut(duration: RemoteImageAppearancePolicy.coldNetworkFadeDuration) : nil,
+            value: image != nil
+        ).onChange(
             of: loader.phase
         ) { _, phase in scheduleAutomaticRetryIfNeeded(for: phase) }.task(id: taskKey) {
             guard needsLoad else {
@@ -3273,12 +3309,23 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
             if loader.image == nil && loader.phase != .idle { loader.reset() }
         }
     }
-    private var displayedImage: UIImage? {
-        if let image = loader.cachedImage(for: cacheIdentity) { return image }
+    private var displayedImageWithFadePolicy: (
+        image: UIImage, source: RemoteImageDeliverySource, allowsColdNetworkFade: Bool
+    )? {
+        if let image = loader.cachedImage(for: cacheIdentity) {
+            return (
+                image,
+                loader.deliverySource(for: cacheIdentity) ?? .decodedMemory,
+                loader.allowsAppearanceAnimation(for: cacheIdentity))
+        }
         guard reloadToken == 0 else { return nil }
-        return CachedRemoteImage<Content, Placeholder>.syncMemoryCachedImage(
+        if let image = CachedRemoteImage<Content, Placeholder>.syncMemoryCachedImage(
             urls: resolvedURLs, identity: cacheIdentity, scale: scale, targetPixelSize: targetPixelSize,
             cachePolicy: cachePolicy, displayCachePolicy: displayCachePolicy)
+        {
+            return (image, .decodedMemory, false)
+        }
+        return nil
     }
     private func retry() {
         automaticRetryTask?.cancel()
@@ -3375,13 +3422,22 @@ struct AvatarRemoteImage<Placeholder: View>: View {
     private struct RenderState {
         var image: UIImage?
         var phase: RemoteImageLoadingPhase = .idle
+        var deliverySource: RemoteImageDeliverySource?
+        var allowsAppearanceAnimation = false
     }
     @Published private var renderState = RenderState()
     var image: UIImage? { renderState.image }
     var phase: RemoteImageLoadingPhase { renderState.phase }
+    var deliverySource: RemoteImageDeliverySource? { renderState.deliverySource }
     private var task: Task<Void, Never>?
     private var loadIdentity, imageIdentity: String?
     func cachedImage(for identity: String) -> UIImage? { imageIdentity == identity ? image : nil }
+    func deliverySource(for identity: String) -> RemoteImageDeliverySource? {
+        imageIdentity == identity ? renderState.deliverySource : nil
+    }
+    func allowsAppearanceAnimation(for identity: String) -> Bool {
+        imageIdentity == identity && renderState.allowsAppearanceAnimation
+    }
     func load(url: URL?, fallbackURL: URL? = nil, scale: CGFloat, targetPixelSize: Int?,
         cachePolicy: RemoteImageCachePolicy = .standard, displayCachePolicy: RemoteImageDisplayCachePolicy = .retained,
         priority: RemoteImageLoadPriority = .visible, clearsFailedMarkers: Bool = false) async {
@@ -3413,7 +3469,7 @@ struct AvatarRemoteImage<Placeholder: View>: View {
         if needsClearImage { imageIdentity = nil }
         if cachePolicy == .standard, displayCachePolicy.retainsImage,
             let cachedImage = RemoteImageDisplayMemoryCache.shared.imageForLoad(for: identity) {
-            assignLoaded(cachedImage, identity: identity, storeInDisplayCache: false)
+            assignLoaded(cachedImage, identity: identity, source: .displayMemory, storeInDisplayCache: false)
             return
         }
         if cachePolicy == .standard {
@@ -3421,7 +3477,9 @@ struct AvatarRemoteImage<Placeholder: View>: View {
                 if let cachedImage = RemoteImageDecodedMemoryStore.shared.image(
                     for: candidateURL, scale: scale, targetPixelSize: targetPixelSize)
                 {
-                    assignLoaded(cachedImage, identity: identity, storeInDisplayCache: displayCachePolicy.retainsImage)
+                    assignLoaded(
+                        cachedImage, identity: identity, source: .decodedMemory,
+                        storeInDisplayCache: displayCachePolicy.retainsImage)
                     return
                 }
             }
@@ -3438,15 +3496,16 @@ struct AvatarRemoteImage<Placeholder: View>: View {
         task = Task(priority: .userInitiated) { [weak self, identity, urls, cachePolicy, displayCachePolicy] in
             for candidateURL in urls {
                 guard !Task.isCancelled else { return }
-                let loadedImage = await RemoteImageCache.shared.load(
+                let loadedResult = await RemoteImageCache.shared.loadWithSource(
                     url: candidateURL, scale: scale, targetPixelSize: targetPixelSize, cachePolicy: cachePolicy,
                     priority: priority)
                 guard !Task.isCancelled else { return }
-                guard let loadedImage else { continue }
+                guard let loadedResult else { continue }
                 await MainActor.run {
                     guard let self, self.loadIdentity == identity else { return }
                     self.assignLoaded(
-                        loadedImage, identity: identity, storeInDisplayCache: displayCachePolicy.retainsImage)
+                        loadedResult.image, identity: identity, source: loadedResult.source,
+                        storeInDisplayCache: displayCachePolicy.retainsImage)
                 }
                 return
             }
@@ -3458,10 +3517,20 @@ struct AvatarRemoteImage<Placeholder: View>: View {
         }
         await task?.value
     }
-    private func assignLoaded(_ loadedImage: UIImage, identity: String, storeInDisplayCache: Bool) {
+    private func assignLoaded(
+        _ loadedImage: UIImage,
+        identity: String,
+        source: RemoteImageDeliverySource,
+        storeInDisplayCache: Bool
+    ) {
         imageIdentity = identity
         if storeInDisplayCache { RemoteImageDisplayMemoryCache.shared.store(loadedImage, for: identity) }
-        renderState = RenderState(image: loadedImage, phase: .loaded)
+        let allowsAnimation = source == .network && !RemoteImageLoadSuppressionGate.isFastScrollingNow
+        renderState = RenderState(
+            image: loadedImage,
+            phase: .loaded,
+            deliverySource: source,
+            allowsAppearanceAnimation: allowsAnimation)
         task = nil
     }
     func cancel() {
@@ -3487,7 +3556,11 @@ actor RemoteImageCache {
     private let decodedMemoryStore: RemoteImageDecodedMemoryStore
     private let fastDiskCache: RemoteImageFastDiskCache?
     private enum ImageTaskResult {
-        case image(UIImage, sourcePixelSize: CGSize?, allowsCaching: Bool = true)
+        case image(
+            UIImage,
+            sourcePixelSize: CGSize?,
+            allowsCaching: Bool = true,
+            source: RemoteImageDeliverySource = .network)
         case failed(formatUnsupported: Bool)
         case cancelled
     }
@@ -3694,11 +3767,19 @@ actor RemoteImageCache {
     func load(url: URL, scale: CGFloat, targetPixelSize: Int? = nil, cachePolicy: RemoteImageCachePolicy = .standard,
         priority: RemoteImageLoadPriority = .visible, decodePolicy: RemoteImageDecodePolicy = .standard
     ) async -> UIImage? {
+        await loadWithSource(
+            url: url, scale: scale, targetPixelSize: targetPixelSize, cachePolicy: cachePolicy,
+            priority: priority, decodePolicy: decodePolicy)?.image
+    }
+    func loadWithSource(
+        url: URL, scale: CGFloat, targetPixelSize: Int? = nil, cachePolicy: RemoteImageCachePolicy = .standard,
+        priority: RemoteImageLoadPriority = .visible, decodePolicy: RemoteImageDecodePolicy = .standard
+    ) async -> RemoteImageLoadResult? {
         if cachePolicy == .standard,
             let cached = cachedImage(
                 for: url, scale: scale, targetPixelSize: targetPixelSize, decodePolicy: decodePolicy) {
             if RemoteImageDiagnosticsSettings.isRecordingEnabled { hits += 1 }
-            return cached
+            return RemoteImageLoadResult(image: cached, source: .decodedMemory)
         }
         applyAdaptiveBudgetIfNeeded()
         if priority != .visible || RemoteImageDiagnosticsSettings.isRecordingEnabled {
@@ -3720,7 +3801,8 @@ actor RemoteImageCache {
             for: primaryURL, scale: scale, targetPixelSize: targetPixelSize, cachePolicy: cachePolicy,
             priority: priority, decodePolicy: decodePolicy, allowsImmediateFormatFallback: secondaryFallbackURL != nil)
         switch primaryOutcome {
-        case .image(let image, _, _): return image
+        case .image(let image, _, _, let source):
+            return RemoteImageLoadResult(image: image, source: source)
         case .cancelled: return nil
         case .failed(let formatUnsupported):
             if formatUnsupported, let baseIdentity { recordAVIFUnsupported(baseIdentity: baseIdentity) }
@@ -3731,7 +3813,9 @@ actor RemoteImageCache {
             let fallbackOutcome = await loadCandidateChain(
                 for: secondaryFallbackURL, scale: scale, targetPixelSize: targetPixelSize, cachePolicy: cachePolicy,
                 priority: priority, decodePolicy: decodePolicy, allowsImmediateFormatFallback: false)
-            if case .image(let image, _, _) = fallbackOutcome { return image }
+            if case .image(let image, _, _, let source) = fallbackOutcome {
+                return RemoteImageLoadResult(image: image, source: source)
+            }
             return nil
         }
     }
@@ -3777,7 +3861,7 @@ actor RemoteImageCache {
         if cachePolicy == .standard, let cached = cachedImage(
                 for: url, scale: scale, targetPixelSize: targetPixelSize, decodePolicy: decodePolicy) {
             if RemoteImageDiagnosticsSettings.isRecordingEnabled { hits += 1 }
-            return .image(cached, sourcePixelSize: sourcePixelSize(for: url))
+            return .image(cached, sourcePixelSize: sourcePixelSize(for: url), source: .decodedMemory)
         }
         guard !isTemporarilyFailed(key) else {
             if RemoteImageDiagnosticsSettings.isRecordingEnabled { misses += 1 }
@@ -3882,7 +3966,7 @@ actor RemoteImageCache {
         guard let load = inFlight[key], load.id == loadID else { return }
         removeInFlight(for: key)
         switch result {
-        case .image(let image, let sourcePixelSize, let allowsCaching):
+        case .image(let image, let sourcePixelSize, let allowsCaching, _):
             failedLoads[key] = nil
             if allowsCaching {
                 decodedMemoryStore.store(image, forCacheKey: key.stringKey, identity: key.identity,
@@ -3939,7 +4023,7 @@ actor RemoteImageCache {
                         fileURL: diskFileURL, scale: scale, targetPixelSize: effectiveTargetPixelSize,
                         priority: priority)
                     {
-                        return .image(decoded.image, sourcePixelSize: decoded.sourcePixelSize)
+                        return .image(decoded.image, sourcePixelSize: decoded.sourcePixelSize, source: .disk)
                     }
                     guard !Task.isCancelled else { return .cancelled }
                 }
@@ -3987,7 +4071,8 @@ actor RemoteImageCache {
                         fastDiskCache?.store(data, forIdentity: diskIdentity)
                     }
                     return .image(
-                        decoded.image, sourcePixelSize: decoded.sourcePixelSize, allowsCaching: allowsCaching)
+                        decoded.image, sourcePixelSize: decoded.sourcePixelSize, allowsCaching: allowsCaching,
+                        source: .network)
                 } catch {
                     if Task.isCancelled || (error as? URLError)?.code == .cancelled {
                         RemoteImageCDNHealthMemory.shared.recordCancellation(for: url)
@@ -4422,6 +4507,8 @@ nonisolated struct RemoteImageScrollLoadSuppressionStatistics: Sendable, Equatab
 
 actor RemoteImageLoadSuppressionGate {
     static let shared = RemoteImageLoadSuppressionGate()
+    private static let sharedFastScrollFlag = OSAllocatedUnfairLock(initialState: false)
+    nonisolated static var isFastScrollingNow: Bool { sharedFastScrollFlag.withLock { $0 } }
     private var activeScopes = Set<UUID>()
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var visibleBypassCount = 0
@@ -4432,6 +4519,10 @@ actor RemoteImageLoadSuppressionGate {
         } else {
             activeScopes.remove(scopeID)
             resumeWaitersIfAllowed()
+        }
+        if self === Self.shared {
+            let hasActiveScopes = !activeScopes.isEmpty
+            Self.sharedFastScrollFlag.withLock { $0 = hasActiveScopes }
         }
     }
     func waitUntilAllowed(priority: RemoteImageLoadPriority = .prefetch, hasCachedImage: Bool = false) async {

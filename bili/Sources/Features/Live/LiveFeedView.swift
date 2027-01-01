@@ -500,8 +500,8 @@ struct LiveRoomCard: View, Equatable {
                     url: coverThumbnail(candidates.first), fallbackURL: coverThumbnail(candidates.dropFirst().first),
                     targetPixelSize: 420, animatesAppearance: false) { image in
                     image.resizable().scaledToFill()
-                } placeholder: {
-                    coverFallbackPlaceholder(usesAvatarFallback: candidates.isEmpty)
+                } phasePlaceholder: { phase, _ in
+                    coverFallbackPlaceholder(usesAvatarFallback: candidates.isEmpty || phase == .failed)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             }.overlay(alignment: .topLeading) {
                 if LiveFeedCardPresentationPolicy.showsTopLeadingLiveBadge {

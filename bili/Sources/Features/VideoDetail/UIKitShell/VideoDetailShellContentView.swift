@@ -523,8 +523,6 @@ import UIKit
     var onResumePlayback: (() -> Void)?
     var onExpandPausedPlayer: (() -> Void)?
 
-    var contentAlphaForTesting: CGFloat { alpha }
-    var isBarInteractiveForTesting: Bool { isUserInteractionEnabled }
     var titleBackdropForTesting: UIColor? { contentContainer.backgroundColor }
 
     override init(frame: CGRect) {
@@ -1501,9 +1499,7 @@ struct VideoDetailShellContentView: View {
                     viewModel: viewModel, layoutWidth: layoutWidth, tab: tab,
                     mountsSecondaryContent: mountsSecondaryContent, runtimeSettings: runtimeSettings.snapshot,
                     onShowNetworkDiagnostics: onShowNetworkDiagnostics, onShowFavoriteFolders: onShowFavoriteFolders,
-                    onShowCoinPicker: onShowCoinPicker, onReply: guardedReply, onReplyInThread: guardedReplyInThread,
-                    showsSummary: false, onComposeReply: { onOpenCommentComposer($0) },
-                    onOpenCommentComposer: guardedOpenRootComposer)
+                    onShowCoinPicker: onShowCoinPicker, showsSummary: false)
             }
         ).allowsHitTesting(!contentActionsSuppressed).environment(\.shouldAllowVideoRouteTap, { allowsContentTap })
             .environment(\.openVideoOwnerRouteAction, openVideoOwnerRoute).environment(
@@ -1529,13 +1525,11 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
     @Binding var hidesSystemChrome: Bool
     @Binding var hidesBottomToolbarForInlineOverlay: Bool
     @Binding var usesAdaptiveStatusBarStyle: Bool
-    @Binding var isPausedCollapsedToolbarVisible: Bool
     @Binding var isPortraitFeedDarkChromeActive: Bool
     @Binding var isShowingDanmakuSettings: Bool
     @Binding var isShowingFavoriteFolders: Bool
     @Binding var isShowingCoinPicker: Bool
     @Binding var isShowingNetworkDiagnostics: Bool
-    let collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge
     let splitColumnOverlay: VideoDetailSplitColumnOverlayController
     let submitReply: (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void
     let onOpenCommentComposer: (Comment?) -> Void
@@ -1551,7 +1545,6 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
         let systemChromeVisibility = $hidesSystemChrome
         let inlineOverlayBottomToolbarHidden = $hidesBottomToolbarForInlineOverlay
         let adaptiveStatusBarStyle = $usesAdaptiveStatusBarStyle
-        let pausedCollapsedToolbarVisible = $isPausedCollapsedToolbarVisible
         let portraitFeedDarkChromeActive = $isPortraitFeedDarkChromeActive
         let favoriteFolders = $isShowingFavoriteFolders
         let coinPicker = $isShowingCoinPicker
@@ -1605,9 +1598,8 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
             }, onSystemChromeVisibilityChange: { syncAsync(systemChromeVisibility, $0) },
             onInlineOverlayBottomToolbarHiddenChange: { syncAsync(inlineOverlayBottomToolbarHidden, $0) },
             onStatusBarCoveredBySheetChange: { syncAsync(adaptiveStatusBarStyle, $0) },
-            onPausedCollapsedToolbarVisibilityChange: { syncAsync(pausedCollapsedToolbarVisible, $0) },
             onPortraitFeedDarkChromeActiveChange: { syncAsync(portraitFeedDarkChromeActive, $0) },
-            collapsedHeaderBridge: collapsedHeaderBridge, usesTransparentNavigationBar: usesTransparentNavigationBar,
+            usesTransparentNavigationBar: usesTransparentNavigationBar,
             onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin)
         controller.updatePageColorScheme(explicitPageColorScheme ?? appContentColorScheme ?? inheritedColorScheme)
         controller.scheduleNavigationHistoryUpdate(navigationHistory)

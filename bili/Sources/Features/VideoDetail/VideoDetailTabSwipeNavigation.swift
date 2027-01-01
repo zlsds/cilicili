@@ -1764,16 +1764,10 @@ struct VideoDetailBottomToolbarModifier: ViewModifier {
     var isEnabled = true
     let isHidden: Bool
     var preservesExternalBottomBar = false
-    var isPausedCollapsedToolbarVisible = false
     @Binding var selection: VideoDetailContentTab
     var onOpenCommentComposer: (() -> Void)? = nil
     let onOpenDanmakuComposer: (() -> Void)?
     var hidesVerticalRailDanmakuButton = false
-    var collapsedToolbarTitleStore: VideoDetailDescriptionRenderStore? = nil
-    var collapsedToolbarFallbackTitle: String = ""
-    var collapsedToolbarPlaybackClock: PlayerPlaybackClock? = nil
-    var onResumeFromCollapsedToolbar: (() -> Void)? = nil
-    var onExpandFromCollapsedToolbar: (() -> Void)? = nil
     var returnToPortraitSwipeFeedAction: (() -> Void)? = nil
     nonisolated static func showsToolbarDanmakuButton(
         hasHandler: Bool, isVerticalRightRail: Bool, hidesVerticalRailDanmakuButton: Bool
@@ -1842,29 +1836,6 @@ struct VideoDetailBottomToolbarModifier: ViewModifier {
             }.onChange(of: disablesDuoVerticalBar) { _, isDisabled in
                 if isDisabled { usesVerticalRightRail = false }
             }.toolbar {
-                if isPausedCollapsedToolbarVisible, !isHidden {
-                    if let onResumeFromCollapsedToolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button(action: onResumeFromCollapsedToolbar) { Image(systemName: "play.fill") }
-                                .foregroundStyle(.primary).tint(.primary).accessibilityLabel("继续播放")
-                                .accessibilityIdentifier("video.detail.collapsedBar.resume")
-                        }
-                    }
-                    ToolbarItem(placement: .principal) {
-                        VideoDetailCollapsedToolbarTitleView(
-                            store: collapsedToolbarTitleStore,
-                            fallbackTitle: collapsedToolbarFallbackTitle,
-                            playbackClock: collapsedToolbarPlaybackClock,
-                            onExpand: onExpandFromCollapsedToolbar)
-                    }.sharedBackgroundVisibility(.hidden)
-                    if let onExpandFromCollapsedToolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button(action: onExpandFromCollapsedToolbar) { Image(systemName: "chevron.down") }
-                                .foregroundStyle(.primary).tint(.primary).accessibilityLabel("展开视频")
-                                .accessibilityIdentifier("video.detail.collapsedBar.expand")
-                        }
-                    }
-                }
                 if !effectiveBottomBarHidden {
                     let backSymbol =
                         returnToPortraitSwipeFeedAction != nil
@@ -1961,85 +1932,6 @@ nonisolated enum VideoDetailCollapsedHeaderFormatter {
         let clampedCurrent = Int(min(max(currentTime, 0), duration).rounded())
         let total = max(1, Int(duration.rounded()))
         return "已看至 \(PlayerProgressAccessibilityFormatter.formatTimestamp(clampedCurrent)) / \(PlayerProgressAccessibilityFormatter.formatTimestamp(total))"
-    }
-}
-
-private struct VideoDetailCollapsedToolbarTitleView: View {
-    let store: VideoDetailDescriptionRenderStore?
-    let fallbackTitle: String
-    var playbackClock: PlayerPlaybackClock? = nil
-    var onExpand: (() -> Void)? = nil
-    var body: some View {
-        if let store {
-            Observed(store: store, fallbackTitle: fallbackTitle, playbackClock: playbackClock, onExpand: onExpand)
-        } else {
-            TitleContent(titleText: fallbackTitle, playbackClock: playbackClock, onExpand: onExpand)
-        }
-    }
-    private struct Observed: View {
-        @ObservedObject var store: VideoDetailDescriptionRenderStore
-        let fallbackTitle: String
-        let playbackClock: PlayerPlaybackClock?
-        let onExpand: (() -> Void)?
-        var body: some View {
-            let resolved = store.titleText.trimmingCharacters(in: .whitespacesAndNewlines)
-            TitleContent(
-                titleText: resolved.isEmpty ? fallbackTitle : resolved,
-                playbackClock: playbackClock,
-                onExpand: onExpand)
-        }
-    }
-    private struct ClockSubtitle: View {
-        @ObservedObject var clock: PlayerPlaybackClock
-        var body: some View {
-            if let subtitle = VideoDetailCollapsedHeaderFormatter.progressSubtitle(
-                currentTime: clock.displayCurrentTime, duration: clock.duration)
-            {
-                Text(subtitle)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-    }
-    private struct TitleContent: View {
-        let titleText: String
-        let playbackClock: PlayerPlaybackClock?
-        let onExpand: (() -> Void)?
-        private var resolvedTitle: String {
-            let trimmed = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "视频详情" : trimmed
-        }
-        private var labelStack: some View {
-            VStack(spacing: 1) {
-                Text(resolvedTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if let playbackClock {
-                    ClockSubtitle(clock: playbackClock)
-                }
-            }
-            .frame(minHeight: 36)
-            .contentShape(Rectangle())
-        }
-        var body: some View {
-            if let onExpand {
-                Button {
-                    Haptics.light()
-                    onExpand()
-                } label: {
-                    labelStack
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("video.detail.collapsedBar.title")
-                .accessibilityHint("轻点展开视频画面")
-            } else {
-                labelStack
-                    .accessibilityIdentifier("video.detail.collapsedBar.title")
-            }
-        }
     }
 }
 

@@ -440,27 +440,31 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
         guard isCurrent(), case .ready(let metadata) = metadataState,
             let tile = metadata.tile(for: time) else { return nil }
         if let cached = frameCache[tile] { return cached }
+        let task: Task<UIImage?, Never>
         if let existingTask = inFlightChapterTasks[tile] {
-            return await existingTask.value
-        }
-        let task = Task<UIImage?, Never> { @MainActor [weak self, tile] in
-            defer { self?.inFlightChapterTasks.removeValue(forKey: tile) }
-            var sprite = await RemoteImageCache.shared.image(for: tile.sourceURL, scale: 1, targetPixelSize: nil)
-            guard !Task.isCancelled else { return nil }
-            if sprite == nil {
-                sprite = await RemoteImageCache.shared.load(
-                    url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .visible)
+            task = existingTask
+        } else {
+            let newTask = Task<UIImage?, Never> { @MainActor [weak self, tile, context] in
+                defer { self?.inFlightChapterTasks.removeValue(forKey: tile) }
+                var sprite = await RemoteImageCache.shared.image(for: tile.sourceURL, scale: 1, targetPixelSize: nil)
+                guard !Task.isCancelled else { return nil }
+                if sprite == nil {
+                    sprite = await RemoteImageCache.shared.load(
+                        url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .visible)
+                }
+                guard !Task.isCancelled, let self, let sprite else { return nil }
+                guard self.metadataContext == context else { return nil }
+                if let cached = self.frameCache[tile] { return cached }
+                let cropped = await Task.detached(priority: .utility) {
+                    PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: tile)
+                }.value
+                guard !Task.isCancelled, let cropped, self.metadataContext == context else { return nil }
+                self.cache(cropped, for: tile)
+                return cropped
             }
-            guard !Task.isCancelled, let self, let sprite else { return nil }
-            if let cached = self.frameCache[tile] { return cached }
-            let cropped = await Task.detached(priority: .utility) {
-                PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: tile)
-            }.value
-            guard !Task.isCancelled, let cropped else { return nil }
-            self.cache(cropped, for: tile)
-            return cropped
+            inFlightChapterTasks[tile] = newTask
+            task = newTask
         }
-        inFlightChapterTasks[tile] = task
         let cropped = await task.value
         guard isCurrent() else { return nil }
         return cropped

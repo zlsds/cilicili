@@ -869,9 +869,32 @@ nonisolated enum DanmakuWebMaskBinaryParser {
                 var headData = try await fetcher(url, 0...(Self.initialHeaderProbeBytes - 1))
                 let parsedHeader = try DanmakuWebMaskBinaryParser.parseHeader(headData)
                 if headData.count < parsedHeader.headerTotalBytes {
-                    let tailData = try await fetcher(
-                        url, UInt64(headData.count)...UInt64(parsedHeader.headerTotalBytes - 1))
-                    headData.append(tailData)
+                    let tailOffset = headData.count
+                    let expectedTailLength = parsedHeader.headerTotalBytes - tailOffset
+                    let tailRange = UInt64(tailOffset)...UInt64(parsedHeader.headerTotalBytes - 1)
+                    var resolvedTail: Data?
+                    do {
+                        resolvedTail = try await fetcher(url, tailRange)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        resolvedTail = nil
+                    }
+                    if let tailData = resolvedTail, tailData.count == expectedTailLength {
+                        headData.append(tailData)
+                    } else if let tailData = resolvedTail,
+                              tailData.count >= parsedHeader.headerTotalBytes,
+                              (try? DanmakuWebMaskBinaryParser.parseHeader(tailData)) == parsedHeader {
+                        let startIndex = tailData.index(tailData.startIndex, offsetBy: tailOffset)
+                        let endIndex = tailData.index(tailData.startIndex, offsetBy: parsedHeader.headerTotalBytes)
+                        headData.append(tailData[startIndex..<endIndex])
+                    } else {
+                        let fullHeaderData = try await fetcher(url, 0...UInt64(parsedHeader.headerTotalBytes - 1))
+                        guard fullHeaderData.count >= parsedHeader.headerTotalBytes else {
+                            throw DanmakuMaskParseError.truncatedData
+                        }
+                        headData = fullHeaderData
+                    }
                 }
                 let parsedSegments = try DanmakuWebMaskBinaryParser.parseSegmentTable(headData, header: parsedHeader)
                 guard let self, self.loadGeneration == generation, !Task.isCancelled else { return }
@@ -931,6 +954,66 @@ nonisolated enum DanmakuWebMaskBinaryParser {
         }
     }
 
+    nonisolated private static func parseContentRangeStart(_ headerValue: String?) -> UInt64? {
+        guard let raw = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.count > 6,
+              raw.prefix(6).lowercased() == "bytes "
+        else { return nil }
+        let spec = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        guard let dashIndex = spec.firstIndex(of: "-"),
+              let slashIndex = spec.firstIndex(of: "/"),
+              dashIndex < slashIndex
+        else { return nil }
+        let startToken = spec[..<dashIndex]
+        let endToken = spec[spec.index(after: dashIndex)..<slashIndex]
+        guard let start = UInt64(startToken), let end = UInt64(endToken), end >= start else {
+            return nil
+        }
+        return start
+    }
+
+    nonisolated private static func normalizeRangeResponse(
+        data: Data,
+        statusCode: Int,
+        contentRange: String?,
+        requestedRange: ClosedRange<UInt64>?
+    ) throws -> Data {
+        guard let requestedRange else { return data }
+        if statusCode == 206 {
+            guard parseContentRangeStart(contentRange) == requestedRange.lowerBound else {
+                throw DanmakuMaskParseError.truncatedData
+            }
+            if requestedRange.upperBound != UInt64.max {
+                let expectedLength = requestedRange.upperBound - requestedRange.lowerBound + 1
+                if UInt64(data.count) > expectedLength, let limit = Int(exactly: expectedLength) {
+                    return Data(data.prefix(limit))
+                }
+            }
+            return data
+        }
+        if statusCode == 200 {
+            guard let startInt = Int(exactly: requestedRange.lowerBound),
+                  startInt >= 0,
+                  startInt < data.count
+            else {
+                throw DanmakuMaskParseError.truncatedData
+            }
+            let startIndex = data.index(data.startIndex, offsetBy: startInt)
+            if requestedRange.upperBound == UInt64.max {
+                return Data(data[startIndex...])
+            }
+            let (endExclusiveUInt64, overflow) = requestedRange.upperBound.addingReportingOverflow(1)
+            let endInt = overflow ? data.count : min(data.count, Int(exactly: endExclusiveUInt64) ?? data.count)
+            guard endInt > startInt else { throw DanmakuMaskParseError.truncatedData }
+            let endIndex = data.index(data.startIndex, offsetBy: endInt)
+            return Data(data[startIndex..<endIndex])
+        }
+        guard requestedRange.lowerBound == 0 else {
+            throw DanmakuMaskParseError.truncatedData
+        }
+        return data
+    }
+
     private func resolvedFetcher() -> (URL, ClosedRange<UInt64>?) async throws -> Data {
         if let rangeDataFetcher { return rangeDataFetcher }
         return { url, range in
@@ -949,7 +1032,11 @@ nonisolated enum DanmakuWebMaskBinaryParser {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw DanmakuMaskParseError.truncatedData
             }
-            return data
+            return try Self.normalizeRangeResponse(
+                data: data,
+                statusCode: http.statusCode,
+                contentRange: http.value(forHTTPHeaderField: "Content-Range"),
+                requestedRange: range)
         }
     }
 }

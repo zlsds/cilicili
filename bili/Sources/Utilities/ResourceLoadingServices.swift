@@ -1244,16 +1244,36 @@ actor ResourceCacheAutoTrimCoordinator {
     func scheduleIfNeeded() {
         guard ResourceCacheLimitSettings.isEnabled, scheduledTask == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard lastRunUptime == 0 || (now - lastRunUptime) >= minimumInterval else { return }
+        let delaySeconds: TimeInterval
+        if lastRunUptime == 0 || (now - lastRunUptime) >= minimumInterval {
+            delaySeconds = 1.2
+        } else {
+            delaySeconds = max(1.2, minimumInterval - (now - lastRunUptime))
+        }
+        let delayNanoseconds = UInt64(delaySeconds * 1_000_000_000)
         scheduledTask = Task(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled else { return }
-            await ResourceCacheCenter.enforceConfiguredLimit()
-            await ResourceCacheAutoTrimCoordinator.shared.finishScheduledTask()
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled else {
+                await ResourceCacheAutoTrimCoordinator.shared.clearScheduledTask()
+                return
+            }
+            let didRunTrim: Bool
+            if ResourceCacheLimitSettings.isEnabled {
+                await ResourceCacheCenter.enforceConfiguredLimit()
+                didRunTrim = true
+            } else {
+                didRunTrim = false
+            }
+            await ResourceCacheAutoTrimCoordinator.shared.finishScheduledTask(didRunTrim: didRunTrim)
         }
     }
-    func finishScheduledTask() {
-        lastRunUptime = ProcessInfo.processInfo.systemUptime
+    func finishScheduledTask(didRunTrim: Bool) {
+        if didRunTrim {
+            lastRunUptime = ProcessInfo.processInfo.systemUptime
+        }
+        scheduledTask = nil
+    }
+    func clearScheduledTask() {
         scheduledTask = nil
     }
 }

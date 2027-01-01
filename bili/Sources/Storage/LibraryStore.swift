@@ -1370,6 +1370,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         let stabilizedRaw = result.snapshot
         let contextKey = token.capturedContextKey
         let persistedSnapshot = snapshot == nil ? nil : (displaySnapshot ?? stabilizedRaw)
+        objectWillChange.send()
         playbackCDNProbeSnapshotsByContext[contextKey] = persistedSnapshot
         let snapshotToPersist = persistedSnapshot
         let snapshotsByContextToPersist = playbackCDNProbeSnapshotsByContext
@@ -1425,6 +1426,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         currentLiveProbeContext.contextKey
     }
     private func clearPlaybackCDNProbeSnapshots() {
+        objectWillChange.send()
         invalidateActiveProbeHintAndEpoch()
         playbackCDNProbeSnapshotsByContext.removeAll()
         nonisolated(unsafe) let defaults = userDefaults

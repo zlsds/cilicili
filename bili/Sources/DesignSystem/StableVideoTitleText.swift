@@ -159,7 +159,7 @@ final class StableTitleTextKitView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if bounds.width > 1, lastMeasuredWidth != ceil(bounds.width) {
+        if bounds.width > 1, lastMeasuredWidth != Self.effectiveWidth(bounds.width) {
             setNeedsDisplay()
         }
     }
@@ -167,13 +167,17 @@ final class StableTitleTextKitView: UIView {
     override func draw(_ rect: CGRect) {
         super.draw(rect)
         guard textStorage.length > 0, bounds.width > 1 else { return }
-        configureTextContainer(width: ceil(bounds.width))
+        configureTextContainer(width: Self.effectiveWidth(bounds.width))
         let glyphRange = layoutManager.glyphRange(for: textContainer)
         layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: .zero)
     }
 
+    fileprivate static func effectiveWidth(_ width: CGFloat) -> CGFloat {
+        max(width, 0)
+    }
+
     func measuredSize(fittingWidth width: CGFloat) -> CGSize {
-        let clampedWidth = max(ceil(width), 0)
+        let clampedWidth = Self.effectiveWidth(width)
         guard width.isFinite, width > 1, textStorage.length > 0 else {
             return CGSize(width: clampedWidth, height: 0)
         }
@@ -191,7 +195,7 @@ final class StableTitleTextKitView: UIView {
 
     func renderedLines(fittingWidth width: CGFloat) -> [String] {
         guard width.isFinite, width > 1, textStorage.length > 0 else { return [] }
-        configureTextContainer(width: ceil(width))
+        configureTextContainer(width: Self.effectiveWidth(width))
         layoutManager.ensureLayout(for: textContainer)
         let glyphRange = layoutManager.glyphRange(for: textContainer)
         let nsText = textStorage.string as NSString
@@ -207,7 +211,7 @@ final class StableTitleTextKitView: UIView {
 
     func isTruncated(fittingWidth width: CGFloat) -> Bool {
         guard width.isFinite, width > 1, textStorage.length > 0 else { return false }
-        configureTextContainer(width: ceil(width))
+        configureTextContainer(width: Self.effectiveWidth(width))
         layoutManager.ensureLayout(for: textContainer)
         let glyphRange = layoutManager.glyphRange(for: textContainer)
         var truncated = false
@@ -223,7 +227,7 @@ final class StableTitleTextKitView: UIView {
 
     private func configureTextContainer(width: CGFloat) {
         let targetWidth = max(width, 0)
-        if abs(textContainer.size.width - targetWidth) > 0.5 || textContainer.size.height != .greatestFiniteMagnitude {
+        if abs(textContainer.size.width - targetWidth) > 0.001 || textContainer.size.height != .greatestFiniteMagnitude {
             textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
         }
         if textContainer.maximumNumberOfLines != numberOfLines {
@@ -311,11 +315,11 @@ private struct StableVideoTitleLabel: UIViewRepresentable {
         var lastMeasuredWidth: CGFloat?
         func measuredWidth(proposedWidth: CGFloat?, preferredWidth: CGFloat?, boundsWidth: CGFloat) -> CGFloat? {
             if let preferred = validWidth(preferredWidth) {
-                return ceil(max(preferred, validWidth(proposedWidth) ?? 0))
+                return StableTitleTextKitView.effectiveWidth(max(preferred, validWidth(proposedWidth) ?? 0))
             }
-            if let proposed = validWidth(proposedWidth) { return ceil(proposed) }
-            if let bounds = validWidth(boundsWidth) { return ceil(bounds) }
-            if let last = validWidth(lastMeasuredWidth) { return ceil(last) }
+            if let proposed = validWidth(proposedWidth) { return StableTitleTextKitView.effectiveWidth(proposed) }
+            if let bounds = validWidth(boundsWidth) { return StableTitleTextKitView.effectiveWidth(bounds) }
+            if let last = validWidth(lastMeasuredWidth) { return StableTitleTextKitView.effectiveWidth(last) }
             return nil
         }
         private func validWidth(_ width: CGFloat?) -> CGFloat? {

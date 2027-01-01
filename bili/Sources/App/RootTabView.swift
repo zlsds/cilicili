@@ -393,12 +393,9 @@ struct RootTabView: View {
                 openStartupUploaderIfNeeded()
                 openDefaultPortraitStreamIfNeeded()
                 dependencies.scheduleStartupWorkIfNeeded()
-                let iconStyle = runtimeSettings.appIconStyle
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    guard !Task.isCancelled else { return }
-                    AppIconController.apply(iconStyle)
-                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                AppIconController.apply(dependencies.libraryStore.appIconStyle)
             }.task(id: dependencies.sessionStore.playbackCredentialVersion) {
                 await refreshHomeMessageUnreadIfNeeded(deferDuringHomeStartup: true)
             }

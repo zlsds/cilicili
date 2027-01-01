@@ -671,6 +671,8 @@ nonisolated enum DailyPicksProfilePersona {
     private var cachedPool: DailyPicksDailyPoolCache?
     private var openedScoredVideosByBVID: [String: DailyPicksScoredVideo] = [:]
     private var activeFetchTask: Task<DailyPicksPipelineResult, Error>?
+    private var deferredPoolReconcileTask: Task<Void, Never>?
+    private var refreshGeneration: UInt64 = 0
     private var activeRequestToken = UUID()
     private var noticeDismissTask: Task<Void, Never>?
     private var poolSearchDebounceTask: Task<Void, Never>?
@@ -1041,12 +1043,24 @@ nonisolated enum DailyPicksProfilePersona {
             if !isSignedIn {
                 refreshWeeklyReportState(accountMID: accountMID)
             }
+            cancelDeferredPoolReconcile()
+            let generation = refreshGeneration
+            let expectedAccountKey = Self.accountKey(sessionStore: sessionStore)
             let store = diskStore
-            Task(priority: .utility) { @MainActor [weak self] in
+            deferredPoolReconcileTask = Task(priority: .utility) { @MainActor [weak self] in
                 guard let self else { return }
                 let pool = await Task.detached(priority: .utility) {
                     store.loadPoolCache(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
                 }.value
+                guard !Task.isCancelled,
+                    self.refreshGeneration == generation,
+                    Self.accountKey(sessionStore: self.sessionStore) == expectedAccountKey,
+                    DailyPicksDayKey.string(for: self.nowProvider()) == dayKey,
+                    self.snapshot?.dayKey == dayKey,
+                    self.snapshot?.accountMID == accountMID,
+                    self.snapshot?.isSignedIn == isSignedIn
+                else { return }
+                self.deferredPoolReconcileTask = nil
                 self.cachedPool = pool
                 if isSignedIn {
                     self.reconcileWeeklyReports(from: pool?.signals ?? [], accountMID: accountMID, now: now)
@@ -1344,6 +1358,7 @@ nonisolated enum DailyPicksProfilePersona {
     }
 
     func clearLocalCache() {
+        cancelDeferredPoolReconcile()
         activeFetchTask?.cancel()
         activeFetchTask = nil
         activeRequestToken = UUID()
@@ -1622,6 +1637,7 @@ nonisolated enum DailyPicksProfilePersona {
     }
 
     func clearAllLocalData() {
+        cancelDeferredPoolReconcile()
         activeFetchTask?.cancel()
         activeFetchTask = nil
         activeRequestToken = UUID()
@@ -1678,6 +1694,7 @@ nonisolated enum DailyPicksProfilePersona {
         rotateExcluded: Set<String>? = nil,
         bypassSignalCache: Bool = false
     ) async {
+        cancelDeferredPoolReconcile()
         activeFetchTask?.cancel()
         let requestToken = UUID()
         activeRequestToken = requestToken
@@ -2056,6 +2073,7 @@ nonisolated enum DailyPicksProfilePersona {
             let nextKey = Self.accountKey(sessionStore: self.sessionStore)
             guard nextKey != self.lastObservedAccountKey else { return }
             self.lastObservedAccountKey = nextKey
+            self.cancelDeferredPoolReconcile()
             self.cachedPool = nil
             self.snapshot = nil
             self.viewingArchiveDayKey = nil
@@ -2066,6 +2084,12 @@ nonisolated enum DailyPicksProfilePersona {
             self.refreshDailyArchiveList(
                 accountMID: self.currentAccountMID, isSignedIn: self.sessionStore.isLoggedIn)
         }.store(in: &cancellables)
+    }
+
+    private func cancelDeferredPoolReconcile() {
+        deferredPoolReconcileTask?.cancel()
+        deferredPoolReconcileTask = nil
+        refreshGeneration &+= 1
     }
 
     private func refreshDailyArchiveList(accountMID: Int?, isSignedIn: Bool) {

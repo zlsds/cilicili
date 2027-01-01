@@ -750,7 +750,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             if !active {
                 synchronize(layout: lastSynchronizedLayout)
             } else {
-                scheduleLayoutSynchronization(lastSynchronizedLayout)
+                scheduleLayoutSynchronization(lastSynchronizedLayout, force: true)
             }
         }
     }
@@ -761,13 +761,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if !isFullscreenStageActive, videoSheetContext.usesFullscreenLayout,
             let lastSynchronizedLayout, !lastSynchronizedLayout.usesFullscreenLayout
         {
-            scheduleLayoutSynchronization(lastSynchronizedLayout)
+            scheduleLayoutSynchronization(lastSynchronizedLayout, force: true)
         }
     }
     func prepareForInPlaceFullscreenPortraitExit() {
         resetPortraitEmbeddedGeometry()
         if let lastSynchronizedLayout, !lastSynchronizedLayout.usesFullscreenLayout {
-            scheduleLayoutSynchronization(lastSynchronizedLayout)
+            scheduleLayoutSynchronization(lastSynchronizedLayout, force: true)
         }
     }
     func canApplySafeAreaInsets(_ insets: UIEdgeInsets, isPortraitContainer: Bool) -> Bool {
@@ -880,10 +880,14 @@ struct VideoRotationFrameReportFloatingWindow: View {
         return layout
     }
     func storedInteractiveScrollOffset(for tab: VideoDetailContentTab) -> CGFloat { interactiveScrollOffsets[tab] ?? 0 }
+    #if DEBUG
+    private static let isVerboseGeometryLoggingEnabled =
+        ProcessInfo.processInfo.environment["CILICILI_VERBOSE_GEOMETRY_LOG"] == "1"
+    #endif
     func synchronize(layout: VideoDetailShellLayout) {
         lastSynchronizedLayout = layout
         #if DEBUG
-            if playerFrame != layout.playerFrame {
+            if Self.isVerboseGeometryLoggingEnabled, playerFrame != layout.playerFrame {
                 print(
                     "[VideoDetailGeometry] coordinates=SwiftUI-root playerFrame=\(layout.playerFrame) "
                         + "contentFrame=\(layout.contentFrame) safeArea=\(rootSafeAreaInsets)")
@@ -1039,7 +1043,14 @@ struct VideoRotationFrameReportFloatingWindow: View {
             onInlineOverlayBottomToolbarHiddenChange?(hidesForInlineOverlay)
         }
     }
-    func scheduleLayoutSynchronization(_ layout: VideoDetailShellLayout) {
+    func scheduleLayoutSynchronization(_ layout: VideoDetailShellLayout, force: Bool = false) {
+        if !force {
+            if layoutSynchronizationScheduled {
+                if pendingLayout == layout { return }
+            } else if lastSynchronizedLayout == layout, videoSheetContext.playerBottomY > 0 {
+                return
+            }
+        }
         pendingLayout = layout
         guard !layoutSynchronizationScheduled else { return }
         layoutSynchronizationScheduled = true
@@ -1937,7 +1948,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             model.scheduleLayoutSynchronization(newLayout)
         }.onChange(of: model.isFullscreenStageActive) { _, _ in
             guard layout.contentFrame.height > 0 || layout.playerFrame.height > 0 else { return }
-            model.scheduleLayoutSynchronization(layout)
+            model.scheduleLayoutSynchronization(layout, force: true)
         }.onChange(of: layout.usesFullscreenLayout, initial: true) { _, isFullscreen in
             model.setFullscreenContentFreezeActive(isFullscreen)
         }
@@ -2335,6 +2346,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
+        seedInitialRootSafeAreaInsetsIfAvailable()
         addChild(hostingController)
         if let pageScheme = contentModel.pageColorScheme {
             hostingController.overrideUserInterfaceStyle = pageScheme == .dark ? .dark : .light
@@ -2449,6 +2461,23 @@ struct VideoRotationFrameReportFloatingWindow: View {
             horizontalSizeClass: horizontalSizeClass, rotationCoordinator: rotationCoordinator)
         guard initialLayout.playerFrame.maxY > 0 else { return }
         contentModel.scheduleLayoutSynchronization(initialLayout)
+    }
+    private func seedInitialRootSafeAreaInsetsIfAvailable() {
+        guard !rotationCoordinator.layoutLandscape, !rotationCoordinator.isPortraitFullscreen,
+            let window = view.window ?? UIApplication.shared.videoDetailKeyWindow
+        else { return }
+        let windowSize = window.bounds.size
+        guard windowSize.width > 0, windowSize.height > 0 else { return }
+        let isPortraitContainer =
+            windowSize.height >= windowSize.width
+            || AdaptiveLayoutPolicy.treatsLandscapeRotationAsSplitDetail(
+                containerSize: windowSize, traitCollection: window.traitCollection, adaptiveEnabled: true)
+        guard isPortraitContainer else { return }
+        var insets = window.safeAreaInsets
+        if AdaptiveLayoutPolicy.isDuoFoldedCoverDisplay(for: window) {
+            insets.top = 0
+        }
+        contentModel.applySafeAreaInsetsIfAppropriate(insets, isPortraitContainer: true)
     }
     private func scheduleRootSafeAreaInsetsSyncIfNeeded() {
         let insets = playerSafeAreaInsets
@@ -2791,11 +2820,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
 }
 
-@MainActor final class VideoDetailCollapsedHeaderBridge {
-    var onResumePlayback: (() -> Void)?
-    var onExpandPausedPlayer: (() -> Void)?
-}
-
 @MainActor private final class VideoDetailCollapsedBarDragController: NSObject, UIGestureRecognizerDelegate {
     private weak var navigationBar: UINavigationBar?
     private weak var driver: VideoDetailContentSheetDriver?
@@ -2855,10 +2879,24 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private var awaitsSystemBackTransitionCompletion = false
     private let onSystemChromeVisibilityChange: (Bool) -> Void
     private let onStatusBarCoveredBySheetChange: (Bool) -> Void
-    private let onPausedCollapsedToolbarVisibilityChange: (Bool) -> Void
     private let onPortraitFeedDarkChromeActiveChange: (Bool) -> Void
     private var lastReportedPortraitFeedDarkChromeActive: Bool?
-    private weak var collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge?
+    private struct LayoutGeometrySignature: Equatable {
+        let boundsSize: CGSize
+        let safeAreaInsets: UIEdgeInsets
+        let navHostSafeAreaTop: CGFloat
+        let isViewActive: Bool
+        let isPortraitFeed: Bool
+        let isLayoutLandscape: Bool
+        let isFullscreenStageActive: Bool
+        let isRotationTransitioning: Bool
+        let duoBarAxis: DuoBarAxisPreference
+    }
+    private var lastLayoutGeometrySignature: LayoutGeometrySignature?
+    #if DEBUG
+    private static let isVerboseGeometryLoggingEnabled =
+        ProcessInfo.processInfo.environment["CILICILI_VERBOSE_GEOMETRY_LOG"] == "1"
+    #endif
     private var cancellables = Set<AnyCancellable>()
     private var isViewActive = false
     private var startupTransitionObservation = VideoDetailStartupTransitionObservation()
@@ -2939,18 +2977,15 @@ struct VideoRotationFrameReportFloatingWindow: View {
         onReplyInThread: ((Comment, Comment) -> Void)? = nil, onSystemChromeVisibilityChange: @escaping (Bool) -> Void,
         onInlineOverlayBottomToolbarHiddenChange: @escaping (Bool) -> Void = { _ in },
         onStatusBarCoveredBySheetChange: @escaping (Bool) -> Void = { _ in },
-        onPausedCollapsedToolbarVisibilityChange: @escaping (Bool) -> Void = { _ in },
         onPortraitFeedDarkChromeActiveChange: @escaping (Bool) -> Void = { _ in },
-        collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge? = nil, usesTransparentNavigationBar: Bool = false,
+        usesTransparentNavigationBar: Bool = false,
         onNavigateBack: @escaping () -> Void, onReturnToOrigin: @escaping () -> Void = {}
     ) {
         let rotationCoordinator = PlaybackRotationCoordinator()
         self.rotationCoordinator = rotationCoordinator
         self.onSystemChromeVisibilityChange = onSystemChromeVisibilityChange
         self.onStatusBarCoveredBySheetChange = onStatusBarCoveredBySheetChange
-        self.onPausedCollapsedToolbarVisibilityChange = onPausedCollapsedToolbarVisibilityChange
         self.onPortraitFeedDarkChromeActiveChange = onPortraitFeedDarkChromeActiveChange
-        self.collapsedHeaderBridge = collapsedHeaderBridge
         self.usesTransparentNavigationBar = usesTransparentNavigationBar
         self.libraryStore = dependencies.libraryStore
         contentController = VideoDetailSwiftUIContainerViewController(
@@ -3023,12 +3058,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         contentController.contentModel.onPausedCollapsedToolbarVisibilityChange = { [weak self] isVisible in
             self?.updatePausedCollapsedToolbarVisible(isVisible)
-        }
-        collapsedHeaderBridge?.onResumePlayback = { [weak self] in
-            self?.contentController.contentModel.resumePlaybackFromCollapsedHeader()
-        }
-        collapsedHeaderBridge?.onExpandPausedPlayer = { [weak self] in
-            self?.contentController.contentModel.expandPausedPlayerFromCollapsedHeader()
         }
         bindApplicationLifecycleForRotationRecovery()
         viewModel.portraitFeedTopToolbarModel.$isVisible.removeDuplicates().receive(on: RunLoop.main).sink {
@@ -3207,7 +3236,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         isPausedCollapsedToolbarVisible = isVisible
         // Collapsed header chrome is rendered at 120Hz in pure UIKit (`VideoDetailPausedCollapsedBarView`),
         // so we intentionally avoid toggling UINavigationBar visibility or mutating additionalSafeAreaInsets.top here.
-        onPausedCollapsedToolbarVisibilityChange(isVisible)
     }
     private func syncCollapsedNavigationBarMetricsIfNeeded() {
         guard let bar = navigationController?.navigationBar, !bar.isHidden, bar.bounds.height >= 40,
@@ -3398,8 +3426,22 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        reconcileTransparentNavigationBarSafeAreaIfNeeded()
-        syncCollapsedNavigationBarMetricsIfNeeded()
+        let geometrySignature = LayoutGeometrySignature(
+            boundsSize: view.bounds.size,
+            safeAreaInsets: view.safeAreaInsets,
+            navHostSafeAreaTop: parent?.view.safeAreaInsets.top ?? 0,
+            isViewActive: isViewActive,
+            isPortraitFeed: isPortraitFeedPresentationActive,
+            isLayoutLandscape: rotationCoordinator.layoutLandscape,
+            isFullscreenStageActive: fullscreenStage.isActive,
+            isRotationTransitioning: rotationCoordinator.isTransitioning || fullscreenStage.isTransitioning,
+            duoBarAxis: libraryStore.duoBarAxis)
+        let geometryChanged = lastLayoutGeometrySignature != geometrySignature
+        if geometryChanged {
+            lastLayoutGeometrySignature = geometrySignature
+            reconcileTransparentNavigationBarSafeAreaIfNeeded()
+            syncCollapsedNavigationBarMetricsIfNeeded()
+        }
         if isViewActive {
             syncNavigationBarTouchPassthrough()
             if isPausedCollapsedToolbarVisible {
@@ -3408,23 +3450,29 @@ struct VideoRotationFrameReportFloatingWindow: View {
             if !isPortraitFeedPresentationActive {
                 contentController.contentModel.contentState.sheetDriver.refreshBottomEdgeBindings(force: false)
             }
-            syncPortraitFeedDarkBarAppearance()
+            if geometryChanged {
+                syncPortraitFeedDarkBarAppearance()
+            }
         }
-        if isViewActive, pendingAdaptiveRotationGeneration == nil,
-            !rotationCoordinator.isTransitioning, !fullscreenStage.isTransitioning {
-            rememberSettledInterfaceOrientation()
-        }
-        if isViewActive, !rotationCoordinator.isTransitioning, !fullscreenStage.isActive {
-            contentController.contentModel.updateUsesVerticalRailInTwoColumnSplit(
-                usesDuoVerticalRailInTwoColumnSplit(for: view.bounds.size))
-            setImmersivePlayback(
-                shouldUseImmersiveChrome(
-                    for: view.bounds.size, isLandscapeFullscreen: rotationCoordinator.layoutLandscape))
+        if geometryChanged {
+            if isViewActive, pendingAdaptiveRotationGeneration == nil,
+                !rotationCoordinator.isTransitioning, !fullscreenStage.isTransitioning {
+                rememberSettledInterfaceOrientation()
+            }
+            if isViewActive, !rotationCoordinator.isTransitioning, !fullscreenStage.isActive {
+                contentController.contentModel.updateUsesVerticalRailInTwoColumnSplit(
+                    usesDuoVerticalRailInTwoColumnSplit(for: view.bounds.size))
+                setImmersivePlayback(
+                    shouldUseImmersiveChrome(
+                        for: view.bounds.size, isLandscapeFullscreen: rotationCoordinator.layoutLandscape))
+            }
         }
         #if DEBUG
-            print(
-                "[VideoDetailGeometry] stage=rotationBridgeLayout window=\(view.window?.bounds as Any) root=\(view.bounds) safeArea=\(view.safeAreaInsets) playerFrame=\(contentController.playerFrame)"
-            )
+            if Self.isVerboseGeometryLoggingEnabled {
+                print(
+                    "[VideoDetailGeometry] stage=rotationBridgeLayout window=\(view.window?.bounds as Any) root=\(view.bounds) safeArea=\(view.safeAreaInsets) playerFrame=\(contentController.playerFrame)"
+                )
+            }
         #endif
     }
     override func viewSafeAreaInsetsDidChange() {
@@ -3713,8 +3761,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         let dismantleGeneration = viewModel.navigationLifecycleGeneration
         collapsedBarDragController.detach()
-        collapsedHeaderBridge?.onResumePlayback = nil
-        collapsedHeaderBridge?.onExpandPausedPlayer = nil
         navigationBarTouchPassthrough.end()
         releasePortraitFeedDarkBarAppearance()
         cancelRotationTasks()

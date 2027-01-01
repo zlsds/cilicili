@@ -56,8 +56,18 @@ private actor OfflineManifestWriter {
     private var initialLoadTask: Task<Void, Never>?
     private var hasLoadedManifest = false
     private var hasDeferredManifestWrite = false
+    private struct ByteSnapshot {
+        var downloadedVideoBytes: Int64?
+        var expectedVideoBytes: Int64?
+        var downloadedAudioBytes: Int64?
+        var expectedAudioBytes: Int64?
+        var totalBytes: Int64?
+        var updatedAt: Date
+    }
+
     private var cidToEntryID: [Int: String] = [:]
     private var lastPositionPersistAtByID: [String: Date] = [:]
+    private var latestByteSnapshotByID: [String: ByteSnapshot] = [:]
 
     private var manifestURL: URL {
         rootDirectory.appendingPathComponent(Self.manifestFileName, isDirectory: false)
@@ -385,9 +395,31 @@ private actor OfflineManifestWriter {
         }
         rebuildIndexes()
         progressByID[entry.id] = entry.progressFraction
+        latestByteSnapshotByID.removeValue(forKey: entry.id)
         if persist {
             scheduleManifestWrite()
         }
+    }
+
+    private func applyByteSnapshot(_ snapshot: ByteSnapshot, to entry: inout OfflineVideoEntry) {
+        if let downloadedVideoBytes = snapshot.downloadedVideoBytes {
+            entry.videoTrack?.downloadedBytes = downloadedVideoBytes
+        }
+        if let expectedVideoBytes = snapshot.expectedVideoBytes {
+            entry.videoTrack?.expectedBytes = expectedVideoBytes
+        }
+        if let downloadedAudioBytes = snapshot.downloadedAudioBytes {
+            entry.audioTrack?.downloadedBytes = downloadedAudioBytes
+        }
+        if let expectedAudioBytes = snapshot.expectedAudioBytes {
+            entry.audioTrack?.expectedBytes = expectedAudioBytes
+        }
+        if let totalBytes = snapshot.totalBytes {
+            entry.totalBytes = totalBytes
+        } else {
+            entry.totalBytes = entry.downloadedBytes
+        }
+        entry.updatedAt = snapshot.updatedAt
     }
 
     func updateProgress(
@@ -401,37 +433,37 @@ private actor OfflineManifestWriter {
     ) {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
+        var snapshot = latestByteSnapshotByID[id] ?? ByteSnapshot(updatedAt: Date())
+        if let downloadedVideoBytes { snapshot.downloadedVideoBytes = downloadedVideoBytes }
+        if let expectedVideoBytes { snapshot.expectedVideoBytes = expectedVideoBytes }
+        if let downloadedAudioBytes { snapshot.downloadedAudioBytes = downloadedAudioBytes }
+        if let expectedAudioBytes { snapshot.expectedAudioBytes = expectedAudioBytes }
+        if let totalBytes {
+            snapshot.totalBytes = totalBytes
+        }
+        snapshot.updatedAt = Date()
+        latestByteSnapshotByID[id] = snapshot
+
         let previous = progressByID[id] ?? -1
         let shouldPublish = abs(clamped - previous) >= 0.01 || clamped == 0 || clamped == 1
         guard shouldPublish else { return }
         progressByID[id] = clamped
         var updated = entries[idx]
-        if let downloadedVideoBytes {
-            updated.videoTrack?.downloadedBytes = downloadedVideoBytes
-        }
-        if let expectedVideoBytes {
-            updated.videoTrack?.expectedBytes = expectedVideoBytes
-        }
-        if let downloadedAudioBytes {
-            updated.audioTrack?.downloadedBytes = downloadedAudioBytes
-        }
-        if let expectedAudioBytes {
-            updated.audioTrack?.expectedBytes = expectedAudioBytes
-        }
-        if let totalBytes {
-            updated.totalBytes = totalBytes
-        } else {
-            updated.totalBytes = updated.downloadedBytes
-        }
-        updated.updatedAt = Date()
+        applyByteSnapshot(snapshot, to: &updated)
         entries[idx] = updated
+        latestByteSnapshotByID.removeValue(forKey: id)
     }
 
     func updateStatus(id: String, status: OfflineCacheStatus, errorMessage: String? = nil) {
         guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[idx].status = status
-        entries[idx].errorMessage = errorMessage
-        entries[idx].updatedAt = Date()
+        var updated = entries[idx]
+        if let snapshot = latestByteSnapshotByID.removeValue(forKey: id) {
+            applyByteSnapshot(snapshot, to: &updated)
+        }
+        updated.status = status
+        updated.errorMessage = errorMessage
+        updated.updatedAt = Date()
+        entries[idx] = updated
         if status == .completed {
             progressByID[id] = 1.0
         }
@@ -452,56 +484,88 @@ private actor OfflineManifestWriter {
         }
     }
 
+    private func quarantineAndDeleteAsync(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let fm = FileManager.default
+        var seenPaths = Set<String>()
+        let uniqueURLs = urls.filter { seenPaths.insert($0.standardizedFileURL.path).inserted }
+        let existingURLs = uniqueURLs.filter { fm.fileExists(atPath: $0.path) }
+        guard !existingURLs.isEmpty else { return }
+
+        let parentDir = rootDirectory.deletingLastPathComponent()
+        let siblingQuarantine = parentDir.appendingPathComponent(
+            ".offline-cache-quarantine-\(UUID().uuidString)", isDirectory: true)
+        let fallbackQuarantine = rootDirectory.appendingPathComponent(
+            ".offline-cache-quarantine-\(UUID().uuidString)", isDirectory: true)
+        let quarantineDir: URL
+        if (try? fm.createDirectory(at: siblingQuarantine, withIntermediateDirectories: true)) != nil {
+            quarantineDir = siblingQuarantine
+        } else if (try? fm.createDirectory(at: fallbackQuarantine, withIntermediateDirectories: true)) != nil {
+            quarantineDir = fallbackQuarantine
+        } else {
+            return
+        }
+
+        var didMoveAny = false
+        for url in existingURLs {
+            let slotDir = quarantineDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            guard (try? fm.createDirectory(at: slotDir, withIntermediateDirectories: true)) != nil else { continue }
+            let destination = slotDir.appendingPathComponent(url.lastPathComponent)
+            if (try? fm.moveItem(at: url, to: destination)) != nil {
+                didMoveAny = true
+            }
+        }
+        guard didMoveAny else {
+            try? fm.removeItem(at: quarantineDir)
+            return
+        }
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: quarantineDir)
+        }
+    }
+
     func remove(ids: Set<String>) {
         guard !ids.isEmpty else { return }
         loadAndReconcileFromDisk()
         guard hasLoadedManifest else { return }
         let removedEntries = entries.filter { ids.contains($0.id) }
         let directoriesToDelete = removedEntries.map { entryDirectory(for: $0) }
+        quarantineAndDeleteAsync(directoriesToDelete)
         for item in removedEntries {
             progressByID.removeValue(forKey: item.id)
             lastPositionPersistAtByID.removeValue(forKey: item.id)
+            latestByteSnapshotByID.removeValue(forKey: item.id)
         }
         entries.removeAll { ids.contains($0.id) }
         rebuildIndexes()
         scheduleManifestWrite()
-        Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            for dir in directoriesToDelete {
-                try? fm.removeItem(at: dir)
-            }
-        }
     }
 
     func clearAll() {
         loadAndReconcileFromDisk()
         guard hasLoadedManifest else { return }
         let root = rootDirectory
-        let directoriesToDelete = entries.map { entryDirectory(for: $0) }
         let manifestName = Self.manifestFileName
         let backupName = Self.manifestBackupFileName
+        var urlsToQuarantine = entries.map { entryDirectory(for: $0) }
+        if let contents = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles])
+        {
+            for url in contents {
+                let name = url.lastPathComponent
+                if name == manifestName || name == backupName { continue }
+                urlsToQuarantine.append(url)
+            }
+        }
+        quarantineAndDeleteAsync(urlsToQuarantine)
         entries.removeAll()
         progressByID.removeAll()
         cidToEntryID.removeAll()
         lastPositionPersistAtByID.removeAll()
+        latestByteSnapshotByID.removeAll()
         scheduleManifestWrite()
-        Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            for dir in directoriesToDelete {
-                try? fm.removeItem(at: dir)
-            }
-            if let contents = try? fm.contentsOfDirectory(
-                at: root,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles])
-            {
-                for url in contents {
-                    let name = url.lastPathComponent
-                    if name == manifestName || name == backupName { continue }
-                    try? fm.removeItem(at: url)
-                }
-            }
-        }
     }
 
     // MARK: - Storage Accounting

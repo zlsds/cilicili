@@ -73,7 +73,6 @@ nonisolated enum PortraitFeedChromePolicy {
     /// Room for the top controls below the status bar (14 pt padding, a 38 pt button, a 6 pt gap), kept free of
     /// danmaku.
     static let danmakuBandTopChromeHeight: CGFloat = 58
-    static let danmakuBandPictureGap: CGFloat = 6
     static let danmakuBandMinimumHeight: CGFloat = 28
     /// Room reserved above the bottom bar clearance for the uploader avatar, 2-line title, and progress slider so
     /// full-screen danmaku never collides with bottom portrait-feed controls.

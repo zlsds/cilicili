@@ -309,66 +309,6 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
     }
 }
 
-private struct VideoDetailDanmakuOverlayBody: View {
-    let store: VideoDetailDanmakuRenderStore
-    let playerViewModel: PlayerStateViewModel
-    let clock: PlayerPlaybackClock
-    let usesLandscapePlaybackChrome: Bool
-    let logicalCanvasSize: CGSize?
-    let videoAspectRatio: CGFloat?
-    var additionalTopInset: CGFloat = 0
-    var additionalBottomInset: CGFloat = 0
-    let isLayoutTransitioning: Bool
-    let onPlaybackTime: (TimeInterval, Bool) -> Void
-    @StateObject private var state = VideoDetailDanmakuOverlayState()
-    @ObservedObject private var stressStore = DanmakuStabilityStressStore.shared
-    var body: some View {
-        let snapshot = state.snapshot
-        let stressOverlay = stressStore.activeOverlay
-        let effectiveItems = stressOverlay?.items ?? snapshot.items
-        let effectiveRevision = stressOverlay?.revision ?? snapshot.itemsRevision
-        let effectiveSettings = stressOverlay?.settings ?? snapshot.settings
-        let visible = stressOverlay != nil
-            ? !snapshot.isPictureInPictureActive
-            : (snapshot.isEnabled && (usesLandscapePlaybackChrome || !snapshot.settings.hidesInPortrait)
-                && !snapshot.isPictureInPictureActive)
-        let _ = (snapshot.engineBindingRevision, playerViewModel.engineBindingRevision)
-        let syncPlayer = playerViewModel.danmakuSyncPlayer
-        let clockMode: DanmakuTimelineClockMode = syncPlayer != nil ? .avPlayer : .standalone
-        DanmakuOverlayView(
-            items: effectiveItems, itemsRevision: effectiveRevision, currentTime: clock.currentTime,
-            isPlaying: snapshot.isPlaying, playbackRate: snapshot.playbackRate, isEnabled: visible,
-            hasPresentedPlayback: snapshot.hasPresentedPlayback,
-            isLoadShedding: snapshot.isLoadShedding || PlaybackDiagnosticsExperiment.forceDanmakuLoadShedding,
-            settings: effectiveSettings, topInset: (usesLandscapePlaybackChrome ? 0 : 8) + max(0, additionalTopInset),
-            bottomInset: (usesLandscapePlaybackChrome ? 84 : 54) + max(0, additionalBottomInset),
-            isLayoutTransitioning: isLayoutTransitioning, playbackClock: clock, onPlaybackTime: onPlaybackTime,
-            clockMode: clockMode, syncPlayer: syncPlayer, logicalCanvasSize: logicalCanvasSize,
-            videoAspectRatio: videoAspectRatio, itemsAreSortedUnique: true,
-            danmakuMaskInfo: stressOverlay == nil ? snapshot.danmakuMaskInfo : nil
-        ).frame(maxWidth: .infinity, maxHeight: .infinity).clipped().onAppear {
-            state.setUsesLandscapePlaybackChrome(usesLandscapePlaybackChrome)
-            PlaybackHitchMonitor.shared.updateDanmakuContext(itemCount: snapshot.items.count, isEnabled: visible)
-            bindAndReport()
-        }.onChange(of: usesLandscapePlaybackChrome) { _, v in state.setUsesLandscapePlaybackChrome(v) }.onChange(
-            of: snapshot.itemsRevision
-        ) { _, _ in
-            PlaybackHitchMonitor.shared.updateDanmakuContext(itemCount: snapshot.items.count, isEnabled: visible)
-        }.onChange(of: visible) { _, enabled in
-            PlaybackHitchMonitor.shared.updateDanmakuContext(itemCount: snapshot.items.count, isEnabled: enabled)
-            if enabled, !playerViewModel.isTerminated { onPlaybackTime(clock.currentTime, false) }
-        }.onChange(of: ObjectIdentifier(playerViewModel)) { _, _ in bindAndReport() }.onDisappear { state.unbind() }
-    }
-    private func bindAndReport() {
-        guard !playerViewModel.isTerminated else {
-            state.unbind()
-            return
-        }
-        state.bind(store: store, playerViewModel: playerViewModel)
-        onPlaybackTime(clock.currentTime, false)
-    }
-}
-
 final class VideoDetailNativeDanmakuContainerView: UIView {
     let rendererHostView = DanmakuRendererHostView(frame: .zero)
     var onBoundsSizeChanged: (() -> Void)?

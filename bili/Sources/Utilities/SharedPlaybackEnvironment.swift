@@ -317,8 +317,8 @@ final class NetworkPathSnapshot: @unchecked Sendable {
             let flagsChanged =
                 (cachedIsExpensive != nil && cachedIsExpensive != isExpensive)
                 || (cachedIsConstrained != nil && cachedIsConstrained != isConstrained)
-            let classChanged = hasObservedInitialPath && cachedClass != .unknown && cachedClass != value
-            let cellularChanged = hasObservedInitialPath && cachedClass != .unknown && cachedUsesCellular != usesCellular
+            let classChanged = hasObservedInitialPath && cachedClass != value
+            let cellularChanged = hasObservedInitialPath && cachedUsesCellular != usesCellular
             let didChange =
                 classChanged || cellularChanged || interfacesChanged || flagsChanged
                 || recoveredFromUnsatisfied

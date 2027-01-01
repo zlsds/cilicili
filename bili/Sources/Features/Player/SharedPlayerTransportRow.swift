@@ -172,6 +172,7 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
                         }
                 }
                 HStack(spacing: spacing) { leading() }
+                    .environment(\.playerNativeControlMetrics, metrics)
             }
         } trailing: {
             trailing()

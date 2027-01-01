@@ -525,7 +525,6 @@ struct VideoDetailActionStrip: View, Equatable {
         static let rowHeight: CGFloat = 44
         static let actionLabelSide: CGFloat = 32
         static let avatarImageSide: CGFloat = 44
-        static let capsuleAvatarSide: CGFloat = 44
         static let capsuleVisualHeight: CGFloat = 44
         static let capsuleIconSize: CGFloat = 16
         static let capsuleCountFontSize: CGFloat = 13

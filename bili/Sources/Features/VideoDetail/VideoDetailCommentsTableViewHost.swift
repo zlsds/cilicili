@@ -183,6 +183,9 @@ extension View {
 
 @MainActor final class VideoDetailHostingTableViewCell<Root: View>: UITableViewCell {
     private var hostingController: UIHostingController<Root>?
+    private var edgeConstraints: [NSLayoutConstraint] = []
+    private var usesAutoLayoutSizing = false
+    private var lastContentKeyMatches: ((Any) -> Bool)?
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         backgroundColor = .clear
@@ -192,32 +195,95 @@ extension View {
         backgroundConfiguration = .clear()
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if !usesAutoLayoutSizing, let hostedView = hostingController?.view, hostedView.frame != contentView.bounds {
+            hostedView.frame = contentView.bounds
+        }
+    }
     func configure(rootView: Root, tracksIntrinsicContentSize: Bool = false) {
+        lastContentKeyMatches = nil
+        apply(rootView: rootView, tracksIntrinsicContentSize: tracksIntrinsicContentSize)
+    }
+    func configure<Key: Equatable>(
+        rootView: Root, contentKey: Key, tracksIntrinsicContentSize: Bool = false
+    ) {
+        if let hostingController,
+            usesAutoLayoutSizing == tracksIntrinsicContentSize,
+            lastContentKeyMatches?(contentKey) == true
+        {
+            if !usesAutoLayoutSizing, hostingController.view.frame != contentView.bounds {
+                hostingController.view.frame = contentView.bounds
+            }
+            return
+        }
+        lastContentKeyMatches = { ($0 as? Key) == contentKey }
+        apply(rootView: rootView, tracksIntrinsicContentSize: tracksIntrinsicContentSize)
+    }
+    private func apply(rootView: Root, tracksIntrinsicContentSize: Bool) {
         let targetOptions: UIHostingControllerSizingOptions = tracksIntrinsicContentSize ? [.intrinsicContentSize] : []
         if let hostingController {
             if hostingController.sizingOptions != targetOptions {
                 hostingController.sizingOptions = targetOptions
             }
+            updateLayoutMode(for: hostingController.view, usesAutoLayout: tracksIntrinsicContentSize)
             hostingController.rootView = rootView
             if tracksIntrinsicContentSize {
                 hostingController.view.invalidateIntrinsicContentSize()
+                hostingController.view.setNeedsLayout()
+            } else if hostingController.view.frame != contentView.bounds {
+                hostingController.view.frame = contentView.bounds
             }
-            hostingController.view.setNeedsLayout()
             return
         }
         let controller = makeClearHostingController(rootView: rootView, sizingOptions: targetOptions)
-        controller.view.translatesAutoresizingMaskIntoConstraints = false
-        controller.view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        controller.view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         contentView.addSubview(controller.view)
-        NSLayoutConstraint.activate([
-            controller.view.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            controller.view.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            controller.view.topAnchor.constraint(equalTo: contentView.topAnchor),
-            controller.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-        ])
+        usesAutoLayoutSizing = !tracksIntrinsicContentSize
+        updateLayoutMode(for: controller.view, usesAutoLayout: tracksIntrinsicContentSize)
         hostingController = controller
     }
+    private func updateLayoutMode(for hostedView: UIView, usesAutoLayout: Bool) {
+        guard usesAutoLayoutSizing != usesAutoLayout else { return }
+        usesAutoLayoutSizing = usesAutoLayout
+        if usesAutoLayout {
+            hostedView.translatesAutoresizingMaskIntoConstraints = false
+            hostedView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            hostedView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            if edgeConstraints.isEmpty {
+                edgeConstraints = [
+                    hostedView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                    hostedView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                    hostedView.topAnchor.constraint(equalTo: contentView.topAnchor),
+                    hostedView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+                ]
+            }
+            NSLayoutConstraint.activate(edgeConstraints)
+        } else {
+            if !edgeConstraints.isEmpty {
+                NSLayoutConstraint.deactivate(edgeConstraints)
+            }
+            hostedView.translatesAutoresizingMaskIntoConstraints = true
+            hostedView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            hostedView.frame = contentView.bounds
+        }
+    }
+}
+
+private struct VideoDetailCommentRowContentKey: Equatable {
+    let storeObjectID: ObjectIdentifier
+    let displayItem: VideoDetailCommentDisplayItem
+    let horizontalPadding: CGFloat
+    let likeButtonTrailingPadding: CGFloat
+    let ownerMID: Int?
+    let isExpanded: Bool
+    let commentBodyCollapseLineLimit: Int
+    let commentInlineReplyExpandThreshold: Int
+    let commentTimestampDuration: Int?
+    let commentLikeTarget: CommentLikeTarget?
+    let longPressCommentActionsEnabled: Bool
+    let interactionAccountScope: String?
+    let appTintColor: Color
+    let canReplyToComment: Bool
 }
 
 typealias VideoDetailCommentContentCell = VideoDetailHostingTableViewCell<AnyView>
@@ -417,6 +483,7 @@ private struct VideoDetailCommentRowHostView: View {
                         rowCell.configure(
                             rootView: self.makeCommentRowHostView(
                                 displayItem: displayItem, id: id, fixedWidth: nil, isOffscreenMeasurement: false),
+                            contentKey: self.makeCommentRowContentKey(displayItem: displayItem, id: id),
                             tracksIntrinsicContentSize: needsSelfSizing)
                     }
                     return cell
@@ -1130,20 +1197,42 @@ private struct VideoDetailCommentRowHostView: View {
                     items: items, width: tableView.bounds.width,
                     forceEvenIfInactive: props.tabSwipeDriver?.isTransitionActive == true)
                 if canSeedNow {
+                    let isActivelyScrolling = tableView.isDragging || tableView.isDecelerating
+                    let visibleItemSet: Set<Item> = isActivelyScrolling
+                        ? Set((tableView.indexPathsForVisibleRows ?? []).compactMap { dataSource.itemIdentifier(for: $0) })
+                        : []
+                    var deferredReconfiguredTargets: [Item] = []
                     for target in reconfiguredTargets {
                         if seededHeights[target] == nil {
                             switch target {
-                            case .comment, .header, .footer:
+                            case .comment:
+                                if isActivelyScrolling && !visibleItemSet.contains(target) {
+                                    deferredReconfiguredTargets.append(target)
+                                } else {
+                                    measureSeedHeight(for: target, width: tableView.bounds.width)
+                                }
+                            case .header, .footer:
                                 measureSeedHeight(for: target, width: tableView.bounds.width)
                             default: break
                             }
                         }
                         if case .comment = target {
+                            if isActivelyScrolling && !visibleItemSet.contains(target) {
+                                continue
+                            }
                             let oldHeight = previousTargetHeights[target]
                             let newHeight = seededHeights[target]
                             if oldHeight == nil || newHeight == nil || abs((oldHeight ?? 0) - (newHeight ?? 0)) > 0.5 {
                                 needsHeightInvalidation = true
                             }
+                        }
+                    }
+                    if !deferredReconfiguredTargets.isEmpty {
+                        let existing = Set(pendingDeferredSeedItems)
+                        let toAppend = deferredReconfiguredTargets.filter { !existing.contains($0) }
+                        if !toAppend.isEmpty {
+                            pendingDeferredSeedItems.append(contentsOf: toAppend)
+                            pendingDeferredSeedWidth = tableView.bounds.width
                         }
                     }
                 }
@@ -1656,6 +1745,26 @@ private struct VideoDetailCommentRowHostView: View {
                 cachedRowHeights[item] = ceil(height)
             }
         }
+        private func makeCommentRowContentKey(
+            displayItem: VideoDetailCommentDisplayItem, id: Int
+        ) -> VideoDetailCommentRowContentKey {
+            let insets = effectiveCommentInsets(forContainerWidth: currentLayoutWidth)
+            return VideoDetailCommentRowContentKey(
+                storeObjectID: ObjectIdentifier(props.store),
+                displayItem: displayItem,
+                horizontalPadding: insets.horizontalPadding,
+                likeButtonTrailingPadding: insets.likeButtonTrailingPadding,
+                ownerMID: props.ownerMID,
+                isExpanded: expandedCommentIDs.contains(id),
+                commentBodyCollapseLineLimit: props.cellEnvironment.commentBodyCollapseLineLimit,
+                commentInlineReplyExpandThreshold: props.cellEnvironment.commentInlineReplyExpandThreshold,
+                commentTimestampDuration: props.cellEnvironment.commentTimestampJumpContext?.videoDurationSeconds,
+                commentLikeTarget: props.cellEnvironment.commentLikeTarget,
+                longPressCommentActionsEnabled: props.cellEnvironment.longPressCommentActionsEnabled,
+                interactionAccountScope: props.cellEnvironment.interactionAccountScope,
+                appTintColor: props.cellEnvironment.appTintColor,
+                canReplyToComment: props.actions.replyToComment != nil)
+        }
         private func makeCommentRowHostView(
             displayItem: VideoDetailCommentDisplayItem, id: Int, fixedWidth: CGFloat?, isOffscreenMeasurement: Bool
         ) -> VideoDetailCommentRowHostView {
@@ -1716,11 +1825,15 @@ private struct VideoDetailCommentRowHostView: View {
             // invisible off-screen buffer rows (or pre-layout rows when visibleRange is nil). Visible
             // rows always measure synchronously to preserve exact heights and scroll-anchor stability;
             // invisible off-screen rows are strictly capped at immediateInvisibleSeedFrameBudgetSeconds
-            // (4.0ms) per pass and any remainder defers to scheduleDeferredSeedingIfIdle().
+            // (4.0ms) per pass (or 0ms during active drag/deceleration) and any remainder defers to
+            // scheduleDeferredSeedingIfIdle().
+            let isActivelyScrolling = tableView?.isDragging == true || tableView?.isDecelerating == true
             VideoDetailCommentHeightSeedingPolicy.seedImmediateItemsBounded(
                 immediate: partition.immediate,
                 items: items,
-                visibleIndices: visibleRange
+                visibleIndices: visibleRange,
+                offscreenBudgetSeconds: isActivelyScrolling
+                    ? 0 : VideoDetailCommentHeightSeedingPolicy.immediateInvisibleSeedFrameBudgetSeconds
             ) { item in
                 measureSeedHeight(for: item, width: width)
             }
