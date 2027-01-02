@@ -4628,7 +4628,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     refreshNativeStartupTapVideoSizeLocked(handle)
                     batch.append(.videoReconfig)
                 case MPV_EVENT_SEEK:
-                    let activeResumeTime = activeLoadRequest?.resumeTime ?? 0
+                    let activeResumeTime = MPVPlayerRenderingEngine.effectiveInitialStartTime(
+                        resumeTime: activeLoadRequest?.resumeTime ?? 0,
+                        benchStartSeconds: autoBenchConfig?.startSeconds
+                    )
                     let seekSnapshot = positionCacheLock.withLock { state -> (matchesGeneration: Bool, seekGeneration: UInt64, requestedSeekTarget: Double?) in
                         guard state.generation == currentGeneration else {
                             return (false, state.seekGeneration, state.requestedSeekTarget)
@@ -5729,6 +5732,15 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         case confirmNow
         case deferUntilSurfaceReady
         case retire
+    }
+    nonisolated static func effectiveInitialStartTime(
+        resumeTime: TimeInterval,
+        benchStartSeconds: TimeInterval?
+    ) -> TimeInterval {
+        if let benchStartSeconds, benchStartSeconds.isFinite, benchStartSeconds > 0 {
+            return benchStartSeconds
+        }
+        return resumeTime.isFinite ? resumeTime : 0
     }
     nonisolated static func shouldIgnoreInitialResumeSeekEvent(
         resumeTime: TimeInterval,

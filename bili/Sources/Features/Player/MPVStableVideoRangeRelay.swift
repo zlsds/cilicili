@@ -1281,6 +1281,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var backupBodyVerifiedMs: Int? = nil
         var winnerRole: String = "none"
         var backupCancelReason: String = "none"
+        var hedgeLoserRecorded: Bool = false
         fileprivate var openRangePrimary = StartupLegTiming()
         fileprivate var openRangeBackup = StartupLegTiming()
         fileprivate var strictPrimary = StartupLegTiming()
@@ -1290,7 +1291,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             var fields: [String: Any] = [
                 "backupTriggerReason": backupTriggerReason,
                 "hedgeWinner": winnerRole,
-                "backupCancelReason": backupCancelReason
+                "backupCancelReason": backupCancelReason,
+                "hedgeLoserRecorded": hedgeLoserRecorded ? 1 : 0,
             ]
             if let primaryHeaderValidatedMs { fields["primaryHeaderMs"] = primaryHeaderValidatedMs }
             if let primaryBodyVerifiedMs { fields["primaryBodyMs"] = primaryBodyVerifiedMs }
@@ -3392,6 +3394,21 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
               let primaryURL = scope.approvedURLs.first
         else { return ProbeResult(failureCategory: "preflightEmpty") }
 
+        if !isSpeculativeProgressiveRelay {
+            let eligibleCandidates = scope.isAutomaticSelection
+                ? scope.approvedURLs.filter { DASHAudioRecovery.accepts($0) }
+                : [primaryURL]
+            if !eligibleCandidates.isEmpty,
+               MPVRelayWeakETagHintCache.shared.allApprovedHaveFreshNoStrongETag(
+                   urls: eligibleCandidates,
+                   networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+            {
+                return ProbeResult(
+                    failureCategory: "deterministicIdentityCached",
+                    backupState: "skippedCachedWeakETag")
+            }
+        }
+
         let primaryBudget = deadlineAt - CACurrentMediaTime()
         guard primaryBudget > 0.05 else { return ProbeResult(failureCategory: "timeout") }
         let backupURL = Self.preferredBackupURL(
@@ -3630,7 +3647,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     }
                     if published,!Task.isCancelled,ownerAuth.permits(winURL),ownerAuth.canOffer() {
                         let elapsed=Int(((CACurrentMediaTime()-primaryStart)*1000).rounded())
-                        let finalHedge = hedgeTelemetryLock.withLock { h -> HedgeTelemetry in
+                        var finalHedge = hedgeTelemetryLock.withLock { h -> HedgeTelemetry in
                             var copy = h
                             if copy.winnerRole == "none" {
                                 copy.winnerRole = winURL == primaryURL ? "primary" : "hedgedBackup"
@@ -3662,6 +3679,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                                     succeeded: true, isStartup: true, slowStartup: true,
                                     startupMilliseconds: censoredSlowMs)
                                 MPVSlowStartupHostAvoidance.shared.recordHedgeLoss(host: primaryURL.host, scope: liveScope)
+                                finalHedge.hedgeLoserRecorded = true
+                                hedgeTelemetryLock.withLock { $0.hedgeLoserRecorded = true }
                             }
                         }
                         let winningTransport = winURL == primaryURL ? primaryProbeTransport : backupProbeTransport
@@ -3777,15 +3796,33 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                       error: error, isCancelled: Task.isCancelled || isClosed, remainingBudget: sequentialBudget),
                   !Self.blocksSequentialRetry(afterHedgeFailure: hedgeFailure),
                   let sequentialBackupURL,
+                  !Self.shouldSkipSameFamilyDeterministicIdentityBackup(
+                      primaryURL: primaryURL,
+                      primaryError: error,
+                      primaryDeterministic: isDeterministicIdentity,
+                      backupURL: backupURL,
+                      hedgeFailure: hedgeFailure,
+                      candidateURL: sequentialBackupURL),
                   !trialWasAdmitted || currentTrialOwner()
             else {
+                let skippedSameFamilyWeakETag = sequentialBackupURL.map {
+                    Self.shouldSkipSameFamilyDeterministicIdentityBackup(
+                        primaryURL: primaryURL,
+                        primaryError: error,
+                        primaryDeterministic: isDeterministicIdentity,
+                        backupURL: backupURL,
+                        hedgeFailure: hedgeFailure,
+                        candidateURL: $0)
+                } == true
                 return ProbeResult(
                     failureCategory: primaryCategory,
                     backupState: hedgedBackupAlreadyAttempted ? "fail" : "none",
                     primaryStatusCode: primaryStatusCode,
                     primaryURLErrorCode: primaryURLErrorCode,
                     backupHost: hedgedBackupAlreadyAttempted ? Self.strictCDNHostLabel(for: backupURL?.host) : nil,
-                    backupReason: hedgedBackupAlreadyAttempted ? "hedgedTrialFailed" : nil,
+                    backupReason: skippedSameFamilyWeakETag
+                        ? "sameFamilyDeterministicIdentitySkipped"
+                        : (hedgedBackupAlreadyAttempted ? "hedgedTrialFailed" : nil),
                     hedgeTelemetry: hedgeTelemetryLock.withLock { $0 })
             }
 
@@ -3894,6 +3931,31 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             && !canProbeBackupAfterPrimaryFailure(error: error, isCancelled: false)
     }
 
+    nonisolated static func isHTTP206DeterministicIdentity(_ error: Error) -> Bool {
+        (error as? HLSRemoteDeterministicIdentityError)?.underlying.statusCode == 206
+    }
+
+    nonisolated static func shouldSkipSameFamilyDeterministicIdentityBackup(
+        primaryURL: URL,
+        primaryError: Error,
+        primaryDeterministic: Bool,
+        backupURL: URL?,
+        hedgeFailure: (Error, Bool)?,
+        candidateURL: URL
+    ) -> Bool {
+        guard primaryDeterministic,
+              isHTTP206DeterministicIdentity(primaryError),
+              let backupURL,
+              let (hedgeError, hedgeDeterministic) = hedgeFailure,
+              hedgeDeterministic,
+              isHTTP206DeterministicIdentity(hedgeError)
+        else { return false }
+        let primaryFamily = CDNVendorFamily.classify(host: primaryURL.host)
+        guard primaryFamily != .other else { return false }
+        return CDNVendorFamily.classify(host: backupURL.host) == primaryFamily
+            && CDNVendorFamily.classify(host: candidateURL.host) == primaryFamily
+    }
+
     private static func startupTiming(
         url: URL, startedAt: CFTimeInterval, outcome: SingleProbeOutcome, elapsed: (CFTimeInterval) -> Int
     ) -> StartupLegTiming {
@@ -3925,6 +3987,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             stateLock.withLock { state in
                 state.telemetry.validatorRejects += 1
                 if let leg { state.invalidCandidateEpochs[url] = leg.scope.networkGeneration }
+            }
+            if !isSpeculativeProgressiveRelay, Self.isHTTP206DeterministicIdentity(error) {
+                let generation = leg?.scope.networkGeneration ?? NetworkPathSnapshot.shared.networkGeneration
+                MPVRelayWeakETagHintCache.shared.recordHTTP206NoStrongETag(url: url, networkGeneration: generation)
             }
         } else if recordsRouteHealth, let leg {
             recordRouteHealth(leg, .upstreamError(error), isStartup: true)
@@ -4870,5 +4936,65 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
             entry.handler.cancelStream()
             entry.task.cancel()
         }
+    }
+}
+
+/// Tiny bounded in-memory hint cache for representations whose declared hosts
+/// returned HTTP 206 without a strong quoted ETag (`deterministicIdentity`).
+/// Preserves `requireStrongETag = true` on video relays while avoiding repeated
+/// 200-300ms futile preflight RTTs on repeat opens within the same network generation.
+nonisolated final class MPVRelayWeakETagHintCache: Sendable {
+    static let shared = MPVRelayWeakETagHintCache()
+    static let ttlSeconds: TimeInterval = 600
+    static let maxEntries = 64
+
+    struct Key: Hashable, Sendable {
+        let pathIdentity: String
+        let host: String
+        let networkGeneration: UInt64
+    }
+
+    private let entries = OSAllocatedUnfairLock<[Key: Date]>(initialState: [:])
+
+    private static func makeKey(url: URL, networkGeneration: UInt64) -> Key? {
+        let path = url.path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let host = (url.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !path.isEmpty, path != "/", !host.isEmpty else { return nil }
+        return Key(pathIdentity: path, host: host, networkGeneration: networkGeneration)
+    }
+
+    func recordHTTP206NoStrongETag(url: URL, networkGeneration: UInt64, now: Date = Date()) {
+        guard let key = Self.makeKey(url: url, networkGeneration: networkGeneration) else { return }
+        entries.withLock { map in
+            let cutoff = now.addingTimeInterval(-Self.ttlSeconds)
+            map = map.filter { $0.value >= cutoff }
+            if map[key] == nil, map.count >= Self.maxEntries,
+               let oldestKey = map.min(by: { $0.value < $1.value })?.key
+            {
+                map.removeValue(forKey: oldestKey)
+            }
+            map[key] = now
+        }
+    }
+
+    func hasFreshNoStrongETag(url: URL, networkGeneration: UInt64, now: Date = Date()) -> Bool {
+        guard let key = Self.makeKey(url: url, networkGeneration: networkGeneration) else { return false }
+        return entries.withLock { map in
+            guard let recordedAt = map[key] else { return false }
+            if now.timeIntervalSince(recordedAt) > Self.ttlSeconds {
+                map.removeValue(forKey: key)
+                return false
+            }
+            return true
+        }
+    }
+
+    func allApprovedHaveFreshNoStrongETag(urls: [URL], networkGeneration: UInt64, now: Date = Date()) -> Bool {
+        guard !urls.isEmpty else { return false }
+        return urls.allSatisfy { hasFreshNoStrongETag(url: $0, networkGeneration: networkGeneration, now: now) }
+    }
+
+    func reset() {
+        entries.withLock { $0.removeAll(keepingCapacity: false) }
     }
 }

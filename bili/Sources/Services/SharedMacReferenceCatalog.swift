@@ -274,7 +274,7 @@ nonisolated struct MacDeclaredPlaybackPlan:Sendable {
                 } else { video=[selected] }
                 guard let audio=v.audioURL,let audioStream=v.audioStream,networkSelection.permitsDeclaredMediaURL(audio) else{continue}
                 let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:audioStream,selectedURL:audio,advertised:data.dash?.audio ?? [],isAutomaticSelection:networkSelection.isAutomatic,scope:scope,
-                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion)
+                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,hint:probeEvidence.hint,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion)
                 guard !video.isEmpty,plan.hasDeclaredCandidates else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
@@ -858,8 +858,12 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let urls=SharedCDNPlaybackProbeCandidates.urls(for:plan.variant,excludeBiliMCDN:context.excludeBiliMCDN).filter{
             declared.contains($0.absoluteString) && BiliDeclaredMediaPolicy.acceptsRelay($0)
         }
-        guard !urls.isEmpty else{return}
-        let unobservedDeclaredURLs = Self.unobservedUniqueHostDeclaredURLs(from: urls, scope: context.scope, now: now)
+        let declaredAudioURLs = plan.audioCandidates.filter {
+            declared.contains($0.absoluteString) && BiliDeclaredMediaPolicy.acceptsRelay($0)
+        }
+        guard !urls.isEmpty || !declaredAudioURLs.isEmpty else{return}
+        let unobservedDeclaredURLs = Self.unobservedUniqueHostDeclaredURLs(
+            from: urls, audioURLs: declaredAudioURLs, scope: context.scope, now: now)
         let verified=liveCDNProbe.verifiedHint(context:context,now:now,freshnessInterval:freshness) != nil
         let degraded=verified && liveCDNProbe.automaticHint(context:context,now:now,freshnessInterval:freshness).preference==nil
         let due=liveCDNProbe.snapshot?.isExpired(now:now,freshnessInterval:freshness) ?? true
@@ -908,9 +912,10 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                 }
             }
             // Lightweight declared-only 1-byte Range probe for all eligible declared hosts
-            // (including estgoss/estgcos/mirrorbdb/cn-* outside the 20-item static enum)
+            // (including audio-only estgoss/estgcos/mirrorbdb/cn-* outside the 20-item static enum)
             // that still have 0 current-generation samples in PlaybackCDNRouteHealthStore.
-            let remainingUnobserved = Self.unobservedUniqueHostDeclaredURLs(from: urls, scope: context.scope, now: Date())
+            let remainingUnobserved = Self.unobservedUniqueHostDeclaredURLs(
+                from: urls, audioURLs: declaredAudioURLs, scope: context.scope, now: Date())
             if !remainingUnobserved.isEmpty, !Task.isCancelled, authorized() {
                 let probedCount = await Self.probeUnobservedDeclaredHostsToRouteHealth(
                     urls: remainingUnobserved, scope: context.scope, session: session, authorized: authorized)
@@ -921,20 +926,47 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         }
     }
 
-    private static func unobservedUniqueHostDeclaredURLs(
-        from urls: [URL], scope: PlaybackCDNRouteHealthScope, now: Date
+    static func unobservedUniqueHostDeclaredURLs(
+        from urls: [URL],
+        audioURLs: [URL] = [],
+        scope: PlaybackCDNRouteHealthScope,
+        now: Date,
+        limit: Int = 6,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil
     ) -> [URL] {
+        guard limit > 0 else { return [] }
         var seenHosts = Set<String>()
+        func filterUnobserved(_ candidates: [URL]) -> [URL] {
+            var unique: [URL] = []
+            for url in candidates {
+                guard let host = PlaybackCDNRouteEndpoint.hostOnly(url.host),
+                      seenHosts.insert(host).inserted
+                else { continue }
+                let summary = healthSummary?(host, scope)
+                    ?? PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+                guard summary.trustedSamples == 0 else { continue }
+                unique.append(url)
+            }
+            return unique
+        }
+        // Interleave unobserved declared video and audio hosts so audio-only commercial
+        // hosts (e.g. estgoss / mirrorbdb) get measured within the bounded cap.
+        let audioSet = Set(audioURLs.map(\.absoluteString))
+        let primaryURLs = filterUnobserved(urls.filter { !audioSet.contains($0.absoluteString) })
+        let secondaryAudioURLs = filterUnobserved(audioURLs + urls.filter { audioSet.contains($0.absoluteString) })
         var result: [URL] = []
-        result.reserveCapacity(min(urls.count, 4))
-        for url in urls {
-            guard let host = PlaybackCDNRouteEndpoint.hostOnly(url.host),
-                  seenHosts.insert(host).inserted
-            else { continue }
-            let summary = PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
-            guard summary.trustedSamples == 0 else { continue }
-            result.append(url)
-            if result.count >= 4 { break }
+        result.reserveCapacity(min(primaryURLs.count + secondaryAudioURLs.count, limit))
+        var i = 0
+        var j = 0
+        while result.count < limit && (i < primaryURLs.count || j < secondaryAudioURLs.count) {
+            if i < primaryURLs.count {
+                result.append(primaryURLs[i])
+                i += 1
+            }
+            if result.count < limit && j < secondaryAudioURLs.count {
+                result.append(secondaryAudioURLs[j])
+                j += 1
+            }
         }
         return result
     }
@@ -1503,11 +1535,12 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             let base=MacDeclaredPlaybackPlan.resolve(data:data,scope:key.scope.network,credentialVersion:auth.version,accountMID:auth.accountMID,
                 codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
                 prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence()) {
+            let probeEvidence = currentLiveProbeEvidence()
             let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:stream,selectedURL:receipt.url,advertised:[stream],
                 isAutomaticSelection:true,scope:key.scope.network,
                 knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
                 softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
-                preferredHealthyVideoHost:base.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
+                preferredHealthyVideoHost:base.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,hint:probeEvidence.hint,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
             if plan.runnableURLs.contains(receipt.url) {
                 let preferred=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:([receipt.url]+plan.runnableURLs).removingDuplicates(),knownFailedURLs:plan.knownFailedURLs)
                 if let retained=base.retaining(source).replacingRecoveryAudio(stream:stream,candidates:preferred,excluded:[],compatibility:true,continuity:receipt.settings){return retained}
@@ -1789,7 +1822,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             !MPVAudioCompatibilityPolicy.sameSpec(candidate.stream,failed) else{return nil}
         let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:candidate.stream,selectedURL:candidate.url,
             advertised:[candidate.stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailed,
-            softDemotedHosts:soft,preferredHealthyVideoHost:videoHost,prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN)
+            softDemotedHosts:soft,preferredHealthyVideoHost:videoHost,prefersBackupAudioURL:source.backup,hint:currentLiveProbeEvidence().hint,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN)
         return videoPlan.replacingRecoveryAudio(stream:candidate.stream,candidates:plan,excluded:excluded,compatibility:true)
     }
     func isCurrent(_ plan:MacDeclaredPlaybackPlan)->Bool{

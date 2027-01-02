@@ -3477,7 +3477,8 @@ nonisolated struct MacRelatedReturnStack {
                 "nativeSubmittedHost":relay != nil ? "ownedLoopback" : MPVStableVideoRangeRelay.strictCDNHostLabel(for:url.host),
                 "nativeSelectedDeclaredHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for:selectedRoute?.host),
                 "nativeFinalOriginEvidence":relay != nil ? "relayUnobservedAtSubmit" : "directRedirectUnobserved",
-                "nativeExpectsExternalAudio":plan.expectsExternalAudio ? "1":"0"
+                "nativeExpectsExternalAudio":plan.expectsExternalAudio ? "1":"0",
+                "localAudioVerifiedObserved":"false"
             ]
             if relay==nil,let index=plan.videoCandidates.firstIndex(where:{$0.absoluteString==url.absoluteString}){
                 fields["nativeDeclaredCandidateIndex"]=String(index)
@@ -3813,11 +3814,17 @@ nonisolated struct MacRelatedReturnStack {
                     self.selectedAudioHost=host;self.audioSwitchCount+=1;self.nativeStage="切换独立音频"
                     self.beginEarlyAudioRefreshIfEligible(receipt:audioReceipt,audioURL:audioURL,mediaID:mediaID,attempt:resultID)
                     self.beginCompatibilityPrecheckIfEligible(receipt:audioReceipt,audioURL:audioURL,mediaID:mediaID,attempt:resultID)
-                case .audioReady(let host, let audioURL):
+                case .audioReady(let host, let audioURL, let localAudioVerified):
                     self.audioReadyNativeAttempt=resultID
                     self.cancelEarlyAudioRefresh();self.earlyAudioRefreshOwner.settleReady()
                     self.disposeActiveBackupProbeLease()
                     self.startupStage("audioReadyMs")
+                    if let intent=self.startupTapIntent,let measurement=self.startupTapAttempt {
+                        StartupTapMeasurementLedger.shared.evidence(
+                            intent,
+                            attempt:measurement,
+                            values:["localAudioVerifiedObserved":localAudioVerified ? "true":"false"])
+                    }
                     self.selectedAudioHost=host
                     if let audioURL,let plan=self.activePlan,plan.audioCandidates.contains(audioURL),let stream=plan.variant.audioStream {
                         self.selectedAudioSpecification=MacObservedAudioSpec(stream:stream,compatibility:plan.usesAudioCompatibilityFallback)
@@ -3836,6 +3843,7 @@ nonisolated struct MacRelatedReturnStack {
                         var fields:[String:Any]=["event":"audioReady","bvid":self.current?.bvid ?? "local",
                             "nativeAttemptID":resultID.uuidString,"mediaGeneration":mediaID.uuidString,
                             "audioHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for:host),
+                            "localAudioVerifiedObserved":localAudioVerified,
                             "audioCompatibilityFallback":isAudioCompatFallback,
                             "audioReadySinceSubmitMs":elapsed,"clockBasis":"mainActorDeliverySinceMPVSubmit",
                             "evidence":"decodedInputGate","audible":"unverified",
