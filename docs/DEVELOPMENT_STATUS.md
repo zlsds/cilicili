@@ -2,6 +2,22 @@
 
 更新于 2027-01-02（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2027-01-02 · `2.2.3 (1198)` 零浮层后台播放诊断循环日志解耦
+
+- **已实现**（`source` 提交 `eefac4ca`）。
+  - **后台循环诊断日志与性能浮层彻底解耦（iOS / iPadOS）**：
+    - `PlayerPerformanceStore` 新增默认开启的共享键 `backgroundDiagnosticsLogEnabledKey`（`cc.bili.playback.backgroundDiagnosticsLog.v1`，未设置时默认 `true`），在 `DiagnosticsFlagsCache` 缓存 `backgroundLogEnabled` 并暴露 `isBackgroundFileLoggingEnabledCached` 与 `isVerboseFileLoggingEnabled`；`isDiagnosticsFileLoggingEnabled` 在 Release 下覆盖 `overlayEnabled || backgroundLogEnabled || activeObserverCount > 0`，而 `shouldPublishObjectWillChange` 与 `shouldPersistSessions` 仍严格仅由 `isOverlayEnabled || activeObserverCount > 0` 驱动，确保纯后台记录模式下 SwiftUI 零重绘、零 `UserDefaults` 会话落盘开销。
+    - `PlayerMetricsLog` 新增 `shouldEmitInBackgroundFlightRecorder(_:)`，在纯后台模式下自动过滤高频噪音（`event=mpvDiagV2 `、`mpvPresentationWindow`、`preview state=frameReady/metadataLoading/metadataReady`、`commentsRow `、`commentsRefresh `），保留全部离散起播/切源/恢复/音频路由/拖动/异常事件与脱敏；`MPVPlayerRenderingEngine.requestPresentationWindow` 同步改用 `isVerboseFileLoggingEnabled` 门控。
+    - `PlayerMetricsLog.recordReleaseTerminalDiagnostic` 移除 `!isDiagnosticsFileLoggingEnabled` 误丢弃条件（预算限制仅在文件日志完全关闭时生效），并在 `recordReleaseTerminalDiagnostic` 与 `.failed` 始终附带 `build=<CFBundleVersion>` 且触发 `flushImmediately: true`；`PlayerDiagnosticsFileWriter` 新增非阻塞 `scheduleImmediateFlush()` 并为 `shared` 注册 `UIApplication.willResignActiveNotification` / `didEnterBackgroundNotification` 立即刷盘。
+  - **iOS / macOS 独立设置开关与共享日志同步**：
+    - `LibraryStore` 新增 `backgroundDiagnosticsLogEnabled`（默认 `true`）与 `setBackgroundDiagnosticsLogEnabled(_:)`；`MinePlaybackSettingsView` 在「播放性能诊断」旁新增「后台播放诊断日志」独立开关；`MacPlaybackDiagLogger`（`SharedReferenceDASHPreparation.swift`）同步支持 `backgroundDiagnosticsLogEnabledKey` 默认开启，`MacPreferencesPane` 在「播放与网络诊断」新增对应开关。
+  - **版本号**：`CURRENT_PROJECT_VERSION` 从 `1197` 升至 `1198`（`MARKETING_VERSION = 2.2.3`，`bili.xcodeproj/project.pbxproj` 全部 6 处配置 + `MacClient/Info.plist`）。
+- **已验证**。
+  - **MacClient**：全量 `swift test --scratch-path /private/tmp/cili-mac-native-cache -j 1` 通过 **467/469**（0 新增失败；仅余 2 项 `1181` 既有无关历史基线）。
+  - **iOS 模拟器**（iPhone 18 Pro Max，iOS 27.3，`CILICILI_STOCK_LIBMPV`）：5 组定向回归套件全部通过 **64/64**——`Build1198RegressionTests` **4/4**、`Build1197RegressionTests` **6/6**、`MPVPlayerRenderingEngineTests` **32/32**、`PlaybackAudioSessionTests` **14/14**、`PhaseSixEfficiencyAndPowerTests` **8/8**。
+  - **双树一致性、来源与红线**：`source` 与 `test-source` 全部生产文件与 `MacClient/Sources` `69` 个符号链接逐字节 0 差异；`pbxproj` 6/6 与 `MacClient/Info.plist` 均为 `2.2.3 (1198)`；`Scripts/test-provenance.py snapshot` 双树通过（`Shared source structure valid; backend parity HOLD`）；0 新增 `.toolbarVisibility/.toolbar(.hidden, for: .tabBar)`、`hr-seek = "yes"` 与 4 个 `@_silgen_name` 完整保留。
+- **待验（`not measured`）**。真机 Release 包后台循环日志 1.5 MB 轮转与切后台瞬时落盘行为待真机构建实测；本轮仅创建本地提交，未执行 `git push`。
+
 ## 2027-01-02 · `2.2.3 (1197)` 切应用回前台黑屏、中继静默死锁、异常 `END_FILE` / 弹幕脱节与 `refreshLiveCDNProbe` 崩溃修复
 
 - **已实现**。
