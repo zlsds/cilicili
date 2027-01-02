@@ -360,6 +360,12 @@ struct MinePlaybackSettingsView: View {
                 "播放性能诊断", get: { libraryStore.playerPerformanceOverlayEnabled },
                 set: { libraryStore.setPlayerPerformanceOverlayEnabled($0) })
             MineSettingsToggle(
+                "后台播放诊断日志",
+                info: "不显示画面浮层，仅在后台循环记录关键播放与异常日志（上限 1.5 MB，不含隐私），方便定位偶发问题",
+                get: { libraryStore.backgroundDiagnosticsLogEnabled },
+                set: { libraryStore.setBackgroundDiagnosticsLogEnabled($0) })
+                .accessibilityIdentifier("mine.settings.playback.backgroundDiagnosticsLog")
+            MineSettingsToggle(
                 "显示首帧耗时角标",
                 info: "在播放器右上角显示轻量首帧耗时胶囊，点按可查看完整启动链路诊断。",
                 get: { libraryStore.showsFirstFrameTimingHUD },

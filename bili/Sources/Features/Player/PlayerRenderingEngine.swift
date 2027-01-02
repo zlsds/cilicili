@@ -1009,6 +1009,40 @@ enum PlayerMetricsLog {
             return true
         }
     }
+    #if DEBUG
+    private nonisolated static let fileWriterOverrideForTesting = OSAllocatedUnfairLock<PlayerDiagnosticsFileWriter?>(
+        initialState: nil
+    )
+    nonisolated static func setFileWriterOverrideForTesting(_ writer: PlayerDiagnosticsFileWriter?) {
+        fileWriterOverrideForTesting.withLock { $0 = writer }
+    }
+    nonisolated static func resetReleaseTerminalDiagnosticBudgetForTesting() {
+        releaseTerminalDiagnosticBudget.withLock { $0 = 0 }
+    }
+    #endif
+    private nonisolated static var activeFileWriter: PlayerDiagnosticsFileWriter {
+        #if DEBUG
+            if let override = fileWriterOverrideForTesting.withLock({ $0 }) {
+                return override
+            }
+        #endif
+        return PlayerDiagnosticsFileWriter.shared
+    }
+    private nonisolated static let backgroundFlightRecorderSuppressedTokens: [String] = [
+        "event=mpvDiagV2 ",
+        "mpvPresentationWindow",
+        "preview state=frameReady",
+        "preview state=metadataLoading",
+        "preview state=metadataReady",
+        "commentsRow ",
+        "commentsRefresh ",
+    ]
+    nonisolated static func shouldEmitInBackgroundFlightRecorder(_ message: String) -> Bool {
+        for token in backgroundFlightRecorderSuppressedTokens where message.contains(token) {
+            return false
+        }
+        return true
+    }
     @MainActor static func record(
         _ event: PlayerPerformanceEvent.Kind, metricsID: String, title: String? = nil, message: String? = nil) {
         #if DEBUG
@@ -1031,8 +1065,14 @@ enum PlayerMetricsLog {
             }
         #endif
         let fileLoggingEnabled = PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled
+        let isTerminalFailure = event == .failed
+        if fileLoggingEnabled, !isTerminalFailure, !PlayerPerformanceStore.isVerboseFileLoggingEnabled,
+            let rawMessage = enrichedMessage, !shouldEmitInBackgroundFlightRecorder(rawMessage)
+        {
+            return
+        }
         let allowReleaseTerminalWrite = !fileLoggingEnabled
-            && event == .failed
+            && isTerminalFailure
             && consumeReleaseTerminalDiagnosticBudget()
         guard fileLoggingEnabled || allowReleaseTerminalWrite else { return }
         let safeTitle = title.map {
@@ -1042,7 +1082,7 @@ enum PlayerMetricsLog {
             ? PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(metricsID) : metricsID
         var diagnosticFields = [
             "event=\(event.title)",
-            allowReleaseTerminalWrite ? "build=\(bundleBuildVersion)" : nil,
+            isTerminalFailure ? "build=\(bundleBuildVersion)" : nil,
             "metricsID=\(safeMetricsID)",
             safeTitle.map { "title=\($0)" },
             safeEnrichedMessage.map { "message=\($0)" },
@@ -1052,29 +1092,35 @@ enum PlayerMetricsLog {
         #endif
         diagnosticRedacted(
             diagnosticFields.compactMap { $0 }.joined(separator: " "),
-            allowReleaseTerminalWrite: allowReleaseTerminalWrite)
+            allowReleaseTerminalWrite: allowReleaseTerminalWrite,
+            flushImmediately: isTerminalFailure)
     }
     nonisolated static func recordReleaseTerminalDiagnostic(event: String, metricsID: String, message: String) {
-        guard !PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled,
-              consumeReleaseTerminalDiagnosticBudget()
-        else { return }
+        let fileLoggingEnabled = PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled
+        if !fileLoggingEnabled {
+            guard consumeReleaseTerminalDiagnosticBudget() else { return }
+        }
         let safeMetricsID = metricsID.contains("://")
             ? PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(metricsID) : metricsID
         let safeMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
         let summary = "event=\(event) build=\(bundleBuildVersion) metricsID=\(safeMetricsID) message=\(safeMessage)"
-        diagnosticRedacted(summary, allowReleaseTerminalWrite: true)
+        diagnosticRedacted(summary, allowReleaseTerminalWrite: !fileLoggingEnabled, flushImmediately: true)
     }
     nonisolated static func diagnostic(_ message: String) {
         guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else { return }
+        if !PlayerPerformanceStore.isVerboseFileLoggingEnabled, !shouldEmitInBackgroundFlightRecorder(message) {
+            return
+        }
         diagnosticRedacted(PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message))
     }
     nonisolated private static func diagnosticRedacted(
         _ alreadyRedactedMessage: String,
-        allowReleaseTerminalWrite: Bool = false
+        allowReleaseTerminalWrite: Bool = false,
+        flushImmediately: Bool = false
     ) {
         guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled || allowReleaseTerminalWrite else { return }
         let line = "\(PlayerDiagnosticsTimestampFormatter.iso8601UTCString()) \(alreadyRedactedMessage)"
-        PlayerDiagnosticsFileWriter.shared.enqueueCoalesced(line)
+        activeFileWriter.enqueueCoalesced(line, flushImmediately: flushImmediately)
     }
     nonisolated static func elapsedMilliseconds(since start: CFTimeInterval) -> Double {
         (CACurrentMediaTime() - start) * 1000
@@ -1146,7 +1192,23 @@ nonisolated enum PlayerDiagnosticsLogMaintenance {
 }
 
 actor PlayerDiagnosticsFileWriter {
-    static let shared = PlayerDiagnosticsFileWriter()
+    static let shared: PlayerDiagnosticsFileWriter = {
+        let writer = PlayerDiagnosticsFileWriter()
+        #if canImport(UIKit)
+            let center = NotificationCenter.default
+            center.addObserver(
+                forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
+            ) { [weak writer] _ in
+                writer?.scheduleImmediateFlush()
+            }
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
+            ) { [weak writer] _ in
+                writer?.scheduleImmediateFlush()
+            }
+        #endif
+        return writer
+    }()
     nonisolated static let defaultFlushDelayNanoseconds: UInt64 = 3_000_000_000
     nonisolated static let defaultMaximumPendingLineCount = 96
     private struct CoalescedBufferState {
@@ -1174,16 +1236,29 @@ actor PlayerDiagnosticsFileWriter {
         self.maximumPendingLineCount = max(1, maximumPendingLineCount)
     }
     var pendingLineCount: Int { pendingLines.count }
-    nonisolated func enqueueCoalesced(_ line: String) {
+    nonisolated func enqueueCoalesced(_ line: String, flushImmediately: Bool = false) {
         let shouldScheduleDrain = coalescedBuffer.withLock { state -> Bool in
             state.lines.append(line)
+            if flushImmediately {
+                state.drainScheduled = true
+                return true
+            }
             if state.drainScheduled { return false }
             state.drainScheduled = true
             return true
         }
-        guard shouldScheduleDrain else { return }
+        guard shouldScheduleDrain || flushImmediately else { return }
         Task.detached(priority: .utility) { [weak self] in
-            await self?.drainCoalescedBuffer()
+            if flushImmediately {
+                await self?.flushNow()
+            } else {
+                await self?.drainCoalescedBuffer()
+            }
+        }
+    }
+    nonisolated func scheduleImmediateFlush() {
+        Task.detached(priority: .utility) { [weak self] in
+            await self?.flushNow()
         }
     }
     private func drainCoalescedBuffer() {
@@ -1864,6 +1939,7 @@ enum PlayerPerformanceCopyTextFormatter {
     private static let persistedSessionsKey = "cc.bili.player.performance.sessions.v2"
     private static let persistedSessionMaxAge: TimeInterval = 7 * 24 * 60 * 60
     private static let performanceOverlayEnabledKey = "cc.bili.playback.performanceOverlayEnabled.v1"
+    nonisolated static let backgroundDiagnosticsLogEnabledKey = "cc.bili.playback.backgroundDiagnosticsLog.v1"
     private(set) var events: [PlayerPerformanceEvent] = []
     private(set) var sessions: [PlayerPerformanceSession] = []
     let updates = PassthroughSubject<PlayerPerformanceStoreUpdate, Never>()
@@ -1877,32 +1953,80 @@ enum PlayerPerformanceCopyTextFormatter {
     private var hasLoadedPersistedSessions = false
     private var activeObserverCount = 0
     var hasPendingPersistenceForTesting: Bool { hasPendingPersistence }
+    var shouldPublishObjectWillChangeForTesting: Bool { shouldPublishObjectWillChange }
+    var shouldPersistSessionsForTesting: Bool { shouldPersistSessions }
     private var performanceCopyLogTasks: [String: Task<Void, Never>] = [:]
     private var lastPerformanceCopyLogSignatures: [String: String] = [:]
     private struct DiagnosticsFlagsCache {
         var overlayEnabled: Bool
+        var backgroundLogEnabled: Bool
         var activeObserverCount: Int
     }
+    nonisolated static func resolvedBackgroundDiagnosticsLogEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: backgroundDiagnosticsLogEnabledKey) != nil else { return true }
+        return defaults.bool(forKey: backgroundDiagnosticsLogEnabledKey)
+    }
     private nonisolated static let diagnosticsFlagsCache: OSAllocatedUnfairLock<DiagnosticsFlagsCache> = {
-        let initial = UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
-        let lock = OSAllocatedUnfairLock(initialState: DiagnosticsFlagsCache(overlayEnabled: initial, activeObserverCount: 0))
+        let initialOverlay = UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
+        let initialBackground = resolvedBackgroundDiagnosticsLogEnabled(in: UserDefaults.standard)
+        let lock = OSAllocatedUnfairLock(
+            initialState: DiagnosticsFlagsCache(
+                overlayEnabled: initialOverlay,
+                backgroundLogEnabled: initialBackground,
+                activeObserverCount: 0
+            )
+        )
         NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: nil
         ) { _ in
-            let next = UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
-            lock.withLock { $0.overlayEnabled = next }
+            let nextOverlay = UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
+            let nextBackground = resolvedBackgroundDiagnosticsLogEnabled(in: UserDefaults.standard)
+            lock.withLock {
+                $0.overlayEnabled = nextOverlay
+                $0.backgroundLogEnabled = nextBackground
+            }
         }
         return lock
     }()
+    #if DEBUG
+    private nonisolated static let simulateReleaseDiagnosticsGatingForTesting = OSAllocatedUnfairLock(
+        initialState: false
+    )
+    nonisolated static func setSimulateReleaseDiagnosticsGatingForTesting(_ enabled: Bool) {
+        simulateReleaseDiagnosticsGatingForTesting.withLock { $0 = enabled }
+    }
+    #endif
+    nonisolated static func refreshDiagnosticsFlagsCache(from defaults: UserDefaults = .standard) {
+        let nextOverlay = defaults.bool(forKey: performanceOverlayEnabledKey)
+        let nextBackground = resolvedBackgroundDiagnosticsLogEnabled(in: defaults)
+        diagnosticsFlagsCache.withLock {
+            $0.overlayEnabled = nextOverlay
+            $0.backgroundLogEnabled = nextBackground
+        }
+    }
     nonisolated static var isOverlayEnabledCached: Bool {
         diagnosticsFlagsCache.withLock { $0.overlayEnabled }
     }
+    nonisolated static var isBackgroundFileLoggingEnabledCached: Bool {
+        diagnosticsFlagsCache.withLock { $0.backgroundLogEnabled }
+    }
+    nonisolated static var isVerboseFileLoggingEnabled: Bool {
+        #if DEBUG
+            if !simulateReleaseDiagnosticsGatingForTesting.withLock({ $0 }) {
+                return true
+            }
+        #endif
+        return diagnosticsFlagsCache.withLock { $0.overlayEnabled || $0.activeObserverCount > 0 }
+    }
     nonisolated static var isDiagnosticsFileLoggingEnabled: Bool {
         #if DEBUG
-            return true
-        #else
-            return diagnosticsFlagsCache.withLock { $0.overlayEnabled || $0.activeObserverCount > 0 }
+            if !simulateReleaseDiagnosticsGatingForTesting.withLock({ $0 }) {
+                return true
+            }
         #endif
+        return diagnosticsFlagsCache.withLock {
+            $0.overlayEnabled || $0.backgroundLogEnabled || $0.activeObserverCount > 0
+        }
     }
     private var isOverlayEnabled: Bool { Self.isOverlayEnabledCached }
     private var shouldPersistSessions: Bool { isOverlayEnabled || activeObserverCount > 0 }

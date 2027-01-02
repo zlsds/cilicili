@@ -447,6 +447,7 @@ nonisolated enum MacPlaybackDiagLogger {
         return f
     }()
     private static let performanceOverlayEnabledKey = "cc.bili.playback.performanceOverlayEnabled.v1"
+    static let backgroundDiagnosticsLogEnabledKey = "cc.bili.playback.backgroundDiagnosticsLog.v1"
     private static let maximumFileBytes = 2 * 1024 * 1024
     private static let retainedFileBytes = 1024 * 1024
     private static let trimCheckByteInterval = 64 * 1024
@@ -477,12 +478,19 @@ nonisolated enum MacPlaybackDiagLogger {
     private nonisolated(unsafe) static var didEnsureDirectory = false
     private nonisolated(unsafe) static var bytesWrittenSinceTrimCheck = trimCheckByteInterval
 
+    static func resolvedBackgroundDiagnosticsLogEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: backgroundDiagnosticsLogEnabledKey) != nil else { return true }
+        return defaults.bool(forKey: backgroundDiagnosticsLogEnabledKey)
+    }
+
     private static func computeEnabled() -> Bool {
         if let envOptIn { return envOptIn }
         #if DEBUG
             return true
         #else
-            return UserDefaults.standard.bool(forKey: performanceOverlayEnabledKey)
+            let defaults = UserDefaults.standard
+            return defaults.bool(forKey: performanceOverlayEnabledKey)
+                || resolvedBackgroundDiagnosticsLogEnabled(in: defaults)
         #endif
     }
 

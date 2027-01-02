@@ -10644,7 +10644,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         at now: Double = CACurrentMediaTime()
     ) {
         #if !DEBUG
-            guard PlayerPerformanceStore.isDiagnosticsFileLoggingEnabled else {
+            guard PlayerPerformanceStore.isVerboseFileLoggingEnabled else {
                 cancelPresentationWindow()
                 return
             }

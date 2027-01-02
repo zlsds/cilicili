@@ -377,6 +377,8 @@ struct MacPreferencesPane: View {
 }
 
 private struct MacPlaybackHardwareDiagnostics: View {
+    @AppStorage(MacPlaybackDiagLogger.backgroundDiagnosticsLogEnabledKey)
+    private var backgroundDiagnosticsLogEnabled = true
     @State private var av1Result: AV1HardwareDecodeProbeResult?
     @State private var resourceSummary: MacResourceCacheSummary?
     @State private var isLoadingResources = false
@@ -384,6 +386,10 @@ private struct MacPlaybackHardwareDiagnostics: View {
     var body: some View {
         Form {
             Section("播放与网络诊断") {
+                Toggle("后台播放诊断日志", isOn: $backgroundDiagnosticsLogEnabled)
+                    .accessibilityIdentifier("mine.settings.playback.backgroundDiagnosticsLog")
+                Text("不显示画面浮层，仅在后台循环记录关键播放与异常日志（上限 2 MB，不含隐私），方便定位偶发问题。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button {
                     av1Result = PlaybackCodecPolicy.av1HardwareDecodeProbe
                 } label: {

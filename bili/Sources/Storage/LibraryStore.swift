@@ -272,6 +272,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var autoPictureInPictureOnExitEnabled = false
     @Published private(set) var backgroundPlaybackEnabled = false
     @Published private(set) var playerPerformanceOverlayEnabled = false
+    @Published private(set) var backgroundDiagnosticsLogEnabled = true
     @Published private(set) var resourceLoadingResumePacketWarmupEnabled = true
     @Published private(set) var playbackPlayableFallbackDeadlineExperimentEnabled =
         PlayableFallbackDeadlineExperiment.defaultIsEnabled
@@ -454,6 +455,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let autoPictureInPictureOnExitEnabledKey = "cc.bili.playback.autoPictureInPictureOnExitEnabled.v1"
     private static let backgroundPlaybackEnabledKey = "cc.bili.playback.backgroundPlaybackEnabled.v1"
     nonisolated static let playerPerformanceOverlayEnabledKey = "cc.bili.playback.performanceOverlayEnabled.v1"
+    nonisolated static let backgroundDiagnosticsLogEnabledKey = PlayerPerformanceStore.backgroundDiagnosticsLogEnabledKey
     private static let resourceLoadingResumePacketWarmupEnabledKey =
         ResourceLoadingExperiment.Feature.resumePacketWarmup.storageKey
     private static let playbackPlayableFallbackDeadlineExperimentEnabledKey =
@@ -912,6 +914,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         autoPictureInPictureOnExitEnabled = readBool(Self.autoPictureInPictureOnExitEnabledKey, default: false)
         backgroundPlaybackEnabled = readBool(Self.backgroundPlaybackEnabledKey, default: false)
         playerPerformanceOverlayEnabled = readBool(Self.playerPerformanceOverlayEnabledKey, default: false)
+        backgroundDiagnosticsLogEnabled = readBool(Self.backgroundDiagnosticsLogEnabledKey, default: true)
         resourceLoadingResumePacketWarmupEnabled = readBool(Self.resourceLoadingResumePacketWarmupEnabledKey,
             default: true)
         playbackPlayableFallbackDeadlineExperimentEnabled = readBool(
@@ -1691,8 +1694,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setPlayerPerformanceOverlayEnabled(_ isEnabled: Bool) {
         store(\.playerPerformanceOverlayEnabled, isEnabled, key: Self.playerPerformanceOverlayEnabledKey)
+        if userDefaults === UserDefaults.standard {
+            PlayerPerformanceStore.refreshDiagnosticsFlagsCache()
+        }
         if !isEnabled, userDefaults === UserDefaults.standard {
             PlaybackHitchMonitor.shared.stopIfMonitoringDisabled(userDefaults: userDefaults)
+        }
+    }
+    func setBackgroundDiagnosticsLogEnabled(_ isEnabled: Bool) {
+        store(\.backgroundDiagnosticsLogEnabled, isEnabled, key: Self.backgroundDiagnosticsLogEnabledKey)
+        if userDefaults === UserDefaults.standard {
+            PlayerPerformanceStore.refreshDiagnosticsFlagsCache()
         }
     }
     func setResourceLoadingResumePacketWarmupEnabled(_ isEnabled: Bool) {
