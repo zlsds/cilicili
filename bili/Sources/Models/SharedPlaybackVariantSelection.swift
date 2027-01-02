@@ -46,7 +46,9 @@ nonisolated enum SharedPlaybackVariantSelection {
                 isCellularNetwork: isCellularNetwork,
                 excludeBiliMCDN: declaredNetwork?.excludeBiliMCDN ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
                 regionalPreference:effectiveRegionalPreferenceOverride ?? effectiveRegionalPreference(in:data,
-                    configured:declaredNetwork?.regionalPreference ?? regionalPreference,scope:scope))
+                    configured:declaredNetwork?.regionalPreference ?? regionalPreference,scope:scope),
+                allowSameOriginEstgMirrorAcceleration: declaredNetwork?.allowSameOriginEstgMirrorAcceleration
+                    ?? SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration())
         }
         return data.playVariants(cdnPreference: cdnPreference, codecPreference: codecPreference,
             requiresHardwareDecode: requiresHardwareDecode, prefersBackupAudioURL: prefersBackupAudioURL,

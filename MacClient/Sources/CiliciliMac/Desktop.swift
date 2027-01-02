@@ -916,7 +916,7 @@ nonisolated struct MacRelatedReturnStack {
                   plan.audioCandidates.allSatisfy({url in
                       !url.isPCDNOrMCDNURL && BiliDeclaredMediaPolicy.acceptsRelay(url) &&
                       plan.networkSelection.permitsDeclaredMediaURL(url) &&
-                      ([audio.baseURL]+(audio.backupURL ?? [])).contains(url.absoluteString) &&
+                      plan.networkSelection.admitsMediaURL(url,for:audio) &&
                       MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry(url)
                   }),
                   let primary=plan.videoCandidates.first,!primary.isPCDNOrMCDNURL,
@@ -1407,6 +1407,7 @@ nonisolated struct MacRelatedReturnStack {
                 let current=SharedDeclaredPlaybackNetworkSelection.current(),selection=plan.networkSelection
                 guard current.mode==selection.mode,current.customHost==selection.customHost,
                       current.protocolFamily==selection.protocolFamily,current.excludeBiliMCDN==selection.excludeBiliMCDN,
+                      current.allowSameOriginEstgMirrorAcceleration==selection.allowSameOriginEstgMirrorAcceleration,
                       plan.streamSource == .stored() else{return false}
                 let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
                 return auth.accountMID==accountMID && auth.version==plan.credentialVersion && auth.isLoggedIn && auth.isPurposeEnabled
@@ -1504,13 +1505,15 @@ nonisolated struct MacRelatedReturnStack {
                 guard self.catalog.isCurrentSelection(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return}
                 let elapsed=Int((CACurrentMediaTime()-started)*1000)
                 let observedEvidence=relay.startCandidateEvidenceSnapshot()
-                let hedgeDiagFields=relay.telemetrySnapshot.hedgeTelemetry.diagFields
+                let telemetrySnap=relay.telemetrySnapshot
+                let hedgeDiagFields=telemetrySnap.hedgeTelemetry.diagFields
                 let diagBVID=self.current?.bvid ?? "local"
                 let diagTapID=self.startupTapIntent?.id.uuidString ?? "-"
                 let diagTapAttemptID=self.startupTapAttempt?.uuidString ?? "-"
                 let diagTapAt=self.startupTapIntent?.at
                 let workerDoneAt=startResult.workerDoneAt
                 let emitPreflightDiag: () -> Void = {
+                    guard MacPlaybackDiagLogger.isEnabled else { return }
                     let probeRows=scope.approvedURLs.enumerated().compactMap { index,url -> [String:Any]? in
                         guard let observed=observedEvidence[url] else{return nil}
                         var row:[String:Any]=["index":index,"host":MPVStableVideoRangeRelay.strictCDNHostLabel(for:url.host),
@@ -1527,7 +1530,10 @@ nonisolated struct MacRelatedReturnStack {
                     }
                     var payload:[String:Any]=["event":"relayPreflightV1","bvid":diagBVID,
                         "nativeAttemptID":attempt.uuidString,"tapID":diagTapID,"tapAttemptID":diagTapAttemptID,"totalMs":elapsed,"approvedCount":scope.approvedURLs.count,"cdnMode":plan.networkSelection.mode,
-                        "probes":probeRows,"relayStarted":localURL != nil]
+                        "probes":probeRows,"relayStarted":localURL != nil,
+                        "state":telemetrySnap.startOutcome,"reason":telemetrySnap.fallbackReason,
+                        "primary":telemetrySnap.primaryCDN,"selected":telemetrySnap.selectedCDN,
+                        "validatorReject":telemetrySnap.validatorRejects]
                     for (key,value) in hedgeDiagFields { payload[key]=value }
                     if let diagTapAt, diagTapAt.isFinite {
                         if workerDoneAt >= diagTapAt { payload["workerDoneMs"]=(workerDoneAt-diagTapAt)*1000 }
@@ -1672,6 +1678,7 @@ nonisolated struct MacRelatedReturnStack {
             let current=SharedDeclaredPlaybackNetworkSelection.current(),selection=plan.networkSelection
             guard current.mode==selection.mode,current.customHost==selection.customHost,
                   current.protocolFamily==selection.protocolFamily,current.excludeBiliMCDN==selection.excludeBiliMCDN,
+                  current.allowSameOriginEstgMirrorAcceleration==selection.allowSameOriginEstgMirrorAcceleration,
                   plan.streamSource == .stored() else{return false}
             let auth=account.requestAccountScope(for:.playback,multiAccountEnabled:true,guestModeEnabled:false).credential
             return auth.accountMID==plan.accountMID && auth.version==plan.credentialVersion && auth.isLoggedIn && auth.isPurposeEnabled
@@ -1719,6 +1726,8 @@ nonisolated struct MacRelatedReturnStack {
                     self.nativeRelay=prepared.relay;self.audioPrecheckTask=prepared.owner.audioTask
                     self.preNativeAudioRound=prepared.owner.roundNumber
                     self.relayStage=prepared.anchor != nil ? "中继已接管":"直连"
+                    self.emitReferenceRelayPreflightDiag(relay:prepared.relay,plan:prepared.owner.plan,attempt:attempt,
+                        elapsedMs:prepared.videoElapsedMs,relayStarted:prepared.anchor != nil)
                     guard let plan=self.activePlan,plan.expectsExternalAudio,self.audioPrecheckTask != nil else{
                         prepared.owner.retire();self.loadingPlayback=false
                         self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return
@@ -1732,6 +1741,8 @@ nonisolated struct MacRelatedReturnStack {
                     self.nativeRelay=videoReady.relay;self.audioPrecheckTask=videoReady.audioTask
                     self.preNativeAudioRound=videoReady.owner.roundNumber
                     self.relayStage=videoReady.anchor != nil ? "中继已接管":"直连"
+                    self.emitReferenceRelayPreflightDiag(relay:videoReady.relay,plan:videoReady.owner.plan,attempt:attempt,
+                        elapsedMs:videoReady.videoElapsedMs,relayStarted:videoReady.anchor != nil)
                     guard let plan=self.activePlan,plan.expectsExternalAudio else{
                         videoReady.owner.retire();self.loadingPlayback=false
                         self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return
@@ -1796,6 +1807,44 @@ nonisolated struct MacRelatedReturnStack {
                 self.stopRelay(next:.terminal)
             }
         }
+    }
+
+    private func emitReferenceRelayPreflightDiag(
+        relay: MPVStableVideoRangeRelay?,
+        plan: MacDeclaredPlaybackPlan,
+        attempt: UUID,
+        elapsedMs: Double?,
+        relayStarted: Bool
+    ) {
+        guard MacPlaybackDiagLogger.isEnabled else { return }
+        let snap = relay?.telemetrySnapshot
+        let totalMs = elapsedMs.map { max(0, Int($0.rounded())) } ?? snap?.startElapsedMs ?? 0
+        var payload: [String: Any] = [
+            "event": "relayPreflightV1",
+            "bvid": current?.bvid ?? "local",
+            "nativeAttemptID": attempt.uuidString,
+            "tapID": startupTapIntent?.id.uuidString ?? "-",
+            "tapAttemptID": startupTapAttempt?.uuidString ?? "-",
+            "totalMs": totalMs,
+            "approvedCount": relay?.scope.approvedURLs.count ?? plan.videoCandidates.count,
+            "cdnMode": plan.networkSelection.mode,
+            "relayStarted": relayStarted,
+        ]
+        if let snap {
+            payload["state"] = snap.startOutcome
+            payload["reason"] = snap.fallbackReason
+            payload["primary"] = snap.primaryCDN
+            payload["selected"] = snap.selectedCDN
+            payload["origin"] = snap.selectedCDN != "none" ? snap.selectedCDN : snap.primaryCDN
+            payload["backup"] = snap.backupState
+            payload["validatorReject"] = snap.validatorRejects
+            if let backupHost = snap.backupHost { payload["backupHost"] = backupHost }
+            if let backupReason = snap.backupReason { payload["backupReason"] = backupReason }
+            for (key, value) in snap.hedgeTelemetry.diagFields {
+                payload[key] = value
+            }
+        }
+        MacPlaybackDiagLogger.write(payload)
     }
 
     /// Only the initial, owned audio probe may move its already-bounded fresh
@@ -4825,11 +4874,17 @@ nonisolated struct MacRelatedReturnStack {
         }
     }
 
+    nonisolated static func explicitResumeSeconds(from url: URL?) -> Double? {
+        guard let resume = url.flatMap(BiliVideoLink.init(url:))?.resumeTime,
+              resume.isFinite, resume > 0.25 else { return nil }
+        return resume
+    }
+
     func submitSearch(){
         let acceptedAt=CACurrentMediaTime()
         let q=searchText.trimmingCharacters(in:.whitespacesAndNewlines);guard !q.isEmpty else{return}
         cancelSearchResolution()
-        let submission = BiliSearchSubmission.classify(q)
+        let (submission, sourceURL) = BiliSearchSubmission.classifyInput(q)
         if submission == .keyword {
             let changed=section != .search
             if q != submittedSearch {browseRawVideos=[];listing=[]}
@@ -4837,16 +4892,16 @@ nonisolated struct MacRelatedReturnStack {
             if changed{browse(.search)}else{close();Task{await refresh()}}
             return
         }
-        resolvePlaybackSubmission(submission,source:"macSearchSubmission",acceptedAt:acceptedAt)
+        resolvePlaybackSubmission(submission,sourceURL:sourceURL,source:"macSearchSubmission",acceptedAt:acceptedAt)
     }
     func openPlaybackURL(_ url:URL)->Bool{
         let acceptedAt=CACurrentMediaTime()
         guard let submission=BiliSearchSubmission.classifyURL(url) else{return false}
         cancelSearchResolution()
-        resolvePlaybackSubmission(submission,source:"macLink",acceptedAt:acceptedAt)
+        resolvePlaybackSubmission(submission,sourceURL:url,source:"macLink",acceptedAt:acceptedAt)
         return true
     }
-    private func resolvePlaybackSubmission(_ submission:BiliSearchSubmission,source:String,acceptedAt:Double){
+    private func resolvePlaybackSubmission(_ submission:BiliSearchSubmission,sourceURL:URL?=nil,source:String,acceptedAt:Double){
         let requestID = searchResolveID, auth = catalog.snapshot()
         if case .video(let bvid,let aid,_,let cid)=submission,
            let knownBVID=bvid ?? aid.flatMap(BiliVideoID.avToBV){
@@ -4861,9 +4916,19 @@ nonisolated struct MacRelatedReturnStack {
                 if let self,self.searchResolveID==requestID{self.retireSearchTap("resolutionDiscarded")}
             }
             do {
+                let resolvedSourceURL: URL?
                 let target: BiliSearchSubmission
-                if case .short(let url) = submission { target = try await BiliSearchSubmission.resolveShort(url) }
-                else { target = submission }
+                if case .short(let url) = submission {
+                    let destURL = try await BiliSearchSubmission.resolveShortDestinationURL(url)
+                    resolvedSourceURL = destURL
+                    guard let classified = BiliSearchSubmission.classifyURL(destURL) else { throw URLError(.badURL) }
+                    if case .short = classified { throw URLError(.badURL) }
+                    target = classified
+                } else {
+                    resolvedSourceURL = sourceURL
+                    target = submission
+                }
+                let explicitResume = Self.explicitResumeSeconds(from: resolvedSourceURL)
                 switch target {
                 case .invalidPart:
                     guard let self,!Task.isCancelled,self.searchResolveID==requestID,self.catalog.snapshot()==auth else{return}
@@ -4904,7 +4969,10 @@ nonisolated struct MacRelatedReturnStack {
                 self.searchResolveTask = nil
                 let tap=self.resolvedSearchTap(movie:movie,cid:selectedCID)
                 self.relatedReturnStack.clear()
-                self.open(movie,preferredCID:selectedCID,userTap:tap != nil,acceptedTap:tap,resolvedSearchReceipt:detailReceipt)
+                self.open(movie,preferredCID:selectedCID,userTap:tap != nil,
+                    accountResume:explicitResume,
+                    entryIntent:explicitResume != nil ? .historyContinuation : nil,
+                    acceptedTap:tap,resolvedSearchReceipt:detailReceipt)
             } catch {
                 guard let self, !Task.isCancelled, self.searchResolveID == requestID,
                       self.catalog.snapshot() == auth else { return }
@@ -5601,8 +5669,9 @@ nonisolated struct MacRelatedReturnStack {
                 // the common detail gate still holds unrequested sidecars here.
                 self.ensureDetailContentLoaded()
 #if canImport(Libmpv)
+                let explicitPreferredCID = preferredCID ?? (accountResume != nil && entryIntent == .historyContinuation ? cid : nil)
                 if let explicit=SharedReferenceHistoryCoordinator.explicitResumeTime(entryIntent:entryIntent,
-                    readsHistory:readsHistory,preferredCID:preferredCID,actualCID:cid,accountResume:accountResume,
+                    readsHistory:readsHistory,preferredCID:explicitPreferredCID,actualCID:cid,accountResume:accountResume,
                     savedCID:saved?.cid,savedElapsed:saved?.elapsed,recoverySeconds:experimentalRecoveryResume?.seconds){
                     self.nativeResumeTime=explicit
                 }else{

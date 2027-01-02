@@ -25,6 +25,7 @@ import UIKit
 struct SearchView: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.isRootTabContent) private var isRootTabContent
+    @Environment(\.rootHiddenPageSwitcher) private var rootHiddenPageSwitcher
     let accessoryStore: SearchBottomAccessoryStore
     @ObservedObject var holder: SearchViewModelHolder
     @Binding var searchText: String
@@ -51,9 +52,11 @@ struct SearchView: View {
     }
     var body: some View {
         let isPadIdiom = UIDevice.current.userInterfaceIdiom == .pad
+        let usesPadNativeRootTitle = isPadIdiom && isRootTabContent && rootHiddenPageSwitcher == nil
         let hasTopSearchBar = !usesTabBarSearchIntegration || isPadIdiom
         let showsFloatingTitle =
             isRootTabContent
+            && !usesPadNativeRootTitle
             && ((usesTabBarSearchIntegration && !isPadIdiom) || (!isSearching && !isSearchFocused.wrappedValue))
         let base = searchContent.rootFloatingFeedTitle(
             AppTab.search.title, state: titleState, accessibilityID: "search.feed.title", isEnabled: showsFloatingTitle,
@@ -116,17 +119,52 @@ struct SearchView: View {
 
 struct SearchContentView: View {
     @Environment(\.isRootTabContent) private var isRootTabContent
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @ObservedObject var viewModel: SearchViewModel
     let showsHotSearches: Bool
     let accessoryStore: SearchBottomAccessoryStore
     var titleState: FeedChromeTitleState? = nil
     var onDismissKeyboard: (() -> Void)? = nil
     var onFocusSearch: (() -> Void)? = nil
+    @State private var viewportSize: CGSize = {
+        guard UIDevice.current.userInterfaceIdiom == .pad,
+            let size = UIApplication.shared.playbackDetailForegroundKeyWindow?.bounds.size,
+            size.width > 0, size.height > 0
+        else { return .zero }
+        return size
+    }()
+    private var padDiscoveryExtraHorizontalMargin: CGFloat {
+        guard UIDevice.current.userInterfaceIdiom == .pad, viewModel.showsDiscovery, viewportSize.width > 0 else {
+            return 0
+        }
+        let baseInset = AdaptiveLayoutPolicy.horizontalInset(
+            for: viewportSize.width, horizontalSizeClass: horizontalSizeClass,
+            containerHeight: viewportSize.height, adaptiveEnabled: true)
+        let targetMargin = AdaptiveLayoutPolicy.readableHorizontalContentMargin(
+            containerWidth: viewportSize.width, baseInset: baseInset,
+            maxContentWidth: AdaptiveLayoutPolicy.formListMaxWidth, adaptiveEnabled: true)
+        return max(0, targetMargin - baseInset)
+    }
     var body: some View {
+        let isPadDiscovery = UIDevice.current.userInterfaceIdiom == .pad && viewModel.showsDiscovery
         SearchListView(
             viewModel: viewModel, showsHotSearches: showsHotSearches, titleState: titleState,
             onDismissKeyboard: onDismissKeyboard, onFocusSearch: onFocusSearch
-        ).toolbar {
+        )
+        .environment(\.padGridColumnDensity, isPadDiscovery ? .spacious : padGridColumnDensity)
+        .contentMargins(.horizontal, padDiscoveryExtraHorizontalMargin, for: .scrollContent)
+        .onGeometryChange(for: CGSize.self) { proxy in
+            guard UIDevice.current.userInterfaceIdiom == .pad else { return .zero }
+            return AdaptiveLayoutPolicy.gridViewportSize(for: proxy)
+        } action: { _, next in
+            guard UIDevice.current.userInterfaceIdiom == .pad else { return }
+            let rounded = CGSize(width: next.width, height: next.height.rounded(.down))
+            if abs(rounded.width - viewportSize.width) > 0.5 || abs(rounded.height - viewportSize.height) > 0.5 {
+                viewportSize = rounded
+            }
+        }
+        .toolbar {
             if !isRootTabContent {
                 ToolbarItem(placement: .topBarTrailing) { SearchFilterToolbarMenu(viewModel: viewModel) }
             }

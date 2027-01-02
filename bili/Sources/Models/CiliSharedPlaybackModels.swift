@@ -355,6 +355,52 @@ nonisolated struct DASHInfo: Sendable {
                 ? $0.audioPlaybackRank < $1.audioPlaybackRank : ($0.bandwidth ?? 0) > ($1.bandwidth ?? 0)
         }
     }
+    /// Returns true when two hardware-compatible AAC tracks have effectively identical bitrate
+    /// (exact match or within 2% of the higher bitrate), allowing declared-CDN tie-breaking
+    /// with zero audible quality loss. Never matches Dolby/FLAC/Hi-Res or distinct bitrate tiers.
+    nonisolated static func hasEffectivelyEqualAACBitrate(_ lhs: DASHStream, _ rhs: DASHStream) -> Bool {
+        guard lhs.isAACAudioCodec, rhs.isAACAudioCodec,
+              lhs.audioPlaybackRank == rhs.audioPlaybackRank,
+              let lb = lhs.bandwidth, let rb = rhs.bandwidth, lb > 0, rb > 0
+        else { return false }
+        if lb == rb { return true }
+        let hi = max(lb, rb)
+        return abs(lb - rb) * 50 <= hi
+    }
+    /// Re-orders contiguous groups of effectively equal-bitrate AAC tracks (within 2% of the
+    /// group's highest bitrate) using a strict declared-CDN preference comparator. Preserves
+    /// non-AAC tracks, genuinely higher-bitrate AAC tracks, and original order on ties.
+    nonisolated static func rankAudioStreamsWithEqualBitrateTieBreak(
+        _ ranked: [DASHStream],
+        hasBetterDeclaredCDN: (DASHStream, DASHStream) -> Bool
+    ) -> [DASHStream] {
+        guard ranked.count > 1 else { return ranked }
+        var result: [DASHStream] = []
+        result.reserveCapacity(ranked.count)
+        var index = 0
+        while index < ranked.count {
+            var end = index + 1
+            let anchor = ranked[index]
+            while end < ranked.count, hasEffectivelyEqualAACBitrate(anchor, ranked[end]) {
+                end += 1
+            }
+            if end - index > 1 {
+                var group = Array(ranked[index..<end])
+                for i in 1..<group.count {
+                    var j = i
+                    while j > 0 && hasBetterDeclaredCDN(group[j], group[j - 1]) {
+                        group.swapAt(j, j - 1)
+                        j -= 1
+                    }
+                }
+                result.append(contentsOf: group)
+            } else {
+                result.append(anchor)
+            }
+            index = end
+        }
+        return result
+    }
     /// Preserve audio codec/bitrate order, testing only the caller’s existing CDN URL
     /// resolver. This is syntactic eligibility, not a network probe or decoded-audio claim.
     nonisolated static func firstRoutableAudio(

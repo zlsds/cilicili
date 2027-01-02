@@ -728,11 +728,11 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         signal.record(at: t0 + 0.009) // +5ms (< 33.3ms) must claim immediately during startup window.
         XCTAssertEqual(signal.claim(now: t0 + 0.009), attempt)
 
-        // Native-queue recheck schedule covers the full 170ms iOS startup window (cancelled immediately on arm).
+        // Native-queue recheck schedule covers the 168ms iOS startup window with tighter initial 5/5/6ms polls.
         XCTAssertEqual(
             MPVNativeStartupTapQualifier.recheckDelaysMs,
-            [8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 12, 14])
-        XCTAssertEqual(MPVNativeStartupTapQualifier.recheckDelaysMs.reduce(0, +), 170)
+            [5, 5, 6, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 12, 14])
+        XCTAssertEqual(MPVNativeStartupTapQualifier.recheckDelaysMs.reduce(0, +), 168)
 
         // Native qualifier arms MPVStartupTapPresentationGate directly on the exact monotonic nativeAt.
         let intent = StartupTapIntent(id: UUID(), bvid: "BV17x411w7KC", cid: 111, at: t0, source: "macLink")
@@ -1293,7 +1293,8 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
     }
 
     func testIOSAudioBufferOptionLazyScaletempo2AndAudioSessionPrewarmGuard() {
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.2")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.10")
+        XCTAssertEqual(MPVPlayerRenderingEngine.wirelessAudioBufferOption, "0.2")
         XCTAssertEqual(MPVPlayerRenderingEngine.audioFilterOption, "scaletempo2=max-speed=4.0")
 
         // Default 1.0x skips mounting scaletempo2 at startup; non-1.0x applies it lazily.

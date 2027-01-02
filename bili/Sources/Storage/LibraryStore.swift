@@ -228,6 +228,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var playerPinchFullscreenGestureEnabled = false
     @Published private(set) var playbackCDNPreference: PlaybackCDNPreference = .automatic
     @Published private(set) var excludeBiliMCDN = true
+    @Published private(set) var allowSameOriginEstgMirrorAcceleration = false
     @Published private(set) var playbackCustomCDNHost: String?
     @Published private(set) var playbackCDNProbeRefreshPolicy: PlaybackCDNProbeRefreshPolicy = .interval
     @Published private(set) var playbackCDNProbeRefreshIntervalMinutes = defaultPlaybackCDNProbeRefreshIntervalMinutes
@@ -837,6 +838,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         playerPinchFullscreenGestureEnabled = userDefaults.bool(forKey: Self.playerPinchFullscreenGestureKey)
         playbackCDNPreference = readRaw(Self.playbackCDNPreferenceKey, default: .automatic)
         excludeBiliMCDN = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(defaults: userDefaults)
+        allowSameOriginEstgMirrorAcceleration = SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration(
+            defaults: userDefaults)
         playbackCustomCDNHost = PlaybackCDNPreference.normalizedCustomHost(
             userDefaults.string(forKey: Self.playbackCustomCDNHostKey))
         playbackCDNProbeRefreshPolicy = readRaw(Self.playbackCDNProbeRefreshPolicyKey, default: .interval)
@@ -1267,6 +1270,11 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         excludeBiliMCDN = enabled
         clearPlaybackCDNProbeSnapshots()
     }
+    func setAllowSameOriginEstgMirrorAcceleration(_ enabled: Bool) {
+        guard allowSameOriginEstgMirrorAcceleration != enabled else { return }
+        userDefaults.set(enabled, forKey: SharedDeclaredPlaybackNetworkSelection.sameOriginEstgMirrorStorageKey)
+        allowSameOriginEstgMirrorAcceleration = enabled
+    }
     func setPlaybackCustomCDNHost(_ host: String?) {
         let normalizedHost = PlaybackCDNPreference.normalizedCustomHost(host)
         guard playbackCustomCDNHost != normalizedHost else { return }
@@ -1323,6 +1331,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         [
             playbackCDNPreference.cacheKey,
             excludeBiliMCDN ? "excludeMCDN1" : "excludeMCDN0",
+            allowSameOriginEstgMirrorAcceleration ? "estgMirror1" : "estgMirror0",
             playbackNetworkAddressFamilyPreference.rawValue,
             playbackStreamSourcePreference.rawValue,
             videoCodecPreference.rawValue,

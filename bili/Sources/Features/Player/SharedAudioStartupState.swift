@@ -136,9 +136,12 @@ nonisolated struct SharedAudioAttemptReceipt: Equatable, Sendable, CustomStringC
     }
     func matchesDeclaredStream(_ stream: DASHStream?) -> Bool {
         guard let stream else { return false }
-        let declared = Set([URL(string:stream.baseURL)].compactMap{$0} + stream.backupPlayURLs)
+        let admitted = SameOriginEstgMirrorAcceleration.admittedURLSet(
+            for: stream,
+            excludeBiliMCDN: SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+            enabled: SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration())
         let considered=admittedURLs.union(scopedExcludedURLs)
-        return !considered.isEmpty && considered.isSubset(of:declared)
+        return !considered.isEmpty && considered.isSubset(of:admitted)
     }
     /// Caller still must own the current media/account/scope and recovery budget.
     /// A matching signed spec without actual exhaustion is not a compatibility receipt.

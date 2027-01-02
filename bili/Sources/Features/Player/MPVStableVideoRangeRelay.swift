@@ -174,18 +174,24 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         approvedDeclaredOrder:[URL]?=nil,
         routeSummary:RouteSummary?=nil,
         excludedFailedURLs:Set<URL>=[],
-        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        allowSameOriginEstgMirrorAcceleration:Bool=SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration()
     )->Result<Self,Rejection>{
         func allowed(_ url:URL)->Bool { DASHAudioRecovery.accepts(url) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN) }
         guard allowed(selectedVideoURL) else { return .failure(.selectedURLDisallowed) }
 
         let advertised = ([URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs)
+        let admittedSet = SameOriginEstgMirrorAcceleration.admittedURLSet(
+            for: stream,
+            excludeBiliMCDN: excludeBiliMCDN,
+            enabled: usesAutomaticSelection && allowSameOriginEstgMirrorAcceleration)
         // An earlier host hint (or legacy approved-rescue argument) is
         // not declaration authority. Only intact current representation URLs
+        // (plus opt-in same-origin estg* mirrors when explicitly enabled)
         // are permitted as relay origins. Restore an actual same-origin
         // declared manual route rather than playing a rewritten signature.
         let anchor: URL
-        if advertised.contains(selectedVideoURL) {
+        if admittedSet.contains(selectedVideoURL) {
             anchor = selectedVideoURL
         } else {
             guard !usesAutomaticSelection,
@@ -204,13 +210,12 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
             anchor = declared
         }
 
-        let advertisedSet = Set(advertised)
         let preferredOrder: [URL]
         if let approvedDeclaredOrder {
-            preferredOrder = approvedDeclaredOrder.filter { advertisedSet.contains($0) }
+            preferredOrder = approvedDeclaredOrder.filter { admittedSet.contains($0) }
         } else {
             preferredOrder = stream.playbackURLCandidates(cdnPreference: cdnPreference,excludeBiliMCDN:excludeBiliMCDN)
-                .filter { advertisedSet.contains($0) }
+                .filter { admittedSet.contains($0) }
         }
         let restoredManualAnchor = anchor != selectedVideoURL && !usesAutomaticSelection
         let shouldFilterFailed = usesAutomaticSelection && !excludedFailedURLs.isEmpty
@@ -1475,6 +1480,37 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             parts.append("origin=\(selectedCDN != "none" ? selectedCDN : primaryCDN)")
             return parts.joined(separator: " ")
         }
+        func startDiagFields(isAutomatic: Bool) -> [String: Any] {
+            var fields: [String: Any] = [
+                "event": "relayStart",
+                "state": startOutcome,
+                "reason": fallbackReason,
+                "ms": startElapsedMs,
+                "primary": primaryCDN,
+                "selected": selectedCDN,
+                "origin": selectedCDN != "none" ? selectedCDN : primaryCDN,
+                "auto": isAutomatic ? 1 : 0,
+                "backup": backupState,
+                "candidateCount": candidateCount,
+                "mode": modeLabel,
+                "validatorReject": validatorRejects,
+            ]
+            if let preferredHostMissing { fields["preferredHostMissing"] = preferredHostMissing ? 1 : 0 }
+            if let declaredCount { fields["declaredCount"] = declaredCount }
+            if let declaredEligible { fields["declaredEligible"] = declaredEligible }
+            if let scopeSummary { fields["scope"] = scopeSummary }
+            if let hintAgeSeconds { fields["hintAge"] = Int(hintAgeSeconds.rounded()) }
+            if let primaryStatusCode { fields["primaryStatus"] = primaryStatusCode }
+            if let primaryURLErrorCode { fields["primaryURLError"] = primaryURLErrorCode }
+            if let backupHost { fields["backupHost"] = backupHost }
+            if let backupReason { fields["backupReason"] = backupReason }
+            if let backupStatusCode { fields["backupStatus"] = backupStatusCode }
+            if let backupURLErrorCode { fields["backupURLError"] = backupURLErrorCode }
+            for (key, value) in hedgeTelemetry.diagFields {
+                fields[key] = value
+            }
+            return fields
+        }
         var stopLogMessage: String {
             "relayStop state=\(startOutcome) reason=\(fallbackReason) get=\(getCount) head=\(headCount) httpErr=\(httpErrorCount) streamAbort=\(streamAbortCount) resumes=\(resumes) budgetDenied=\(budgetDenied) newEpoch=\(newEpochCount) validatorReject=\(validatorRejects) etagReanchor=\(etagReanchors) stickySwitch=\(stickySwitches) replenish=\(replenishes) selected=\(selectedCDN)"
         }
@@ -1777,7 +1813,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private func recordStartSummaryIfNeeded(
         outcome: String, reason: String, selectedURL: URL?, elapsedMs: Int
     ) {
-        let logLine: String? = stateLock.withLock { state in
+        let summary: (logLine: String, snapshot: TelemetrySnapshot)? = stateLock.withLock { state in
             guard !state.didLogStart else { return nil }
             state.didLogStart = true
             state.telemetry.startOutcome = outcome
@@ -1787,9 +1823,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 state.startupRangeSamplingAt = CACurrentMediaTime()
             }
             state.telemetry.selectedCDN = selectedURL.map { Self.strictCDNHostLabel(for: $0.host) } ?? "none"
-            return state.telemetry.startLogMessage(isAutomatic: scope.isAutomaticSelection)
+            return (state.telemetry.startLogMessage(isAutomatic: scope.isAutomaticSelection), state.telemetry)
         }
-        if let logLine { Self.emitLog(metricsID: metricsID, message: logLine) }
+        if let summary {
+            Self.emitLog(metricsID: metricsID, message: summary.logLine)
+            #if os(macOS)
+            if MacPlaybackDiagLogger.isEnabled, let metricsID, !metricsID.isEmpty {
+                var payload = summary.snapshot.startDiagFields(isAutomatic: scope.isAutomaticSelection)
+                if let attempt = UUID(uuidString: metricsID) {
+                    payload["nativeAttemptID"] = attempt.uuidString
+                } else {
+                    payload["bvid"] = metricsID
+                }
+                MacPlaybackDiagLogger.write(payload)
+            }
+            #endif
+        }
     }
 
     deinit { stop() }
@@ -3943,12 +3992,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         hedgeFailure: (Error, Bool)?,
         candidateURL: URL
     ) -> Bool {
-        guard primaryDeterministic,
-              isHTTP206DeterministicIdentity(primaryError),
-              let backupURL,
-              let (hedgeError, hedgeDeterministic) = hedgeFailure,
-              hedgeDeterministic,
-              isHTTP206DeterministicIdentity(hedgeError)
+        guard let backupURL,
+              let (hedgeError, hedgeDeterministic) = hedgeFailure
+        else { return false }
+        let primary206WeakETag = primaryDeterministic && isHTTP206DeterministicIdentity(primaryError)
+        let hedge206WeakETag = hedgeDeterministic && isHTTP206DeterministicIdentity(hedgeError)
+        let primaryTimedOut = primaryError is MPVRelayAnchorBodyProofTimeout
+            || classifyProbeError(primaryError, isDeterministicIdentity: primaryDeterministic).disposition == .timedOut
+        let hedgeTimedOut = hedgeError is MPVRelayAnchorBodyProofTimeout
+            || classifyProbeError(hedgeError, isDeterministicIdentity: hedgeDeterministic).disposition == .timedOut
+        guard (primary206WeakETag && hedge206WeakETag)
+            || (primaryTimedOut && hedge206WeakETag)
+            || (primary206WeakETag && hedgeTimedOut)
         else { return false }
         let primaryFamily = CDNVendorFamily.classify(host: primaryURL.host)
         guard primaryFamily != .other else { return false }

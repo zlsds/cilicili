@@ -959,13 +959,22 @@ private struct AccountLibraryNavigationChromeModifier: ViewModifier {
     let title: String
     let isRootTabContent: Bool
     let isEmbeddedMineRoot: Bool
+    var usesPadNativeRootTitle: Bool = false
     func body(content: Content) -> some View {
         if isEmbeddedMineRoot {
-            content
-        } else if isRootTabContent {
-            content.navigationTitle("").navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(.hidden, for: .navigationBar)
+            content.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(.automatic, for: .navigationBar)
                 .toolbarVisibility(.visible, for: .navigationBar)
+        } else if isRootTabContent {
+            if usesPadNativeRootTitle {
+                content.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                    .toolbarBackground(.automatic, for: .navigationBar)
+                    .toolbarVisibility(.visible, for: .navigationBar)
+            } else {
+                content.navigationTitle("").navigationBarTitleDisplayMode(.inline)
+                    .toolbarBackground(.hidden, for: .navigationBar)
+                    .toolbarVisibility(.visible, for: .navigationBar)
+            }
         } else {
             content.visibleInlineNavigationTitle(title)
         }
@@ -1189,6 +1198,7 @@ struct AccountLibraryListPage: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.isRootTabContent) private var isRootTabContent
     @Environment(\.isEmbeddedMineRoot) private var isEmbeddedMineRoot
+    @Environment(\.rootHiddenPageSwitcher) private var rootHiddenPageSwitcher
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var titleState = FeedChromeTitleState()
     @StateObject private var libraryRevision = AccountLibraryRevisionObserver()
@@ -1202,15 +1212,21 @@ struct AccountLibraryListPage: View {
     @State private var historyFilter: AccountHistoryFilter = .all
     @State private var rowActionNotice: SearchActionFeedbackNotice?
     var body: some View {
+        let isPadIdiom = UIDevice.current.userInterfaceIdiom == .pad
+        let usesInlinePadRootSearch = isPadIdiom && isRootTabContent && kind == .history
+        let usesPadNativeRootTitle =
+            isPadIdiom && isRootTabContent && kind == .history && rootHiddenPageSwitcher == nil
         let supportsSearch = (kind == .history || kind == .watchLater) && sessionStore.isLoggedIn
-        let supportsNativeSearch = supportsSearch && !isEmbeddedMineRoot
-        let supportsInlineEmbeddedSearch = supportsSearch && isEmbeddedMineRoot
+        let supportsInlineEmbeddedSearch = supportsSearch && (isEmbeddedMineRoot || usesInlinePadRootSearch)
+        let supportsNativeSearch = supportsSearch && !supportsInlineEmbeddedSearch
+        let combinesHistoryInlineSearchAndFilter =
+            supportsInlineEmbeddedSearch && kind == .history && sessionStore.isLoggedIn && !items.isEmpty
         List(selection: managementEnabled ? $selectedIDs : nil) {
-            if supportsInlineEmbeddedSearch {
+            if supportsInlineEmbeddedSearch && !combinesHistoryInlineSearchAndFilter {
                 embeddedInlineSearchSection
             }
             if kind == .history && sessionStore.isLoggedIn && !items.isEmpty {
-                historySections
+                historySections(includesInlineSearch: combinesHistoryInlineSearchAndFilter)
             } else {
                 Section {
                     content
@@ -1245,13 +1261,16 @@ struct AccountLibraryListPage: View {
                 enabled: kind == .favorites && sessionStore.isLoggedIn)
         ).onChange(of: searchText) { _, _ in selectedIDs = [] }.onChange(of: sortOrder) { _, _ in selectedIDs = [] }
             .onChange(of: viewingFilter) { _, _ in selectedIDs = [] }
-            .contentMargins(.top, (isRootTabContent || isEmbeddedMineRoot) ? 0 : nil, for: .scrollContent)
+            .contentMargins(
+                .top, (usesPadNativeRootTitle || isEmbeddedMineRoot) ? 8 : (isRootTabContent ? 0 : nil),
+                for: .scrollContent
+            )
             .formScrollsToTopOnRootTabReselection()
             .onScrollGeometryChange(for: AccountLibraryTitleScrollSample.self) { geometry in
                 AccountLibraryTitleScrollSample.quantized(
                     sum: geometry.contentOffset.y + geometry.contentInsets.top, insetsTop: geometry.contentInsets.top)
             } action: { _, sample in
-                if isRootTabContent {
+                if isRootTabContent && !usesPadNativeRootTitle {
                     titleState.update(
                         scrollSum: sample.sum, insetsTop: sample.insetsTop, tracksRefreshInsetInflation: false)
                 }
@@ -1261,12 +1280,14 @@ struct AccountLibraryListPage: View {
             .scrollDismissesKeyboard(.interactively).standardPageHorizontalContentMargins()
             .rootFloatingFeedTitle(
                 kind.title, state: titleState, accessibilityID: "library.\(kind.accessibilityKey).title",
-                isEnabled: isRootTabContent && !isSearchBarPresented, hasAttachedTopSearchBar: supportsNativeSearch,
+                isEnabled: isRootTabContent && !usesPadNativeRootTitle && !isSearchBarPresented,
+                hasAttachedTopSearchBar: supportsNativeSearch,
                 alignsToReadableMaxWidth: AdaptiveLayoutPolicy.formListMaxWidth
             )
             .modifier(
                 AccountLibraryNavigationChromeModifier(
-                    title: kind.title, isRootTabContent: isRootTabContent, isEmbeddedMineRoot: isEmbeddedMineRoot))
+                    title: kind.title, isRootTabContent: isRootTabContent, isEmbeddedMineRoot: isEmbeddedMineRoot,
+                    usesPadNativeRootTitle: usesPadNativeRootTitle))
             .confirmationDialog(
                 "清空稍后再看？", isPresented: $confirmsClear, titleVisibility: .visible
             ) {
@@ -1346,56 +1367,75 @@ struct AccountLibraryListPage: View {
             }.refreshable { await reload() }
                 .lowThresholdPullToRefresh(isEnabled: sessionStore.isLoggedIn) { await reload() }
     }
+    private var embeddedInlineSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").font(.body.weight(.medium)).foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(kind == .history ? "搜索观看记录" : "搜索已加载的稍后再看", text: $searchText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .accessibilityIdentifier("library.\(kind.accessibilityKey).inlineSearch")
+            if !searchText.isEmpty {
+                Button {
+                    Haptics.light()
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, searchText.isEmpty ? 14 : 4)
+        .frame(minHeight: 44)
+        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
     private var embeddedInlineSearchSection: some View {
         Section {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(.body.weight(.medium)).foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField(kind == .history ? "搜索观看记录" : "搜索已加载的稍后再看", text: $searchText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .accessibilityIdentifier("library.\(kind.accessibilityKey).inlineSearch")
-                if !searchText.isEmpty {
-                    Button {
-                        Haptics.light()
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("清除搜索")
-                }
-            }
-            .frame(minHeight: 44)
-            .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 6))
-            .listRowBackground(Color(.tertiarySystemFill))
-            .listRowSeparator(.hidden)
+            embeddedInlineSearchBar
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
         }
     }
-    @ViewBuilder private var historySections: some View {
+    private var historyFilterPicker: some View {
+        Picker(
+            "记录分类",
+            selection: Binding(
+                get: { historyFilter },
+                set: { next in
+                    Haptics.light()
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                        historyFilter = next
+                    }
+                })
+        ) {
+            ForEach(AccountHistoryFilter.allCases) { option in
+                Text(option.title).tag(option)
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("library.history.filter")
+    }
+    @ViewBuilder private func historySections(includesInlineSearch: Bool) -> some View {
         let filteredItems = visibleItems
         let groups = AccountHistoryPresentationPolicy.groupedSections(from: filteredItems)
         Section {
-            Picker(
-                "记录分类",
-                selection: Binding(
-                    get: { historyFilter },
-                    set: { next in
-                        Haptics.light()
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
-                            historyFilter = next
-                        }
-                    })
-            ) {
-                ForEach(AccountHistoryFilter.allCases) { option in
-                    Text(option.title).tag(option)
+            if includesInlineSearch {
+                VStack(spacing: 12) {
+                    embeddedInlineSearchBar
+                    historyFilterPicker
                 }
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            } else {
+                historyFilterPicker
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("library.history.filter")
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
         } footer: {
             if isSearching {
                 Text("仅搜索已加载的 \(items.count) 个内容 · 显示 \(filteredItems.count) 项")

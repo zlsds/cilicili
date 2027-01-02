@@ -675,10 +675,48 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }
         private func navigationController(in controller: UIViewController) -> UINavigationController? {
             if let navigationController = controller as? UINavigationController { return navigationController }
+            if let splitController = controller as? UISplitViewController {
+                return navigationController(inSplitViewController: splitController)
+            }
             for child in controller.children {
                 if let navigationController = navigationController(in: child) { return navigationController }
             }
             return nil
+        }
+        private func navigationController(inSplitViewController split: UISplitViewController) -> UINavigationController? {
+            var candidates: [UINavigationController] = []
+            func appendCandidates(from vc: UIViewController?) {
+                guard let vc else { return }
+                if let nav = vc as? UINavigationController {
+                    // Visit nested navigation controllers first (e.g., detail NavigationStack inside compact column).
+                    for child in nav.viewControllers {
+                        appendCandidates(from: child)
+                    }
+                    if !candidates.contains(where: { $0 === nav }) {
+                        candidates.append(nav)
+                    }
+                    return
+                }
+                for child in vc.children {
+                    appendCandidates(from: child)
+                }
+            }
+            appendCandidates(from: split.viewController(for: .secondary))
+            appendCandidates(from: split.viewController(for: .supplementary))
+            if split.isCollapsed {
+                appendCandidates(from: split.viewController(for: .compact))
+            }
+            appendCandidates(from: split.viewController(for: .primary))
+            for vc in split.viewControllers.reversed() {
+                appendCandidates(from: vc)
+            }
+            if let transitioning = candidates.first(where: { $0.transitionCoordinator != nil }) {
+                return transitioning
+            }
+            if isDetailPresented, let pushed = candidates.first(where: { $0.viewControllers.count > 1 }) {
+                return pushed
+            }
+            return candidates.first
         }
     }
 }

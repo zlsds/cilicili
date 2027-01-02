@@ -1250,8 +1250,8 @@ import os
             XCTAssertEqual(partEvents.filter{$0=="viewStart"}.count,1)
             XCTAssertEqual(partEvents.filter{$0=="wbiStart"}.count,1)
 
-            MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
             #if os(macOS)
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
             let (movie,selected,receipt)=try await catalog.resolveSearchVideo(bvid:Self.bvid,aid:nil,page:nil,cid:222,
                 expectedAuth:auth,permitsExplicitRawOverlap:false)
             let (resumePlan,_,resumeCID,_)=try await catalog.stream(movie,selectedCID:selected,entryIntent:.historyContinuation,
@@ -1260,7 +1260,13 @@ import os
             XCTAssertEqual(resumePlan.manualManifest?.cid,222)
             XCTAssertEqual(SharedReferenceHistoryCoordinator.explicitResumeTime(entryIntent:.historyContinuation,
                 readsHistory:true,preferredCID:selected,actualCID:resumeCID,accountResume:28,savedCID:nil,savedElapsed:nil,recoverySeconds:nil),28)
+            let resumeEvents=MacReferenceHTTPFixture.events()
+            XCTAssertEqual(resumeEvents.filter{$0=="wbiStart"}.count,1)
+            XCTAssertEqual(resumeEvents.filter{$0=="viewStart"}.count,1,"one already-verified /view receipt is enough")
+            XCTAssertLessThan(try XCTUnwrap(resumeEvents.firstIndex(of:"viewBody")),
+                try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),"permitsExplicitRawOverlap:false forbids early raw WBI")
             #else
+            MacReferenceHTTPFixture.reset(holdsViewForWBI:true)
             let url=try XCTUnwrap(URL(string:"https://www.bilibili.com/video/\(Self.bvid)?cid=222&t=28"))
             let resumed=await AppLinkRouter.playbackDestination(for:.video(bvid:Self.bvid,aid:nil,page:nil,cid:222),sourceURL:url,api:api)
             guard case .referencePending(let resumedSeed,let resumedPending,_)=resumed else{throw CatalogError.rejected}
@@ -1272,12 +1278,13 @@ import os
             XCTAssertEqual(resumedReceipt.initialResumeTarget,28)
             XCTAssertNotNil(resumedReceipt.take(bvid:Self.bvid,cid:222))
             XCTAssertFalse(resumedReceipt.referenceColdStartupAuthorized)
-            #endif
             let resumeEvents=MacReferenceHTTPFixture.events()
             XCTAssertEqual(resumeEvents.filter{$0=="wbiStart"}.count,1)
             XCTAssertEqual(resumeEvents.filter{$0=="viewStart"}.count,1,"one already-verified /view receipt is enough")
-            XCTAssertLessThan(try XCTUnwrap(resumeEvents.firstIndex(of:"viewBody")),
-                try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),"history continuation forbids early raw WBI")
+            XCTAssertLessThan(try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),
+                try XCTUnwrap(resumeEvents.firstIndex(of:"viewBody")),
+                "explicit CID on history continuation overlaps /view + WBI in parallel")
+            #endif
 
             MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
             #if os(macOS)
@@ -2180,7 +2187,7 @@ import os
         readyReceipt.retire()
 
         // 3) Explicit resume link (`?cid=222&t=28`, `.historyContinuation`) uses off-main MISS direct resolve
-        //    and EarlyDASHReservation while keeping `referenceColdStartupAuthorized == false` and forbidding raw WBI overlap.
+        //    and EarlyDASHReservation with parallel /view + WBI overlap while keeping `referenceColdStartupAuthorized == false`.
         let linkCoordinator=MobileMacReferenceCoordinator(api:api,transportConfiguration:fixtureConfig)
         linkCoordinator.debugAllowsEarlyDASHReservationOverride=true
         linkCoordinator.debugEarlyDASHConfigureSession={ config in config.protocolClasses=[ProgressiveStandbyRangeFixture.self] }
@@ -2189,7 +2196,7 @@ import os
             return try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:stubTransport,metricsID:Self.bvid,
                 experimentalVideoAuthorization:auth)
         }
-        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:true)
         relayCreatedCount.withLock{$0=0}
         let resumeURL=try XCTUnwrap(URL(string:"https://www.bilibili.com/video/\(Self.bvid)?cid=222&t=28"))
         let resumePending=try linkCoordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:222,sourceURL:resumeURL)
@@ -2204,14 +2211,41 @@ import os
         XCTAssertFalse(resumeReceipt.referenceColdStartupAuthorized)
         XCTAssertFalse(resumeReceipt.referenceReadyStartupAuthorized)
         let resumeEvents=MacReferenceHTTPFixture.events()
-        XCTAssertLessThan(try XCTUnwrap(resumeEvents.firstIndex(of:"viewBody")),
-            try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),"history continuation still forbids early raw WBI")
+        XCTAssertEqual(resumeEvents.filter{$0=="viewStart"}.count,1)
+        XCTAssertEqual(resumeEvents.filter{$0=="wbiStart"}.count,1)
+        XCTAssertLessThan(try XCTUnwrap(resumeEvents.firstIndex(of:"wbiStart")),
+            try XCTUnwrap(resumeEvents.firstIndex(of:"viewBody")),
+            "explicit-CID history continuation permits parallel /view + WBI overlap")
         resumeReceipt.retire()
+
+        // 3b) Unseeded resume link (`?t=28` without `cid`) MUST keep /view -> WBI strictly serial.
+        let unseededLinkCoordinator=MobileMacReferenceCoordinator(api:api,transportConfiguration:fixtureConfig)
+        unseededLinkCoordinator.debugAllowsEarlyDASHReservationOverride=true
+        unseededLinkCoordinator.debugEarlyDASHConfigureSession={ config in config.protocolClasses=[ProgressiveStandbyRangeFixture.self] }
+        unseededLinkCoordinator.debugEarlyDASHRelayFactory={ scope,auth in
+            relayCreatedCount.withLock{$0+=1}
+            return try MPVStableVideoRangeRelay(scope:scope,httpHeaders:[:],transport:stubTransport,metricsID:Self.bvid,
+                experimentalVideoAuthorization:auth)
+        }
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        relayCreatedCount.withLock{$0=0}
+        let unseededResumeURL=try XCTUnwrap(URL(string:"https://www.bilibili.com/video/\(Self.bvid)?t=28"))
+        let unseededResumePending=try unseededLinkCoordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:nil,sourceURL:unseededResumeURL)
+        let unseededResumeReceipt=try await unseededResumePending.resolve()
+        defer{unseededResumeReceipt.retire()}
+        XCTAssertEqual(unseededResumeReceipt.entryIntent,.historyContinuation)
+        XCTAssertEqual(unseededResumeReceipt.initialResumeTarget,28)
+        XCTAssertFalse(unseededResumeReceipt.referenceColdStartupAuthorized)
+        let unseededResumeEvents=MacReferenceHTTPFixture.events()
+        XCTAssertLessThan(try XCTUnwrap(unseededResumeEvents.firstIndex(of:"viewBody")),
+            try XCTUnwrap(unseededResumeEvents.firstIndex(of:"wbiStart")),
+            "unseeded history continuation without explicit CID must keep /view -> WBI strictly serial")
+        unseededResumeReceipt.retire()
 
         // 4) `beginHistory` (`sourceHistoryRequest != nil`, `resume > 0`, seeded `.historyContinuation`)
         //    uses off-main MISS + EarlyDASHReservation with `referenceTransportOptimizationAuthorized == true`,
-        //    `referenceColdStartupAuthorized == false`, AND strictly completes `/view` before starting WBI.
-        MacReferenceHTTPFixture.reset(holdsViewForWBI:false)
+        //    `referenceColdStartupAuthorized == false`, and parallel /view + WBI overlap when CID is seeded.
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:true)
         relayCreatedCount.withLock{$0=0}
         let historyReq=try XCTUnwrap(api.cloudHistoryReadRequest())
         let historyPending=try linkCoordinator.beginHistory(video:cardSeed,cid:Self.cid,target:64,sourceRequest:historyReq)
@@ -2227,13 +2261,13 @@ import os
         let historyEvents=MacReferenceHTTPFixture.events()
         XCTAssertEqual(historyEvents.filter{$0=="viewStart"}.count,1)
         XCTAssertEqual(historyEvents.filter{$0=="wbiStart"}.count,1)
-        XCTAssertLessThan(try XCTUnwrap(historyEvents.firstIndex(of:"viewBody")),
-            try XCTUnwrap(historyEvents.firstIndex(of:"wbiStart")),
-            "seeded history continuation must complete /view before starting WBI")
+        XCTAssertLessThan(try XCTUnwrap(historyEvents.firstIndex(of:"wbiStart")),
+            try XCTUnwrap(historyEvents.firstIndex(of:"viewBody")),
+            "seeded history continuation overlaps /view + WBI in parallel")
         historyReceipt.retire()
 
         // 4b) Changing history privacy/incognito mid-/view fails off-main `beginHistory` closed immediately
-        //     without launching WBI or EarlyDASHReservation.
+        //     (`CatalogError.changedScope`, `relayCreatedCount == 0`) even when seeded WBI overlapped /view.
         MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
         relayCreatedCount.withLock{$0=0}
         let historyReq2=try XCTUnwrap(api.cloudHistoryReadRequest())
@@ -2246,9 +2280,23 @@ import os
             XCTFail("History identity/privacy change mid-flight must fail off-main beginHistory closed")
         } catch CatalogError.changedScope {}
         XCTAssertEqual(relayCreatedCount.withLock{$0},0,"Off-main history privacy change must suppress EarlyDASHReservation")
-        XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0,
-            "Off-main history privacy change must fail before issuing WBI")
         defaults.set(false,forKey:CiliPrivacyStorage.incognito)
+
+        // 4c) Unseeded `.historyContinuation` (`?t=28`, `cid: nil`) mid-/view scope change fails closed BEFORE issuing WBI.
+        MacReferenceHTTPFixture.reset(holdsViewForWBI:false,holdsFirstViewManually:true)
+        relayCreatedCount.withLock{$0=0}
+        let unseededScopePending=try unseededLinkCoordinator.beginLink(bvid:Self.bvid,aid:nil,page:nil,cid:nil,sourceURL:unseededResumeURL)
+        try await waitForFixtureEvent("viewStart")
+        defaults.set(PlaybackCDNPreference.cos.rawValue,forKey:SharedDeclaredPlaybackNetworkSelection.storageKey)
+        MacReferenceHTTPFixture.releaseHeldView()
+        do {
+            _ = try await unseededScopePending.resolve()
+            XCTFail("Unseeded history continuation scope change mid-flight must fail closed")
+        } catch CatalogError.changedScope {}
+        XCTAssertEqual(relayCreatedCount.withLock{$0},0,"Unseeded history scope change must suppress EarlyDASHReservation")
+        XCTAssertEqual(MacReferenceHTTPFixture.events().filter{$0=="wbiStart"}.count,0,
+            "Unseeded history continuation scope change must fail before issuing WBI")
+        defaults.set(PlaybackCDNPreference.automatic.rawValue,forKey:SharedDeclaredPlaybackNetworkSelection.storageKey)
 
         // 5) `StartupTapMeasurementLedger.markResumeStartPositionCohort` records `resumeStartPosition`
         //    without polluting `coldStartPosition`.

@@ -528,6 +528,9 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
             } else if let graceTask = pendingGraceDeactivation {
                 graceTask.cancel()
                 pendingGraceDeactivation = nil
+                ownedDeactivationEpoch &+= 1
+                coalescedOwnedDeactivationEpoch = ownedDeactivationEpoch
+                lastOwnedDeactivationCompletedAt = CACurrentMediaTime()
                 clearActivePermit()
                 PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=appInactive coalesced=1 epoch=\(activationEpoch)")
             } else if !isSessionActive,
@@ -550,6 +553,7 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
     func invalidateActiveState(reason: PlaybackAudioActivationInvalidation = .explicit) {
         pendingGraceDeactivation?.cancel()
         pendingGraceDeactivation = nil
+        lastOwnedDeactivationCompletedAt = nil
         activationEpoch &+= 1
         externalInvalidationEpoch &+= 1
         lastExternalInvalidation = reason
@@ -674,6 +678,7 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
                 return
             }
             if succeeded {
+                lastOwnedDeactivationCompletedAt = nil
                 if activePermit == nil { activePermit = PlaybackAudioSessionPermit() }
             } else {
                 clearActivePermit()

@@ -566,6 +566,15 @@ nonisolated enum MacPlaybackDiagLogger {
 }
 
 
+/// Lock-backed completion slot so `@MainActor` `collect()` and `awaitOwnedAudio()`
+/// can return synchronously when an off-MainActor producer already finished,
+/// avoiding an unnecessary `@MainActor` yield into SwiftUI/UIKit layout passes.
+fileprivate nonisolated final class CompletedPreparationValueBox<Value: Sendable>: Sendable {
+    private let storage = OSAllocatedUnfairLock<Value?>(initialState: nil)
+    var value: Value? { storage.withLock { $0 } }
+    func store(_ value: Value) { storage.withLock { $0 = value } }
+}
+
 /// Mac reference pre-native owner. Actual route selection, producer scheduling
 /// and preparation admission now live here. Native surface/device runtime
 /// code only receives a single prepared grant.
@@ -581,8 +590,10 @@ nonisolated enum MacPlaybackDiagLogger {
     let producerID:UUID
     let roundNumber:Int
     private(set) var audioTask:Task<MacAudioPrecheckResult,Never>?
+    private var completedAudioBox:CompletedPreparationValueBox<MacAudioPrecheckResult>?
     private var hasOpenAudioReservation=false
     private(set) var videoTask:Task<SharedRelayStartupExecution.Result,Never>?
+    private var completedVideoBox:CompletedPreparationValueBox<SharedRelayStartupExecution.Result>?
     private(set) var relay:MPVStableVideoRangeRelay?
     private var prepared: (selection:Selection, anchor:URL?)?
     private var completedAudio:MacAudioPrecheckResult?
@@ -609,16 +620,34 @@ nonisolated enum MacPlaybackDiagLogger {
         self.hasOpenAudioReservation=hasOpenAudioReservation
     }
 
-    /// Exact Mac candidate ordering and route cap; never generate new addresses.
+    fileprivate init(adoptingPlan plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,
+         nativeAttempt:MPVDirectVideoOpenReceipt.Attempt,producerID:UUID,
+         audioTask:Task<MacAudioPrecheckResult,Never>,
+         completedAudioBox:CompletedPreparationValueBox<MacAudioPrecheckResult>?,
+         videoTask:Task<SharedRelayStartupExecution.Result,Never>?,
+         completedVideoBox:CompletedPreparationValueBox<SharedRelayStartupExecution.Result>?,
+         relay:MPVStableVideoRangeRelay?,hasOpenAudioReservation:Bool,roundNumber:Int=1) {
+        self.plan=plan;self.mediaID=mediaID;self.attempt=attempt;self.nativeAttempt=nativeAttempt
+        self.producerID=producerID;self.roundNumber=roundNumber
+        self.audioTask=audioTask;self.completedAudioBox=completedAudioBox
+        self.videoTask=videoTask;self.completedVideoBox=completedVideoBox
+        self.relay=relay
+        self.hasOpenAudioReservation=hasOpenAudioReservation
+    }
+
+    /// Exact Mac candidate ordering and route cap; never generate new addresses
+    /// unless opt-in same-origin estg* mirror acceleration is explicitly enabled.
     nonisolated static func orderedVideoCandidates(preferred:URL,plan:MacDeclaredPlaybackPlan,excluded:Set<URL>)->[URL] {
         guard let stream=plan.variant.videoStream else{return []}
         return orderedVideoCandidates(preferred:preferred,planned:plan.networkSelection.isAutomatic ? plan.videoCandidates : plan.videoCandidates.filter{$0==preferred},
-            stream:stream,excluded:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
+            stream:stream,excluded:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+            allowSameOriginEstgMirrorAcceleration:plan.networkSelection.isAutomatic && plan.networkSelection.allowSameOriginEstgMirrorAcceleration)
     }
-    nonisolated static func orderedVideoCandidates(preferred:URL,planned:[URL],stream:DASHStream,excluded:Set<URL>,excludeBiliMCDN:Bool)->[URL] {
-        let declared=Set(([URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs))
+    nonisolated static func orderedVideoCandidates(preferred:URL,planned:[URL],stream:DASHStream,excluded:Set<URL>,excludeBiliMCDN:Bool,allowSameOriginEstgMirrorAcceleration:Bool=false)->[URL] {
+        let admitted=SameOriginEstgMirrorAcceleration.admittedURLSet(
+            for:stream,excludeBiliMCDN:excludeBiliMCDN,enabled:allowSameOriginEstgMirrorAcceleration)
         let eligible=([preferred]+planned).removingDuplicates().filter {
-            declared.contains($0) && !excluded.contains($0) && BiliDeclaredMediaPolicy.acceptsRelay($0)
+            admitted.contains($0) && !excluded.contains($0) && BiliDeclaredMediaPolicy.acceptsRelay($0)
                 && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN)
         }
         return Array(eligible.prefix(min(3,planned.count)))
@@ -664,7 +693,7 @@ nonisolated enum MacPlaybackDiagLogger {
               scope.isAutomaticSelection,let first=scope.approvedURLs.first,!first.isPCDNOrMCDNURL,
               plan.knownFailedAudioCandidates.isEmpty,!plan.audioCandidates.isEmpty,
               plan.audioCandidates.allSatisfy({!$0.isPCDNOrMCDNURL && BiliDeclaredMediaPolicy.acceptsRelay($0) &&
-                    plan.networkSelection.permitsDeclaredMediaURL($0) && ([audio.baseURL]+(audio.backupURL ?? [])).contains($0.absoluteString) &&
+                    plan.networkSelection.permitsDeclaredMediaURL($0) && plan.networkSelection.admitsMediaURL($0,for:audio) &&
                     MPVVideoOpenRangeHandoff.signedURLHasReusableExpiry($0)}) else{return []}
         switch attempt {
         case .desktop(let id):guard scope.sessionID==id.uuidString else{return []}
@@ -693,7 +722,8 @@ nonisolated enum MacPlaybackDiagLogger {
         let resolved=MPVStableVideoRangeRelayScope.resolveDeclaredVideo(stream:stream,selectedVideoURL:selected,sessionID:sessionID,
             accountScope:(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
             cdnPreference:plan.networkSelection.preference,usesAutomaticSelection:plan.networkSelection.isAutomatic,
-            approvedDeclaredOrder:eligible,excludedFailedURLs:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
+            approvedDeclaredOrder:eligible,excludedFailedURLs:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
+            allowSameOriginEstgMirrorAcceleration:plan.networkSelection.allowSameOriginEstgMirrorAcceleration)
         // Literal Mac route-scope filter. A manual selected route does not
         // acquire the other advertised hosts as speculative automatic fallback.
         return resolved.map { raw in
@@ -713,13 +743,16 @@ nonisolated enum MacPlaybackDiagLogger {
         let round=requestedRound ?? roundNumber
         guard round==roundNumber else{return nil}
         let plan=self.plan,mediaID=self.mediaID,attempt=self.attempt,nativeAttempt=self.nativeAttempt
+        let audioBox=CompletedPreparationValueBox<MacAudioPrecheckResult>()
         let task=Task.detached(priority:.userInitiated) {
-            await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round,
+            let result=await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round,
                 verifiedWinnerOrigin:verifiedWinnerOrigin,compatiblePlan:compatiblePlan,
                 compatibleAuthorization:compatibleAuthorization,openAudio:openAudio,nativeAttempt:nativeAttempt,
                 overlapsVideoLoad:overlapsVideoLoad,debugConfigureSession:debugConfigureSession)
+            audioBox.store(result)
+            return result
         }
-        audioTask=task;hasOpenAudioReservation=openAudio != nil
+        audioTask=task;completedAudioBox=audioBox;hasOpenAudioReservation=openAudio != nil
         let budgetSeconds:TimeInterval = (openAudio != nil && round==1)
             ? (overlapsVideoLoad ? MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds : MPVAudioStartupPrecheck.singleOpenRound1BudgetSeconds)
             : MPVAudioStartupPrecheck.budgetSeconds
@@ -730,8 +763,16 @@ nonisolated enum MacPlaybackDiagLogger {
         guard !retired,!spent else{return nil}
         if let videoTask{return self.relay===relay ? videoTask:nil}
         self.relay=relay
-        let task=SharedRelayStartupExecution.launch(start:{try await relay.start()},stop:{relay.stop()})
+        let scheduledAt=CACurrentMediaTime()
+        let videoBox=CompletedPreparationValueBox<SharedRelayStartupExecution.Result>()
+        let task=Task.detached(priority:.userInitiated) {
+            let result=await SharedRelayStartupExecution.run(
+                scheduledAt:scheduledAt,start:{try await relay.start()},stop:{relay.stop()})
+            videoBox.store(result)
+            return result
+        }
         videoTask=task
+        completedVideoBox=videoBox
         log("videoProducerStarted",round:roundNumber)
         return task
     }
@@ -744,7 +785,18 @@ nonisolated enum MacPlaybackDiagLogger {
     func collect(observeEarlyAudio:Bool,ownerCurrent:()->Bool,
                  onEarlyAudio:@MainActor (MacAudioPrecheckResult)->SharedRelayStartupExecution.EarlyAudioAction) async
         ->SharedRelayStartupExecution.Joined<MacAudioPrecheckResult> {
-        guard !retired,!spent,ownerCurrent(),let videoTask,let relay else{return .cancelled}
+        guard !retired,!spent,!Task.isCancelled,ownerCurrent(),let videoTask,let relay else{return .cancelled}
+        // Fast-path: when videoTask already completed off-MainActor, return synchronously
+        // without suspending @MainActor on AsyncStream (avoids 50-82ms UIKit/SwiftUI layout yield).
+        if let completedVideo=completedVideoBox?.value {
+            let readyAudio=completedAudio ?? (observeEarlyAudio ? completedAudioBox?.value : nil)
+            if let readyAudio {
+                completedAudio=readyAudio
+                logAudioWorkerReadyIfNeeded(readyAudio)
+            }
+            log("videoJoin",round:roundNumber,extra:["syncFastPath":true])
+            return .video(completedVideo,readyAudio)
+        }
         // Mac reference observes only an authorized early exact terminal
         // recovery handler; no blanket cancellation from an audio timeout.
         let result=await SharedRelayStartupExecution.collect(video:videoTask,
@@ -763,10 +815,11 @@ nonisolated enum MacPlaybackDiagLogger {
         return result
     }
     func awaitOwnedAudio(ownerCurrent:()->Bool) async ->MacAudioPrecheckResult? {
-        guard !retired,!spent,ownerCurrent(),let audioTask else{return nil}
-        if let completedAudio{
-            logAudioWorkerReadyIfNeeded(completedAudio)
-            return completedAudio
+        guard !retired,!spent,!Task.isCancelled,ownerCurrent(),let audioTask else{return nil}
+        if let readyAudio=completedAudio ?? completedAudioBox?.value {
+            completedAudio=readyAudio
+            logAudioWorkerReadyIfNeeded(readyAudio)
+            return readyAudio
         }
         let result=await withTaskCancellationHandler{await audioTask.value}onCancel:{audioTask.cancel()}
         guard !retired,!spent,!Task.isCancelled,ownerCurrent() else{
@@ -866,7 +919,7 @@ nonisolated enum MacPlaybackDiagLogger {
                       verifiedRelayURL:relay.preNativeRetainedPlaybackURL(networkGeneration:plan.scope.networkGeneration),ownerCurrent:ownerCurrent)
             else{return false}
         }
-        spent=true;self.prepared=nil;completedAudio=nil
+        spent=true;self.prepared=nil;completedAudio=nil;completedAudioBox=nil;completedVideoBox=nil
         log("nativeSubmitGrantTaken",round:roundNumber)
         return true
     }
@@ -888,7 +941,9 @@ nonisolated enum MacPlaybackDiagLogger {
         else{return nil}
         let nextOwner=SharedReferenceDASHPreparation(plan:next,mediaID:mediaID,attempt:attempt,nativeAttempt:nativeAttempt,roundNumber:roundNumber+1)
         nextOwner.relay=relay;nextOwner.retainedReceipt=receipt
-        completedAudio?.outcome.backupProbeLease?.dispose();completedAudio?.openAudioProof?.discard();completedAudio=nil
+        let disposedAudio=completedAudio ?? completedAudioBox?.value
+        disposedAudio?.outcome.backupProbeLease?.dispose();disposedAudio?.openAudioProof?.discard();completedAudio=nil
+        completedAudioBox=nil;completedVideoBox=nil
         audioTask?.cancel();audioTask=nil;videoTask=nil
         self.relay=nil;retired=true
         nextOwner.log("preNativeVideoRelayRetained",round:nextOwner.roundNumber,extra:["videoPreflightReused":true])
@@ -1241,7 +1296,9 @@ nonisolated enum MacPlaybackDiagLogger {
     func retire() {
         guard !retired,!spent else{return}
         retired=true;prepared=nil
-        completedAudio?.outcome.backupProbeLease?.dispose();completedAudio?.openAudioProof?.discard();completedAudio=nil
+        let disposedAudio=completedAudio ?? completedAudioBox?.value
+        disposedAudio?.outcome.backupProbeLease?.dispose();disposedAudio?.openAudioProof?.discard();completedAudio=nil
+        completedAudioBox=nil;completedVideoBox=nil
         audioTask?.cancel();videoTask?.cancel();relay?.stop()
     }
     func log(_ phase:String,round:Int,extra:[String:Any]=[:]) {
@@ -1299,7 +1356,9 @@ nonisolated enum MacPlaybackDiagLogger {
             let nativeAttempt:MPVDirectVideoOpenReceipt.Attempt
             let securityOwner:@Sendable ()->Bool
             let audioTask:Task<MacAudioPrecheckResult,Never>
+            let completedAudioBox:CompletedPreparationValueBox<MacAudioPrecheckResult>
             let videoTask:Task<SharedRelayStartupExecution.Result,Never>?
+            let completedVideoBox:CompletedPreparationValueBox<SharedRelayStartupExecution.Result>?
             let relay:MPVStableVideoRangeRelay?
             let initialDirectURL:URL?
             let deadline:Double
@@ -1444,21 +1503,34 @@ nonisolated enum MacPlaybackDiagLogger {
                 bootstrap.presentation?.retire(); _ = bootstrap.reservation?.freeze(deferredWinner: nil); bootstrap.relay?.stop(); return nil
             }
             let openAudio:SharedReferenceDASHPreparation.OpenAudio? = if let relay=bootstrap.relay,let reservation=bootstrap.reservation {(relay,reservation)}else{nil}
+            let audioBox=CompletedPreparationValueBox<MacAudioPrecheckResult>()
             let audioTask=Task.detached(priority:.userInitiated) {
-                await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:bootstrap.attempt,audioRound:1,
+                let result=await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:bootstrap.attempt,audioRound:1,
                     verifiedWinnerOrigin:nil,compatiblePlan:nil,compatibleAuthorization:nil,
                     openAudio:openAudio,nativeAttempt:bootstrap.nativeAttempt,overlapsVideoLoad:true,
                     debugConfigureSession:debugConfigureSession)
+                audioBox.store(result)
+                return result
             }
             log("audioProducerStarted",mediaID:mediaID,attempt:bootstrap.attempt,producerID:producerID,nativeAttempt:bootstrap.nativeAttempt,
                 extra:["budgetMs":Int(1000*(openAudio != nil ? MPVAudioStartupPrecheck.overlapSingleOpenRound1BudgetSeconds:MPVAudioStartupPrecheck.budgetSeconds))])
             let videoTask:Task<SharedRelayStartupExecution.Result,Never>?
+            let videoBox:CompletedPreparationValueBox<SharedRelayStartupExecution.Result>?
             if let relay=bootstrap.relay {
-                videoTask=SharedRelayStartupExecution.launch(start:{try await relay.start()},stop:{relay.stop()})
+                let scheduledAt=CACurrentMediaTime()
+                let box=CompletedPreparationValueBox<SharedRelayStartupExecution.Result>()
+                videoTask=Task.detached(priority:.userInitiated) {
+                    let result=await SharedRelayStartupExecution.run(
+                        scheduledAt:scheduledAt,start:{try await relay.start()},stop:{relay.stop()})
+                    box.store(result)
+                    return result
+                }
+                videoBox=box
                 log("videoProducerStarted",mediaID:mediaID,attempt:bootstrap.attempt,producerID:producerID,nativeAttempt:bootstrap.nativeAttempt)
-            }else{videoTask=nil}
+            }else{videoTask=nil;videoBox=nil}
             let payload=Payload(plan:plan,mediaID:mediaID,nativeGeneration:nativeGeneration,attempt:bootstrap.attempt,producerID:producerID,
-                nativeAttempt:bootstrap.nativeAttempt,securityOwner:securityOwner,audioTask:audioTask,videoTask:videoTask,relay:bootstrap.relay,
+                nativeAttempt:bootstrap.nativeAttempt,securityOwner:securityOwner,audioTask:audioTask,completedAudioBox:audioBox,
+                videoTask:videoTask,completedVideoBox:videoBox,relay:bootstrap.relay,
                 initialDirectURL:direct,deadline:bootstrap.deadline,relaySessionID:bootstrap.sessionID,openAudioReservation:bootstrap.reservation,
                 audioPresentation:bootstrap.presentation,audioAuthorization:bootstrap.audioAuthorization,hasOpenAudioReservation:openAudio != nil)
             let launch=OffMainLaunch(payload:payload)
@@ -1533,7 +1605,8 @@ nonisolated enum MacPlaybackDiagLogger {
         }
         let round=SharedReferenceDASHPreparation(adoptingPlan:payload.plan,mediaID:payload.mediaID,attempt:payload.attempt,
             nativeAttempt:payload.nativeAttempt,producerID:payload.producerID,audioTask:payload.audioTask,
-            videoTask:payload.videoTask,relay:payload.relay,hasOpenAudioReservation:payload.hasOpenAudioReservation)
+            completedAudioBox:payload.completedAudioBox,videoTask:payload.videoTask,
+            completedVideoBox:payload.completedVideoBox,relay:payload.relay,hasOpenAudioReservation:payload.hasOpenAudioReservation)
         let claim=Claim(round:round,relay:payload.relay,initialDirectURL:payload.initialDirectURL,deadline:payload.deadline,
             relaySessionID:payload.relaySessionID,openAudioReservation:payload.openAudioReservation,
             audioPresentation:payload.audioPresentation,audioAuthorization:payload.audioAuthorization)

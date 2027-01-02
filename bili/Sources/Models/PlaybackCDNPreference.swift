@@ -542,12 +542,158 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
     }
 }
 
+/// Opt-in (default-OFF) same-origin `og=` mirror acceleration for slow commercial `estg*`
+/// (e.g., `upos-sz-estgoss*`, `upos-sz-estgcos*`) object-storage declarations.
+/// When disabled (`false`), returns zero URLs and preserves 100% strict `declared-only` behavior.
+nonisolated enum SameOriginEstgMirrorAcceleration {
+    /// Domestic same-origin UPOS mirror hosts keyed strictly by lowercased `og=` query parameter.
+    /// Never performs cross-origin rewriting, never targets overseas `*ov` hosts or dead `cn-*` hosts.
+    static func mirrorHosts(forOriginQuery og: String) -> [String] {
+        switch og.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "ali":
+            return ["upos-sz-mirroralib.bilivideo.com", "upos-sz-mirrorali.bilivideo.com"]
+        case "cos":
+            return ["upos-sz-mirrorcos.bilivideo.com", "upos-sz-mirrorcosb.bilivideo.com"]
+        case "hw":
+            return ["upos-sz-mirrorhwb.bilivideo.com", "upos-sz-mirrorhw.bilivideo.com"]
+        default:
+            return []
+        }
+    }
+
+    static func isSlowEstgHost(_ rawHost: String?) -> Bool {
+        guard let raw = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else { return false }
+        let host = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+        guard host.hasSuffix(".bilivideo.com") || host.hasSuffix(".bilivideo.cn") else { return false }
+        let firstLabel = host.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        return firstLabel.contains("estg")
+    }
+
+    static func originQueryValue(in url: URL) -> String? {
+        guard let rawQuery = url.query, !rawQuery.isEmpty else { return nil }
+        var cursor = rawQuery.startIndex
+        while cursor < rawQuery.endIndex {
+            let nextAmp = rawQuery[cursor...].firstIndex(of: "&") ?? rawQuery.endIndex
+            let pair = rawQuery[cursor..<nextAmp]
+            if let eq = pair.firstIndex(of: "=") {
+                let name = pair[..<eq]
+                if name.count == 2, name.lowercased() == "og" {
+                    let value = String(pair[pair.index(after: eq)...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    return value.isEmpty ? nil : value
+                }
+            }
+            cursor = nextAmp < rawQuery.endIndex ? rawQuery.index(after: nextAmp) : rawQuery.endIndex
+        }
+        return nil
+    }
+
+    /// Generates opt-in same-origin mirror URLs ONLY when:
+    /// 1. `enabled == true`
+    /// 2. At least one admissible non-PCDN/non-MCDN declared URL exists
+    /// 3. ALL admissible non-PCDN/non-MCDN declared URLs are slow commercial `estg*` hosts
+    ///    (NEVER triggers if any clean `cos`/`hw`/`ali`/`regional`/`bd` declared host is present)
+    /// 4. Source URL uses `https` (port 443), path prefix `/upgcxcode/` (never `/v1/resource`),
+    ///    and carries a known domestic `og=` (`ali`, `cos`, or `hw`).
+    static func derivedMirrorURLs(
+        from declaredURLs: [URL],
+        excludeBiliMCDN: Bool,
+        enabled: Bool
+    ) -> [URL] {
+        guard enabled else { return [] }
+        let cleanDeclared = declaredURLs.filter {
+            !$0.isPCDNOrMCDNURL
+                && BiliDeclaredMediaPolicy.acceptsRelay($0)
+                && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN)
+        }
+        guard !cleanDeclared.isEmpty, cleanDeclared.allSatisfy({ isSlowEstgHost($0.host) }) else {
+            return []
+        }
+        let declaredSet = Set(declaredURLs)
+        var mirrors: [URL] = []
+        var seenHosts = Set<String>()
+        for source in cleanDeclared {
+            guard source.scheme?.lowercased() == "https",
+                  (source.port ?? 443) == 443,
+                  source.user == nil, source.password == nil,
+                  source.path.hasPrefix("/upgcxcode/"),
+                  let og = originQueryValue(in: source)
+            else { continue }
+            let targetHosts = mirrorHosts(forOriginQuery: og)
+            guard !targetHosts.isEmpty else { continue }
+            for host in targetHosts {
+                guard seenHosts.insert(host).inserted,
+                      let rewritten = source.rewritingHost(host),
+                      rewritten.scheme?.lowercased() == "https",
+                      (rewritten.port ?? 443) == 443,
+                      rewritten.path.hasPrefix("/upgcxcode/"),
+                      BiliDeclaredMediaPolicy.acceptsRelay(rewritten),
+                      !rewritten.isPCDNOrMCDNURL,
+                      !declaredSet.contains(rewritten)
+                else { continue }
+                mirrors.append(rewritten)
+            }
+            if !mirrors.isEmpty { break }
+        }
+        return mirrors
+    }
+
+    static func admits(
+        _ candidate: URL,
+        forDeclared declaredURLs: [URL],
+        excludeBiliMCDN: Bool,
+        enabled: Bool
+    ) -> Bool {
+        if declaredURLs.contains(candidate) { return true }
+        guard enabled else { return false }
+        return derivedMirrorURLs(
+            from: declaredURLs,
+            excludeBiliMCDN: excludeBiliMCDN,
+            enabled: true
+        ).contains(candidate)
+    }
+
+    static func admits(
+        _ candidate: URL,
+        for stream: DASHStream,
+        excludeBiliMCDN: Bool,
+        enabled: Bool
+    ) -> Bool {
+        let declared = BiliDeclaredMediaPolicy.candidates(
+            primary: URL(string: stream.baseURL),
+            backups: stream.backupPlayURLs)
+        return admits(candidate, forDeclared: declared, excludeBiliMCDN: excludeBiliMCDN, enabled: enabled)
+    }
+
+    static func admittedURLSet(
+        for stream: DASHStream,
+        excludeBiliMCDN: Bool,
+        enabled: Bool
+    ) -> Set<URL> {
+        let declared = BiliDeclaredMediaPolicy.candidates(
+            primary: URL(string: stream.baseURL),
+            backups: stream.backupPlayURLs)
+        var result = Set(declared)
+        if enabled {
+            result.formUnion(derivedMirrorURLs(
+                from: declared,
+                excludeBiliMCDN: excludeBiliMCDN,
+                enabled: true))
+        }
+        return result
+    }
+}
+
 /// One immutable network selection for startup/cache/recovery ownership.
 /// Manual MPV selection never manufactures a signed route or promotes a foreign host.
 nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
     static let storageKey = "cc.bili.playback.cdnPreference.v1"
     static let protocolStorageKey = "cc.bili.playback.networkAddressFamilyPreference.v1"
     static let excludeBiliMCDNStorageKey = "excludeBiliMCDN"
+    static let sameOriginEstgMirrorStorageKey = "cc.bili.playback.sameOriginEstgMirror.v1"
     static let automatic = Self(mode: PlaybackCDNPreference.automatic.rawValue,
         customHost: nil, protocolFamily: PlaybackNetworkAddressFamilyPreference.automatic.rawValue)
 
@@ -556,18 +702,25 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
     let protocolFamily: String
     let excludeBiliMCDN: Bool
     let regionalPreference: PlaybackCDNRegionalPreference
+    let allowSameOriginEstgMirrorAcceleration: Bool
 
     init(mode: String, customHost: String?, protocolFamily: String, excludeBiliMCDN: Bool = true,
-        regionalPreference:PlaybackCDNRegionalPreference = .automatic) {
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        allowSameOriginEstgMirrorAcceleration: Bool = false) {
         self.mode = mode
         self.customHost = customHost
         self.protocolFamily = protocolFamily
         self.excludeBiliMCDN = excludeBiliMCDN
         self.regionalPreference=mode==PlaybackCDNPreference.automatic.rawValue ? regionalPreference:.automatic
+        self.allowSameOriginEstgMirrorAcceleration = allowSameOriginEstgMirrorAcceleration
     }
 
     static func excludesBiliMCDN(defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: excludeBiliMCDNStorageKey) as? Bool ?? true
+    }
+
+    static func allowsSameOriginEstgMirrorAcceleration(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: sameOriginEstgMirrorStorageKey) as? Bool ?? false
     }
 
     /// The explicit Bili MCDN DNS namespace only. Do not equate ordinary signed mirrors,
@@ -590,6 +743,22 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
         Self.allowsDeclaredMediaURL(url, excludeBiliMCDN: excludeBiliMCDN)
     }
 
+    func admitsMediaURL(_ url: URL, forDeclared declaredURLs: [URL]) -> Bool {
+        SameOriginEstgMirrorAcceleration.admits(
+            url,
+            forDeclared: declaredURLs,
+            excludeBiliMCDN: excludeBiliMCDN,
+            enabled: isAutomatic && allowSameOriginEstgMirrorAcceleration)
+    }
+
+    func admitsMediaURL(_ url: URL, for stream: DASHStream) -> Bool {
+        SameOriginEstgMirrorAcceleration.admits(
+            url,
+            for: stream,
+            excludeBiliMCDN: excludeBiliMCDN,
+            enabled: isAutomatic && allowSameOriginEstgMirrorAcceleration)
+    }
+
     static func current(defaults: UserDefaults = .standard,
         isCellularNetwork:Bool=CellularBiliTrafficCompatibility.currentState.isCellularNetwork) -> Self {
         let preference = defaults.string(forKey: storageKey)
@@ -600,7 +769,8 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
             customHost: preference == .custom
                 ? PlaybackCDNPreference.normalizedCustomHost(defaults.string(forKey: PlaybackCDNPreference.customHostStorageKey)) : nil,
             protocolFamily: family.rawValue, excludeBiliMCDN: excludesBiliMCDN(defaults: defaults),
-            regionalPreference:.current(isCellularNetwork:isCellularNetwork,defaults:defaults))
+            regionalPreference:.current(isCellularNetwork:isCellularNetwork,defaults:defaults),
+            allowSameOriginEstgMirrorAcceleration: allowsSameOriginEstgMirrorAcceleration(defaults: defaults))
     }
 
     static func supportsMacSelection(_ preference: PlaybackCDNPreference) -> Bool {
@@ -916,6 +1086,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) },
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        allowSameOriginEstgMirrorAcceleration: Bool = SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration(),
         now: Date = Date()
     ) -> MPVDeclaredAutoRoutePlan {
         let allDeclared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
@@ -1108,10 +1279,40 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
 
         // Route health is a ranking hint for actually declared signed URLs,
         // never authorization to send their signed path/query to another host.
-        let relayEligible = ordered.filter(isRelayEligible)
-        let mode = resolveMode(orderedURLs: ordered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
+        // Opt-in same-origin estg* mirror acceleration runs ONLY when explicitly enabled
+        // and ALL admissible clean declared hosts are slow estg* storage nodes; original
+        // declared estg* URL(s) always remain right behind the same-origin mirrors.
+        let finalOrdered: [URL]
+        if requestedPreference == .automatic, allowSameOriginEstgMirrorAcceleration {
+            let derivedMirrors = SameOriginEstgMirrorAcceleration.derivedMirrorURLs(
+                from: allDeclared,
+                excludeBiliMCDN: excludeBiliMCDN,
+                enabled: true)
+            let healthyMirrors = derivedMirrors.filter { url in
+                let host = (url.host ?? "").lowercased()
+                let summary = lookupHealth(url)
+                let isObservedSlow = summary.effectiveStartupMilliseconds.map {
+                    $0 >= slowTierThresholdMs
+                } ?? false
+                return !normalizedFailedHosts.contains(host)
+                    && !redirectDemotedHosts.contains(host)
+                    && !slowStartupDemotedHosts.contains(host)
+                    && !summary.isDegraded
+                    && !isObservedSlow
+            }
+            if !healthyMirrors.isEmpty {
+                finalOrdered = (rankSlice(healthyMirrors) + ordered).removingDuplicates()
+            } else {
+                finalOrdered = ordered
+            }
+        } else {
+            finalOrdered = ordered
+        }
+
+        let relayEligible = finalOrdered.filter(isRelayEligible)
+        let mode = resolveMode(orderedURLs: finalOrdered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
         return MPVDeclaredAutoRoutePlan(
-            orderedURLs: ordered,
+            orderedURLs: finalOrdered,
             relayEligibleURLs: relayEligible,
             preferredHostMissing: preferredHostMissing,
             declaredCount: allDeclared.count,
@@ -1139,9 +1340,17 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        allowSameOriginEstgMirrorAcceleration: Bool = SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration(),
         now: Date = Date()
     ) -> [PlayVariant] {
-        let rankedAudio = data.dash?.rankedAudioStreams ?? []
+        let baseRankedAudio = data.dash?.rankedAudioStreams ?? []
+        let rankedAudio = Self.rankEqualBitrateAudioStreamsByDeclaredCDN(
+            baseRankedAudio,
+            scope: scope,
+            avoidedHosts: avoidedAudioHosts,
+            healthSummary: healthSummary,
+            excludeBiliMCDN: excludeBiliMCDN,
+            now: now)
         let videosByQuality = Dictionary(grouping: data.dash?.video ?? [], by: { $0.id ?? 0 })
         let descriptions = zip(data.acceptQuality ?? [], data.acceptDescription ?? []).reduce(into: [Int: String]()) { result, pair in
             if result[pair.0] == nil { result[pair.0] = pair.1 }
@@ -1166,7 +1375,16 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     BiliDeclaredMediaPolicy.candidates(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs)
                     .contains { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN) })
             }
-            guard let stream = DashStreamDispatcher.selectBestStream(from: candidates, preference: codecPreference),
+            guard let preferredStream = DashStreamDispatcher.selectBestStream(from: candidates, preference: codecPreference),
+                  let stream = Self.selectHealthySameResolutionVideoStream(
+                    preferred: preferredStream,
+                    candidates: candidates,
+                    codecPreference: codecPreference,
+                    scope: scope,
+                    avoidedHosts: avoidedAudioHosts,
+                    healthSummary: healthSummary,
+                    excludeBiliMCDN: excludeBiliMCDN,
+                    now: now),
                   let videoURL = MPVDeclaredAutoRoutePlan.resolve(
                     primary: URL(string: stream.baseURL),
                     backups: stream.backupPlayURLs,
@@ -1179,6 +1397,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     isCellularNetwork: isCellularNetwork,
                     excludeBiliMCDN: excludeBiliMCDN,
                     regionalPreference:regionalPreference,
+                    allowSameOriginEstgMirrorAcceleration: allowSameOriginEstgMirrorAcceleration,
                     now: now).primaryURL,
                   let bestAudio = DASHInfo.firstRoutableAudio(in: rankedAudio, resolveURL: { audio in
                     resolveAudioURL(
@@ -1193,6 +1412,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                         isCellularNetwork: isCellularNetwork,
                         excludeBiliMCDN: excludeBiliMCDN,
                         regionalPreference:regionalPreference,
+                        allowSameOriginEstgMirrorAcceleration: allowSameOriginEstgMirrorAcceleration,
                         now: now)
                   })
             else { continue }
@@ -1223,6 +1443,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     isCellularNetwork: isCellularNetwork,
                     excludeBiliMCDN: excludeBiliMCDN,
                     regionalPreference:regionalPreference,
+                    allowSameOriginEstgMirrorAcceleration: false,
                     now: now).primaryURL,
                     !variants.contains(where: { $0.videoURL == streamURL })
                 else { continue }
@@ -1253,6 +1474,184 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         return variants
     }
 
+    /// Strictly declared-only tie-break for effectively equal-bitrate AAC streams (within 2%):
+    /// prefers tracks whose declared hosts have healthier route status and faster vendor families
+    /// (`regional`/`cos`/`hw`/`ali` ahead of `bd` ahead of `estgoss`, and clean ahead of avoided/MCDN).
+    static func rankEqualBitrateAudioStreamsByDeclaredCDN(
+        _ ranked: [DASHStream],
+        scope: PlaybackCDNRouteHealthScope,
+        avoidedHosts: Set<String> = [],
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        now: Date = Date()
+    ) -> [DASHStream] {
+        guard ranked.count > 1 else { return ranked }
+        let normalizedAvoided = Set(
+            avoidedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let sessionAvoided = healthSummary == nil
+            ? MPVExternalAudioHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+            : []
+        let slowAvoided = healthSummary == nil
+            ? MPVSlowStartupHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+            : []
+        let slowThresholdMs = MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+        let fastThresholdMs = 180
+
+        func lookupHealth(_ host: String) -> PlaybackCDNRouteHealthSummary {
+            if let healthSummary { return healthSummary(host, scope) }
+            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+        }
+
+        func familyRank(for host: String) -> Int {
+            switch MPVStableVideoRangeRelay.CDNVendorFamily.classify(host: host) {
+            case .regional, .cos, .hw, .ali: return 0
+            case .other: return 1
+            case .bd: return 2
+            case .estgoss: return 3
+            }
+        }
+
+        // Lower tuple is strictly better:
+        // (healthTier, familyTier, provenFastBucket, startupMs)
+        typealias AudioCDNRank = (Int, Int, Int, Int)
+
+        func bestDeclaredRank(for stream: DASHStream) -> AudioCDNRank {
+            let declared = BiliDeclaredMediaPolicy.candidates(
+                primary: URL(string: stream.baseURL),
+                backups: stream.backupPlayURLs
+            ).filter {
+                $0.scheme?.lowercased() == "https"
+                    && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN)
+            }
+            guard !declared.isEmpty else { return (Int.max, Int.max, Int.max, Int.max) }
+            var best: AudioCDNRank = (Int.max, Int.max, Int.max, Int.max)
+            for url in declared {
+                let host = (url.host ?? "").lowercased()
+                let summary = lookupHealth(host)
+                let effectiveMs = summary.effectiveStartupMilliseconds
+                let isObservedSlow = effectiveMs.map { $0 >= slowThresholdMs } ?? false
+                let isHistoricalPersistentlySlow = summary.trustedSamples == 0
+                    && summary.historicalPriorSamples >= 3
+                    && (summary.historicalPriorStartupMilliseconds ?? 0) >= slowThresholdMs
+                let isAvoidedOrDegraded = normalizedAvoided.contains(host)
+                    || sessionAvoided.contains(host)
+                    || slowAvoided.contains(host)
+                    || summary.isDegraded
+                    || isObservedSlow
+                let isPCDN = url.isPCDNOrMCDNURL
+                let healthTier: Int
+                if isPCDN {
+                    healthTier = isAvoidedOrDegraded ? 4 : 3
+                } else if isAvoidedOrDegraded {
+                    healthTier = 2
+                } else if (effectiveMs.map { $0 >= fastThresholdMs } ?? false) || isHistoricalPersistentlySlow {
+                    healthTier = 1
+                } else {
+                    healthTier = 0
+                }
+                let isProvenFast = summary.trustedSamples >= 1
+                    && !isAvoidedOrDegraded
+                    && (effectiveMs.map { $0 < fastThresholdMs } ?? (summary.goodStartups > 0 && summary.slowStartups == 0))
+                let rank: AudioCDNRank = (
+                    healthTier,
+                    familyRank(for: host),
+                    isProvenFast ? 0 : 1,
+                    effectiveMs ?? Int.max
+                )
+                if rank < best { best = rank }
+            }
+            return best
+        }
+
+        return DASHInfo.rankAudioStreamsWithEqualBitrateTieBreak(ranked) { lhs, rhs in
+            bestDeclaredRank(for: lhs) < bestDeclaredRank(for: rhs)
+        }
+    }
+
+    /// Strictly declared-only same-resolution codec fallback: if ALL eligible relay URLs of
+    /// `preferred` are already known weak-ETag (`MPVRelayWeakETagHintCache`) or in severe failure
+    /// backoff, prefers another hardware-decoded codec at the EXACT same resolution (`id`) that
+    /// offers at least one healthy non-weak-ETag, non-PCDN declared host. Never downgrades resolution.
+    static func selectHealthySameResolutionVideoStream(
+        preferred: DASHStream,
+        candidates: [DASHStream],
+        codecPreference: VideoCodecPreference,
+        scope: PlaybackCDNRouteHealthScope,
+        avoidedHosts: Set<String> = [],
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        now: Date = Date()
+    ) -> DASHStream? {
+        guard candidates.count > 1 else { return preferred }
+        let normalizedAvoided = Set(
+            avoidedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let redirectAvoided = MPVVideoRedirectHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+        let slowAvoided = healthSummary == nil
+            ? MPVSlowStartupHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+            : []
+
+        func lookupHealth(_ host: String) -> PlaybackCDNRouteHealthSummary {
+            if let healthSummary { return healthSummary(host, scope) }
+            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+        }
+
+        func eligibleRelayURLs(for stream: DASHStream) -> [URL] {
+            BiliDeclaredMediaPolicy.candidates(
+                primary: URL(string: stream.baseURL),
+                backups: stream.backupPlayURLs
+            ).filter {
+                SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN)
+                    && DASHAudioRecovery.accepts($0)
+            }
+        }
+
+        func isCompromised(_ url: URL) -> Bool {
+            let host = (url.host ?? "").lowercased()
+            if MPVRelayWeakETagHintCache.shared.hasFreshNoStrongETag(
+                url: url, networkGeneration: scope.networkGeneration, now: now)
+            {
+                return true
+            }
+            if normalizedAvoided.contains(host) || redirectAvoided.contains(host) {
+                return true
+            }
+            return lookupHealth(host).isDegraded
+        }
+
+        let preferredEligible = eligibleRelayURLs(for: preferred)
+        guard !preferredEligible.isEmpty, preferredEligible.allSatisfy(isCompromised) else {
+            return preferred
+        }
+
+        let preferredIsHFR = [116, 74].contains(preferred.id ?? 0)
+            && (DASHStream.numericFrameRate(from: preferred.frameRate).map { $0.isFinite && $0 >= 50 } == true)
+
+        let healthyAlternates = candidates.filter { candidate in
+            guard candidate.isHardwareDecodingCompatibleVideo,
+                  candidate.id == preferred.id,
+                  candidate.videoCodecFamily != preferred.videoCodecFamily
+            else { return false }
+            if let pw = preferred.width, let ph = preferred.height,
+               let cw = candidate.width, let ch = candidate.height,
+               pw > 0, ph > 0, cw > 0, ch > 0,
+               (cw != pw || ch != ph)
+            {
+                return false
+            }
+            if preferredIsHFR {
+                guard let fps = DASHStream.numericFrameRate(from: candidate.frameRate),
+                      fps.isFinite, fps >= 50 else { return false }
+            }
+            let urls = eligibleRelayURLs(for: candidate)
+            return urls.contains { url in
+                let host = (url.host ?? "").lowercased()
+                return !url.isPCDNOrMCDNURL && !isCompromised(url) && !slowAvoided.contains(host)
+            }
+        }
+        guard !healthyAlternates.isEmpty else { return preferred }
+        return DashStreamDispatcher.selectBestStream(from: healthyAlternates, preference: codecPreference) ?? preferred
+    }
+
     static func videoListenAudioVariants(
         from data: PlayURLData,
         hint: MPVDeclaredAutoHostHint,
@@ -1264,6 +1663,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        allowSameOriginEstgMirrorAcceleration: Bool = SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration(),
         now: Date = Date()
     ) -> [VideoListenAudioVariant] {
         var seen = Set<String>()
@@ -1280,6 +1680,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 isCellularNetwork: isCellularNetwork,
                 excludeBiliMCDN: excludeBiliMCDN,
                 regionalPreference:regionalPreference,
+                allowSameOriginEstgMirrorAcceleration: allowSameOriginEstgMirrorAcceleration,
                 now: now)
             else { return nil }
             let variant = VideoListenAudioVariant(stream: stream, url: url)
@@ -1302,6 +1703,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        allowSameOriginEstgMirrorAcceleration: Bool = SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration(),
         now: Date = Date()
     ) -> URL? {
         orderedAudioURLs(
@@ -1316,6 +1718,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             isCellularNetwork: isCellularNetwork,
             excludeBiliMCDN: excludeBiliMCDN,
             regionalPreference:regionalPreference,
+            allowSameOriginEstgMirrorAcceleration: allowSameOriginEstgMirrorAcceleration,
             now: now
         ).first
     }
@@ -1335,6 +1738,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        allowSameOriginEstgMirrorAcceleration: Bool = SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration(),
         now: Date = Date()
     ) -> [URL] {
         let primary = URL(string: stream.baseURL)
@@ -1349,6 +1753,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
                 excludeBiliMCDN: excludeBiliMCDN,
+                allowSameOriginEstgMirrorAcceleration: allowSameOriginEstgMirrorAcceleration,
                 now: now)
         }
         let basePlan = MPVDeclaredAutoRoutePlan.resolve(
@@ -1362,14 +1767,25 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             isCellularNetwork: isCellularNetwork,
             excludeBiliMCDN: excludeBiliMCDN,
             regionalPreference: regionalPreference,
+            allowSameOriginEstgMirrorAcceleration: allowSameOriginEstgMirrorAcceleration,
             now: now)
-        return rankDeclaredAudioURLs(
+        let ranked = rankDeclaredAudioURLs(
             basePlan.orderedURLs,
             scope: scope,
             avoidedHosts: avoidedHosts,
             preferredHealthyVideoHost: preferredHealthyVideoHost,
             healthSummary: healthSummary,
             now: now)
+        guard allowSameOriginEstgMirrorAcceleration else { return ranked }
+        let canonicalDeclared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
+        let derivedSet = Set(SameOriginEstgMirrorAcceleration.derivedMirrorURLs(
+            from: canonicalDeclared,
+            excludeBiliMCDN: excludeBiliMCDN,
+            enabled: true))
+        guard !derivedSet.isEmpty else { return ranked }
+        let leadingMirrors = basePlan.orderedURLs.filter { derivedSet.contains($0) }
+        guard !leadingMirrors.isEmpty else { return ranked }
+        return (leadingMirrors + ranked.filter { !derivedSet.contains($0) }).removingDuplicates()
     }
 
     private static func declaredBackupFirstURLs(
@@ -1381,6 +1797,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)?,
         isCellularNetwork: Bool,
         excludeBiliMCDN: Bool,
+        allowSameOriginEstgMirrorAcceleration: Bool = false,
         now: Date
     ) -> [URL] {
         func isAdmissible(_ url: URL) -> Bool {
@@ -1401,7 +1818,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         let cellularOrdered = isCellularNetwork
             ? CellularBiliTrafficCompatibility.prioritizedURLs(ordered, isCellularNetwork: true)
             : ordered
-        return rankDeclaredAudioURLs(
+        let ranked = rankDeclaredAudioURLs(
             cellularOrdered,
             scope: scope,
             avoidedHosts: avoidedHosts,
@@ -1409,6 +1826,27 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             prefersBackupAudioURL: true,
             healthSummary: healthSummary,
             now: now)
+        guard allowSameOriginEstgMirrorAcceleration else { return ranked }
+        let canonicalDeclared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
+        let derivedMirrors = SameOriginEstgMirrorAcceleration.derivedMirrorURLs(
+            from: canonicalDeclared,
+            excludeBiliMCDN: excludeBiliMCDN,
+            enabled: true)
+        guard !derivedMirrors.isEmpty else { return ranked }
+        let sessionAvoided = MPVExternalAudioHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+        let normalizedAvoided = sessionAvoided.union(
+            avoidedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let healthyMirrors = derivedMirrors.filter { url in
+            let host = (url.host ?? "").lowercased()
+            let summary = healthSummary?(host, scope)
+                ?? PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+            let isObservedSlow = summary.effectiveStartupMilliseconds.map {
+                $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+            } ?? false
+            return !normalizedAvoided.contains(host) && !summary.isDegraded && !isObservedSlow
+        }
+        guard !healthyMirrors.isEmpty else { return ranked }
+        return (healthyMirrors + ranked).removingDuplicates()
     }
 
     private static func rankDeclaredAudioURLs(
@@ -1539,6 +1977,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         regionalPreference:PlaybackCDNRegionalPreference = .automatic,
+        allowSameOriginEstgMirrorAcceleration: Bool = SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration(),
         now: Date = Date()
     ) -> Plan {
         let allows: (URL) -> Bool = { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN) }
@@ -1702,12 +2141,51 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         // declarations (e.g. [hostA_1, hostA_2, hostB, hostC]) do not waste concurrent
         // audio precheck slots on the exact same slow/failing host.
         let cleanLeading = Self.prioritizeDistinctHosts(cleanPool)
+        // Opt-in same-origin estg* mirror acceleration: prepends healthy same-origin mirrors
+        // ONLY when explicitly enabled and ALL clean declared URLs for this audio stream are
+        // slow estg* hosts. Original declared estg* URL(s) always remain right behind them.
+        let healthyEstgMirrors: [URL]
+        if allowSameOriginEstgMirrorAcceleration {
+            let canonicalDeclared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
+            let derivedMirrors = SameOriginEstgMirrorAcceleration.derivedMirrorURLs(
+                from: canonicalDeclared,
+                excludeBiliMCDN: excludeBiliMCDN,
+                enabled: true)
+            let eligibleMirrors = derivedMirrors.filter { url in
+                guard allows(url), DASHAudioRecovery.accepts(url) else { return false }
+                let host = (url.host ?? "").lowercased()
+                let summary = lookupHealth(host)
+                let isObservedSlow = summary.effectiveStartupMilliseconds.map {
+                    $0 >= slowTierThresholdMs
+                } ?? false
+                return !normalizedConfirmedFailed.contains(host)
+                    && !normalizedSoftDemoted.contains(host)
+                    && !effectiveSlowStartupDemoted.contains(host)
+                    && !summary.isDegraded
+                    && !isObservedSlow
+            }
+            if eligibleMirrors.count > 1 {
+                let trustedMirrors = eligibleMirrors.enumerated().compactMap { idx, url -> (index: Int, url: URL, score: Double, health: PlaybackCDNRouteHealthSummary)? in
+                    let summary = lookupHealth((url.host ?? "").lowercased())
+                    guard summary.isTrustedCandidate else { return nil }
+                    return (idx, url, summary.score.isFinite ? summary.score : .infinity, summary)
+                }
+                let orderedTrustedMirrors = MPVDeclaredAutoRoutePlan.orderTrustedByScoreAndRegion(
+                    trustedMirrors, regionalPreference: .automatic, allowsRegionalPreference: false)
+                let trustedSet = Set(orderedTrustedMirrors)
+                healthyEstgMirrors = (orderedTrustedMirrors + eligibleMirrors.filter { !trustedSet.contains($0) }).removingDuplicates()
+            } else {
+                healthyEstgMirrors = eligibleMirrors
+            }
+        } else {
+            healthyEstgMirrors = []
+        }
         // Keep all clean declared routes ahead of PCDN/MCDN routes so
         // MPVAudioStartupPrecheck's clean-wave guard never serializes a
         // clean route behind an intervening PCDN/302/os=mcdn candidate.
         return Plan(
-            runnableURLs: cleanLeading
-                + tier3DemotedClean + tier4UnprovenMCDN + tier5DemotedMCDN,
+            runnableURLs: (healthyEstgMirrors + cleanLeading
+                + tier3DemotedClean + tier4UnprovenMCDN + tier5DemotedMCDN).removingDuplicates(),
             knownFailedURLs: knownFailed)
     }
 

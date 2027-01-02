@@ -95,6 +95,7 @@ private struct RootSystemAppearanceObserver: UIViewRepresentable {
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var environmentColorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var isVideoStatusBarContrastRequested = false
     @State private var isPortraitFeedDarkChromeRequested = false
     @State private var hidesPlaybackStatusBar = false
@@ -128,6 +129,8 @@ struct RootTabView: View {
     @State var historyNavigationPath = NavigationPath()
     @State var liveNavigationPath = NavigationPath()
     @State var mineNavigationPath = NavigationPath()
+    @State private var padMineSplitColumnVisibility: NavigationSplitViewVisibility = .all
+    @State private var padMineSplitPreferredCompactColumn: NavigationSplitViewColumn = .detail
     @State var rootSearchQueryBuffer = ""
     @State var rootSearchActivationRequestID = 0
     @FocusState private var isRootSearchFocused: Bool
@@ -252,6 +255,21 @@ struct RootTabView: View {
             if let nav = vc as? UINavigationController { return nav }
             if let tab = vc as? UITabBarController, let selected = tab.selectedViewController {
                 return findNavigationController(in: selected)
+            }
+            if let split = vc as? UISplitViewController {
+                let ordered = [
+                    split.viewController(for: .secondary),
+                    split.viewController(for: .compact),
+                    split.viewController(for: .primary),
+                ].compactMap { $0 } + split.viewControllers.reversed()
+                var fallback: UINavigationController?
+                for candidate in ordered {
+                    if let found = findNavigationController(in: candidate) {
+                        if found.transitionCoordinator != nil { return found }
+                        if fallback == nil { fallback = found }
+                    }
+                }
+                return fallback
             }
             for child in vc.children {
                 if let found = findNavigationController(in: child) { return found }
@@ -527,7 +545,14 @@ struct RootTabView: View {
             }.onChange(of: rootSearchActivationRequestID) { _, _ in
                 if selectedTab == .search, searchNavigationPath.isEmpty { isRootSearchFocused = true }
             }.onChange(of: searchNavigationPath.count) { _, count in if count > 0 { isRootSearchFocused = false } }
-            .onChange(of: mineNavigationPath.count) { _, count in if count > 0 { isMineSearchFocused = false } }
+            .onChange(of: mineNavigationPath.count) { _, count in
+                if count > 0 {
+                    isMineSearchFocused = false
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        padMineSplitPreferredCompactColumn = .detail
+                    }
+                }
+            }
             .onChange(of: isRootSearchFocused) { _, isFocused in searchBottomAccessoryStore.isSearchFocused = isFocused
             }.onChange(of: searchViewModelHolder.viewModel?.query) { _, query in rootSearchQueryBuffer = query ?? "" }
             .onChange(of: runtimeSettings.appIconStyle) { _, style in AppIconController.apply(style) }
@@ -644,9 +669,195 @@ struct RootTabView: View {
     }
     private func rootTabSlot(_ tab: AppTab) -> some View {
         let page = tab == .home && isShowingHiddenRootPage ? selectedTab : tab
-        return rootTabNavigationStack(
-            for: page, detailPath: rootNavigationPathBinding(for: page), showsPageSwitcher: page != tab
-        ).id(page)
+        return Group {
+            if UIDevice.current.userInterfaceIdiom == .pad, page == .mine {
+                padMineSplitRootTab(
+                    detailPath: rootNavigationPathBinding(for: .mine), showsPageSwitcher: page != tab
+                )
+            } else {
+                rootTabNavigationStack(
+                    for: page, detailPath: rootNavigationPathBinding(for: page), showsPageSwitcher: page != tab
+                )
+            }
+        }.id(page)
+    }
+    @ViewBuilder private func padMineSplitRootTab(
+        detailPath: Binding<NavigationPath>, showsPageSwitcher: Bool
+    ) -> some View {
+        let rootSettings = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore)
+        let disablesDuoVerticalBar =
+            (isDuoInnerFullscreenActive || isDuoFoldedCoverActive)
+            ? rootSettings.duoBarAxis.disablesVerticalBar : false
+        let hidesGlobalStatusBar = AdaptiveLayoutPolicy.shouldHideRootBrowsingStatusBar(
+            isDuoInnerDisplay: isDuoInnerFullscreenActive, isDuoFoldedCoverDisplay: isDuoFoldedCoverActive,
+            hidesPlaybackStatusBar: hidesPlaybackStatusBar)
+        let navigationBarColorScheme = RootAppearancePolicy.contentColorScheme(
+            appearanceMode: rootSettings.appearanceMode, systemColorScheme: systemColorScheme)
+        let effectiveRoute = MineSplitPaneLayout.resolvedWideRoute(
+            selected: mineViewModelHolder.selectedWideRoute,
+            isWideSplit: horizontalSizeClass == .regular,
+            isLoggedIn: dependencies.sessionStore.isLoggedIn)
+        let hiddenSwitcher: RootHiddenPageSwitcher? =
+            showsPageSwitcher
+            ? RootHiddenPageSwitcher(
+                currentPage: .mine,
+                pages: [.home] + hiddenRootPages,
+                homeOptions: HomePageOption.homeMenuOptions(
+                    from: rootSettings.visibleHomePageOptions, allowsPortraitStream: true),
+                onSelect: { selectRootPageFromMenu($0) },
+                onSelectHomeOption: { selectHomeOptionFromHiddenPage($0) }
+            ) : nil
+        NavigationSplitView(
+            columnVisibility: $padMineSplitColumnVisibility,
+            preferredCompactColumn: $padMineSplitPreferredCompactColumn
+        ) {
+            MinePadSidebarView(
+                holder: mineViewModelHolder,
+                searchText: $mineSearchQuery,
+                isSearchFocused: $isMineSearchFocused,
+                selectedRoute: effectiveRoute,
+                onSelectRoute: { next in
+                    isMineSearchFocused = false
+                    if !detailPath.wrappedValue.isEmpty {
+                        detailPath.wrappedValue.removeLast(detailPath.wrappedValue.count)
+                    }
+                    mineViewModelHolder.selectedWideRoute = next
+                    padMineSplitPreferredCompactColumn = .detail
+                }
+            )
+            .environment(\.isRootTabContent, true)
+            .environment(\.rootTabScrollRequest, rootTabScrollRequests[.mine])
+            .environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity)
+            .environment(\.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled)
+            .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
+            .toolbar {
+                if let switcher = hiddenSwitcher {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Menu {
+                            if let onSelectHomeOption = switcher.onSelectHomeOption, !switcher.homeOptions.isEmpty {
+                                Section {
+                                    ForEach(switcher.homeOptions) { option in
+                                        Button {
+                                            Haptics.light()
+                                            onSelectHomeOption(option)
+                                        } label: {
+                                            Label(option.title, systemImage: option.systemImage)
+                                        }
+                                    }
+                                }
+                            }
+                            let rootPages = switcher.pages.filter { $0 != .home }
+                            if !rootPages.isEmpty {
+                                Section {
+                                    ForEach(rootPages) { page in
+                                        Button {
+                                            if page != switcher.currentPage { Haptics.light() }
+                                            switcher.onSelect(page)
+                                        } label: {
+                                            Label(
+                                                page.title,
+                                                systemImage: page == switcher.currentPage
+                                                    ? "checkmark"
+                                                    : (page == .mine ? "slider.horizontal.3" : page.systemImage))
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("切换页面", systemImage: "line.3.horizontal")
+                        }
+                        .tint(.primary)
+                        .accessibilityIdentifier("root.hiddenPageSwitcher")
+                    }
+                }
+            }
+        } detail: {
+            NavigationStack(path: detailPath) {
+                attachRootDestinations(
+                    to: padMineSplitDetailContent(
+                        route: effectiveRoute,
+                        rootSettings: rootSettings,
+                        navigationBarColorScheme: navigationBarColorScheme,
+                        disablesDuoVerticalBar: disablesDuoVerticalBar,
+                        hidesGlobalStatusBar: hidesGlobalStatusBar
+                    ),
+                    detailPath: detailPath,
+                    usesTransparentPlaybackNavigationBar: true,
+                    navigationBarColorScheme: navigationBarColorScheme,
+                    disablesDuoVerticalBar: disablesDuoVerticalBar,
+                    hidesGlobalStatusBar: hidesGlobalStatusBar
+                )
+            }
+            .navigationHistoryStack(
+                path: detailPath, rootTitle: effectiveRoute?.navigationDisplayTitle ?? AppTab.mine.title
+            )
+        }
+        .navigationSplitViewStyle(.balanced)
+        .onAppear {
+            if mineViewModelHolder.selectedWideRoute == nil {
+                mineViewModelHolder.selectedWideRoute = MineSplitPaneLayout.defaultWideRoute(
+                    isLoggedIn: dependencies.sessionStore.isLoggedIn)
+            }
+        }
+        .onChange(of: horizontalSizeClass) { _, nextSizeClass in
+            if nextSizeClass == .regular, mineViewModelHolder.selectedWideRoute == nil {
+                mineViewModelHolder.selectedWideRoute = MineSplitPaneLayout.defaultWideRoute(
+                    isLoggedIn: dependencies.sessionStore.isLoggedIn)
+            }
+        }
+        .coordinatesRootTabBarTransitions(
+            isDetailPresented: !detailPath.wrappedValue.isEmpty, hidesRootTabBar: visibleRootTabs.count == 1,
+            tabBarColorScheme: navigationBarColorScheme,
+            displayedTabs: displayedRootTabs, showsTabBarLabels: rootSettings.showsTabBarLabels,
+            onRootTabTap: selectedTab == .mine ? { tabSelection.wrappedValue = showsPageSwitcher ? .home : .mine } : nil,
+            capturesSelectedTabTap: showsPageSwitcher, isSearchTab: false
+        )
+    }
+    @ViewBuilder private func padMineSplitDetailContent(
+        route: MineOverlayRoute?,
+        rootSettings: RootRuntimeSettingsSnapshot,
+        navigationBarColorScheme: ColorScheme?,
+        disablesDuoVerticalBar: Bool,
+        hidesGlobalStatusBar: Bool
+    ) -> some View {
+        Group {
+            if let route {
+                let ownsLibraryNativeTitle = route == .history || route == .favorites || route == .watchLater
+                RootMineNavigationDestination(
+                    route: route, holder: mineViewModelHolder, libraryStore: dependencies.libraryStore,
+                    sessionStore: dependencies.sessionStore, api: dependencies.api, embedded: true
+                )
+                .id(route)
+                .environment(\.mineSplitPaneHorizontalInset, 16)
+                .navigationTitle(route.navigationDisplayTitle)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(.automatic, for: .navigationBar)
+                .toolbarVisibility(.visible, for: .navigationBar)
+                .toolbar {
+                    if !ownsLibraryNativeTitle {
+                        ToolbarItem(placement: .principal) {
+                            Text(route.navigationDisplayTitle)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityIdentifier("mine.split.detailTitle")
+                        }
+                    }
+                }
+            } else {
+                ContentUnavailableView("请选择项目", systemImage: "sidebar.right")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemGroupedBackground))
+            }
+        }
+        .adaptiveDuoFullscreenChrome(
+            isHidden: disablesDuoVerticalBar, statusBarHidden: hidesGlobalStatusBar,
+            persistentOverlaysHidden: hidesPlaybackStatusBar
+        )
+        .environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity)
+        .environment(\.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled)
+        .environment(\.rootTabScrollRequest, nil)
+        .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
     }
     private func attachRootDestinations<Content: View>(
         to content: Content, detailPath: Binding<NavigationPath>, usesTransparentPlaybackNavigationBar: Bool,
@@ -722,6 +933,10 @@ struct RootTabView: View {
                     || rootSettings.visibleDynamicFeedLayoutModes.count > 1 || showsPageSwitcher))
         let navigationBarColorScheme = RootAppearancePolicy.contentColorScheme(
             appearanceMode: rootSettings.appearanceMode, systemColorScheme: systemColorScheme)
+        let usesPadNativeRootChrome =
+            UIDevice.current.userInterfaceIdiom == .pad
+            && !showsPageSwitcher
+            && (tab == .history || tab == .dynamic)
         NavigationStack(path: detailPath) {
             attachRootDestinations(
                 to: rootTabContentWithChrome(for: tab, detailPath: detailPath).adaptiveDuoFullscreenChrome(
@@ -742,9 +957,11 @@ struct RootTabView: View {
                             onSelect: { selectRootPageFromMenu($0) },
                             onSelectHomeOption: { selectHomeOptionFromHiddenPage($0) }
                         ) : nil
-                ).toolbarBackground(.hidden, for: .navigationBar).toolbarColorScheme(
-                    navigationBarColorScheme, for: .navigationBar
-                ).navigationTitle("").navigationHistoryTitle(tab.title).toolbarTitleDisplayMode(.inline),
+                ).toolbarBackground(usesPadNativeRootChrome ? .automatic : .hidden, for: .navigationBar)
+                    .toolbarColorScheme(
+                        navigationBarColorScheme, for: .navigationBar
+                    ).navigationTitle(usesPadNativeRootChrome ? tab.title : "").navigationHistoryTitle(tab.title)
+                    .toolbarTitleDisplayMode(.inline),
                 detailPath: detailPath, usesTransparentPlaybackNavigationBar: usesTransparentPlaybackNavigationBar,
                 navigationBarColorScheme: navigationBarColorScheme, disablesDuoVerticalBar: disablesDuoVerticalBar,
                 hidesGlobalStatusBar: hidesGlobalStatusBar)
@@ -766,6 +983,7 @@ struct RootTabView: View {
             hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         let navigationBarColorScheme = RootAppearancePolicy.contentColorScheme(
             appearanceMode: rootSettings.appearanceMode, systemColorScheme: systemColorScheme)
+        let isPadIdiom = UIDevice.current.userInterfaceIdiom == .pad
         return NavigationStack(path: detailPath) {
             attachRootDestinations(
                 to: SearchView(
@@ -780,12 +998,13 @@ struct RootTabView: View {
                     .environment(\.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled)
                     .environment(\.rootTabScrollRequest, rootTabScrollRequests[.search]).environment(
                     \.showsHiddenRootPageSwitcher, false
-                ).environment(\.rootHiddenPageSwitcher, nil).toolbarBackground(.hidden, for: .navigationBar)
-                    .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar).navigationTitle("")
+                ).environment(\.rootHiddenPageSwitcher, nil)
+                    .toolbarBackground(isPadIdiom ? .automatic : .hidden, for: .navigationBar)
+                    .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar)
+                    .navigationTitle(isPadIdiom ? AppTab.search.title : "")
                     .navigationHistoryTitle(AppTab.search.title).toolbarTitleDisplayMode(.inline).searchable(
                         text: rootSearchQueryBinding,
-                        placement: UIDevice.current.userInterfaceIdiom == .pad
-                            ? .navigationBarDrawer(displayMode: .always) : .automatic,
+                        placement: .automatic,
                         prompt: searchViewModelHolder.viewModel?.searchPrompt ?? "搜索"
                     ).searchPresentationToolbarBehavior(.avoidHidingContent).searchFocused($isRootSearchFocused)
                     .onSubmit(of: .search) {

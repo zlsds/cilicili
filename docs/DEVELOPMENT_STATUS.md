@@ -2,6 +2,28 @@
 
 更新于 2027-01-02（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2027-01-02 · `2.2.3 (1196)` 拖动恢复、Grace 音频合并、起播首帧加速、等码率音频/同分辨率编码选线与 iPad 原生导航重构
+
+- **已实现**。
+  - **iPad 拖动恢复与进度条取消兜底（iOS + 共享手势）**：`PlayerStateViewModel` 新增 `preservesPlaybackIntentDuringUserScrub`，在播放态拖动期间保留播放意图并在 `finishCommittedUserSeek` / `resumePlaybackAfterUserSeek` 命中 `engine.needsMediaRecovery` 时按目标进度走恢复链路（暂停态拖动保持暂停）；`MPVPlayerRenderingEngine` 在 `.acceptedLocalAudioSeekRetired` 识别拖动保意，不误入 `navigationSuspended` / `inactiveIntent`；`PlayerNativeProgressGestureCaptureLayer` 补齐非保护模式拖动系统取消时的状态复位。
+  - **音频会话 Grace 停用双 `.appInactive` 合并（iOS）**：`PlaybackAudioSession.handleSessionSignal(.appInactive)` 在取消 `pendingGraceDeactivation` 时同步递增 `ownedDeactivationEpoch`、记录 `lastOwnedDeactivationCompletedAt`，使停止路径上连续到达的尾随 `.appInactive` 零 `unownedAppInactive` 合并，同时在后续真实激活成功或显式失效时清空时间戳，确保新的外部 `.appInactive` 仍正常失效。
+  - **首帧与起播延迟优化（iOS + Mac 共享）**：
+    - `MPVPlayerRenderingEngine` 新增按音频输出路由自适应的 `audioBufferOption(for:)`（本机扬声器/有线耳机 `0.10`、AirPlay/蓝牙/CarAudio 保持 `0.2`），并在每次加载动态刷新；`MPVNativeStartupTapQualifier` 收紧初期轮询 cadence（`5/5/6/8/8 ms`…）且 `isVideoReadyForQualification` 不再被瞬态 `isCoreIdle` 阻塞（完整保留 `StartupDrawableQualification.acceptsDrawable` 契约）。
+    - `SharedReferenceDASHPreparation` 引入 `CompletedPreparationValueBox` 同步快路径，当后台 `videoTask`/`audioTask` 已先完成时，`collect()` 与 `awaitOwnedAudio()` 直接同步返回，避免 `@MainActor` 不必要的布局让出。
+    - `SharedMacReferenceCatalog` 与 `MobileMacReferencePlayback` 对携带显式/种子 `cid` 的 `.historyContinuation` 重新开放 `/view` + WBI 并行重叠，同时保留无种子 `.historyContinuation` 严格串行与途中作用域/隐私变更 fail-closed（`CatalogError.changedScope`、`relayCreatedCount == 0`）。
+  - **CDN 与音视频选线优化（iOS + Mac 共享，默认严格 `declared-only`）**：
+    - `DASHInfo.rankAudioStreamsWithEqualBitrateTieBreak` 与 `MPVDeclaredAutoVariantBuilder.rankEqualBitrateAudioStreamsByDeclaredCDN` 在 2% 等码率 AAC 组内按声明 CDN 路由健康度与厂商层级择优（`mirrorcos` 优先于 `estgoss`/`bd`，严禁降级 Dolby/Hi-Res 或更高码率 AAC）。
+    - `MPVDeclaredAutoVariantBuilder.selectHealthySameResolutionVideoStream` 在首选编码所有可用中继地址均命中 `MPVRelayWeakETagHintCache` 或严重降级时，自动切换至同分辨率同帧率健康硬解编码（绝不降分辨率或高帧率）。
+    - 新增默认关闭的 `SameOriginEstgMirrorAcceleration`（`cc.bili.playback.sameOriginEstgMirror.v1`，默认 `false`）：仅在显式开启且所有纯净声明主机均为 `estg*` 时，按 `/upgcxcode/` 与 `og=ali/cos/hw` 派生同源镜像并保留原 `estg*` 地址兜底；拒绝 `/v1/resource`、未知/缺失 `og=` 及已存在非 `estg*` 纯净主机的场景。
+    - `MPVAudioStartupPrecheck` 启用 `openAudio` 同主机并发探测去重（`deduplicateConcurrentHosts`）；`MPVStableVideoRangeRelay.shouldSkipSameFamilyDeterministicIdentityBackup` 扩展覆盖 `timeout + deterministicIdentity` 组合跳过第 3 路同厂商备源，保留 `requireStrongETag = !initialOnly`；Mac 补齐 `relayStart` / `relayPreflightV1` 结构化遥测字段与 `?t=<sec>` 外链续播解析。
+  - **iPad 原生导航与大字号适配（iOS）**：`RootTabView` 与 `MineView` 在 iPad「我的」页迁移至原生 `NavigationSplitView`（`MinePadSidebarView` + `.sidebar` 搜索），`NativeBottomBarVisibility` 补齐 `UISplitViewController` 内嵌导航栈查找；iPad「历史/动态/搜索」根页改用原生导航标题，历史页内嵌搜索与分段筛选合并；`HomeTopBar` 与 `MineAccountSwitcherMenu`/`MineLoggedInHeaderView` 补齐无障碍大字号纵向堆叠与缩放约束。
+  - **版本号**：`CURRENT_PROJECT_VERSION` 从 `1195` 升至 `1196`（`MARKETING_VERSION = 2.2.3`，`bili.xcodeproj/project.pbxproj` 全部 6 处配置 + `MacClient/Info.plist`）。
+- **已验证**。
+  - **MacClient**：全量 `swift test --scratch-path /private/tmp/cili-mac-native-cache -j 1` 通过 **465/467**（新增 `Build1196MacRegressionTests` **3/3**、`Build1195MacRegressionTests` **3/3**、`Build1194MacRegressionTests` **4/4** 全绿；仅余 2 项 `1181` 既有无关历史基线：`MacVideoDetailTests.testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry` 与 `SpeedBoostAndFullscreenLayerTests.testLongPressEdgeGuardAndPausedOrLiveRejection`）。
+  - **iOS 模拟器**（iPhone 18 Pro Max，iOS 27.3，`CILICILI_STOCK_LIBMPV`）：13 组定向核心回归套件运行通过 **362/364**（11 组全绿：`Build1196RegressionTests` **9/9**、`Build1195RegressionTests` **9/9**、`Build1194RegressionTests` **9/9**、`ActivePlaybackCoordinatorTests` **9/9**、`PlaybackAudioSessionTests` **14/14**、`MPVPlayerRenderingEngineTests` **32/32**、`HLSPlaybackTransferSchedulerTests` **106/106**、`PlaybackCDNRouteHealthTests` **14/14**、`PlaybackCDNRegionalPreferenceTests` **23/23**、`MacReferenceCatalogAdapterTests` **36/36**、`PlayerOverlappingSeekTests` **12/12**）；其余 2 项为环境相关项：`PlaybackDetailSharedLayoutTests`（**65/66**，其中 `testPortraitDefaultStandardAspectStartsAtTop16x9PullsDownToExpandAndPullsUpBackTo16x9` 单独复测 **1/1** 通过）与 `RootTabBarVisibilityTests`（**24/25**，`testDuoInnerLandscapeMineSecondaryReturnKeepsTopInsetAndTrailingNeutralizationSteady` 在当前 iOS 27.3 模拟器上 `UINavigationBar` pop 后折叠搜索栏 `106→54pt` 致 `168→164pt`，二分回退 `HomeTopBar`+`MineView` 至 `1195` 亦同现）。
+  - **双树一致性、来源与红线**：`source` 与 `test-source` 全部生产文件与 `69` 个符号链接逐字节 0 差异；`pbxproj` 6/6 与 `MacClient/Info.plist` 均为 `2.2.3 (1196)`；`Scripts/test-provenance.py snapshot` 双树校验结构有效（`Shared source structure valid; backend parity HOLD`）；0 处 `.toolbarVisibility(.hidden, for: .tabBar)` / `.toolbar(.hidden, for: .tabBar)` 违规，`hr-seek = "yes"`、4 个 MPV `@_silgen_name` hooks、`MPVDemuxerBufferPolicy`、`StartupDrawableQualification.acceptsDrawable`、`requireStrongETag = !initialOnly` 与默认关闭 `declared-only` 全部完整保留。
+- **待验（`not measured`）**。iPhone / iPad / Mac 真机实网复测拖动恢复、音频会话合并、100ms/200ms 音频缓冲路由切换、显式 CID 续播并行加速、等码率音频/同分辨率编码选线、可选 `estgoss` 加速开关及 iPad 原生分栏导航均待真机构建复测；本轮仅创建本地提交，未执行 `git push`。
+
 ## 2027-01-02 · `2.2.3 (1195)` 音频 CDN 对齐、关播音频会话与冷启动起播竞态修复、弱 ETag 短路与遥测补齐
 
 - **已实现**。

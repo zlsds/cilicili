@@ -362,13 +362,13 @@ struct RootTitleSwitcherLabel: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
-                                .fixedSize(horizontal: true, vertical: false)
                         }
                         Image(systemName: "chevron.down")
                             .font(.system(size: RootTitleSwitcherPolicy.restingChevronPointSize, weight: .bold))
                             .foregroundStyle(.secondary)
                             .padding(.top, 2)
                     }
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                     if let channelMotion, usesContinuousChannelTitle {
                         HomeChannelCapsuleIndicator(count: pagerTitles.count, motion: channelMotion)
                             .padding(.leading, 1)
@@ -429,7 +429,7 @@ private struct HomePagerRestingTitleText: View {
             .appTypography(.pageTitle, fallback: .largeTitle.bold())
             .lineLimit(1)
             .minimumScaleFactor(0.75)
-            .fixedSize(horizontal: true, vertical: false)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
             .hidden()
             .overlay(alignment: .leading) {
                 ZStack(alignment: .leading) {
@@ -441,7 +441,7 @@ private struct HomePagerRestingTitleText: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                             .offset(x: reduceMotion ? 0 : -distance * 18)
                             .opacity(Double(opacity))
                     }
@@ -581,7 +581,8 @@ struct HomeTitleSwitcherMenu: View {
                 .appTypography(.pageTitle, fallback: .largeTitle.bold())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                .minimumScaleFactor(0.75)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                 .offset(x: leadingOpticalOffsetX)
                 .frame(minHeight: RootTitleSwitcherPolicy.minimumHitHeight, alignment: .leading)
                 .accessibilityAddTraits(.isHeader)
@@ -660,7 +661,7 @@ struct FeedToolbarTitle: View {
     var body: some View {
         let progress = state.progress
         Text(title).appTypography(.pageTitle, fallback: .largeTitle.bold()).foregroundStyle(.primary).lineLimit(1)
-            .minimumScaleFactor(0.75).fixedSize(horizontal: true, vertical: false).offset(
+            .minimumScaleFactor(0.75).dynamicTypeSize(...DynamicTypeSize.accessibility2).offset(
                 y: reduceMotion ? 0 : -progress * FeedChromeTitleState.slideDistance
             ).opacity(progress <= 0.9 ? 1 - progress : 0).accessibilityHidden(progress > 0.9).accessibilityIdentifier(
                 accessibilityID
@@ -688,6 +689,7 @@ nonisolated struct RootFloatingFeedTitlePlacement: Equatable, Sendable {
 nonisolated enum RootFloatingFeedTitleLayout {
     static let navigationBarTitleOffsetY: CGFloat = -50
     static let navigationBarWithSearchDrawerMinHeight: CGFloat = 74
+    static let defaultAttachedSearchDrawerTitleOffsetY: CGFloat = -92
     static let inlineTitleOffsetY: CGFloat = 0
     static let inlineTopSafeAreaPadding: CGFloat = 48
     static let minimumNavigationBarTopSafeArea: CGFloat = 54
@@ -793,6 +795,7 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
     let hasAttachedTopSearchBar: Bool
     let alignsToReadableMaxWidth: CGFloat?
     @State private var placement: RootFloatingFeedTitlePlacement
+    @State private var hasMeasuredAttachedSearchPlacement: Bool
     @State private var titleLeadingPadding: CGFloat = 20
     init(
         title: String, state: FeedChromeTitleState, accessibilityID: String, isEnabled: Bool,
@@ -805,19 +808,30 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
         self.isEnabled = isEnabled
         self.hasAttachedTopSearchBar = hasAttachedTopSearchBar
         self.alignsToReadableMaxWidth = alignsToReadableMaxWidth
+        _hasMeasuredAttachedSearchPlacement = State(initialValue: !hasAttachedTopSearchBar)
+        let resolvedInitial: RootFloatingFeedTitlePlacement
         if let window = UIApplication.shared.playbackDetailForegroundKeyWindow {
             let i = window.safeAreaInsets
             let windowInsets = EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
-            _placement = State(
-                initialValue: RootFloatingFeedTitleLayout.resolve(
-                    containerSize: window.bounds.size, safeAreaInsets: windowInsets,
-                    windowBoundsSize: window.bounds.size, windowSafeAreaInsets: windowInsets,
-                    hasAttachedTopSearchBar: hasAttachedTopSearchBar))
+            resolvedInitial = RootFloatingFeedTitleLayout.resolve(
+                containerSize: window.bounds.size, safeAreaInsets: windowInsets,
+                windowBoundsSize: window.bounds.size, windowSafeAreaInsets: windowInsets,
+                hasAttachedTopSearchBar: hasAttachedTopSearchBar)
         } else {
+            resolvedInitial = RootFloatingFeedTitlePlacement(
+                usesInlineTopChrome: false, titleOffsetY: RootFloatingFeedTitleLayout.navigationBarTitleOffsetY,
+                extraTopSafeAreaPadding: 0)
+        }
+        if hasAttachedTopSearchBar, !resolvedInitial.usesInlineTopChrome,
+            resolvedInitial.titleOffsetY > RootFloatingFeedTitleLayout.defaultAttachedSearchDrawerTitleOffsetY
+        {
             _placement = State(
                 initialValue: RootFloatingFeedTitlePlacement(
-                    usesInlineTopChrome: false, titleOffsetY: RootFloatingFeedTitleLayout.navigationBarTitleOffsetY,
+                    usesInlineTopChrome: false,
+                    titleOffsetY: RootFloatingFeedTitleLayout.defaultAttachedSearchDrawerTitleOffsetY,
                     extraTopSafeAreaPadding: 0))
+        } else {
+            _placement = State(initialValue: resolvedInitial)
         }
     }
     private var effectivePlacement: RootFloatingFeedTitlePlacement {
@@ -833,7 +847,7 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
     func body(content: Content) -> some View {
         let activePlacement = effectivePlacement
         let currentPlacement = placement
-        let enabled = isEnabled
+        let hasMeasuredSearch = hasMeasuredAttachedSearchPlacement
         let activeVerticalBar = usesDuoVerticalBar
         let attachedTopSearchBar = hasAttachedTopSearchBar
         let activeSwitcher = isEnabled ? rootHiddenPageSwitcher : nil
@@ -846,7 +860,6 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
         content.safeAreaPadding(.top, isEnabled ? activePlacement.extraTopSafeAreaPadding : 0).onGeometryChange(
             for: RootFloatingFeedTitlePlacement.self
         ) { proxy in
-            guard enabled else { return currentPlacement }
             let window = UIApplication.shared.playbackDetailForegroundKeyWindow
             let windowInsets = window.map {
                 let i = $0.safeAreaInsets
@@ -856,7 +869,7 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
                 containerSize: proxy.size, safeAreaInsets: proxy.safeAreaInsets, windowBoundsSize: window?.bounds.size,
                 windowSafeAreaInsets: windowInsets, usesDuoVerticalBar: activeVerticalBar,
                 hasAttachedTopSearchBar: attachedTopSearchBar)
-            if attachedTopSearchBar, next != currentPlacement,
+            if attachedTopSearchBar, hasMeasuredSearch, next != currentPlacement,
                 next.usesInlineTopChrome == currentPlacement.usesInlineTopChrome,
                 Self.hasActiveNavigationTransition(in: window)
             {
@@ -864,10 +877,13 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
             }
             return next
         } action: { next in
-            guard isEnabled, next != placement else { return }
+            if attachedTopSearchBar, !hasMeasuredAttachedSearchPlacement {
+                hasMeasuredAttachedSearchPlacement = true
+            }
+            guard next != placement else { return }
             let changedChromeMode = next.usesInlineTopChrome != placement.usesInlineTopChrome
             placement = next
-            if changedChromeMode || !attachedTopSearchBar {
+            if isEnabled && (changedChromeMode || !attachedTopSearchBar) {
                 state.resetBaseline()
             }
         }.onGeometryChange(for: CGFloat.self) { proxy in
@@ -902,7 +918,8 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
             } else if isEnabled && !usesLeadingToolbarSwitcher {
                 FeedScrolledToolbarTitle(title: title, accessibilityID: accessibilityID, state: state).padding(
                     .leading, resolvedLeadingPadding
-                ).offset(y: activePlacement.titleOffsetY)
+                ).padding(.trailing, 72).offset(y: activePlacement.titleOffsetY)
+                    .opacity(!attachedTopSearchBar || hasMeasuredAttachedSearchPlacement ? 1 : 0)
             }
         }
     }
