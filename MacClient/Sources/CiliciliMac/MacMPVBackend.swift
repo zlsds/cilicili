@@ -331,7 +331,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let paused:Bool
         let muted:Bool?
     }
-    enum Update: Sendable { case loaded(MacNativeStartupMilestones?), restart(MacNativeStartupMilestones?), advancing(Double), qualifiedVideoAdvancing(Double), ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String),
+    enum Update: Sendable { case loaded(MacNativeStartupMilestones?), restart(MacNativeStartupMilestones?), advancing(Double), qualifiedVideoAdvancing(Double), ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?, Bool), audioTrying(String,URL?), audioFailed(String,String),
         experimentalAudioRetired(ExperimentalRawRestart),experimentalAudioUnavailable,
         experimentalPlaybackRetired(ExperimentalPlaybackRetirement) }
     typealias Handler = @Sendable (UUID,Update) -> Void
@@ -1402,7 +1402,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let audioVerifiedAt = CACurrentMediaTime()
             emitAudioEvidence(.experimentalLocalVerified,raw:raw) // logical decoded upstream, never local host
             audioTimer?.cancel();audioTimer=nil;backupProbeLease?.dispose();backupProbeLease=nil
-            if let host=host(raw),let generation,let handler{handler(generation,.audioReady(host,URL(string:raw)))}
+            if let host=host(raw),let generation,let handler{handler(generation,.audioReady(host,URL(string:raw),true))}
             let unpauseBeginAt = CACurrentMediaTime()
             _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no")
             let unpauseDoneAt = CACurrentMediaTime()
@@ -1485,7 +1485,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             emitAudioEvidence(.verifiedReady,raw:expectedAudio,readiness:h)
             audioStartup.markReady();audioTimer?.cancel();audioTimer=nil;backupProbeLease?.dispose();backupProbeLease=nil
             guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
-            if let host=host(expectedAudio),let generation,let handler{handler(generation,.audioReady(host, URL(string: expectedAudio)))}
+            if let host=host(expectedAudio),let generation,let handler{handler(generation,.audioReady(host, URL(string: expectedAudio), false))}
             guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
             let unpauseBeginAt = CACurrentMediaTime()
             _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no")

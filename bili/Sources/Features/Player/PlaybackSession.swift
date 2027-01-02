@@ -138,10 +138,10 @@ import os
     }
     func stopActivePlayback() {
         let players = registeredPlayersIncludingActive()
+        players.forEach { $0.stop(reason: .navigation) }
         activePlayer = nil
         activeGeneration = UUID()
         refreshDisplayWake()
-        players.forEach { $0.stop(reason: .navigation) }
         cleanupRegisteredPlayers()
     }
     func pauseActivePlaybackForNavigation() { activePlayer?.pauseForNavigation() }
@@ -532,7 +532,6 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
                 PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=appInactive coalesced=1 epoch=\(activationEpoch)")
             } else if !isSessionActive,
                       ownedDeactivationEpoch > 0,
-                      coalescedOwnedDeactivationEpoch != ownedDeactivationEpoch,
                       let completedAt = lastOwnedDeactivationCompletedAt,
                       CACurrentMediaTime() - completedAt <= Self.ownedDeactivationTrailingCoalesceWindowSeconds {
                 coalescedOwnedDeactivationEpoch = ownedDeactivationEpoch

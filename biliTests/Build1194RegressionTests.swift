@@ -86,11 +86,19 @@ final class Build1194RegressionTests: XCTestCase {
         XCTAssertTrue(deactivated)
 
         let invalidationsBefore = session.externalInvalidationEpoch
-        // First .appInactive right after our own deactivation coalesces without invalidating.
+        // Repeated .appInactive signals right after our own deactivation (e.g. ao_audiounit
+        // double-firing during teardown) coalesce within the 350ms window without invalidating.
         session.debugHandleSessionSignalForTest(.appInactive)
         XCTAssertEqual(session.externalInvalidationEpoch, invalidationsBefore)
 
-        // Second .appInactive for the same deactivation epoch must invalidate as unowned.
+        session.debugHandleSessionSignalForTest(.appInactive)
+        XCTAssertEqual(session.externalInvalidationEpoch, invalidationsBefore)
+
+        // Once active again, an unowned .appInactive must invalidate immediately.
+        activated = false
+        session.activate(when: { true }) { ok in activated = ok }
+        for _ in 0..<40 where !activated { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertTrue(activated)
         session.debugHandleSessionSignalForTest(.appInactive)
         XCTAssertEqual(session.externalInvalidationEpoch, invalidationsBefore + 1)
     }

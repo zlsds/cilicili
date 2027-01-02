@@ -3684,6 +3684,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     private(set) var surfaceSnapshotImageReadCount = 0
     private(set) var pauseCallCount = 0
     private(set) var stopCallCount = 0
+    var onStop: (@MainActor () -> Void)?
     private(set) var scrubPauseCallCount = 0
     var interactiveSeekHandler: (@MainActor (Double, TimeInterval?) async -> TimeInterval?)?
     private(set) var backgroundPauseCallCount = 0
@@ -3803,6 +3804,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     func suspendForNavigation() { pause() }
     func stop() {
         stopCallCount += 1
+        onStop?()
         hasMedia = false
         isPlaying = false
     }

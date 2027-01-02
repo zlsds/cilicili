@@ -1485,6 +1485,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var seekRecoveryWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var surfaceReadinessResetTask: Task<Void, Never>?
     @ObservationIgnored private var shouldResumePlaybackAfterAppBackground = false
+    @ObservationIgnored private var needsPlaybackActivationWhenAppBecomesActive = false
     @ObservationIgnored private var isPlaybackStoppedForAppBackground = false
     @ObservationIgnored private var didPrepareStoppedAppBackgroundPlayback = false
     @ObservationIgnored private var appBackgroundPlaybackRestoreTime: TimeInterval?
@@ -1914,8 +1915,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
             $0.setAppInBackgroundForNowPlaying(true)
         }
         observe(UIApplication.willEnterForegroundNotification) { $0.setAppInBackgroundForNowPlaying(false) }
-        observe(UIApplication.didBecomeActiveNotification) { $0.setAppInBackgroundForNowPlaying(false) }
+        observe(UIApplication.didBecomeActiveNotification) { $0.handleAppDidBecomeActive() }
         observe(.biliPlaybackConnectivityDidChange) { $0.handlePlaybackConnectivityDidChange() }
+    }
+    func handleAppDidBecomeActive() {
+        setAppInBackgroundForNowPlaying(false)
+        guard needsPlaybackActivationWhenAppBecomesActive else { return }
+        needsPlaybackActivationWhenAppBecomesActive = false
+        guard !isTerminated, wantsAutoplay, !isPlaying, errorMessage == nil,
+              allowsPlaybackInCurrentApplicationState
+        else { return }
+        play()
     }
     private func handlePlaybackConnectivityDidChange() {
         guard !isTerminated, !isLocalOfflineStreamSource else { return }
@@ -1961,6 +1971,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let didChange = isAppInBackgroundForNowPlaying != isInBackground
         isAppInBackgroundForNowPlaying = isInBackground
         if isInBackground {
+            needsPlaybackActivationWhenAppBecomesActive = false
             if !hasPresentedPlayback { didSuspendDuringStartup = true }
             cancelStartupStallTimers(preservesPressureRemaining: true)
             cancelDeferredBufferingIndicator()
@@ -4456,8 +4467,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
             debugManualPauseStartedAt = nil
         #endif
         guard allowsPlaybackInCurrentApplicationState else {
-            _ = pauseForAppBackground()
+            if currentApplicationState == .inactive {
+                wantsAutoplay = true
+                needsPlaybackActivationWhenAppBecomesActive = true
+                PlayerMetricsLog.diagnostic("playerPlayDeferredInactive id=\(metricsID) hasMedia=\(engine.hasMedia)")
+            } else {
+                needsPlaybackActivationWhenAppBecomesActive = false
+                _ = pauseForAppBackground()
+            }
             return }
+        needsPlaybackActivationWhenAppBecomesActive = false
         if needsRestoreMPVOnForeground, !isPictureInPictureActive,
             UIApplication.shared.applicationState != .background
         {
@@ -4991,6 +5010,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             cancelReferenceNativeRecovery(preservingDeferredReconnect:true)
             failurePlaybackIntentSnapshot = nil
             shouldResumePlaybackAfterAppBackground = false
+            needsPlaybackActivationWhenAppBecomesActive = false
             if !preservesAppBackgroundSurfaceRecovery {
                 appBackgroundPlaybackRestoreTime = nil
                 cancelAppBackgroundSurfaceRecovery()
@@ -5037,6 +5057,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
         shouldResumePlaybackAfterAppBackground = false
+        needsPlaybackActivationWhenAppBecomesActive = false
         appBackgroundPlaybackRestoreTime = nil
         cancelAppBackgroundSurfaceRecovery()
         cancelAppBackgroundResumeRecovery()
@@ -5225,6 +5246,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
         shouldResumePlaybackAfterAppBackground = false
+        needsPlaybackActivationWhenAppBecomesActive = false
         appBackgroundPlaybackRestoreTime = nil
         cancelAppBackgroundSurfaceRecovery()
         engineCallbackGeneration &+= 1

@@ -1533,6 +1533,8 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         softDemotedHosts: Set<String> = [],
         preferredHealthyVideoHost: String?,
         prefersBackupAudioURL: Bool = false,
+        hint: MPVDeclaredAutoHostHint = .none,
+        slowStartupDemotedHosts: Set<String>? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
@@ -1565,14 +1567,25 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
             knownFailedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
         let normalizedSoftDemoted = Set(
             softDemotedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let effectiveSlowStartupDemoted = Set(
+            (slowStartupDemotedHosts ?? (healthSummary == nil
+                ? MPVSlowStartupHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+                : []))
+                .compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
         let normalizedVideoHost = preferredHealthyVideoHost?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .emptyToNil
+        let hintPreference = (!prefersBackupAudioURL && hint.isFresh && hint.isVerifiedRealURL)
+            ? hint.preference.flatMap { $0.isManualHost ? $0 : nil }
+            : nil
         let lookupHealth: (String) -> PlaybackCDNRouteHealthSummary = { host in
             if let healthSummary { return healthSummary(host, scope) }
             return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
         }
+
+        let fastTierThresholdMs = 180
+        let slowTierThresholdMs = MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
 
         // A route fallback is never an implicit representation fallback.
         // Only primary and backup URLs from this selected stream may enter the
@@ -1580,7 +1593,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         var seen = Set<URL>()
         var tier0Common: [URL] = []
         var tier1TrustedClean: [(index: Int, url: URL, score: Double, health: PlaybackCDNRouteHealthSummary)] = []
-        var tier2UnprovenClean: [URL] = []
+        var tier2UnprovenClean: [(index: Int, url: URL, health: PlaybackCDNRouteHealthSummary, isHistoricalSlow: Bool)] = []
         var tier3DemotedClean: [URL] = []
         var tier4UnprovenMCDN: [URL] = []
         var tier5DemotedMCDN: [URL] = []
@@ -1599,12 +1612,19 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         {
             let host = (url.host ?? "").lowercased()
             let summary = lookupHealth(host)
-            let isObservedSlow = summary.averageStartupMilliseconds.map {
-                $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+            let isObservedSlow = summary.effectiveStartupMilliseconds.map {
+                $0 >= slowTierThresholdMs
             } ?? false
+            let isHistoricalPersistentlySlow = summary.trustedSamples == 0
+                && summary.historicalPriorSamples >= 3
+                && (summary.historicalPriorStartupMilliseconds ?? 0) >= slowTierThresholdMs
             if normalizedConfirmedFailed.contains(host) {
                 knownFailed.append(url)
-            } else if normalizedSoftDemoted.contains(host) || summary.isDegraded || isObservedSlow {
+            } else if normalizedSoftDemoted.contains(host)
+                || effectiveSlowStartupDemoted.contains(host)
+                || summary.isDegraded
+                || isObservedSlow
+            {
                 if url.isPCDNOrMCDNURL {
                     tier5DemotedMCDN.append(url)
                 } else {
@@ -1617,7 +1637,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
             } else if summary.isTrustedCandidate {
                 tier1TrustedClean.append((index, url, summary.score.isFinite ? summary.score : .infinity, summary))
             } else {
-                tier2UnprovenClean.append(url)
+                tier2UnprovenClean.append((index, url, summary, isHistoricalPersistentlySlow))
             }
         }
         let orderedTrustedClean: [URL]
@@ -1629,17 +1649,59 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         } else {
             orderedTrustedClean = tier1TrustedClean.map(\.url)
         }
-        let regionalNeutral:[URL]
-        if prefersBackupAudioURL {regionalNeutral=tier2UnprovenClean}
-        else {
-            regionalNeutral=regionalPreference.preferredCleanOrder(tier2UnprovenClean){
+        let regionalNeutral: [URL]
+        if prefersBackupAudioURL {
+            regionalNeutral = tier2UnprovenClean.map(\.url)
+        } else {
+            let currentNeutral = tier2UnprovenClean.filter { !$0.isHistoricalSlow }.sorted { lhs, rhs in
+                func priorBucket(_ summary: PlaybackCDNRouteHealthSummary) -> (Int, Int) {
+                    guard let ms = summary.historicalPriorStartupMilliseconds else { return (1, Int.max) }
+                    if ms < fastTierThresholdMs { return (0, ms) }
+                    return (2, ms)
+                }
+                let lb = priorBucket(lhs.health), rb = priorBucket(rhs.health)
+                if lb != rb { return lb < rb }
+                return lhs.index < rhs.index
+            }.map(\.url)
+            let historicalSlow = tier2UnprovenClean.filter(\.isHistoricalSlow).sorted { lhs, rhs in
+                let lms = lhs.health.historicalPriorStartupMilliseconds ?? Int.max
+                let rms = rhs.health.historicalPriorStartupMilliseconds ?? Int.max
+                return lms == rms ? lhs.index < rhs.index : lms < rms
+            }.map(\.url)
+            let preferredNeutral = regionalPreference.preferredCleanOrder(currentNeutral) {
                 PlaybackCDNRegionalPreference.canPreferSparseHealth(lookupHealth(($0.host ?? "").lowercased()))
             }
+            regionalNeutral = preferredNeutral + historicalSlow
+        }
+        let cleanPool: [URL]
+        if let hintPreference {
+            let allHealthyClean = tier0Common + orderedTrustedClean + regionalNeutral
+            let matchedClean = allHealthyClean.filter { hintPreference.matchesHost($0.host) }
+            if !matchedClean.isEmpty {
+                let matchedSet = Set(matchedClean)
+                let matchedHasTrusted = matchedClean.contains {
+                    lookupHealth(($0.host ?? "").lowercased()).isTrustedCandidate
+                }
+                let trustedNonMatched = (tier0Common + orderedTrustedClean).filter { !matchedSet.contains($0) }
+                let unprovenNonMatched = regionalNeutral.filter { !matchedSet.contains($0) }
+                if !matchedHasTrusted, !trustedNonMatched.isEmpty {
+                    cleanPool = trustedNonMatched + matchedClean + unprovenNonMatched
+                } else {
+                    cleanPool = tier0Common
+                        + matchedClean.filter { !tier0Common.contains($0) }
+                        + orderedTrustedClean.filter { !matchedSet.contains($0) }
+                        + unprovenNonMatched
+                }
+            } else {
+                cleanPool = allHealthyClean
+            }
+        } else {
+            cleanPool = tier0Common + orderedTrustedClean + regionalNeutral
         }
         // Diversify distinct hosts across the clean non-demoted prefix so duplicate-host
         // declarations (e.g. [hostA_1, hostA_2, hostB, hostC]) do not waste concurrent
         // audio precheck slots on the exact same slow/failing host.
-        let cleanLeading = Self.prioritizeDistinctHosts(tier0Common + orderedTrustedClean + regionalNeutral)
+        let cleanLeading = Self.prioritizeDistinctHosts(cleanPool)
         // Keep all clean declared routes ahead of PCDN/MCDN routes so
         // MPVAudioStartupPrecheck's clean-wave guard never serializes a
         // clean route behind an intervening PCDN/302/os=mcdn candidate.

@@ -2,6 +2,22 @@
 
 更新于 2027-01-02（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2027-01-02 · `2.2.3 (1195)` 音频 CDN 对齐、关播音频会话与冷启动起播竞态修复、弱 ETag 短路与遥测补齐
+
+- **已实现**。
+  - **音频 CDN 路由对齐与 `liveCDNProbe` 音频覆盖（iOS + Mac 共享）**：`MPVDeclaredAudioCandidatePlanner.plan` 对齐视频规划，接入 `MPVSlowStartupHostAvoidance` 慢主机降级、应用 `liveCDNProbe` `hint`（由 `SharedMacReferenceCatalog` 透传）、改用 `effectiveStartupMilliseconds` 判定慢起播，并在 `tier2UnprovenClean` 复用 24h 同网络 `historicalPriorStartupMilliseconds` 先验排序；`DesktopCatalog.refreshLiveCDNProbeAfterPresentation` 与 `unobservedUniqueHostDeclaredURLs` 在 6 主机上限内交错覆盖视频与仅音频声明主机（严格保持 `declared-only`）。
+  - **关播音频会话 `unownedAppInactive` 修复（iOS P0，`WN-04`）**：`ActivePlaybackCoordinator.stopActivePlayback()` 改为先执行 `players.forEach { $0.stop(reason: .navigation) }` 再清空 `activePlayer = nil`，确保 `MPVPlayerRenderingEngine` 在停止时保留活跃所有权并执行 `PlaybackAudioSession.shared.deactivate()`；`PlaybackAudioSession.handleSessionSignal(.appInactive)` 允许 350ms 尾随窗口内多次 `.appInactive` 在 `!isSessionActive` 时全部合并。
+  - **基准测试 `autoBenchConfig.startSeconds` 误触发 mpv 重建修复（iOS P0，`HF-02`）**：`MPVPlayerRenderingEngine` 新增 `effectiveInitialStartTime(resumeTime:benchStartSeconds:)` 并在 `MPV_EVENT_SEEK` 传给 `shouldIgnoreInitialResumeSeekEvent`，避免初始 `start=+T` 被误判为非初始 seek 触发 `experimentalLocalRetireToRaw` 重建，同时不影响真实用户 seek（`seekGeneration > 0 || requestedSeekTarget != nil`）。
+  - **冷启动 `S7 H-01` 创建播放器后未触发 `Prepare 开始` 修复（iOS P0）**：定位到冷启动 `--start-bvid` 时 `apiReady`（191ms）与 `surface attach` 先于 iOS 场景激活完成，此时 `UIApplication.shared.applicationState == .inactive`，`PlayerStateViewModel.play()` 命中 `allowsPlaybackInCurrentApplicationState == false` 后在尚未激活 coordinator 时直接退回且未登记待恢复标志，`didBecomeActiveNotification` 仅清理后台状态而未补发起播。在 `PlayerStateViewModel` 新增 `needsPlaybackActivationWhenAppBecomesActive` 与 `handleAppDidBecomeActive()`，于 `.inactive` 时记录延迟起播意图，待 `didBecomeActive` 后自动拉起 `play()`，显式 `pause()`/`stop()` 时清除。
+  - **重复 `mirrorbd` HTTP 206 `deterministicIdentity` 快速短路（iOS + Mac 共享）**：完整保留视频中继 `requireStrongETag = !initialOnly` 强校验；在 `MPVStableVideoRangeRelay` 新增 `shouldSkipSameFamilyDeterministicIdentityBackup`（同厂商两路 open-range 均 206 弱 ETag 时跳过第 3 路同厂商顺序探测）及有界内存短缓存 `MPVRelayWeakETagHintCache`（10 分钟 TTL、上限 64 条、按 `(pathIdentity, host, networkGeneration)` 隔离，排除 speculative standby），避免重复打开已证实弱 ETag 流白耗 217–308ms。
+  - **遥测对齐（`HF-10` 与 Mac `HF-15`）**：`MPVStableVideoRangeRelay.HedgeTelemetry` 新增 `hedgeLoserRecorded` 并在 `relayStart` 与 `relayPreflightV1` 输出 `hedgeLoserRecorded=<0|1>`；Mac `MacMPVBackend.Update.audioReady` 透传 `localAudioVerified: Bool`，`Desktop.swift` 在 `startupTapV1` 与 `audioReady` 记录真实 `localAudioVerifiedObserved`。
+  - **版本号**：`CURRENT_PROJECT_VERSION` 从 `1194` 升至 `1195`（`MARKETING_VERSION = 2.2.3`，`bili.xcodeproj/project.pbxproj` 全部 6 处配置 + `MacClient/Info.plist`）。
+- **已验证**。
+  - **MacClient**：全量 `swift test --scratch-path /private/tmp/cili-mac-native-cache -j 1` 通过 **462/464**（新增 `Build1195MacRegressionTests` **3/3** 全绿，`Build1194MacRegressionTests` **4/4** 全绿；仅余 2 项 `1181` 既有无关历史基线：`MacVideoDetailTests.testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry` 与 `SpeedBoostAndFullscreenLayerTests.testLongPressEdgeGuardAndPausedOrLiveRejection`）。
+  - **iOS 模拟器**（iPhone 18 Pro Max，iOS 27.3，`CILICILI_STOCK_LIBMPV`）：10 组定向核心回归套件全部通过 **276/276**（0 失败），含新增 `Build1195RegressionTests` **8/8**、`Build1194RegressionTests` **8/8**、`ActivePlaybackCoordinatorTests`、`PlaybackAudioSessionTests`、`MPVPlayerRenderingEngineTests`、`HLSPlaybackTransferSchedulerTests`、`PlaybackCDNRouteHealthTests`、`PlaybackCDNRegionalPreferenceTests`、`MacReferenceCatalogAdapterTests`（**36/36**）与 `RootTabBarVisibilityTests`（**25/25**）。
+  - **双树一致性、来源与红线**：`source` 与 `test-source` 全部 `285` 个生产文件与 `69` 个符号链接逐字节 0 差异；`pbxproj` 6/6 与 `MacClient/Info.plist` 均为 `2.2.3 (1195)`；`Scripts/test-provenance.py snapshot` 双树通过（`Shared source structure valid; backend parity HOLD`）；0 处 `.toolbarVisibility(.hidden, for: .tabBar)` / `.toolbar(.hidden, for: .tabBar)` 新增，`hr-seek`、4 个 MPV `@_silgen_name` hooks、`MPVDemuxerBufferPolicy`、`StartupDrawableQualification.acceptsDrawable`、`requireStrongETag = !initialOnly` 与 `declared-only` 全部完整保留。
+- **待验（`not measured`）**。iPhone / Mac 真机 Benchmark V2（`1195`）实网复测音频慢 CDN 占比、`unownedAppInactive` 归零、`HF-02`/`HF-10`/`HF-15` 与 `S7 H-01` 冷启动起播均待真机构建复测；本轮仅创建本地提交，未执行 `git push`。
+
 ## 2027-01-02 · `2.2.3 (1194)` 全端稳定性、CDN 4 档路由、弹幕与评论 10x、iPad 对齐、Mac 时钟隔离与首帧耗时 HUD
 
 - **已实现**。
