@@ -1293,7 +1293,7 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
     }
 
     func testIOSAudioBufferOptionLazyScaletempo2AndAudioSessionPrewarmGuard() {
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.10")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.2")
         XCTAssertEqual(MPVPlayerRenderingEngine.wirelessAudioBufferOption, "0.2")
         XCTAssertEqual(MPVPlayerRenderingEngine.audioFilterOption, "scaletempo2=max-speed=4.0")
 

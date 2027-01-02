@@ -2,6 +2,25 @@
 
 更新于 2027-01-02（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2027-01-02 · `2.2.3 (1197)` 切应用回前台黑屏、中继静默死锁、异常 `END_FILE` / 弹幕脱节与 `refreshLiveCDNProbe` 崩溃修复
+
+- **已实现**。
+  - **P0 切应用回前台黑屏修复（iOS）**：
+    - `PlayerStateViewModel.restoreVideoSurfaceForAppForegroundIfNeeded()` 与 `prepareStoppedPlaybackAfterAppBackgroundIfNeeded()` 在 `engine.isVideoSurfaceSuspendedForBackgroundPlayback == true` 时（即便未开后台播放）均主动恢复 `vid="auto"`，消除 `ScenePhase.active` 先于 `UIApplication.didBecomeActiveNotification` 到达导致的黑屏竞态；同时补齐 fallback 分支调用 `schedulePausedAppBackgroundSurfaceRecoveryWatchdog(at:)`，不再因 MPV `warmPausedPlaybackForRecovery() == false` 提前返回而失去黑屏看门狗兜底。
+    - `MPVPlayerRenderingEngine` 合并 `handleAppDidBecomeActive()` / `restoreVideoSurfaceAfterBackgroundPlayback()` 为 `restoreSuspendedVideoSurfaceIfNeeded(requiresNotStopped:)`，在 `vid="no" -> "auto"` 恢复且处于暂停态时安全补刷暂停帧（`refreshPausedFrameIfNeeded()` / `canRunPausedFrameRedrawSeek`），并在存在 `acceptedMobileLocalAudioOwner` 或未决本地音频挂载时绝不触发 `retireAcceptedLocalAudioSeek` 退役本地音频路由。
+  - **P0 `videoRangeRelay?.isClosed` 静默死锁修复（iOS）**：`MPVPlayerRenderingEngine` 新增 `hasClosedLocalVideoRangeRelayWithoutFailure`；`PlayerStateViewModel.rebuildMediaAfterPlaybackInterruption()` 不再将 `referencePlaybackContext != nil && lastFailureReason == nil` 下的本地中继关闭或无错误原因的恢复需求误判为终端失败而静默 `return`，改为记录脱敏 Release 诊断并执行真实重建。
+  - **P0 异常 `MPV_EVENT_END_FILE` 吞事件与死播放器弹幕自走修复（iOS）**：
+    - `MPVPlayerRenderingEngine` 对当前活跃代（非主动 `stop()` / `prepare()` / reload 引起）且非 `EOF`/`ERROR` 的 `MPV_EVENT_END_FILE`（如 `STOP`/`QUIT`/`REDIRECT`）发出 `.endFileUnexpected(reasonCode:errorCode:)`，记录脱敏 Release 诊断、清理 `hasFileLoaded`/`wantsPlayback` 并发布可重试失败态，不再留 `isPlaying = true`。
+    - `PlayerStateViewModel.refreshPlaybackState()` 新增 `presentedPlaybackStallPlayingGraceSeconds`（`0.8s`）：首帧已上屏后若 `wantsAutoplay && !snapshot.isPlaying && !isUserSeeking && errorMessage == nil` 持续超过 `0.8s`，主动置 `isPlaying = false` 与 `isBuffering = true` 使 `DanmakuSynchronizedLayerView` 的 `standaloneClockLayer` 同步暂停（首帧前启动与短时过渡不受影响）。
+  - **P0 `refreshLiveCDNProbeAfterPresentation` `NSInvalidArgumentException`（`SIGABRT`）崩溃修复（iOS + Mac 共享）**：根因为 `PlaybackCDNProbeService.probe()` 通过非结构化 `PendingTaskDeadline.value` 包装 `prefixReader`，超时或取消提前返回后外层 `defer { session.invalidateAndCancel() }` 销毁 `URLSession`，而孤儿任务随后进入 `SharedBoundedPrefixProbe.read` → `NSURLSession.bytes(for:)` 触发 `-[__NSURLSessionLocal taskForClassInfo:]` 异常崩溃。现改用结构化 `withThrowingTaskGroup`（`runStructuredRequestWithTimeout`）确保所有子任务完全退出后再销毁会话，并引入 `SharedProbeURLSessionLease` 串行化 `inFlightCount` 与 `invalidate()`，且在 `probeUnobservedDeclaredHostsToRouteHealth` 中取消时立即 `group.cancelAll(); break`。
+  - **P1 Release 脱敏终端诊断白名单、媒体服务重置恢复与 `audio-buffer` 回退**：补齐 `foregroundSurfaceWatchdog`、`mpvEndFileUnexpected`、`videoRangeRelayClosedRecovery`、`mpvNeedsRecoveryWithoutFailureReason`、`audioMediaServicesReset` 脱敏 Release 诊断落盘；`PlayerStateViewModel.handleAudioMediaServicesReset()` 支持活跃 `.video` 播放器在 `AVAudioSession.mediaServicesWereReset` 后自动触发重建恢复；将 `MPVPlayerRenderingEngine.audioBufferOption` 由未实测的 `"0.10"` 回退为 `"0.2"`（保留全部 `1196` 已证实优化）。
+  - **版本号**：`CURRENT_PROJECT_VERSION` 从 `1196` 升至 `1197`（`MARKETING_VERSION = 2.2.3`，`bili.xcodeproj/project.pbxproj` 全部 6 处配置 + `MacClient/Info.plist`）。
+- **已验证**。
+  - **MacClient**：全量 `swift test --scratch-path /private/tmp/cili-mac-native-cache -j 1` 通过 **467/469**（新增 `Build1197MacRegressionTests` **2/2** 全绿；仅余 2 项 `1181` 既有无关历史基线）。
+  - **iOS 模拟器**（iPhone 18 Pro Max，iOS 27.3，`CILICILI_STOCK_LIBMPV`）：9 组核心回归套件全部通过 **194/194**——`Build1197RegressionTests` **6/6**、`Build1196RegressionTests` **9/9**、`Build1195RegressionTests` **9/9**、`MPVPlayerRenderingEngineTests` **32/32**、`PlaybackAudioSessionTests` **14/14**、`ActivePlaybackCoordinatorTests` **9/9**、`PlayerOverlappingSeekTests` **12/12**、`MacReferenceCatalogAdapterTests` **36/36**（重跑单套件全绿）、`DanmakuSynchronizedLayerTests` **67/67**。
+  - **双树一致性、来源与红线**：`source` 与 `test-source` 全部生产文件与 `MacClient/Sources` `69` 个符号链接逐字节 0 差异；`pbxproj` 6/6 与 `MacClient/Info.plist` 均为 `2.2.3 (1197)`；`Scripts/test-provenance.py snapshot` 双树通过（`Shared source structure valid; backend parity HOLD`）；`hr-seek = "yes"`、4 个 `@_silgen_name`、`MPVDemuxerBufferPolicy`、`StartupDrawableQualification.acceptsDrawable`、0 处 `.toolbarVisibility/.toolbar(.hidden, for: .tabBar)`、`requireStrongETag = !initialOnly` 与默认关闭 `SameOriginEstgMirrorAcceleration` 全部完整保留。
+- **待验（`not measured`）**。`Zeng’s iPhone` 真机 126 杜比视界连续播放与 5 次切后台/回前台复测待真机构建验证；本轮仅创建本地提交，未执行 `git push`。
+
 ## 2027-01-02 · `2.2.3 (1196)` 拖动恢复、Grace 音频合并、起播首帧加速、等码率音频/同分辨率编码选线与 iPad 原生导航重构
 
 - **已实现**。

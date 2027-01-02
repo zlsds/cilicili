@@ -175,14 +175,14 @@ final class Build1196RegressionTests: XCTestCase {
     // MARK: - 3. Adaptive Audio Buffer Option & MPVNativeStartupTapQualifier Parity
 
     func testAudioBufferOptionByRouteAndNativeStartupTapQualifierParity() {
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.10")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption, "0.2")
         XCTAssertEqual(MPVPlayerRenderingEngine.wirelessAudioBufferOption, "0.2")
 
-        // Local speaker, wired headphones, HDMI/USB -> 100ms ("0.10").
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: []), "0.10")
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: [.builtInSpeaker]), "0.10")
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: [.headphones]), "0.10")
-        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: [.usbAudio]), "0.10")
+        // Local speaker, wired headphones, HDMI/USB retain the proven 200ms ("0.2") buffer.
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: []), "0.2")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: [.builtInSpeaker]), "0.2")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: [.headphones]), "0.2")
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioBufferOption(for: [.usbAudio]), "0.2")
 
         // Wireless routes (AirPlay, Bluetooth A2DP/LE/HFP, CarAudio) -> 200ms ("0.2").
         for wireless: AVAudioSession.Port in [.airPlay, .bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .carAudio] {

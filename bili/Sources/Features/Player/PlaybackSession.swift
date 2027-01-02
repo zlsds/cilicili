@@ -499,7 +499,14 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
             observers.append(
                 center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) {
                     [weak self] _ in
-                    MainActor.assumeIsolated { self?.invalidateActiveState(reason: .mediaReset) }
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        PlayerMetricsLog.recordReleaseTerminalDiagnostic(
+                            event: "audioMediaServicesReset",
+                            metricsID: "audioSession",
+                            message: "reason=mediaServicesWereReset wasActive=\(self.isSessionActive ? 1 : 0) epoch=\(self.activationEpoch)")
+                        self.invalidateActiveState(reason: .mediaReset)
+                    }
                 })
             if deactivationGraceNanoseconds > 0 {
                 observers.append(

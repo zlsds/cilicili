@@ -802,6 +802,75 @@ nonisolated enum SharedBoundedPrefixProbe {
     }
 }
 
+/// Serializes ephemeral probe `URLSession` invalidation against concurrent `bytes(for:)` calls.
+/// Calling `URLSession.bytes(for:)` on an already-invalidated session throws an uncatchable
+/// Objective-C `NSInvalidArgumentException` (`-[__NSURLSessionLocal taskForClassInfo:]`).
+nonisolated final class SharedProbeURLSessionLease: Sendable {
+    private struct State: Sendable {
+        var inFlightCount: Int = 0
+        var isInvalidated: Bool = false
+        var didCallInvalidate: Bool = false
+    }
+
+    private let session: URLSession
+    private let stateLock = OSAllocatedUnfairLock(initialState: State())
+
+    init(session: URLSession) {
+        self.session = session
+    }
+
+    func read(
+        _ request: URLRequest,
+        limit: Int,
+        smallBareHostLimit: Int = 0,
+        requireExactPrefix: Bool = false,
+        onVerifiedFirstByte: (@Sendable () -> Void)? = nil,
+        onVerifiedPayload: (@Sendable (SharedBoundedPrefixProbe.VerifiedPayload) -> Void)? = nil,
+        taskDelegate: (any URLSessionTaskDelegate)? = nil
+    ) async throws -> (response: HTTPURLResponse, count: Int) {
+        try Task.checkCancellation()
+        let admitted = stateLock.withLock { state -> Bool in
+            guard !state.isInvalidated else { return false }
+            state.inFlightCount += 1
+            return true
+        }
+        guard admitted else { throw CancellationError() }
+        defer {
+            let shouldInvalidateNow = stateLock.withLock { state -> Bool in
+                state.inFlightCount = max(0, state.inFlightCount - 1)
+                guard state.isInvalidated, state.inFlightCount == 0, !state.didCallInvalidate else { return false }
+                state.didCallInvalidate = true
+                return true
+            }
+            if shouldInvalidateNow {
+                session.invalidateAndCancel()
+            }
+        }
+        return try await SharedBoundedPrefixProbe.read(
+            request,
+            limit: limit,
+            smallBareHostLimit: smallBareHostLimit,
+            requireExactPrefix: requireExactPrefix,
+            onVerifiedFirstByte: onVerifiedFirstByte,
+            onVerifiedPayload: onVerifiedPayload,
+            taskDelegate: taskDelegate,
+            session: session
+        )
+    }
+
+    func invalidate() {
+        let shouldInvalidateNow = stateLock.withLock { state -> Bool in
+            state.isInvalidated = true
+            guard state.inFlightCount == 0, !state.didCallInvalidate else { return false }
+            state.didCallInvalidate = true
+            return true
+        }
+        if shouldInvalidateNow {
+            session.invalidateAndCancel()
+        }
+    }
+}
+
 
 /// Fixed passive trace source classification for same-attempt startup PlayURL resolution.
 nonisolated struct SharedForegroundPlayURLTiming: Sendable {
