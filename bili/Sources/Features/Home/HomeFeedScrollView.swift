@@ -278,8 +278,9 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                 let offset = Double(geometry.contentOffset.y + geometry.contentInsets.top)
                 let remaining = geometry.contentSize.height + geometry.contentInsets.bottom
                     - geometry.contentOffset.y - geometry.containerSize.height
-                return PaginationSample(offset: (offset / 8).rounded(.down) * 8,
-                    nearBottom: remaining <= max(144, geometry.containerSize.height * 0.6))
+                let nearBottom = remaining <= max(144, geometry.containerSize.height * 0.6)
+                let step = nearBottom ? 8.0 : 24.0
+                return PaginationSample(offset: (offset / step).rounded(.down) * step, nearBottom: nearBottom)
             } action: { _, sample in
                 let enabled = isPagerPageActive && allowsPagination && !viewModel.isRefreshing
                     && !viewModel.isUserRefreshing && !viewModel.state.isLoading

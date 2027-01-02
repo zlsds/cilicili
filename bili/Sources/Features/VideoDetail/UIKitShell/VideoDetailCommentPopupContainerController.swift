@@ -146,12 +146,10 @@ nonisolated enum VideoDetailCommentPopupGeometryPolicy {
 
 enum VideoDetailCommentPopupPresentation {
     case commentThread(VideoDetailCommentThreadSheetPresentation)
-    case commentDialog(VideoDetailSplitCommentDialogPayload)
 
     var id: UUID {
         switch self {
         case .commentThread(let presentation): presentation.id
-        case .commentDialog(let dialog): dialog.id
         }
     }
 }
@@ -581,17 +579,15 @@ enum VideoDetailCommentPopupPresentation {
         rootPassthroughView.isUserInteractionEnabled = false
         notifyVisibilityIfNeeded()
 
-        let targetTransform: CGAffineTransform
-        let travelDistance: CGFloat
-        if horizontalExit {
-            travelDistance = max(clipContainerView.bounds.width + 24, 1)
-            targetTransform = CGAffineTransform(translationX: travelDistance, y: 0)
-        } else {
-            travelDistance = max(popupCardView.bounds.height + 24, 1)
-            targetTransform = CGAffineTransform(translationX: 0, y: travelDistance)
-        }
+        let rawDistance: CGFloat = horizontalExit ? (clipContainerView.bounds.width + 24) : (popupCardView.bounds.height + 24)
+        let travelDistance = rawDistance.isFinite ? max(rawDistance, 1) : 1
+        let targetTransform = horizontalExit
+            ? CGAffineTransform(translationX: travelDistance, y: 0)
+            : CGAffineTransform(translationX: 0, y: travelDistance)
 
-        let normalizedVelocity = min(max(velocity / travelDistance, 0), 12)
+        let safeVelocity = velocity.isFinite ? velocity : 0
+        let rawNormalized = safeVelocity / travelDistance
+        let normalizedVelocity = rawNormalized.isFinite ? min(max(rawNormalized, 0), 12) : 0
         let spring = UISpringTimingParameters(
             duration: 0.26,
             bounce: 0.0,
@@ -747,20 +743,6 @@ enum VideoDetailCommentPopupPresentation {
                     presentation: threadPresentation,
                     submitReply: submitReply,
                     submitReplyWithMetadata: submitReplyWithMetadata
-                )
-            )
-        case .commentDialog(let dialog):
-            return AnyView(
-                CommentDialogSheet(
-                    rootComment: dialog.rootComment,
-                    focusReply: dialog.focusReply,
-                    store: dialog.store,
-                    loadDialog: dialog.loadDialog,
-                    reloadDialog: dialog.reloadDialog,
-                    loadMoreDialog: dialog.loadMoreDialog,
-                    composerExtras: dialog.composerExtras ?? viewModel.makeRichCommentComposerExtras(),
-                    submitReply: dialog.submitReply,
-                    submitReplyWithMetadata: dialog.submitReplyWithMetadata
                 )
             )
         }

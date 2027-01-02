@@ -656,7 +656,7 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     let detailBVID: String?
     let detailReplyCount: Int?
     let commentsSignature: VideoDetailCommentListSignature
-    // Reply IDs alone miss edits. Array equality short-circuits for appends and shared storage.
+    // Reply IDs alone miss edits. Check cheap O(1) scalars before O(N) array comparison.
     let commentItems: [VideoDetailCommentDisplayItem]
     let state, loadMoreState: LoadingState
     let selectedSort: CommentSort
@@ -668,6 +668,33 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     let inputDisable: Bool
     let inputDisableText: String?
     let commentRefreshGeneration: Int
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.commentRefreshGeneration == rhs.commentRefreshGeneration,
+            lhs.state == rhs.state,
+            lhs.loadMoreState == rhs.loadMoreState,
+            lhs.selectedSort == rhs.selectedSort,
+            lhs.didCompleteInitialLoad == rhs.didCompleteInitialLoad,
+            lhs.hasMoreComments == rhs.hasMoreComments,
+            lhs.isLoadingFoldedComments == rhs.isLoadingFoldedComments,
+            lhs.isRefreshingComments == rhs.isRefreshingComments,
+            lhs.inputDisable == rhs.inputDisable,
+            lhs.detailReplyCount == rhs.detailReplyCount,
+            lhs.detailBVID == rhs.detailBVID,
+            lhs.replyCountText == rhs.replyCountText,
+            lhs.inputDisableText == rhs.inputDisableText,
+            lhs.foldCard == rhs.foldCard,
+            lhs.commentItems.count == rhs.commentItems.count,
+            lhs.commentsSignature == rhs.commentsSignature
+        else { return false }
+        let sameStorage = lhs.commentItems.withUnsafeBufferPointer { lhsBuf in
+            rhs.commentItems.withUnsafeBufferPointer { rhsBuf in
+                lhsBuf.baseAddress != nil && lhsBuf.baseAddress == rhsBuf.baseAddress
+            }
+        }
+        if sameStorage { return true }
+        return lhs.commentItems == rhs.commentItems
+    }
 }
 
 @MainActor final class VideoDetailCommentsRenderStore: ObservableObject {
@@ -1697,6 +1724,7 @@ extension VideoDetailViewModel {
             parent: composerTarget.parentID, pictures: composerTarget.rootID == nil ? pictures : nil,
             atNameToMid: metadata.atNameToMid.isEmpty ? nil : metadata.atNameToMid,
             syncToDynamic: metadata.syncToDynamic)
+        guard commentTarget == target else { return }
         if let inserted {
             insertSubmittedComment(inserted, target: composerTarget)
             transientFeedbackToast = VideoDetailTransientToast(message: "评论已发送")
@@ -1825,8 +1853,14 @@ extension VideoDetailViewModel {
             applyHydratedPreviewReplies(cached, forCommentID: latestComment.id)
             return
         }
+        let generation = commentPageLoadGeneration
+        let requestedSort = replySort(for: latestComment)
         replyPreviewHydrator.enqueue(rootID: latestComment.id) { [weak self] in
-            guard let self, self.commentTarget == target, self.replyThreadStates[latestComment.id]?.isLoading != true
+            guard let self, self.commentTarget == target,
+                self.commentPageLoadGeneration == generation,
+                self.replySort(for: latestComment) == requestedSort,
+                self.replyThreadLoadTokens[latestComment.id] == nil,
+                self.replyThreadStates[latestComment.id]?.isLoading != true
             else { return }
             if let cached = self.replyThreads[latestComment.id], !cached.isEmpty {
                 self.applyHydratedPreviewReplies(cached, forCommentID: latestComment.id)
@@ -1835,8 +1869,15 @@ extension VideoDetailViewModel {
             do {
                 let page = try await self.api.fetchCommentReplies(
                     oid: target.oid, type: target.type, root: latestComment.rpid, page: 1,
-                    sort: self.replySort(for: latestComment), offset: nil, rpid: nil)
-                guard self.commentTarget == target, !Task.isCancelled else { return }
+                    sort: requestedSort, offset: nil, rpid: nil)
+                guard self.commentTarget == target,
+                    self.commentPageLoadGeneration == generation,
+                    self.replySort(for: latestComment) == requestedSort,
+                    self.replyThreadLoadTokens[latestComment.id] == nil,
+                    self.replyThreadStates[latestComment.id]?.isLoading != true,
+                    self.replyThreads[latestComment.id] == nil,
+                    !Task.isCancelled
+                else { return }
                 let fetchedReplies = self.filteredComments(page.replies ?? [])
                 guard !fetchedReplies.isEmpty else { return }
                 let merged = self.uniqueComments(fetchedReplies)

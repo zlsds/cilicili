@@ -431,7 +431,7 @@ extension VideoDetailViewModel {
         setInteractionMutationActive(true, for: kind)
         interactionMutationRevision += 1
         interactionMessage = nil
-        defer { if !isPlaybackInvalidatedForNavigation { setInteractionMutationActive(false, for: kind) } }
+        defer { setInteractionMutationActive(false, for: kind) }
         do {
             try await operation()
             guard !isPlaybackInvalidatedForNavigation, isCurrent() else { return false }

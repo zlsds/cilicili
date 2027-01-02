@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -57,18 +58,51 @@ private struct ProductionMainInterfaceHost: View {
     }
 }
 
-private struct AppFontSizePreferenceInstaller: UIViewRepresentable {
-    @ObservedObject var libraryStore: LibraryStore
+private struct AppFontSizePreferenceInstaller: View {
+    let libraryStore: LibraryStore
+    @State private var followsSystemFontSize: Bool
+    @State private var manualContentSizeCategory: UIContentSizeCategory
+
+    init(libraryStore: LibraryStore) {
+        self.libraryStore = libraryStore
+        _followsSystemFontSize = State(initialValue: libraryStore.followsSystemFontSize)
+        _manualContentSizeCategory = State(initialValue: libraryStore.manualFontSize.contentSizeCategory)
+    }
+
+    private var fontSizePreferencePublisher: AnyPublisher<(Bool, UIContentSizeCategory), Never> {
+        libraryStore.$followsSystemFontSize
+            .combineLatest(libraryStore.$manualFontSize)
+            .map { follows, manual in (follows, manual.contentSizeCategory) }
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+            .eraseToAnyPublisher()
+    }
+
+    var body: some View {
+        AppFontSizePreferenceRepresentable(
+            followsSystemFontSize: followsSystemFontSize,
+            manualContentSizeCategory: manualContentSizeCategory
+        )
+        .onReceive(fontSizePreferencePublisher) { next in
+            if followsSystemFontSize != next.0 { followsSystemFontSize = next.0 }
+            if manualContentSizeCategory != next.1 { manualContentSizeCategory = next.1 }
+        }
+    }
+}
+
+private struct AppFontSizePreferenceRepresentable: UIViewRepresentable {
+    let followsSystemFontSize: Bool
+    let manualContentSizeCategory: UIContentSizeCategory
     func makeUIView(context _: Context) -> AppFontSizePreferenceView {
         let view = AppFontSizePreferenceView(frame: .zero)
-        updateUIView(view)
+        view.apply(
+            followsSystemFontSize: followsSystemFontSize,
+            manualContentSizeCategory: manualContentSizeCategory)
         return view
     }
-    func updateUIView(_ uiView: AppFontSizePreferenceView, context _: Context) { updateUIView(uiView) }
-    private func updateUIView(_ view: AppFontSizePreferenceView) {
-        view.apply(
-            followsSystemFontSize: libraryStore.followsSystemFontSize,
-            manualContentSizeCategory: libraryStore.manualFontSize.contentSizeCategory)
+    func updateUIView(_ uiView: AppFontSizePreferenceView, context _: Context) {
+        uiView.apply(
+            followsSystemFontSize: followsSystemFontSize,
+            manualContentSizeCategory: manualContentSizeCategory)
     }
 }
 

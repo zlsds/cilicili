@@ -127,14 +127,17 @@ private final class MacLocalHistoryMemoryCache {
         return scope
     }
 
-    func record(movie: Movie, cid: Int, playbackID: UUID, scope: BiliRequestAccountScope) -> Bool {
+    func record(
+        movie: Movie, cid: Int, playbackID: UUID, scope: BiliRequestAccountScope,
+        persistence: Persistence = .offMainImmediate
+    ) -> Bool {
         guard let key = writeKey(for: scope) else { return false }
         var records = read(key)
         let prior = records.first { $0.id == movie.bvid && $0.cid == cid }
         records.removeAll { $0.id == movie.bvid }
         records.insert(.init(movie: movie, cid: cid, playbackID: playbackID, elapsed: prior?.elapsed,
                              duration: prior?.duration), at: 0)
-        return save(Array(records.prefix(100)), key: key, persistence: .immediate)
+        return save(Array(records.prefix(100)), key: key, persistence: persistence)
     }
 
     func saveProgress(bvid: String, cid: Int, playbackID: UUID, elapsed: Double, duration: Double,
@@ -149,6 +152,10 @@ private final class MacLocalHistoryMemoryCache {
 
     func flushPendingWrites() {
         MacLocalHistoryMemoryCache.shared.flush(defaults: defaults)
+    }
+
+    static func flushStandardPendingWrites() {
+        MacLocalHistoryMemoryCache.shared.flush(defaults: .standard)
     }
 
     private func writeKey(for scope: BiliRequestAccountScope) -> String? {

@@ -280,7 +280,7 @@ struct VideoDetailMoreMenu: View {
     var onErrorNotice: ((String) -> Void)? = nil
     var waitForInitialWatchLaterLoad: (@MainActor () async -> Bool)? = nil
     @StateObject private var watchLaterRevisionObserver = WatchLaterRevisionObserver()
-    @ObservedObject private var offlineCacheStore = OfflineVideoCacheStore.shared
+    @State private var isCurrentVideoCached = false
     @State private var isAdded: Bool?
     @State private var isBusy = false
     @State private var isLoading = false
@@ -300,9 +300,16 @@ struct VideoDetailMoreMenu: View {
     private var copyableBVID: String? {
         VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: bvid ?? "")
     }
-    private var isCurrentVideoCached: Bool {
-        guard let bvid = copyableBVID else { return false }
-        return offlineCacheStore.completedEntry(for: bvid) != nil
+    private func refreshCurrentVideoCachedState() {
+        let next: Bool
+        if let bvid = copyableBVID {
+            next = OfflineVideoCacheStore.shared.completedEntry(for: bvid) != nil
+        } else {
+            next = false
+        }
+        if isCurrentVideoCached != next {
+            isCurrentVideoCached = next
+        }
     }
     private func makeOfflineCacheSnapshot() -> OfflineCacheSheetSnapshot? {
         guard let bvid = copyableBVID,
@@ -431,6 +438,11 @@ struct VideoDetailMoreMenu: View {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 self.completedMessage = nil
             }
+            .onAppear { refreshCurrentVideoCachedState() }
+            .onChange(of: copyableBVID) { _, _ in refreshCurrentVideoCachedState() }
+            .onReceive(OfflineVideoCacheStore.shared.$entries) { _ in
+                refreshCurrentVideoCachedState()
+            }
             .sheet(item: $offlineCacheSheetContext) { snapshot in
                 OfflineCacheSelectionSheet(
                     video: snapshot.video,
@@ -554,9 +566,18 @@ struct VideoDetailActionStrip: View, Equatable {
         let usesWideCapsule = VideoDetailActionStripPresentationPolicy.usesWideCapsuleStrip(
             contentWidth: model.contentWidth)
         if usesWideCapsule {
-            wideCapsuleStripRow(usesPlain: usesPlain, showsCounts: showsActionCounts)
-                .frame(width: model.contentWidth, height: Metrics.rowHeight, alignment: .leading)
-                .accessibilityIdentifier("video.detail.actionStrip.wideCapsule")
+            Group {
+                if usesPlain {
+                    wideCapsuleStripRow(usesPlain: true, showsCounts: showsActionCounts)
+                } else {
+                    GlassEffectContainer(spacing: model.contentWidth < 620 ? 6 : 8) {
+                        wideCapsuleStripRow(usesPlain: false, showsCounts: showsActionCounts)
+                    }
+                }
+            }
+            .frame(width: model.contentWidth, height: Metrics.rowHeight, alignment: .leading)
+            .clipped()
+            .accessibilityIdentifier("video.detail.actionStrip.wideCapsule")
         } else {
             let layout = VideoDetailActionStripLayout(contentWidth: model.contentWidth)
             Group {
@@ -579,10 +600,13 @@ struct VideoDetailActionStrip: View, Equatable {
         let likeBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.likeCount) : nil
         let coinBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.totalCoinCount) : nil
         let favBadge = showsCounts ? VideoDetailActionCountFormatter.badgeText(for: model.favoriteCount) : nil
-        return HStack(spacing: 10) {
+        let isCompactWide = model.contentWidth < 620
+        let capsulePadding: CGFloat = isCompactWide ? 10 : 13
+        let buttonSpacing: CGFloat = isCompactWide ? 6 : 8
+        return HStack(spacing: isCompactWide ? 8 : 10) {
             wideOwnerFollowCapsule(usesPlain: usesPlain)
-            Spacer(minLength: 8)
-            HStack(spacing: 8) {
+            Spacer(minLength: 4)
+            HStack(spacing: buttonSpacing) {
                 wideCapsuleActionButton(
                     title: model.isLiked ? "已点赞" : "点赞",
                     displayText: likeBadge ?? (model.isLiked ? "已点赞" : "点赞"),
@@ -590,6 +614,7 @@ struct VideoDetailActionStrip: View, Equatable {
                     isSelected: model.isLiked,
                     disabled: model.isMutatingLike,
                     usesPlain: usesPlain,
+                    horizontalPadding: capsulePadding,
                     accessibilityValue: likeBadge ?? "",
                     action: handleLikeTap
                 )
@@ -605,6 +630,7 @@ struct VideoDetailActionStrip: View, Equatable {
                     isSelected: model.isCoined,
                     disabled: model.isMutatingCoin,
                     usesPlain: usesPlain,
+                    horizontalPadding: capsulePadding,
                     accessibilityValue: VideoDetailCoinAccessibilityPolicy.coinAccessibilityValue(
                         badgeText: coinBadge, userCoinCount: model.coinCount),
                     action: onCoin
@@ -618,6 +644,7 @@ struct VideoDetailActionStrip: View, Equatable {
                     isSelected: model.isFavorited,
                     disabled: model.isMutatingFavorite || !model.canFavorite,
                     usesPlain: usesPlain,
+                    horizontalPadding: capsulePadding,
                     accessibilityValue: favBadge ?? "",
                     action: onFavorite
                 )
@@ -632,13 +659,19 @@ struct VideoDetailActionStrip: View, Equatable {
                         HStack(spacing: 5) {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.system(size: Metrics.capsuleIconSize - 1, weight: .semibold))
-                            Text("分享")
-                                .font(.system(size: Metrics.capsuleCountFontSize, weight: .semibold))
-                                .lineLimit(1)
+                            if !isCompactWide {
+                                Text("分享")
+                                    .font(.system(size: Metrics.capsuleCountFontSize, weight: .semibold))
+                                    .lineLimit(1)
+                            }
                         }
                         .foregroundStyle(iconForegroundStyle(false, usesPlain: usesPlain))
-                        .padding(.horizontal, 13)
-                        .frame(height: Metrics.capsuleVisualHeight)
+                        .padding(.horizontal, isCompactWide ? 0 : capsulePadding)
+                        .frame(
+                            minWidth: Metrics.capsuleVisualHeight,
+                            minHeight: Metrics.capsuleVisualHeight,
+                            maxHeight: Metrics.capsuleVisualHeight
+                        )
                         .actionStripCapsuleChrome(
                             usesPlain: usesPlain, isSelected: false, colorScheme: colorScheme, appTintColor: appTintColor)
                         .contentShape(Capsule())
@@ -719,6 +752,7 @@ struct VideoDetailActionStrip: View, Equatable {
         isSelected: Bool,
         disabled: Bool,
         usesPlain: Bool,
+        horizontalPadding: CGFloat = 13,
         accessibilityValue: String,
         action: @escaping () -> Void
     ) -> some View {
@@ -743,7 +777,7 @@ struct VideoDetailActionStrip: View, Equatable {
                     .fixedSize()
             }
             .foregroundStyle(iconForegroundStyle(isSelected, usesPlain: usesPlain))
-            .padding(.horizontal, 13)
+            .padding(.horizontal, horizontalPadding)
             .frame(height: Metrics.capsuleVisualHeight)
             .actionStripCapsuleChrome(
                 usesPlain: usesPlain, isSelected: isSelected, colorScheme: colorScheme, appTintColor: appTintColor)
@@ -1105,7 +1139,6 @@ struct VideoDetailActionStripContainer: View {
     var body: some View {
         let interaction = store.interactionState
         let owner = descriptionStore.owner.flatMap { $0.mid > 0 ? $0 : nil }
-        let mutating = store.isMutatingInteraction
         let model = VideoDetailActionStripModel(
             owner: owner, staff: descriptionStore.staff, aid: aid, bvid: descriptionStore.bvidText,
             canFavorite: descriptionStore.canFavorite,
@@ -1113,8 +1146,9 @@ struct VideoDetailActionStripContainer: View {
             shareMessage: descriptionStore.shareMessage, contentWidth: contentWidth,
             isFollowing: interaction.isFollowing, isLiked: interaction.isLiked,
             isCoined: interaction.isCoined, isFavorited: interaction.isFavorited, coinCount: interaction.coinCount,
-            isMutatingLike: mutating, isMutatingCoin: mutating, isMutatingFavorite: mutating,
-            isMutatingFollow: mutating, likeCount: descriptionStore.likeCount,
+            isMutatingLike: store.isMutatingLike, isMutatingCoin: store.isMutatingCoin,
+            isMutatingFavorite: store.isMutatingFavorite, isMutatingFollow: store.isMutatingFollow,
+            likeCount: descriptionStore.likeCount,
             totalCoinCount: descriptionStore.coinCount, favoriteCount: descriptionStore.favoriteCount
         )
         VideoDetailActionStrip(
@@ -1140,6 +1174,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var fanCountText = "粉丝 -"
     var publishDateText = "-"
     var publishDateSubtitleText: String?
+    var exactPublishDateTimeText = ""
     var descriptionText = "这个视频暂时没有简介。"
     var hasResolvedDetailMetadata = false
     var canFavorite = false
@@ -1169,6 +1204,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
         fanCountText = viewModel.uploaderFanCountText
         publishDateText = viewModel.detailDisplayMetrics.publishDateText
         publishDateSubtitleText = viewModel.detailDisplayMetrics.publishDateSubtitleText
+        exactPublishDateTimeText = viewModel.detailDisplayMetrics.exactPublishDateTimeText
         let desc = (detail.desc ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         descriptionText = desc.isEmpty ? "这个视频暂时没有简介。" : desc
         hasResolvedDetailMetadata = viewModel.hasResolvedDetailMetadata
@@ -1208,6 +1244,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var fanCountText: String { snapshot.fanCountText }
     var publishDateText: String { snapshot.publishDateText }
     var publishDateSubtitleText: String? { snapshot.publishDateSubtitleText }
+    var exactPublishDateTimeText: String { snapshot.exactPublishDateTimeText }
     var descriptionText: String { snapshot.descriptionText }
     var hasResolvedDetailMetadata: Bool { snapshot.hasResolvedDetailMetadata }
     var hasSeededMetadata: Bool {
@@ -1344,6 +1381,7 @@ struct VideoDetailStaffStripView: View {
 struct VideoDetailInfoPresentation {
     let titleText, descriptionText: String
     let hasDescriptionContent: Bool
+    let exactPublishDateTimeText: String
     let ownerName: String?
     let staffCount: Int
     let isChargingExclusive: Bool
@@ -1354,7 +1392,7 @@ struct VideoDetailInfoPresentation {
         return staffCount > 1 ? "\(ownerName) 等\(staffCount)人" : ownerName
     }
     var hasExpandedContent: Bool {
-        hasDescriptionContent || isChargingExclusive || streamFormatSummary != nil
+        hasDescriptionContent || !exactPublishDateTimeText.isEmpty || isChargingExclusive || streamFormatSummary != nil
     }
     static func hasSeededMetadata(
         ownerName: String?, viewCountText: String, danmakuCountText: String, publishDateText: String
@@ -1401,6 +1439,7 @@ struct VideoDetailInfoPresentation {
         hasDescriptionContent =
             !trimmed.isEmpty && trimmed != "这个视频暂时没有简介。"
             && !trimmed.unicodeScalars.allSatisfy { placeholders.contains($0) }
+        exactPublishDateTimeText = store.exactPublishDateTimeText
         let name = store.owner?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         ownerName = name.isEmpty ? nil : name
         let resolvedStaffCount = store.staff.count
@@ -1554,15 +1593,21 @@ struct VideoDetailResolvedInfoContent: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, width in
             if abs(headerWidth - width) > 1 { headerWidth = width }
         }
     }
     @ViewBuilder private func disclosureHeader(presentation: VideoDetailInfoPresentation, canToggle: Bool) -> some View {
+        let showsCollapsedDescriptionPreview = canToggle && !effectiveIsExpanded && presentation.hasDescriptionContent
+        let collapsedPreviewText = presentation.descriptionText
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
         let headerBody = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
                 VideoDetailInfoTitleText(text: presentation.titleText, isExpanded: effectiveIsExpanded)
-                if canToggle {
+                if canToggle && !showsCollapsedDescriptionPreview {
                     Image(systemName: "chevron.down")
                         .font(.caption.weight(.semibold))
                         .rotationEffect(.degrees(effectiveIsExpanded ? 180 : 0))
@@ -1577,9 +1622,9 @@ struct VideoDetailResolvedInfoContent: View {
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
                 .transaction { $0.animation = nil }
-            if canToggle && !effectiveIsExpanded && presentation.hasDescriptionContent {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(presentation.descriptionText)
+            if showsCollapsedDescriptionPreview {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(collapsedPreviewText)
                         .font(AppTypography.Role.videoDetailBody.nativeFont())
                         .foregroundStyle(CommentPalette.secondaryMeta)
                         .lineLimit(1)
@@ -1615,6 +1660,11 @@ struct VideoDetailResolvedInfoContent: View {
     }
     @ViewBuilder private func expandedDetailContent(presentation: VideoDetailInfoPresentation, canToggle: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !presentation.exactPublishDateTimeText.isEmpty {
+                supplementaryChip(text: "发布于 \(presentation.exactPublishDateTimeText)", systemImage: "calendar")
+                    .commentCopyContextMenu(text: presentation.exactPublishDateTimeText, title: "复制发布时间")
+                    .accessibilityIdentifier("ui.videoDetail.info.exactPublishTime")
+            }
             if presentation.isChargingExclusive {
                 supplementaryChip(text: "充电专属", systemImage: "bolt.fill", tint: appTintColor)
             }
@@ -1709,6 +1759,7 @@ struct VideoDetailInfoBlock: View {
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
             isExpanded = expanded
         }
+        descriptionCollapseAction?.invalidateLayout()
     }
 }
 

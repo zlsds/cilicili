@@ -242,8 +242,19 @@ private struct StandardPageHorizontalContentMarginsModifier: ViewModifier {
     let maxContentWidth: CGFloat
     @ViewBuilder func body(content: Content) -> some View {
         if let localInset = mineSplitPaneHorizontalInset {
-            content.contentMargins(.leading, localInset, for: .scrollContent)
-                .contentMargins(.trailing, localInset, for: .scrollContent)
+            let effectiveMaxWidth = maxContentWidth
+            let resolvedMargin = metrics?.leadingMargin ?? localInset
+            content.onGeometryChange(for: Metrics.self) { proxy in
+                let width = max(proxy.size.width, 0).rounded(.down)
+                let margin = AdaptiveLayoutPolicy.readableHorizontalContentMargin(
+                    containerWidth: width, baseInset: localInset, maxContentWidth: effectiveMaxWidth,
+                    adaptiveEnabled: true)
+                return Metrics(leadingMargin: margin, trailingChromeClearance: 0)
+            } action: { newMetrics in
+                if metrics != newMetrics { metrics = newMetrics }
+            }
+            .contentMargins(.leading, resolvedMargin, for: .scrollContent)
+            .contentMargins(.trailing, resolvedMargin, for: .scrollContent)
         } else { standardMargins(content: content) }
     }
     @ViewBuilder private func standardMargins(content: Content) -> some View {

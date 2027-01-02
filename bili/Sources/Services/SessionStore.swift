@@ -477,6 +477,7 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
             || accounts[index].isVIP != previous.isVIP
         guard accountChanged else { return }
         accountConfigurationVersion &+= 1
+        syncThreadSafeSnapshot()
         try? persistRegistry()
     }
     var isInteractionAccountVIP: Bool {

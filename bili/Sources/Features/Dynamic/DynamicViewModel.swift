@@ -389,7 +389,12 @@ private struct DynamicImageLookaheadRequest: Equatable {
     private func prefetchImages(
         for items: [DynamicFeedItem], conservative: Bool, profile: DynamicCoverPrefetchProfile?
     ) async {
-        let plan = dynamicImagePrefetchPlan(for: items, conservative: conservative, profile: profile)
+        let defaultAspectRatio = libraryStore.videoCoverAspectRatio
+        let plan = await Task.detached(priority: .utility) {
+            Self.dynamicImagePrefetchPlan(
+                for: items, conservative: conservative, profile: profile, defaultAspectRatio: defaultAspectRatio)
+        }.value
+        guard !Task.isCancelled else { return }
         guard !plan.avatars.isEmpty || !plan.compact.isEmpty || !plan.expanded.isEmpty || !plan.coverGroups.isEmpty
         else { return }
         let compactSize = DynamicImageThumbnailSizing.targetPixelSize(
@@ -412,8 +417,53 @@ private struct DynamicImageLookaheadRequest: Equatable {
             plan.avatars, targetPixelSize: 96, maximumConcurrentLoads: conservative ? 1 : 3)
         _ = await (compactImages, covers, expandedImages, avatars)
     }
-    private func dynamicImagePrefetchPlan(
-        for items: [DynamicFeedItem], conservative: Bool, profile: DynamicCoverPrefetchProfile?
+    private nonisolated static func prefetchCoverAndAspectRatio(
+        for item: DynamicFeedItem,
+        isUniform: Bool,
+        videoCoverAspectRatio: VideoCoverAspectRatio
+    ) -> (rawURL: String, isDrawPhoto: Bool, ratio: CGFloat)? {
+        let pgc = item.pgc
+        let bodyImages = pgc?.bodyImages(from: item.imageItems) ?? item.imageItems.filter { $0.normalizedURL != nil }
+        let primaryImage = bodyImages.first ?? item.original?.imageItems.first(where: { $0.preferredDisplayURL != nil })
+        if let normalized = primaryImage?.preferredDisplayURL {
+            let ratio: CGFloat = {
+                if isUniform { return videoCoverAspectRatio.ratio }
+                if let size = primaryImage?.originalPixelSize, size.height > 0 {
+                    return min(max(size.width / size.height, 0.72), 1.42)
+                }
+                return 0.85
+            }()
+            return (normalized, true, ratio)
+        }
+        let videoCover = pgc == nil ? item.archive?.cover : nil
+        let paidCover = item.paidContent?.cover
+        let rawCovers: [String?] = [
+            videoCover, pgc?.cover, item.live?.cover, paidCover,
+            item.article?.cover ?? item.opusArticle?.cover,
+            item.original?.archive?.cover ?? item.original?.live?.cover
+                ?? item.original?.modules?.moduleDynamic?.major?.article?.cover,
+        ]
+        guard let cover = rawCovers.lazy.compactMap({ $0?.normalizedBiliURL() }).first(where: { !$0.isEmpty }) else {
+            return nil
+        }
+        let ratio: CGFloat = {
+            if isUniform { return videoCoverAspectRatio.ratio }
+            if videoCover != nil || pgc != nil || paidCover != nil { return videoCoverAspectRatio.ratio }
+            if item.live != nil { return 16.0 / 9.0 }
+            if item.article?.cover != nil || item.opusArticle?.cover != nil { return 1.33 }
+            if let original = item.original {
+                if original.archive?.cover != nil { return videoCoverAspectRatio.ratio }
+                if original.live?.cover != nil || original.modules?.moduleDynamic?.major?.article?.cover != nil {
+                    return 16.0 / 9.0
+                }
+            }
+            return videoCoverAspectRatio.ratio
+        }()
+        return (cover, false, ratio)
+    }
+    private nonisolated static func dynamicImagePrefetchPlan(
+        for items: [DynamicFeedItem], conservative: Bool, profile: DynamicCoverPrefetchProfile?,
+        defaultAspectRatio: VideoCoverAspectRatio
     ) -> (
         avatars: [RemoteImageSource], compact: [RemoteImageSource], expanded: [RemoteImageSource],
         coverGroups: [(targetPixelSize: Int, sources: [RemoteImageSource])]
@@ -425,24 +475,17 @@ private struct DynamicImageLookaheadRequest: Equatable {
         var seenURLs = Set<String>()
 
         if let profile, profile.layoutMode.usesMultiColumnFeed, profile.contentWidth > 0 {
-            let cardWidth = DynamicGridCardMetrics.cardWidth(
-                contentWidth: profile.contentWidth, columnCount: profile.columnCount)
+            let count = CGFloat(max(1, profile.columnCount))
+            let cardWidth = max(floor((profile.contentWidth - 12 * max(0, count - 1)) / count), 120)
             let isUniform = profile.layoutMode == .uniformGrid
             for item in items {
-                let display = DynamicFeedCardDisplayModel(item: item)
-                guard let coverSource = DynamicWaterfallLayoutPlanner.resolveCoverSource(
-                    for: item, display: display)
-                else { continue }
-                let ratio =
-                    isUniform
-                    ? profile.videoCoverAspectRatio.ratio
-                    : DynamicWaterfallLayoutPlanner.visualAspectRatio(
-                        for: item, display: display, videoCoverAspectRatio: profile.videoCoverAspectRatio)
-                guard let ratio, ratio > 0,
+                guard let resolved = prefetchCoverAndAspectRatio(
+                    for: item, isUniform: isUniform, videoCoverAspectRatio: profile.videoCoverAspectRatio),
+                    resolved.ratio > 0,
                     let request = DynamicWaterfallCoverThumbnailSizing.resolveCoverRequest(
-                        rawURLString: coverSource.rawURL, isDrawPhoto: coverSource.isDrawPhoto,
-                        cardWidth: cardWidth, mediaHeight: (cardWidth / ratio).rounded(),
-                        aspectRatio: ratio, displayScale: profile.displayScale),
+                        rawURLString: resolved.rawURL, isDrawPhoto: resolved.isDrawPhoto,
+                        cardWidth: cardWidth, mediaHeight: (cardWidth / resolved.ratio).rounded(),
+                        aspectRatio: resolved.ratio, displayScale: profile.displayScale),
                     seenURLs.insert(request.url.absoluteString).inserted
                 else { continue }
                 coverBuckets[request.targetPixelSize, default: []].append(
@@ -455,7 +498,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         let expandedSize = DynamicImageThumbnailSizing.targetPixelSize(
             usesExpandedImage: true, usesCompactImages: conservative)
         let listCoverWidth = max(profile?.contentWidth ?? 360, 200)
-        let listAspectRatio = profile?.videoCoverAspectRatio ?? libraryStore.videoCoverAspectRatio
+        let listAspectRatio = profile?.videoCoverAspectRatio ?? defaultAspectRatio
         let listDisplayScale = profile?.displayScale ?? 3
         let listCoverSize = CGSize(width: listCoverWidth, height: listCoverWidth * listAspectRatio.heightToWidthRatio)
         let listMaxSidePixelSize = String.biliThumbnailMaxPixelSide(
@@ -713,11 +756,17 @@ private struct DynamicImageLookaheadRequest: Equatable {
     @Published var items: [DynamicFeedItem] = [] {
         didSet {
             cells = cellStore.update(with: items)
+            var indexMap = [String: Int](minimumCapacity: items.count)
+            for (idx, item) in items.enumerated() where indexMap[item.id] == nil {
+                indexMap[item.id] = idx
+            }
+            itemIndexByID = indexMap
             itemsRevision &+= 1
         }
     }
     private(set) var cells: [DynamicFeedCellModel] = []
     private(set) var cellStore = DynamicFeedCellStore()
+    private var itemIndexByID: [String: Int] = [:]
     @Published private(set) var isRefreshing = false
     @Published var state: LoadingState = .idle
     @Published private(set) var itemsRevision = 0
@@ -866,7 +915,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         await task.value
     }
     func loadMoreIfNeeded(current item: DynamicFeedItem?) async {
-        guard let item, let index = items.lastIndex(where: { $0.id == item.id }), index >= max(0, items.count - 4)
+        guard let item, let index = itemIndexByID[item.id], index >= max(0, items.count - 4)
         else { return }
         await loadMore()
     }
@@ -923,14 +972,14 @@ private struct DynamicImageLookaheadRequest: Equatable {
         lifecycleCoordinator.scheduleImageLookahead(for: items, visibleIndex: visibleIndex)
     }
     func scheduleImageLookahead(visibleID: String) {
-        guard let index = items.firstIndex(where: { $0.id == visibleID }) else { return }
+        guard let index = itemIndexByID[visibleID] else { return }
         lifecycleCoordinator.scheduleImageLookahead(for: items, visibleIndex: index)
     }
     func beginPressedPreloadIfNeeded(for video: VideoItem) {
         lifecycleCoordinator.beginPressedPreloadIfNeeded(for: video)
     }
     func recordVisiblePlayback(_ item:DynamicFeedItem){
-        guard let index=items.firstIndex(where:{$0.id==item.id}) else{return}
+        guard let index = itemIndexByID[item.id] else { return }
         lifecycleCoordinator.recordVisiblePlayback(item,index:index)
     }
     func removeVisiblePlayback(_ item:DynamicFeedItem){lifecycleCoordinator.removeVisiblePlayback(item)}
@@ -938,13 +987,17 @@ private struct DynamicImageLookaheadRequest: Equatable {
         cachedInitialRefreshTask?.cancel()
         cachedInitialRefreshTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if requestRevision == self.loadRequestRevision {
+                    self.cachedInitialRefreshTask = nil
+                }
+            }
             do {
                 let refreshedItems = try await lifecycleCoordinator.refreshPage()
                 guard !Task.isCancelled, requestRevision == loadRequestRevision else { return }
                 items = refreshedItems
                 state = .loaded
             } catch is CancellationError { return } catch {}
-            if requestRevision == loadRequestRevision { cachedInitialRefreshTask = nil }
         }
     }
 }

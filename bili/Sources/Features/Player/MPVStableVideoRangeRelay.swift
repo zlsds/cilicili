@@ -23,9 +23,16 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     /// Preflight first-byte latency above this threshold is recorded as a slow startup
     /// so consistently slow CDN mirrors are demoted in route health without hardcoded hostnames.
     static let slowStartupPreflightMilliseconds = 250
-    /// Reduced hedge delay when the primary host has observed slow/degraded startup health
-    /// or is cold against an independent distinct-host backup candidate.
-    static let slowPrimaryHedgeDelayNanoseconds: UInt64 = 100_000_000
+    /// Tiered video startup hedge delays (aligned with audio startup hedging):
+    /// - Fast stable primary (<130ms, >=2 samples): 130ms (zero extra traffic for fast legs)
+    /// - Moderate or single-sample primary (130-179ms or 1 sample): 80ms
+    /// - Cold (0 samples) or medium (180-249ms) cross-vendor backup: 40ms
+    /// - Slow (>=250ms), degraded, or slow-avoided primary with distinct host backup: 0ms
+    static let fastStablePrimaryHedgeDelayNanoseconds: UInt64 = 130_000_000
+    static let moderatePrimaryHedgeDelayNanoseconds: UInt64 = 80_000_000
+    static let coldOrMediumCrossVendorHedgeDelayNanoseconds: UInt64 = 40_000_000
+    static let immediateSlowPrimaryHedgeDelayNanoseconds: UInt64 = 0
+    static let slowPrimaryHedgeDelayNanoseconds: UInt64 = 40_000_000
     static let slowPrimaryHedgeThresholdMilliseconds = 250
     /// Minimum remaining budget inside the fixed 2.5s startup deadline before attempting
     /// a single sequential backup anchor probe (leaves headroom for backup probe + listener bind).
@@ -1656,8 +1663,25 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
+    var isClosed: Bool {
+        stateLock.withLock { $0.isClosed }
+    }
+
     var telemetrySnapshot: TelemetrySnapshot {
         stateLock.withLock { $0.telemetry }
+    }
+
+    private func areAllApprovedURLsExpired(now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        guard !scope.approvedURLs.isEmpty else { return false }
+        var sawExpiration = false
+        for url in scope.approvedURLs {
+            guard let expiry = PlayURLMediaExpiration.expirationTimestamp(in: url.absoluteString), expiry.isFinite else {
+                return false
+            }
+            sawExpiration = true
+            if expiry > now { return false }
+        }
+        return sawExpiration
     }
 
     private static func emitLog(metricsID: String?, message: String) {
@@ -1689,6 +1713,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             slowStartup: (startupMilliseconds ?? 0) >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds,
             startupMilliseconds: startupMilliseconds,
             nativeVideoLegToFirstObservedBodyMilliseconds: succeeded ? leg.nativeVideoLegToFirstObservedBodyMilliseconds : nil)
+        if succeeded, isStartup, let startupMilliseconds {
+            MPVSlowStartupHostAvoidance.shared.recordVerifiedStartup(
+                host: leg.url.host, startupMilliseconds: startupMilliseconds, scope: leg.scope)
+        }
     }
 
     static func fallbackReasonCategory(for error: Error?) -> String {
@@ -2801,6 +2829,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         defer{offeredHandoff?.cancelUnused()}
 
         let approvedSet = Set(scope.approvedURLs)
+        if areAllApprovedURLsExpired() {
+            offeredHandoff?.cancelUnused(reason: 2)
+            return await sendError(403, reason: "Forbidden", to: connection)
+        }
         let structurallyEligibleURLs = scope.approvedURLs.filter { snapshot.3[$0] != currentEpoch }
         guard !structurallyEligibleURLs.isEmpty else {
             offeredHandoff?.cancelUnused(reason: 2)
@@ -2961,7 +2993,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let allStructurallyInvalid = stateLock.withLock { state in
                 scope.approvedURLs.allSatisfy { state.structurallyInvalidCandidateEpochs[$0] == liveEpoch }
             }
-            if allStructurallyInvalid {
+            if areAllApprovedURLsExpired() {
+                await sendError(403, reason: "Forbidden", to: connection)
+            } else if allStructurallyInvalid {
                 await sendError(409, reason: "Conflict", to: connection)
             } else {
                 await sendError(502, reason: "Bad Gateway", to: connection)
@@ -3430,7 +3464,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 trialSample?.emit(phase: "videoOpenRangeHandoff", fields: ["decision": 8, "claimed": 0])
             }
             do {
-                let trialResult = try await PendingTaskDeadline.value(within: UInt64(trialBudget * 1_000_000_000)) { () async -> (URL, MPVVideoOpenRangeHandoff)? in
+                let trialResult = try await PendingTaskDeadline.value(within: UInt64(trialBudget * 1_000_000_000)) { () async -> (URL, MPVVideoOpenRangeHandoff, Int)? in
                     @Sendable func prepareOpenRange(
                         _ url: URL,
                         isPrimary: Bool,
@@ -3503,7 +3537,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         guard let lease = await prepareOpenRange(
                             primaryURL, isPrimary: true, probeTransport: primaryProbeTransport, failure: trialFailure)
                         else { return nil }
-                        return (primaryURL, lease)
+                        return (primaryURL, lease, 0)
                     }
                     let hedgeGate = MPVOpenRangeHedgeGate()
                     let hedgeDelayNanoseconds = Self.startupHedgeDelayNanoseconds(
@@ -3520,7 +3554,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         }
                         group.addTask {
                             let startReason = await hedgeGate.waitForBackupWithReason {
-                                try await Task.sleep(nanoseconds: hedgeDelayNanoseconds)
+                                if hedgeDelayNanoseconds > 0 {
+                                    try await Task.sleep(nanoseconds: hedgeDelayNanoseconds)
+                                }
                             }
                             guard startReason.shouldStartBackup else {
                                 hedgeTelemetryLock.withLock { h in
@@ -3582,10 +3618,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                                 candidate.1.cancelUnused()
                             }
                         }
-                        return winner
+                        return winner.map { ($0.0, $0.1, hedgeDelayMs) }
                     }
                 }
-                if let trialResult, let (winURL, lease) = trialResult {
+                if let trialResult, let (winURL, lease, resolvedHedgeDelayMs) = trialResult {
                     let published=stateLock.withLock {state ->Bool in
                         guard !state.isClosed,state.videoStartupHandoffState == .available,state.telemetry.getCount==0 else{return false}
                         return videoHandoff.withLock {pending ->Bool in
@@ -3605,6 +3641,28 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         let healthStartupMs = max(0, (winningLeg.bodyMs ?? elapsed) - (winningLeg.startedMs ?? 0))
                         if winURL != primaryURL {
                             trialSample?.emit(phase:"videoOpenRangeHandoff",fields:["decision":0,"claimed":0,"hedgedBackup":1])
+                            let primaryStarted = finalHedge.openRangePrimary.startedMs != nil
+                            let primaryElapsedMs = Double(max(0, elapsed - (finalHedge.openRangePrimary.startedMs ?? 0)))
+                            let liveScope = PlaybackCDNRouteHealthScope.current()
+                            if (!isSpeculativeProgressiveRelay || speculativeProgressiveLease?.isPromoted == true),
+                               !liveScope.isUnknown,
+                               NetworkPathSnapshot.shared.networkUnavailable != true,
+                               PlaybackCDNStartupEvidencePolicy.shouldRecordHedgeCancellation(
+                                started: primaryStarted,
+                                cancelled: true,
+                                cancelledByHedge: true,
+                                isStartupCritical: true,
+                                elapsedMilliseconds: primaryElapsedMs,
+                                hedgeDelayMilliseconds: Double(resolvedHedgeDelayMs)
+                               )
+                            {
+                                let censoredSlowMs = max(Int(primaryElapsedMs.rounded()), 260)
+                                PlaybackCDNRouteHealthStore.shared.record(
+                                    url: primaryURL, scope: liveScope,
+                                    succeeded: true, isStartup: true, slowStartup: true,
+                                    startupMilliseconds: censoredSlowMs)
+                                MPVSlowStartupHostAvoidance.shared.recordHedgeLoss(host: primaryURL.host, scope: liveScope)
+                            }
                         }
                         let winningTransport = winURL == primaryURL ? primaryProbeTransport : backupProbeTransport
                         if let leg = winningTransport.probeLeg(url: winURL, requiresDelivery: false) {
@@ -3961,7 +4019,24 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             isAutomaticSelection: isAutomaticSelection, accepts: accepts)
     }
 
-    /// Skip attempted URLs and prefer untried healthy hosts on the current path.
+    /// Read-only CDN vendor family classification for backup/hedge diversity (never rewrites URLs).
+    enum CDNVendorFamily: String, Hashable, Sendable {
+        case ali, cos, hw, bd, estgoss, regional, other
+
+        static func classify(host rawHost: String?) -> CDNVendorFamily {
+            guard let host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !host.isEmpty else { return .other }
+            if host.hasPrefix("cn-") || host.hasPrefix("ec-") { return .regional }
+            if host.contains("estgoss") { return .estgoss }
+            if host.contains("mirrorali") { return .ali }
+            if host.contains("mirrorcos") || host.contains("estgcos") || host.contains("tf-all-tx") { return .cos }
+            if host.contains("mirrorhw") || host.contains("estghw") || host.contains("mirror08") || host.contains("tf-all-hw") { return .hw }
+            if host.contains("mirrorbd") { return .bd }
+            return .other
+        }
+    }
+
+    /// Skip attempted URLs and prefer untried cross-vendor healthy hosts on the current path.
     static func nextSequentialBackupURL(
         primaryURL: URL,
         approvedURLs: [URL],
@@ -3976,27 +4051,37 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         guard candidates.count > 1 else { return candidates.first }
         let primaryHost = primaryURL.host?.lowercased()
+        let primaryFamily = CDNVendorFamily.classify(host: primaryHost)
         let attemptedHosts = Set(attemptedURLs.compactMap { $0.host?.lowercased() })
         let health = healthByHost ?? PlaybackCDNRouteHealthStore.shared.currentRangeHealth(
             hosts: Set(candidates.compactMap { $0.host?.lowercased() }))
+        let slowAvoidedHosts = healthByHost == nil ? MPVSlowStartupHostAvoidance.shared.avoidedHosts() : []
 
         func rank(_ url: URL) -> (Int, Int, Int) {
             let host = url.host?.lowercased() ?? ""
+            let family = CDNVendorFamily.classify(host: host)
             let summary = health[host]
+            let isDifferentVendor = family != primaryFamily
             let tier: Int
-            if host == primaryHost { tier = 4 }
-            else if attemptedHosts.contains(host) { tier = 3 }
-            else if summary?.isDegraded == true { tier = 2 }
-            else { tier = summary?.hasHealthyRangeEvidence == true ? 0 : 1 }
-            return (tier, summary?.averageStartupMilliseconds ?? Int.max,
+            if host == primaryHost { tier = 6 }
+            else if attemptedHosts.contains(host) { tier = 5 }
+            else if summary?.isDegraded == true || slowAvoidedHosts.contains(host) { tier = 4 }
+            else if summary?.hasHealthyRangeEvidence == true {
+                tier = isDifferentVendor ? 0 : 1
+            } else {
+                tier = isDifferentVendor ? 2 : 3
+            }
+            return (tier, summary?.effectiveStartupMilliseconds ?? Int.max,
                     summary?.medianRecentNativeRangeBodyMilliseconds ?? Int.max)
         }
         return candidates.min { rank($0) < rank($1) }
     }
 
-    /// Tighten the startup hedge delay to 100ms when the primary host has observed slow/degraded
-    /// startup health (`avg >= 250ms` or `isDegraded`), or is cold (`trustedSamples == 0`) with
-    /// an independent distinct-host backup candidate.
+    /// Tiered video startup hedge delay:
+    /// - Fast stable primary (<130ms, >=2 samples): 130ms
+    /// - Moderate (130-179ms) or single-sample primary: 80ms
+    /// - Cold (0 samples) or medium (180-249ms) cross-vendor backup: 40ms (same-vendor distinct host: 80ms)
+    /// - Slow (>=250ms), degraded, or slow-avoided primary with distinct host backup: 0ms
     static func startupHedgeDelayNanoseconds(
         primaryURL: URL,
         backupURL: URL,
@@ -4006,18 +4091,37 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let primaryHost = primaryURL.host?.lowercased()
         let backupHost = backupURL.host?.lowercased()
         guard let primaryHost, let backupHost, primaryURL != backupURL else {
-            return MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds
+            return MPVStableVideoRangeRelayPolicy.fastStablePrimaryHedgeDelayNanoseconds
         }
         let summary = healthSummary?(primaryHost, scope)
             ?? PlaybackCDNRouteHealthStore.shared.summary(host: primaryHost, scope: scope)
-        let isSlowOrDegradedPrimary = summary.isDegraded
-            || (summary.averageStartupMilliseconds.map {
-                $0 >= MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeThresholdMilliseconds
-            } ?? false)
-        let isColdPrimaryWithDistinctBackup = summary.trustedSamples == 0 && backupHost != primaryHost
-        return (isSlowOrDegradedPrimary || isColdPrimaryWithDistinctBackup)
-            ? MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds
-            : MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds
+        let effectiveMs = summary.effectiveStartupMilliseconds
+        let isSlowAvoided = healthSummary == nil
+            && MPVSlowStartupHostAvoidance.shared.isAvoided(host: primaryHost, scope: scope)
+        let isDistinctHost = backupHost != primaryHost
+        let isDifferentVendor = CDNVendorFamily.classify(host: primaryHost) != CDNVendorFamily.classify(host: backupHost)
+
+        let isTier3SlowOrDegraded = summary.isDegraded
+            || isSlowAvoided
+            || (effectiveMs.map { $0 >= MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeThresholdMilliseconds } ?? false)
+        if isTier3SlowOrDegraded && isDistinctHost {
+            return MPVStableVideoRangeRelayPolicy.immediateSlowPrimaryHedgeDelayNanoseconds
+        }
+        let isColdOrMedium = summary.trustedSamples == 0
+            || (effectiveMs.map { $0 >= 180 } ?? false)
+        if isColdOrMedium {
+            if isDifferentVendor {
+                return MPVStableVideoRangeRelayPolicy.coldOrMediumCrossVendorHedgeDelayNanoseconds
+            }
+            if isDistinctHost {
+                return MPVStableVideoRangeRelayPolicy.moderatePrimaryHedgeDelayNanoseconds
+            }
+            return MPVStableVideoRangeRelayPolicy.fastStablePrimaryHedgeDelayNanoseconds
+        }
+        if summary.trustedSamples >= 2, (effectiveMs ?? 999) < 130, summary.recentFailures == 0 {
+            return MPVStableVideoRangeRelayPolicy.fastStablePrimaryHedgeDelayNanoseconds
+        }
+        return MPVStableVideoRangeRelayPolicy.moderatePrimaryHedgeDelayNanoseconds
     }
 
     static func canProbeBackupAfterPrimaryFailure(

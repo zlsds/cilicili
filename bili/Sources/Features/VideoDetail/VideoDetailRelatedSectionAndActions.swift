@@ -108,7 +108,7 @@ struct VideoDetailRelatedRenderSnapshot: Equatable {
     var sourceBVID = ""
     var related: [VideoItem] = [] {
         didSet {
-            relatedItems = related.map(VideoDetailRelatedDisplayItem.init(video:))
+            relatedItems = Self.makeDisplayItems(for: related, reusing: relatedItems)
             relatedSignature = VideoDetailRelatedListSignature(related)
         }
     }
@@ -121,16 +121,41 @@ struct VideoDetailRelatedRenderSnapshot: Equatable {
     init() {}
     init(
         sourceBVID: String = "", related: [VideoItem], state: LoadingState, lastLoadTimedOut: Bool,
-        hasMore: Bool = false, isExhausted: Bool = false
+        hasMore: Bool = false, isExhausted: Bool = false,
+        reusingItems existingItems: [VideoDetailRelatedDisplayItem] = []
     ) {
         self.sourceBVID = sourceBVID
         self.related = related
-        relatedItems = related.map(VideoDetailRelatedDisplayItem.init(video:))
+        relatedItems = Self.makeDisplayItems(for: related, reusing: existingItems)
         relatedSignature = VideoDetailRelatedListSignature(related)
         self.state = state
         self.lastLoadTimedOut = lastLoadTimedOut
         self.hasMore = hasMore
         self.isExhausted = isExhausted
+    }
+    private static func makeDisplayItems(
+        for next: [VideoItem], reusing existing: [VideoDetailRelatedDisplayItem]
+    ) -> [VideoDetailRelatedDisplayItem] {
+        guard !next.isEmpty else { return [] }
+        if !existing.isEmpty, existing.count <= next.count {
+            var prefixMatches = true
+            for index in 0..<existing.count {
+                if existing[index].video != next[index] {
+                    prefixMatches = false
+                    break
+                }
+            }
+            if prefixMatches {
+                if existing.count == next.count { return existing }
+                var combined = existing
+                combined.reserveCapacity(next.count)
+                for video in next.dropFirst(existing.count) {
+                    combined.append(VideoDetailRelatedDisplayItem(video: video))
+                }
+                return combined
+            }
+        }
+        return next.map(VideoDetailRelatedDisplayItem.init(video:))
     }
     var changeSignature: VideoDetailRelatedRenderChangeSignature {
         VideoDetailRelatedRenderChangeSignature(
@@ -153,10 +178,11 @@ struct VideoDetailRelatedRenderSnapshot: Equatable {
         sourceBVID: String = "", related: [VideoItem], state: LoadingState, lastLoadTimedOut: Bool,
         hasMore: Bool = false, isExhausted: Bool = false
     ) {
+        let currentItems = (deferredSnapshot.pendingOrNil ?? snapshot).relatedItems
         setSnapshot(
             VideoDetailRelatedRenderSnapshot(
                 sourceBVID: sourceBVID, related: related, state: state, lastLoadTimedOut: lastLoadTimedOut,
-                hasMore: hasMore, isExhausted: isExhausted))
+                hasMore: hasMore, isExhausted: isExhausted, reusingItems: currentItems))
     }
     func updateRelated(_ related: [VideoItem]) { updateSnapshot { $0.related = related } }
     func updateState(_ state: LoadingState) { updateSnapshot { $0.state = state } }
@@ -217,12 +243,16 @@ nonisolated enum VideoDetailRelatedSelectionPolicy {
         let ruleFiltered = VideoRecommendationFilter.filtered(
             deduplicated, configuration: filterConfiguration, context: .related)
         guard !watchedBVIDs.isEmpty else { return ruleFiltered }
+        let normalizedWatched = Set(watchedBVIDs.map { raw -> String in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return trimmed.hasPrefix("bvid:") ? String(trimmed.dropFirst(5)) : trimmed
+        })
         var unwatched: [VideoItem] = []
         var watched: [VideoItem] = []
         unwatched.reserveCapacity(ruleFiltered.count)
         for video in ruleFiltered {
-            let bvid = video.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
-            if watchedBVIDs.contains(bvid) { watched.append(video) } else { unwatched.append(video) }
+            let bvid = video.bvid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalizedWatched.contains(bvid) { watched.append(video) } else { unwatched.append(video) }
         }
         if !unwatched.isEmpty { return unwatched }
         return watched
@@ -1029,12 +1059,16 @@ extension VideoDetailViewModel {
     }
 
     func loadMoreRelatedIfNeeded() {
+        let previousCount = related.count
         guard !detail.isPGCEpisode, !isPlaybackInvalidatedForNavigation,
             relatedPaginationEngine.currentBVID == detail.bvid.trimmingCharacters(in: .whitespacesAndNewlines),
             relatedPaginationEngine.loadNextBatch() > 0
         else { return }
         related = relatedPaginationEngine.displayed
         syncRelatedRenderStore()
+        if related.count > previousCount {
+            prefetchRelatedArtwork(Array(related.dropFirst(previousCount)))
+        }
     }
     func loadRelated(forceRefresh: Bool = false) async {
         guard !relatedState.isLoading else { return }
@@ -1062,7 +1096,7 @@ extension VideoDetailViewModel {
             }
         }
         prepareRelatedNetworkLoad()
-        defer { if related.isEmpty, relatedState.isLoading { relatedState = .idle } }
+        defer { if detail.bvid == bvid, related.isEmpty, relatedState.isLoading { relatedState = .idle } }
         do {
             let videos = try await fetchRelatedWithTimeout(
                 bvid: bvid, timeout: timeout, forceRefresh: effectiveForceRefresh)

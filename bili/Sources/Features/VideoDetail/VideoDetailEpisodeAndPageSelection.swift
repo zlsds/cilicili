@@ -178,6 +178,24 @@ struct VideoDetailCompactSelectionItem: Identifiable, Equatable {
         self.sectionID = sectionID
         self.watchedProgress = watchedProgress
     }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id
+            && lhs.displayTitle == rhs.displayTitle
+            && lhs.numberLabel == rhs.numberLabel
+            && lhs.durationText == rhs.durationText
+            && lhs.badgeText == rhs.badgeText
+            && lhs.coverURLString == rhs.coverURLString
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isSelectable == rhs.isSelectable
+            && lhs.sectionID == rhs.sectionID
+            && lhs.watchedProgress == rhs.watchedProgress
+            && lhs.selectVideo?.bvid == rhs.selectVideo?.bvid
+            && lhs.selectVideo?.cid == rhs.selectVideo?.cid
+            && lhs.selectVideo?.aid == rhs.selectVideo?.aid
+            && lhs.selectVideo?.pgcEpisodeID == rhs.selectVideo?.pgcEpisodeID
+            && lhs.selectVideo?.title == rhs.selectVideo?.title
+    }
 }
 
 extension VideoDetailCompactSelectionItem {
@@ -469,20 +487,20 @@ struct VideoDetailCompactSelectionSheet: View {
     @State private var locateTriggerToken = 0
     @State private var highlightedItemID: Int?
     @State private var sheetWidth: CGFloat = 0
-    private var displayedItems: [VideoDetailCompactSelectionItem] {
+    private func resolvedDisplayedItems() -> [VideoDetailCompactSelectionItem] {
         VideoDetailSelectionPresentationPolicy.filterAndOrder(
             items: items,
             sectionID: selectedSectionID,
             query: searchQuery,
             isReverseOrder: isReverseOrder)
     }
-    private var usesTwoColumnGrid: Bool {
+    private func usesTwoColumnGrid(for itemCount: Int) -> Bool {
         PlayerChapterEpisodeSheetPlacementPolicy.usesTwoColumnGrid(
             sheetWidth: sheetWidth,
             isSplitPlayerSelectionSheet: isSplitPlayerSelectionSheet,
             isSplitPlayerTwoColumnGridEnabled: isSplitPlayerTwoColumnGridEnabled,
             isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
-            itemCount: displayedItems.count)
+            itemCount: itemCount)
     }
     private var showsTopBarSearch: Bool {
         VideoDetailSelectionPresentationPolicy.showsInlineSearch(itemCount: items.count)
@@ -593,9 +611,12 @@ struct VideoDetailCompactSelectionSheet: View {
         .accessibilityIdentifier("video.detail.pageSheet.section.\(id ?? "all")")
     }
     private var selectionScrollView: some View {
-        ScrollViewReader { scrollProxy in
+        let currentItems = resolvedDisplayedItems()
+        let usesTwoColumn = usesTwoColumnGrid(for: currentItems.count)
+        let lastItemID = currentItems.last?.id
+        return ScrollViewReader { scrollProxy in
             ScrollView {
-                if displayedItems.isEmpty {
+                if currentItems.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "magnifyingglass")
                             .font(.title3.weight(.semibold))
@@ -616,13 +637,13 @@ struct VideoDetailCompactSelectionSheet: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 40)
-                } else if usesTwoColumnGrid {
+                } else if usesTwoColumn {
                     let columns = [
                         GridItem(.flexible(minimum: 140), spacing: 8, alignment: .top),
                         GridItem(.flexible(minimum: 140), spacing: 8, alignment: .top),
                     ]
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-                        ForEach(displayedItems) { item in
+                        ForEach(currentItems) { item in
                             splitSelectionGridCard(item)
                                 .id(item.id)
                         }
@@ -632,10 +653,10 @@ struct VideoDetailCompactSelectionSheet: View {
                     .padding(.bottom, 14)
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(displayedItems.enumerated()), id: \.element.id) { index, item in
+                        ForEach(currentItems) { item in
                             selectionRow(item)
                                 .id(item.id)
-                            if index < displayedItems.count - 1 { Divider() }
+                            if item.id != lastItemID { Divider() }
                         }
                     }
                     .padding(.horizontal, isSplitPlayerSelectionSheet ? 12 : 14)
@@ -645,27 +666,37 @@ struct VideoDetailCompactSelectionSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onAppear {
-                scrollToSelectedItemIfNeeded(using: scrollProxy, animated: false, onlyWhenBeyondInitialFold: true)
+                scrollToSelectedItemIfNeeded(
+                    in: currentItems, usesTwoColumn: usesTwoColumn, using: scrollProxy, animated: false,
+                    onlyWhenBeyondInitialFold: true)
             }
             .onChange(of: isReverseOrder) { _, _ in
-                scrollToSelectedItemIfNeeded(using: scrollProxy, animated: true, onlyWhenBeyondInitialFold: false)
+                let latest = resolvedDisplayedItems()
+                scrollToSelectedItemIfNeeded(
+                    in: latest, usesTwoColumn: usesTwoColumnGrid(for: latest.count), using: scrollProxy, animated: true,
+                    onlyWhenBeyondInitialFold: false)
             }
             .onChange(of: locateTriggerToken) { _, _ in
-                scrollToSelectedItemIfNeeded(using: scrollProxy, animated: true, onlyWhenBeyondInitialFold: false)
+                let latest = resolvedDisplayedItems()
+                scrollToSelectedItemIfNeeded(
+                    in: latest, usesTwoColumn: usesTwoColumnGrid(for: latest.count), using: scrollProxy, animated: true,
+                    onlyWhenBeyondInitialFold: false)
             }
         }
     }
     private func scrollToSelectedItemIfNeeded(
+        in currentItems: [VideoDetailCompactSelectionItem],
+        usesTwoColumn: Bool,
         using scrollProxy: ScrollViewProxy,
         animated: Bool,
         onlyWhenBeyondInitialFold: Bool
     ) {
-        guard let selectedIndex = displayedItems.firstIndex(where: \.isSelected) else { return }
-        let initialFoldCount = usesTwoColumnGrid ? 4 : 2
+        guard let selectedIndex = currentItems.firstIndex(where: \.isSelected) else { return }
+        let initialFoldCount = usesTwoColumn ? 4 : 2
         if onlyWhenBeyondInitialFold && selectedIndex < initialFoldCount {
             return
         }
-        let targetID = displayedItems[selectedIndex].id
+        let targetID = currentItems[selectedIndex].id
         DispatchQueue.main.async {
             if animated && !reduceMotion {
                 withAnimation(.smooth(duration: 0.2)) {
@@ -874,13 +905,12 @@ struct VideoDetailCompactSelectionSheet: View {
             case .unwatched:
                 EmptyView()
             case .inProgress(let ratio):
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Color.black.opacity(0.35))
-                        Rectangle()
-                            .fill(appTintColor)
-                            .frame(width: max(4, geo.size.width * CGFloat(ratio)))
-                    }
+                let clampedRatio = max(0.04, min(1, CGFloat(ratio.isFinite ? ratio : 0)))
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Color.black.opacity(0.35))
+                    Rectangle()
+                        .fill(appTintColor)
+                        .scaleEffect(x: clampedRatio, y: 1, anchor: .leading)
                 }
                 .frame(height: 3)
             case .completed:
@@ -1261,7 +1291,7 @@ struct VideoDetailPgcSeasonInfoBlock: View {
     private var episodeCount: Int { season.selectableEpisodes.count }
     private var descriptionText: String? { normalizedText(season.evaluate) }
     private var subtitleText: String? { normalizedText(season.subtitle) }
-    private var effectiveIsDescriptionExpanded: Bool { defaultExpanded || isDescriptionExpanded }
+    private var effectiveIsDescriptionExpanded: Bool { isDescriptionExpanded }
     private var needsDescriptionExpansion: Bool {
         guard let descriptionText else { return false }
         return descriptionText.count > 88 || descriptionText.contains("\n")
@@ -1292,7 +1322,7 @@ struct VideoDetailPgcSeasonInfoBlock: View {
                             maxWidth: .infinity, alignment: .leading
                         ).background(
                             VideoDetailTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    if needsDescriptionExpansion && !defaultExpanded {
+                    if needsDescriptionExpansion {
                         Button {
                             Haptics.light()
                             if reduceMotion {
@@ -1483,10 +1513,11 @@ extension VideoDetailViewModel {
         cancelBufferingCDNRefreshTask()
         finishPlaybackStartupWaiters(with: nil)
         stopAndClearStablePlayer()
+        initialLoadTask?.cancel()
+        initialLoadTask = nil
+        cancelReferenceLiveCDNProbe()
         playbackFallbackMessage = nil
         cancelPlayVariantSwitchTask()
-        cancelCommentsLoadingTask()
-        clearCommentThreadLoads()
         cancelStartupPlayURLTask()
         cancelHLSRenditionPrebuildTask()
         cancelSponsorBlockTask()
@@ -1496,6 +1527,7 @@ extension VideoDetailViewModel {
         sponsorBlockLocalSubtitleCues = []
         sponsorBlockSubtitleCueCID = nil
         sponsorBlockIdentity = nil
+        playURLLoadGeneration &+= 1
         playURLState = .idle
     }
     func clearManualPlayVariantSelection() {
@@ -1512,7 +1544,7 @@ extension VideoDetailViewModel {
         guard !isPlaybackTerminatedForNavigation, video.isPGCEpisode,
             video.bvid != detail.bvid || video.cid != selectedCID
         else { return }
-        switchEpisodeContent(to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: false)
+        switchEpisodeContent(to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: true)
     }
     func selectUgcSeasonEpisode(_ video: VideoItem, startsFromBeginning: Bool = false) {
         if isMacReferenceRoute{
@@ -1523,14 +1555,26 @@ extension VideoDetailViewModel {
         }
         guard !isPlaybackTerminatedForNavigation, video.bvid != detail.bvid else { return }
         switchEpisodeContent(
-            to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: startsFromBeginning)
-        if !startsFromBeginning {
-            scheduleRelatedLoadIfNeeded()
-        }
+            to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: true)
+        hasResolvedDetailMetadata = false
+        syncDescriptionRenderStore()
         let switchedBVID = video.bvid
-        Task(priority: .userInitiated) { [weak self] in
-            guard let self, self.detail.bvid == switchedBVID else { return }
+        let token = UUID()
+        detailLoadingToken = token
+        detailLoadingTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.detailLoadingToken == token {
+                    self.detailLoadingTask = nil
+                    self.detailLoadingToken = nil
+                }
+            }
+            guard !Task.isCancelled, self.detail.bvid == switchedBVID else { return }
             await self.refreshDetailMetadata()
+            if !Task.isCancelled, self.detail.bvid == switchedBVID {
+                self.hasResolvedDetailMetadata = true
+                self.syncDescriptionRenderStore()
+            }
         }
     }
     func applySwitchedVideoContent(
@@ -1586,6 +1630,8 @@ extension VideoDetailViewModel {
         }
     }
     func resetInlineStateForContentSwitch() {
+        cancelCommentsLoadingTask()
+        clearCommentThreadLoads()
         comments = []
         commentCursor = ""
         commentsEnd = false
@@ -1607,6 +1653,12 @@ extension VideoDetailViewModel {
         lastRelatedLoadTimedOut = false
         interactionState = VideoInteractionState()
         interactionMessage = nil
+        isMutatingLike = false
+        isMutatingCoin = false
+        isMutatingFavorite = false
+        isMutatingFollow = false
+        isMutatingInteraction = false
+        interactionMutationRevision += 1
         favoriteFolders = []
         favoriteFolderState = .idle
         pendingFavoriteFolderConfirmation = nil

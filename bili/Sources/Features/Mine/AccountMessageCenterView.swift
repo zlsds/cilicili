@@ -54,6 +54,7 @@ struct AccountMessageCenterView: View {
     @ObservedObject var viewModel: AccountMessageCenterViewModel
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.isRootTabContent) private var isRootTabContent
+    @Environment(\.isEmbeddedMineRoot) private var isEmbeddedMineRoot
     @StateObject private var titleState = FeedChromeTitleState()
     @State private var showsDiagnostics = false
     @State private var confirmationToastMessage: String?
@@ -87,8 +88,8 @@ struct AccountMessageCenterView: View {
             } else {
                 Section { LibraryEmptyRow(title: "登录后可查看账号消息", systemImage: "person.crop.circle") }
             }
-        }.navigationTitle(isRootTabContent ? "" : "通知").toolbarTitleDisplayMode(.inline)
-            .contentMargins(.top, isRootTabContent ? 0 : nil, for: .scrollContent)
+        }.navigationTitle((isRootTabContent || isEmbeddedMineRoot) ? "" : "通知").toolbarTitleDisplayMode(.inline)
+            .contentMargins(.top, (isRootTabContent || isEmbeddedMineRoot) ? 0 : nil, for: .scrollContent)
             .standardPageHorizontalContentMargins().formScrollsToTopOnRootTabReselection()
             .onScrollGeometryChange(for: AccountMessageTitleScrollSample.self) { geometry in
                 AccountMessageTitleScrollSample(
@@ -104,7 +105,7 @@ struct AccountMessageCenterView: View {
             .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: !isRootTabContent)
             .rootFloatingFeedTitle(
                 AppTab.messages.title, state: titleState, accessibilityID: "messages.feed.title",
-                isEnabled: isRootTabContent
+                isEnabled: isRootTabContent, alignsToReadableMaxWidth: AdaptiveLayoutPolicy.formListMaxWidth
             ).toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {

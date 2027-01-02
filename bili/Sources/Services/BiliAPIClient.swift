@@ -138,6 +138,7 @@ actor BiliAPIClientState {
         if policy == .riskControl {
             if let task = wbiKeysTask, wbiFetchHandlesRiskControl { return task }
             guard shouldForceWBIRefreshAfterRiskControl(epoch: epoch, now: now) else { throw denial }
+            clearWBIKeysFetchTask()
             clearWBIKeys()
             wbiFetchHandlesRiskControl = true
         }
@@ -517,6 +518,7 @@ nonisolated extension BiliAPIClient {
     }
     func resetPlaybackAuthorizationState() async {
         await state.clearAllPlayURLFailuresAndTasks()
+        await state.clearWBIKeys()
         await ResourceCacheCenter.clearAPI()
         await riskControl.advanceSessionEpoch()
     }

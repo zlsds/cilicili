@@ -631,28 +631,6 @@ struct DynamicFeedFooter: View {
     }
 }
 
-struct DynamicFeedSkeletonScrollContent: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
-    var layoutMode: DynamicFeedLayoutMode = LibraryStore.defaultDynamicFeedLayoutMode
-    var body: some View {
-        GeometryReader { proxy in
-            let viewportSize = AdaptiveLayoutPolicy.gridViewportSize(for: proxy)
-            let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
-            let metrics = DynamicFeedLayoutGeometry.resolve(
-                containerSize: viewportSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode,
-                padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
-            ScrollView {
-                DynamicFeedSkeletonContent(
-                    layoutMode: layoutMode, contentWidth: metrics.contentWidth, columnCount: metrics.columnCount
-                ).adaptiveCenteredFeedContainer(
-                    maxWidth: nil, fixedWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
-                    trailingChromeClearance: trailingChromeClearance)
-            }.nativeTopScrollEdgeEffect().duoCoverFullWidthContainer()
-        }
-    }
-}
-
 struct DynamicFeedSkeletonContent: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio

@@ -165,17 +165,33 @@ struct MineSettingsMenuPicker<SelectionValue: Hashable, Content: View>: View {
     }
 }
 
+private struct MineSettingsFormChromeModifier: ViewModifier {
+    @Environment(\.isEmbeddedMineRoot) private var isEmbeddedMineRoot
+    let title: String?
+    let tint: Color
+    func body(content: Content) -> some View {
+        Group {
+            if let title, !isEmbeddedMineRoot {
+                content.navigationTitle(title)
+            } else if isEmbeddedMineRoot {
+                content.navigationTitle("")
+            } else {
+                content
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .tint(tint)
+        .formStyle(.grouped)
+        .contentMargins(.top, isEmbeddedMineRoot ? 0 : nil, for: .scrollContent)
+        .standardPageHorizontalContentMargins()
+        .oledPureBlackBackground(fallback: Color(.systemGroupedBackground))
+        .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
+    }
+}
+
 extension View {
     func mineSettingsFormChrome(title: String? = nil, tint: Color) -> some View {
-        Group {
-            if let title {
-                self.navigationTitle(title)
-            } else {
-                self
-            }
-        }.navigationBarTitleDisplayMode(.inline).tint(tint).formStyle(.grouped).standardPageHorizontalContentMargins()
-            .oledPureBlackBackground(fallback: Color(.systemGroupedBackground))
-            .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
+        modifier(MineSettingsFormChromeModifier(title: title, tint: tint))
     }
 }
 

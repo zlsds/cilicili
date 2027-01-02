@@ -119,7 +119,13 @@ struct SearchListView: View {
     var onDismissKeyboard: (() -> Void)? = nil
     var onFocusSearch: (() -> Void)? = nil
     @State private var scrollPosition = ScrollPosition()
-    @State private var containerSize: CGSize = .zero
+    @State private var containerSize: CGSize = {
+        guard UIDevice.current.userInterfaceIdiom == .pad,
+              let size = UIApplication.shared.playbackDetailForegroundKeyWindow?.bounds.size,
+              size.width > 0, size.height > 0
+        else { return .zero }
+        return size
+    }()
     @State private var trailingChromeClearance: CGFloat = 0
     @State private var isConfirmingClearHistory = false
     @State private var actionNotice: SearchActionFeedbackNotice?
@@ -156,15 +162,24 @@ struct SearchListView: View {
             baseColumnCount: base, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
     }
     private var discoveryColumns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 10), count: max(discoveryColumnCount, 1))
+        Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: max(discoveryColumnCount, 1))
     }
     private var resultColumns: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 12), count: max(resultColumnCount, 1))
+        Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: max(resultColumnCount, 1))
+    }
+    private var usesEdgeToEdgeScopeBar: Bool {
+        containerSize.width <= 0
+            || containerSize.width <= AdaptiveLayoutPolicy.searchResultsMaxWidth + horizontalInset * 2
     }
     var body: some View {
+        let needsTopBreathing =
+            viewModel.showsSuggestions || (viewModel.showsDiscovery && viewModel.searchHistory.isEmpty)
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if !viewModel.showsDiscovery { scopeBar.padding(.horizontal, -horizontalInset) }
+                if !viewModel.showsDiscovery {
+                    scopeBar(usesEdgeToEdge: usesEdgeToEdgeScopeBar)
+                        .padding(.horizontal, usesEdgeToEdgeScopeBar ? -horizontalInset : 0)
+                }
                 if viewModel.showsDiscovery {
                     discoveryContent
                 } else if viewModel.results.isEmpty && viewModel.state.isLoading {
@@ -177,7 +192,9 @@ struct SearchListView: View {
                 } else {
                     resultsContent
                 }
-            }.adaptiveCenteredFeedContainer(
+            }
+            .padding(.top, needsTopBreathing ? 8 : 0)
+            .adaptiveCenteredFeedContainer(
                 maxWidth: AdaptiveLayoutPolicy.searchResultsMaxWidth, horizontalInset: horizontalInset,
                 trailingChromeClearance: trailingChromeClearance
             ).padding(.bottom, 18)
@@ -227,7 +244,7 @@ struct SearchListView: View {
             actionNotice = SearchActionFeedbackNotice(isSuccess: isSuccess, message: message)
         }
     }
-    private var scopeBar: some View {
+    private func scopeBar(usesEdgeToEdge: Bool) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(SearchScope.allCases) { scope in
@@ -254,7 +271,7 @@ struct SearchListView: View {
                     ).accessibilityAddTraits(selected ? [.isSelected] : []).accessibilityIdentifier(
                         "search.scope.\(scope.rawValue)")
                 }
-            }.padding(.horizontal, horizontalInset)
+            }.padding(.horizontal, usesEdgeToEdge ? horizontalInset : 0)
         }.padding(.vertical, 8).background(Color(.systemGroupedBackground))
     }
     private func resetScrollPosition() {
@@ -328,7 +345,7 @@ struct SearchListView: View {
                                                 SearchPresentationPolicy.isTopHotSearchRank(rank)
                                                     ? appTintColor : Color(.tertiaryLabel)
                                             )
-                                            .frame(minWidth: 16, alignment: .center)
+                                            .frame(width: 20, alignment: .trailing)
                                             .accessibilityHidden(true)
                                     }
                                     Text(item.showName ?? item.keyword).font(.subheadline.weight(.medium))
@@ -337,7 +354,7 @@ struct SearchListView: View {
                                     Spacer(minLength: 0)
                                 }.padding(.horizontal, 12).padding(.vertical, 8).frame(
                                     maxWidth: .infinity, minHeight: SearchPresentationPolicy.minimumChipHeight,
-                                    alignment: .leading
+                                    maxHeight: .infinity, alignment: .leading
                                 ).background(Color(.secondarySystemGroupedBackground)).clipShape(
                                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 ).overlay {
@@ -537,7 +554,7 @@ private struct SearchStructuredResultCard: View {
                     .searchVideoContextMenu(video: video, onActionFeedback: onActionFeedback)
             default:
                 SearchResultRouteRow(result: result, onActionFeedback: onActionFeedback)
-                    .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .compactVideoResultSurface(cornerRadius: 18).buttonStyle(.plain)
             }
         }

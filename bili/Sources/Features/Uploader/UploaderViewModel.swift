@@ -215,7 +215,7 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
     @Published private(set) var submissionCategories: [UploaderSubmissionCategory] = [.allVideos]
     @Published private(set) var isLoadingSubmissionCategories = false
     @Published private(set) var categoryVideoBuckets: [UploaderSubmissionCategory: UploaderVideoCategoryBucket] = [:] {
-        didSet { syncCategoryVideoCells() }
+        didSet { syncCategoryVideoCells(previous: oldValue) }
     }
     @Published private(set) var opusBucket = UploaderOpusCategoryBucket()
     private static let paginationPrefetchWindow = 6
@@ -244,6 +244,10 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
     private var videoCursor: UploaderVideoPageCursor?
     private var dynamicOffset: String?
     private var dynamicHasMore = true
+    private var seenDynamicOffsets = Set<String>()
+    private var videoRequestRevision = 0
+    private var activeVideoTask: Task<Void, Never>?
+    private var opusRequestToken: UUID?
     private var hasLoadedSubmissionCategories = false
     private var discoveredCollections: [UploaderSpaceCollection] = []
     private var discoveredChargingAvailable = false
@@ -550,12 +554,28 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
         lastVideoCellTimeBucket = UploaderVideoCardCellStore.timeBucket(for: currentDate)
         cachedAllVideoCells = videoCellStore.cells(for: videos, now: currentDate)
     }
-    private func syncCategoryVideoCells(now: Date? = nil) {
+    private func syncCategoryVideoCells(
+        previous: [UploaderSubmissionCategory: UploaderVideoCategoryBucket]? = nil,
+        now: Date? = nil
+    ) {
         let currentDate = now ?? nowProvider()
-        lastVideoCellTimeBucket = UploaderVideoCardCellStore.timeBucket(for: currentDate)
-        var next: [UploaderSubmissionCategory: [UploaderVideoCardCell]] = [:]
-        next.reserveCapacity(categoryVideoBuckets.count)
+        let currentBucket = UploaderVideoCardCellStore.timeBucket(for: currentDate)
+        let forceAll = previous == nil || lastVideoCellTimeBucket != currentBucket
+        lastVideoCellTimeBucket = currentBucket
+        var next = forceAll ? [:] : cachedCategoryVideoCells
+        if !forceAll {
+            for existingKey in next.keys where categoryVideoBuckets[existingKey] == nil {
+                next.removeValue(forKey: existingKey)
+            }
+        } else {
+            next.reserveCapacity(categoryVideoBuckets.count)
+        }
         for (category, bucket) in categoryVideoBuckets {
+            if !forceAll, let prevVideos = previous?[category]?.videos, prevVideos == bucket.videos,
+               next[category] != nil
+            {
+                continue
+            }
             next[category] = videoCellStore.cells(for: bucket.videos, now: currentDate, keyPrefix: category.id)
         }
         cachedCategoryVideoCells = next
@@ -854,6 +874,15 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
         bucket.page = 1
         bucket.hasMore = true
         categoryVideoBuckets[category] = bucket
+        defer {
+            if activeCategoryRequestTokens[category] == token,
+               var latest = categoryVideoBuckets[category],
+               latest.state.isLoading
+            {
+                latest.state = latest.videos.isEmpty ? .idle : .loaded
+                categoryVideoBuckets[category] = latest
+            }
+        }
 
         do {
             let result = try await fetchCategoryVideoPage(category: category, page: 1, bucket: bucket)
@@ -906,6 +935,15 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
         let nextPage = bucket.page + 1
         bucket.state = .loading
         categoryVideoBuckets[category] = bucket
+        defer {
+            if activeCategoryRequestTokens[category] == token,
+               var latest = categoryVideoBuckets[category],
+               latest.state.isLoading
+            {
+                latest.state = latest.videos.isEmpty ? .idle : .loaded
+                categoryVideoBuckets[category] = latest
+            }
+        }
 
         do {
             let result = try await fetchCategoryVideoPage(category: category, page: nextPage, bucket: bucket)
@@ -956,27 +994,41 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
 
     private func refreshOpus() async {
         guard isCurrentViewerContext, !opusBucket.state.isLoading else { return }
+        let token = UUID()
+        opusRequestToken = token
         opusBucket.state = .loading
+        defer {
+            if opusRequestToken == token, opusBucket.state.isLoading {
+                opusBucket.state = opusBucket.items.isEmpty ? .idle : .loaded
+            }
+        }
         do {
             let result = try await api.fetchUploaderOpusPage(mid: seedOwner.mid, offset: nil)
-            guard canApplyResponse else { return }
+            guard canApplyResponse, opusRequestToken == token else { return }
             opusBucket = UploaderOpusCategoryBucket(
                 items: result.items,
                 state: .loaded,
                 offset: result.nextOffset,
                 hasMore: result.hasMore)
         } catch {
-            guard canApplyResponse else { return }
+            guard canApplyResponse, opusRequestToken == token else { return }
             opusBucket.state = .failed(error.localizedDescription)
         }
     }
 
     private func loadMoreOpus() async {
         guard isCurrentViewerContext, opusBucket.hasMore, !opusBucket.state.isLoading else { return }
+        let token = UUID()
+        opusRequestToken = token
         opusBucket.state = .loading
+        defer {
+            if opusRequestToken == token, opusBucket.state.isLoading {
+                opusBucket.state = opusBucket.items.isEmpty ? .idle : .loaded
+            }
+        }
         do {
             let result = try await api.fetchUploaderOpusPage(mid: seedOwner.mid, offset: opusBucket.offset)
-            guard canApplyResponse else { return }
+            guard canApplyResponse, opusRequestToken == token else { return }
             let existing = Set(opusBucket.items.map(\.id))
             let incoming = result.items.filter { !existing.contains($0.id) }
             opusBucket.items.append(contentsOf: incoming)
@@ -984,24 +1036,47 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
             opusBucket.hasMore = result.hasMore && !incoming.isEmpty
             opusBucket.state = .loaded
         } catch {
-            guard canApplyResponse else { return }
+            guard canApplyResponse, opusRequestToken == token else { return }
             opusBucket.state = .failed(error.localizedDescription)
         }
     }
     func refresh(bypassCache: Bool = true) async {
-        guard isCurrentViewerContext, !state.isLoading else { return }
+        guard isCurrentViewerContext else { return }
+        activeVideoTask?.cancel()
+        videoRequestRevision &+= 1
+        let revision = videoRequestRevision
         state = .loading
-        defer { if Task.isCancelled, isCurrentViewerContext { state = .idle } }
         page = 1
         videoCursor = nil
         hasMoreVideos = true
-        do {
-            let result = try await fetchUploaderVideosWithTimeout(page: page, bypassCache: bypassCache)
-            guard canApplyResponse else { return }
-            applyVideoPage(result, appending: false)
-            scheduleVideoCoverPrefetch(for: result.videos)
-            state = .loaded
-        } catch { if canApplyResponse { state = .failed(error.localizedDescription) } }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.videoRequestRevision == revision {
+                    self.activeVideoTask = nil
+                    if self.state.isLoading {
+                        self.state = self.videos.isEmpty ? .idle : .loaded
+                    }
+                }
+            }
+            do {
+                let result = try await self.fetchUploaderVideosWithTimeout(page: 1, bypassCache: bypassCache)
+                guard self.canApplyResponse, self.videoRequestRevision == revision else { return }
+                self.applyVideoPage(result, appending: false)
+                self.scheduleVideoCoverPrefetch(for: result.videos)
+                self.state = .loaded
+            } catch {
+                if self.canApplyResponse, self.videoRequestRevision == revision {
+                    self.state = .failed(error.localizedDescription)
+                }
+            }
+        }
+        activeVideoTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
     func loadMoreIfNeeded(
         current video: VideoItem?, prefetchWindow: Int = UploaderViewModel.paginationPrefetchWindow
@@ -1011,31 +1086,47 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
             let index = videos.lastIndex(where: { $0.id == video.id }),
             index >= max(0, videos.count - effectiveWindow)
         else { return }
+        videoRequestRevision &+= 1
+        let revision = videoRequestRevision
+        let nextPage = page + 1
+        page = nextPage
         state = .loading
-        var didApplyResponse = false
-        defer {
-            if Task.isCancelled, isCurrentViewerContext, !didApplyResponse {
-                page = max(1, page - 1)
-                state = .idle
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var didApplyResponse = false
+            defer {
+                if self.videoRequestRevision == revision {
+                    self.activeVideoTask = nil
+                    if !didApplyResponse, self.state.isLoading {
+                        self.page = max(1, self.page - 1)
+                        self.state = self.videos.isEmpty ? .idle : .loaded
+                    }
+                }
+            }
+            do {
+                let result = try await self.fetchUploaderVideosWithTimeout(page: nextPage)
+                guard self.canApplyResponse, self.videoRequestRevision == revision else { return }
+                self.applyVideoPage(result, appending: true)
+                self.scheduleVideoCoverPrefetch(for: result.videos)
+                didApplyResponse = true
+                self.state = .loaded
+            } catch {
+                guard self.canApplyResponse, self.videoRequestRevision == revision else { return }
+                self.page = max(1, self.page - 1)
+                self.state = .failed(error.localizedDescription)
             }
         }
-        page += 1
-        do {
-            let result = try await fetchUploaderVideosWithTimeout(page: page)
-            guard canApplyResponse else { return }
-            applyVideoPage(result, appending: true)
-            scheduleVideoCoverPrefetch(for: result.videos)
-            didApplyResponse = true
-            state = .loaded
-        } catch {
-            guard canApplyResponse else { return }
-            page = max(1, page - 1)
-            state = .failed(error.localizedDescription)
+        activeVideoTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
     }
     func changeVideoOrder(_ order: UploaderVideoOrder) async {
-        guard isCurrentViewerContext, order != videoOrder, !state.isLoading else { return }
+        guard isCurrentViewerContext, order != videoOrder else { return }
         cancelPendingVideoCoverPrefetch()
+        activeVideoTask?.cancel()
         videoOrder = order
         videos = []
         await refresh()
@@ -1047,8 +1138,13 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
     func refreshDynamics() async {
         guard isCurrentViewerContext, !dynamicState.isLoading else { return }
         dynamicState = .loading
-        defer { if Task.isCancelled, isCurrentViewerContext { dynamicState = .idle } }
+        defer {
+            if dynamicState.isLoading, isCurrentViewerContext {
+                dynamicState = dynamicItems.isEmpty ? .idle : .loaded
+            }
+        }
         dynamicOffset = nil
+        seenDynamicOffsets.removeAll()
         dynamicHasMore = true
         do {
             let page = try await api.fetchUploaderDynamicFeed(mid: seedOwner.mid)
@@ -1068,7 +1164,11 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
     func loadMoreDynamics() async {
         guard isCurrentViewerContext, dynamicHasMore, !dynamicState.isLoading else { return }
         dynamicState = .loading
-        defer { if Task.isCancelled, isCurrentViewerContext { dynamicState = .idle } }
+        defer {
+            if dynamicState.isLoading, isCurrentViewerContext {
+                dynamicState = dynamicItems.isEmpty ? .idle : .loaded
+            }
+        }
         do {
             let page = try await api.fetchUploaderDynamicFeed(mid: seedOwner.mid, offset: dynamicOffset)
             guard canApplyResponse else { return }
@@ -1194,14 +1294,26 @@ nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
         rebuildSubmissionCategories()
     }
     private func applyDynamicPage(_ page: DynamicFeedData, appending: Bool) {
-        dynamicOffset = page.offset
-        dynamicHasMore = page.hasMore ?? false
+        let normalizedOffset = page.offset?.trimmingCharacters(in: .whitespacesAndNewlines)
         let incoming = page.items ?? []
         if appending {
             let existing = Set(dynamicItems.map(\.id))
-            dynamicItems.append(contentsOf: incoming.filter { !existing.contains($0.id) })
+            let uniqueIncoming = incoming.filter { !existing.contains($0.id) }
+            dynamicItems.append(contentsOf: uniqueIncoming)
+            let hasNovelOffset: Bool = {
+                guard let normalizedOffset, !normalizedOffset.isEmpty else { return false }
+                return seenDynamicOffsets.insert(normalizedOffset).inserted
+            }()
+            dynamicOffset = normalizedOffset
+            dynamicHasMore = (page.hasMore ?? false) && !uniqueIncoming.isEmpty && hasNovelOffset
         } else {
+            seenDynamicOffsets.removeAll()
+            if let normalizedOffset, !normalizedOffset.isEmpty {
+                seenDynamicOffsets.insert(normalizedOffset)
+            }
+            dynamicOffset = normalizedOffset
             dynamicItems = incoming
+            dynamicHasMore = (page.hasMore ?? false) && !incoming.isEmpty && (normalizedOffset?.isEmpty == false)
         }
     }
     private func applyProfile(_ profile: UploaderProfile, preservesUnknownFollowing: Bool = true) {

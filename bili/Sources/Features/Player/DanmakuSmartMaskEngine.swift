@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import OSLog
+import QuartzCore
 import zlib
 
 private let smartMaskLogger = Logger(subsystem: "cc.bili", category: "DanmakuSmartMask")
@@ -82,12 +83,10 @@ nonisolated enum DanmakuSVGMaskParser {
         }
 
         guard pathCount > 0 else { return nil }
-        let bbox = combined.boundingBoxOfPath
         let isFullOpaque: Bool
-        if pathCount == 1, !hasCurves, hasVertex, allVerticesOnMargin,
-            bbox.width >= viewBox.width * 0.96, bbox.height >= viewBox.height * 0.96
-        {
-            isFullOpaque = true
+        if pathCount == 1, !hasCurves, hasVertex, allVerticesOnMargin {
+            let bbox = combined.boundingBoxOfPath
+            isFullOpaque = bbox.width >= viewBox.width * 0.96 && bbox.height >= viewBox.height * 0.96
         } else {
             isFullOpaque = false
         }
@@ -771,6 +770,8 @@ nonisolated enum DanmakuWebMaskBinaryParser {
     private static let maximumCachedSegments = 4
     private static let initialHeaderProbeBytes: UInt64 = 4096
     private static let prefetchLeadMilliseconds: UInt64 = 3000
+    private static let maximumSegmentRetryAttempts = 5
+    private static let exhaustedSegmentCooldownSeconds: CFTimeInterval = 60
 
     private(set) var maskURL: URL?
     private(set) var header: DanmakuMaskFileHeader?
@@ -778,6 +779,8 @@ nonisolated enum DanmakuWebMaskBinaryParser {
     private var decodedSegments: [Int: [DanmakuMaskDecodedFrame]] = [:]
     private var segmentLRUOrder: [Int] = []
     private var inFlightSegmentIndices: Set<Int> = []
+    private var segmentFailureCounts: [Int: Int] = [:]
+    private var segmentRetryNotBefore: [Int: CFTimeInterval] = [:]
     private var headerTask: Task<Void, Never>?
     private var segmentTasks: [Int: Task<Void, Never>] = [:]
     private(set) var hasFailedPermanently = false
@@ -797,7 +800,7 @@ nonisolated enum DanmakuWebMaskBinaryParser {
     }
 
     func frame(at playbackTime: TimeInterval) -> DanmakuMaskDecodedFrame? {
-        guard !hasFailedPermanently, maskURL != nil, !segments.isEmpty else { return nil }
+        guard !hasFailedPermanently, maskURL != nil, !segments.isEmpty, playbackTime.isFinite else { return nil }
         let targetMs = UInt64(max(0, playbackTime) * 1000)
         let segIdx = segmentIndex(for: targetMs)
         ensureSegmentLoaded(index: segIdx)
@@ -833,6 +836,8 @@ nonisolated enum DanmakuWebMaskBinaryParser {
         for task in segmentTasks.values { task.cancel() }
         segmentTasks.removeAll()
         inFlightSegmentIndices.removeAll()
+        segmentFailureCounts.removeAll()
+        segmentRetryNotBefore.removeAll()
         decodedSegments.removeAll()
         segmentLRUOrder.removeAll()
         header = nil
@@ -921,6 +926,9 @@ nonisolated enum DanmakuWebMaskBinaryParser {
         guard segments.indices.contains(index), decodedSegments[index] == nil,
             !inFlightSegmentIndices.contains(index), let url = maskURL, let header
         else { return }
+        if let retryNotBefore = segmentRetryNotBefore[index], CACurrentMediaTime() < retryNotBefore {
+            return
+        }
         inFlightSegmentIndices.insert(index)
         let entry = segments[index]
         let generation = loadGeneration
@@ -938,6 +946,8 @@ nonisolated enum DanmakuWebMaskBinaryParser {
                 guard let self, self.loadGeneration == generation, !Task.isCancelled else { return }
                 self.inFlightSegmentIndices.remove(index)
                 self.segmentTasks.removeValue(forKey: index)
+                self.segmentFailureCounts.removeValue(forKey: index)
+                self.segmentRetryNotBefore.removeValue(forKey: index)
                 self.decodedSegments[index] = frames
                 self.touchSegmentLRU(index)
                 self.onDataReady?()
@@ -947,8 +957,17 @@ nonisolated enum DanmakuWebMaskBinaryParser {
                 guard let self, self.loadGeneration == generation else { return }
                 self.inFlightSegmentIndices.remove(index)
                 self.segmentTasks.removeValue(forKey: index)
+                let failures = (self.segmentFailureCounts[index] ?? 0) + 1
+                self.segmentFailureCounts[index] = failures
+                let backoffSeconds: CFTimeInterval
+                if failures >= Self.maximumSegmentRetryAttempts {
+                    backoffSeconds = Self.exhaustedSegmentCooldownSeconds
+                } else {
+                    backoffSeconds = CFTimeInterval(1 << min(failures - 1, 4))
+                }
+                self.segmentRetryNotBefore[index] = CACurrentMediaTime() + backoffSeconds
                 smartMaskLogger.error(
-                    "cloud mask segment \(index) failed: \(String(describing: error), privacy: .public)"
+                    "cloud mask segment \(index) failed (attempt \(failures), backoff \(backoffSeconds)s): \(String(describing: error), privacy: .public)"
                 )
             }
         }

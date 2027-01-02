@@ -194,7 +194,7 @@ nonisolated enum HomeFeedVisibleChangeDetector {
                     lastAppDuplicatePullAt = nil
                 }
                 let maxAttempts = excluded.isEmpty ? 1 : 4
-                let targetCount = minimumFreshCount ?? 6
+                let targetCount = min(minimumFreshCount ?? 6, 8)
                 for attempt in 0..<maxAttempts {
                     if attempt > 0 {
                         appDuplicatePullOffset += 1
@@ -229,10 +229,11 @@ nonisolated enum HomeFeedVisibleChangeDetector {
                 return lastFiltered
             }
             if usesGuestRecommendDiversity(for: mode) {
+                let guestMinimum = min(minimumFreshCount ?? (previousIDs.isEmpty ? 10 : 8), 10)
                 return filterFeedRecommendations(
                     try await fetchGuestRecommendPage(
                         excluding: Set(previousIDs),
-                        minimumFreshCount: minimumFreshCount ?? (previousIDs.isEmpty ? 14 : 10),
+                        minimumFreshCount: guestMinimum,
                         maximumFreshCount: maximumFreshCount, maximumAttempts: 5, isCurrent: isCurrent))
             }
             if let minimumFreshCount {
@@ -306,7 +307,7 @@ nonisolated enum HomeFeedVisibleChangeDetector {
             for video in page where !video.id.isEmpty && !excludedIDs.contains(video.id) {
                 if freshIDs.insert(video.id).inserted {
                     freshVideos.append(video)
-                    if freshVideos.count >= minimumFreshCount { break }
+                    if freshVideos.count >= limit { break }
                 }
             }
             if freshVideos.count >= minimumFreshCount { break }

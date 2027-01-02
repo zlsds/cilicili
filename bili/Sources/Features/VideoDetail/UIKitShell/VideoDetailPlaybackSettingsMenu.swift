@@ -1,3 +1,4 @@
+import Combine
 import Photos
 import SwiftUI
 import UIKit
@@ -889,6 +890,107 @@ nonisolated enum PlaybackDeveloperMenuPolicy {
     }
 }
 
+nonisolated struct VideoDetailFirstFrameTimingPresentation: Equatable, Sendable {
+    let badgeText: String
+    let menuValueText: String
+    let dotColor: Color
+    let copyDetailsText: String
+
+    static func shortCDNHostLabel(from rawHost: String?) -> String? {
+        guard let rawHost else { return nil }
+        let safe = MPVDeclaredAutoRoutePlan.hostOnlyLabel(rawHost)
+        guard !safe.isEmpty, safe != "-", safe != "unknown", safe != "other" else { return nil }
+        if safe.allSatisfy({ $0.isNumber || $0 == "." || $0 == ":" }) { return nil }
+        var label = safe.lowercased()
+        for suffix in [".bilivideo.com", ".bilivideo.cn", ".akamaized.net", ".hdslb.com"] where label.hasSuffix(suffix) {
+            label = String(label.dropLast(suffix.count))
+            break
+        }
+        for prefix in ["upos-sz-", "upos-hz-", "upos-bj-"] where label.hasPrefix(prefix) {
+            label = String(label.dropFirst(prefix.count))
+            break
+        }
+        return label.isEmpty ? nil : label
+    }
+
+    @MainActor
+    static func make(
+        detailViewModel: VideoDetailViewModel,
+        playerViewModel: PlayerStateViewModel
+    ) -> Self {
+        let diagStore = detailViewModel.networkDiagnosticsRenderStore
+        let startup = PlaybackNetworkDiagnosticsSheet.makeStartupPresentation(
+            ownerID: detailViewModel.startupDiagnosticsOwnerID,
+            tapID: detailViewModel.activeDiagnosticsTapID,
+            metricsID: detailViewModel.detail.bvid,
+            selectedCID: detailViewModel.selectedCID,
+            playerViewModel: playerViewModel,
+            resumeTargetTime: detailViewModel.resumeDiagnostics.targetTime,
+            currentSession: nil,
+            legacySessionBoundCID: diagStore.legacySessionBoundCID,
+            legacySessionMatchesCurrentLaunch: diagStore.legacySessionMatchesCurrentLaunch,
+            routeOpenedAt: diagStore.routeOpenedAt,
+            ledger: .shared)
+        let diagnostics = playerViewModel.engineDiagnostics
+        let rawHost = diagnostics.playbackPipeline == .mpvDirect
+            ? diagnostics.observedVideoURLHost
+            : (diagnostics.observedVideoURLHost ?? detailViewModel.selectedPlayVariant?.videoURL?.host)
+        let cdnLabel = shortCDNHostLabel(from: rawHost)
+        let isResume = (detailViewModel.resumeDiagnostics.targetTime ?? 0) > 0.25
+        let didFail = playerViewModel.errorMessage != nil
+        let isPending = !playerViewModel.hasPresentedPlayback && !didFail
+
+        let resolvedMs: Int? = {
+            if let totalMs = startup.totalMs, totalMs.isFinite, totalMs >= 0 {
+                return Int(totalMs.rounded())
+            }
+            if let playerMs = playerViewModel.firstFrameElapsedMilliseconds, playerMs >= 0 {
+                return playerMs
+            }
+            return nil
+        }()
+
+        let dotColor: Color = {
+            if didFail { return .red }
+            guard let ms = resolvedMs else { return .secondary }
+            if ms < 1400 { return .green }
+            if ms < 2500 { return .orange }
+            return .red
+        }()
+
+        let hostSuffix = cdnLabel.map { " · \($0)" } ?? ""
+        let badgeText: String
+        let menuValueText: String
+        if let ms = resolvedMs {
+            let prefix = isResume ? "首帧(续播)" : "首帧"
+            badgeText = "\(prefix) \(ms)ms\(hostSuffix)"
+            menuValueText = "\(ms)ms\(hostSuffix)"
+        } else if didFail {
+            badgeText = "首帧失败"
+            menuValueText = "失败"
+        } else if isPending {
+            badgeText = "首帧 …"
+            menuValueText = "待播中"
+        } else {
+            badgeText = "首帧 -"
+            menuValueText = "-"
+        }
+
+        var copyLines = startup.exportLines
+        if let playerMs = playerViewModel.firstFrameElapsedMilliseconds, playerMs >= 0 {
+            copyLines.append("播放器首帧：\(playerMs) ms")
+        }
+        if let cdnLabel {
+            copyLines.append("CDN 节点：\(cdnLabel)")
+        }
+        return Self(
+            badgeText: badgeText,
+            menuValueText: menuValueText,
+            dotColor: dotColor,
+            copyDetailsText: copyLines.joined(separator: "\n"))
+    }
+}
+
 struct SurfaceOnlyPlaybackDiagnosticsAndInfoPage: View {
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsPlayerDebugEntries = false
     @AppStorage(PlaybackRecoveryTestSettings.showsPlayerMenuEntryKey) private var showsRecoveryTestEntry = false
@@ -896,67 +998,137 @@ struct SurfaceOnlyPlaybackDiagnosticsAndInfoPage: View {
     var viewModel: PlayerStateViewModel
     @ObservedObject var libraryStore: LibraryStore
     let usesLandscapePanel: Bool
+    @State private var firstFrameRevision = 0
+    @State private var copiedFirstFrame = false
     private var showsDebugControls: Bool {
         PlaybackDeveloperMenuPolicy.showsDebugControls(
             showsPlayerDebugEntries: showsPlayerDebugEntries, showsRecoveryTestEntry: showsRecoveryTestEntry)
     }
+    private var firstFrameTiming: VideoDetailFirstFrameTimingPresentation {
+        _ = firstFrameRevision
+        return VideoDetailFirstFrameTimingPresentation.make(
+            detailViewModel: detailViewModel, playerViewModel: viewModel)
+    }
+    private func copyFirstFrameTiming(_ summary: String) {
+        UIPasteboard.general.string = summary
+        Haptics.light()
+        copiedFirstFrame = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            copiedFirstFrame = false
+        }
+    }
     var body: some View {
-        if usesLandscapePanel {
-            ScrollView {
-                VStack(spacing: 12) {
-                    VStack(spacing: 0) {
-                        SurfaceOnlyLandscapeInfoRow(
-                            title: "播放引擎", systemImage: "play.rectangle", value: engineNameTitle)
-                        Divider().padding(.leading, 44)
-                        SurfaceOnlyLandscapeInfoRow(
-                            title: mediaFormatLabel, systemImage: mediaFormatSystemImage, value: videoFormatTitle)
-                        Divider().padding(.leading, 44)
-                        SurfaceOnlyLandscapeInfoRow(title: "解码路径", systemImage: "cpu", value: decodeTitle)
-                        Divider().padding(.leading, 44)
-                        SurfaceOnlyLandscapeInfoRow(title: "动态范围", systemImage: "sparkles.tv", value: dynamicRangeTitle)
-                    }.surfaceOnlyLandscapeGlassGroup()
-                    if showsDebugControls {
+        let timing = firstFrameTiming
+        Group {
+            if usesLandscapePanel {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        VStack(spacing: 0) {
+                            SurfaceOnlyLandscapeInfoRow(
+                                title: "播放引擎", systemImage: "play.rectangle", value: engineNameTitle)
+                            Divider().padding(.leading, 44)
+                            SurfaceOnlyLandscapeInfoRow(
+                                title: mediaFormatLabel, systemImage: mediaFormatSystemImage, value: videoFormatTitle)
+                            Divider().padding(.leading, 44)
+                            SurfaceOnlyLandscapeInfoRow(title: "解码路径", systemImage: "cpu", value: decodeTitle)
+                            Divider().padding(.leading, 44)
+                            SurfaceOnlyLandscapeInfoRow(title: "动态范围", systemImage: "sparkles.tv", value: dynamicRangeTitle)
+                            Divider().padding(.leading, 44)
+                            Button {
+                                copyFirstFrameTiming(timing.copyDetailsText)
+                            } label: {
+                                SurfaceOnlyLandscapeInfoRow(
+                                    title: "首帧耗时", systemImage: "gauge.with.dots.needle.67percent",
+                                    value: copiedFirstFrame ? "已复制" : timing.menuValueText)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("ui.player.diagnostics.firstFrameRow")
+                        }.surfaceOnlyLandscapeGlassGroup()
                         VStack(spacing: 0) {
                             SurfaceOnlyLandscapeToggleRow(
-                                title: "硬解优先", systemImage: "cpu", accessory: nil, isOn: forceHardwareDecodeBinding)
-                            Divider().padding(.leading, 44)
-                            SurfaceOnlyLandscapeToggleRow(
-                                title: "播放性能诊断", systemImage: "waveform.path.ecg.rectangle", accessory: nil,
-                                isOn: performanceOverlayBinding)
-                            Divider().padding(.leading, 44)
-                            SurfaceOnlyLandscapeToggleRow(
-                                title: "播放控件边缘遮罩", systemImage: "rectangle.topthird.inset.filled", accessory: nil,
-                                isOn: edgeScrimBinding)
+                                title: "播放器显示首帧角标", systemImage: "timer", accessory: nil,
+                                isOn: firstFrameTimingHUDBinding)
                         }.surfaceOnlyLandscapeGlassGroup()
+                        if showsDebugControls {
+                            VStack(spacing: 0) {
+                                SurfaceOnlyLandscapeToggleRow(
+                                    title: "硬解优先", systemImage: "cpu", accessory: nil, isOn: forceHardwareDecodeBinding)
+                                Divider().padding(.leading, 44)
+                                SurfaceOnlyLandscapeToggleRow(
+                                    title: "播放性能诊断", systemImage: "waveform.path.ecg.rectangle", accessory: nil,
+                                    isOn: performanceOverlayBinding)
+                                Divider().padding(.leading, 44)
+                                SurfaceOnlyLandscapeToggleRow(
+                                    title: "播放控件边缘遮罩", systemImage: "rectangle.topthird.inset.filled", accessory: nil,
+                                    isOn: edgeScrimBinding)
+                            }.surfaceOnlyLandscapeGlassGroup()
+                        }
+                    }.padding(12)
+                }
+            } else {
+                Form {
+                    Section("当前流媒体信息") {
+                        LabeledContent("播放引擎", value: engineNameTitle)
+                        LabeledContent(mediaFormatLabel, value: videoFormatTitle)
+                        LabeledContent("解码路径", value: decodeTitle)
+                        LabeledContent("动态范围", value: dynamicRangeTitle)
+                        Button {
+                            copyFirstFrameTiming(timing.copyDetailsText)
+                        } label: {
+                            LabeledContent("首帧耗时") {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(timing.dotColor)
+                                        .frame(width: 7, height: 7)
+                                    Text(copiedFirstFrame ? "已复制" : timing.menuValueText)
+                                        .monospacedDigit()
+                                        .foregroundStyle(copiedFirstFrame ? Color.green : Color.secondary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("ui.player.diagnostics.firstFrameRow")
                     }
-                }.padding(12)
+                    Section("首帧监测") {
+                        Toggle(isOn: firstFrameTimingHUDBinding) {
+                            PlaybackSettingsRowLabel(title: "播放器显示首帧角标", systemImage: "timer")
+                        }
+                        .accessibilityIdentifier("ui.player.diagnostics.firstFrameHUDToggle")
+                    }
+                    if showsDebugControls {
+                        Section("解码与调试选项") {
+                            Toggle(isOn: forceHardwareDecodeBinding) {
+                                PlaybackSettingsRowLabel(title: "硬解优先", systemImage: "cpu")
+                            }
+                            Toggle(isOn: performanceOverlayBinding) {
+                                PlaybackSettingsRowLabel(title: "播放性能诊断", systemImage: "waveform.path.ecg.rectangle")
+                            }
+                            Toggle(isOn: edgeScrimBinding) {
+                                PlaybackSettingsRowLabel(title: "播放控件边缘遮罩", systemImage: "rectangle.topthird.inset.filled")
+                            }
+                        }
+                    }
+                }.formStyle(.grouped).navigationTitle("解码与播放信息").navigationBarTitleDisplayMode(.inline)
             }
-        } else {
-            Form {
-                Section("当前流媒体信息") {
-                    LabeledContent("播放引擎", value: engineNameTitle)
-                    LabeledContent(mediaFormatLabel, value: videoFormatTitle)
-                    LabeledContent("解码路径", value: decodeTitle)
-                    LabeledContent("动态范围", value: dynamicRangeTitle)
-                }
-                if showsDebugControls {
-                    Section("解码与调试选项") {
-                        Toggle(isOn: forceHardwareDecodeBinding) {
-                            PlaybackSettingsRowLabel(title: "硬解优先", systemImage: "cpu")
-                        }
-                        Toggle(isOn: performanceOverlayBinding) {
-                            PlaybackSettingsRowLabel(title: "播放性能诊断", systemImage: "waveform.path.ecg.rectangle")
-                        }
-                        Toggle(isOn: edgeScrimBinding) {
-                            PlaybackSettingsRowLabel(title: "播放控件边缘遮罩", systemImage: "rectangle.topthird.inset.filled")
-                        }
-                    }
-                }
-            }.formStyle(.grouped).navigationTitle("解码与播放信息").navigationBarTitleDisplayMode(.inline)
+        }
+        .onReceive(viewModel.firstFrameElapsedMillisecondsPublisher.removeDuplicates()) { _ in
+            firstFrameRevision &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: StartupTapMeasurementLedger.snapshotDidChangeNotification)) {
+            notification in
+            let ownerID = detailViewModel.startupDiagnosticsOwnerID
+            let matchesSingle = (notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDUserInfoKey] as? UUID) == ownerID
+            let matchesBatch = (notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDsUserInfoKey] as? Set<UUID>)?.contains(ownerID) == true
+            guard matchesSingle || matchesBatch else { return }
+            firstFrameRevision &+= 1
         }
     }
     private func storeToggle(_ keyPath: KeyPath<LibraryStore, Bool>, _ set: @escaping (Bool) -> Void) -> Binding<Bool> {
         Binding(get: { libraryStore[keyPath: keyPath] }, set: set)
+    }
+    private var firstFrameTimingHUDBinding: Binding<Bool> {
+        storeToggle(\.showsFirstFrameTimingHUD, libraryStore.setShowsFirstFrameTimingHUD)
     }
     private var forceHardwareDecodeBinding: Binding<Bool> {
         storeToggle(\.forceHardwareDecodeEnabled, libraryStore.setForceHardwareDecodeEnabled)

@@ -4,11 +4,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-struct PlaybackDetailChromeHiddenPreferenceKey: PreferenceKey {
-    static var defaultValue = false
-    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
-}
-
 struct PlaybackDetailStatusBarHiddenPreferenceKey: PreferenceKey {
     static var defaultValue = false
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }

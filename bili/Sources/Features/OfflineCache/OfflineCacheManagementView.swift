@@ -24,6 +24,7 @@ struct OfflineCacheManagementView: View {
     @Environment(\.openOfflineVideoRouteAction) private var openOfflineVideoRouteAction
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.isEmbeddedMineRoot) private var isEmbeddedMineRoot
 
     @State private var selectedFilter: OfflineCacheFilter = .all
     @State private var expandedGroupBVIDs: Set<String> = []
@@ -119,9 +120,12 @@ struct OfflineCacheManagementView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .standardPageHorizontalContentMargins()
+        .contentMargins(.top, isEmbeddedMineRoot ? 0 : nil, for: .scrollContent)
+        .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
         .oledPureBlackBackground()
-        .navigationTitle("离线缓存")
-        .navigationBarTitleDisplayMode(.large)
+        .navigationTitle(isEmbeddedMineRoot ? "" : "离线缓存")
+        .navigationBarTitleDisplayMode(.inline)
         .task(id: storageRefreshKey) {
             let bytes = await store.totalStorageBytesAsync()
             guard !Task.isCancelled else { return }
@@ -201,7 +205,7 @@ struct OfflineCacheManagementView: View {
             }
             .padding(.vertical, 2)
             .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
         }
     }
 

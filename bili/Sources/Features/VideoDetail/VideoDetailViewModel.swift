@@ -385,6 +385,11 @@ extension UIApplication {
     var relatedArtworkPrefetchGeneration = 0
     var relatedArtworkLayoutWidth: CGFloat?
     var relatedArtworkHorizontalInset: CGFloat?
+    var playURLLoadGeneration = 0
+    var initialLoadTask: Task<Void, Never>?
+    var referenceLiveCDNProbeTask: Task<Void, Never>?
+    var activeReferenceLiveCDNProbeSource: UUID?
+    weak var activeReferenceLiveCDNProbeCatalog: DesktopCatalog?
     var commentListState = VideoDetailCommentListState()
     let replyPreviewHydrator = CommentReplyPreviewHydrator()
     var replyThreads: [Int: [Comment]] = [:] { didSet { syncCommentThreadRenderStore() } }
@@ -580,6 +585,7 @@ extension UIApplication {
                     }
                     .store(in: &stablePlayerEndedResetCancellables)
                 player.engineDiagnosticsPublisher
+                    .map { PlayerFormatChipInfo.from(diagnostics: $0)?.compactInlineSummary }
                     .removeDuplicates()
                     .sink { [weak self] _ in
                         self?.scheduleRenderStoreSync(.description)
@@ -1313,12 +1319,13 @@ extension UIApplication {
         guard !isPlaybackInvalidatedForNavigation, !hasStartedInitialLoad else { return }
         hasStartedInitialLoad = true
         if playbackOptions.explicitOfflineRetainedRoute==nil {prefetchSeedUploaderAvatarIfNeeded()}
+        initialLoadTask?.cancel()
         if #available(iOS 26.0, *) {
-            _ = Task.immediate(priority: .userInitiated) { @MainActor [weak self] in
+            initialLoadTask = Task.immediate(priority: .userInitiated) { @MainActor [weak self] in
                 await self?.load()
             }
         } else {
-            Task(priority: .userInitiated) { @MainActor [weak self] in
+            initialLoadTask = Task(priority: .userInitiated) { @MainActor [weak self] in
                 await self?.load()
             }
         }

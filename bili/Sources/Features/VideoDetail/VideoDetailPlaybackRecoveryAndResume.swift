@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import OSLog
+import UIKit
 
 struct PlaybackResumeCandidate {
     let time: TimeInterval
@@ -2006,10 +2007,50 @@ extension VideoDetailViewModel {
             self.handlePlaybackError(message, for: variant)
         }
     }
+    func cancelReferenceLiveCDNProbe() {
+        referenceLiveCDNProbeTask?.cancel()
+        referenceLiveCDNProbeTask = nil
+        if let source = activeReferenceLiveCDNProbeSource {
+            let catalog = activeReferenceLiveCDNProbeCatalog
+                ?? stablePlayerViewModel?.referencePlaybackContext?.receipt.catalogIfCurrent
+            catalog?.cancelLiveCDNProbe(source: source)
+            activeReferenceLiveCDNProbeSource = nil
+            activeReferenceLiveCDNProbeCatalog = nil
+        }
+    }
+    private func scheduleReferenceLiveCDNProbeAfterFirstFrame(_ playerViewModel: PlayerStateViewModel) {
+        cancelReferenceLiveCDNProbe()
+        guard isMacReferenceRoute,
+              let context = playerViewModel.referencePlaybackContext,
+              let cid = selectedCID ?? detail.cid, cid > 0
+        else { return }
+        let bvid = detail.bvid
+        let probeSource = context.receipt.id
+        referenceLiveCDNProbeTask = Task(priority: .utility) { @MainActor [weak self, weak playerViewModel, weak context] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, let playerViewModel, let context,
+                  !Task.isCancelled,
+                  !self.isPlaybackInvalidatedForNavigation,
+                  !self.isPlaybackTerminatedForNavigation,
+                  self.stablePlayerViewModel === playerViewModel,
+                  playerViewModel.referencePlaybackContext === context,
+                  self.detail.bvid == bvid,
+                  (self.selectedCID ?? self.detail.cid) == cid,
+                  UIApplication.shared.applicationState == .active,
+                  playerViewModel.isPlaying,
+                  let catalog = context.receipt.catalogIfCurrent
+            else { return }
+            self.activeReferenceLiveCDNProbeSource = probeSource
+            self.activeReferenceLiveCDNProbeCatalog = catalog
+            catalog.refreshLiveCDNProbeAfterPresentation(
+                plan: context.currentPlan, source: probeSource, bvid: bvid, cid: cid)
+        }
+    }
     func observeFirstFrameMetrics(
         _ playerViewModel: PlayerStateViewModel, variant: PlayVariant, resumeCandidate: PlaybackResumeCandidate
     ) {
         ensurePlaybackConnectivityObserver()
+        cancelReferenceLiveCDNProbe()
         stablePlayerFirstFrameCancellable = playerViewModel.firstFrameElapsedMillisecondsPublisher.compactMap { $0 }.first()
             .sink { [weak self, weak playerViewModel] firstFrameElapsedMilliseconds in
                 guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
@@ -2021,6 +2062,7 @@ extension VideoDetailViewModel {
                 self.recordStartupPlaybackMetrics(
                     variant: variant, resumeCandidate: resumeCandidate, playerViewModel: playerViewModel,
                     firstFrameElapsedMilliseconds: firstFrameElapsedMilliseconds)
+                self.scheduleReferenceLiveCDNProbeAfterFirstFrame(playerViewModel)
                 self.releasePlaybackTransitionPlayer(after: Self.playbackTransitionReleaseDelayNanoseconds)
             }
     }

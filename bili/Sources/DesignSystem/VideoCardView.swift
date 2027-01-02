@@ -86,10 +86,10 @@ struct VideoCardTextStack: View {
                                 .foregroundStyle(CommentPalette.authorName).lineLimit(1).layoutPriority(1)
                         }
                         if showsPublishTimeInAuthorRow, !display.compactPublishTimeText.isEmpty {
-                            if showsAuthorIdentity { Spacer(minLength: 4) }
+                            if showsAuthorIdentity { Spacer(minLength: 6) }
                             Text(display.compactPublishTimeText).appTypography(.homeCardMeta, fallback: .caption)
                                 .monospacedDigit().foregroundStyle(CommentPalette.secondaryMeta).lineLimit(1)
-                                .minimumScaleFactor(0.8).fixedSize(horizontal: true, vertical: false)
+                                .minimumScaleFactor(0.85).fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
@@ -588,7 +588,10 @@ private struct YouTubeStyleVideoFeedMetadataRow: View {
     }
     private var trailingMetadataText: String {
         showsMetadataSummary
-            ? joinParts([display.viewText.isEmpty ? "" : "\(display.viewText)次观看", display.publishTimeText]) : ""
+            ? joinParts([
+                display.viewText.isEmpty ? "" : "\(display.viewText)次观看",
+                display.compactPublishTimeText,
+            ]) : ""
     }
     private func joinParts(_ parts: [String]) -> String { parts.filter { !$0.isEmpty }.joined(separator: " · ") }
 }

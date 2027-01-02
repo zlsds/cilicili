@@ -2291,9 +2291,6 @@ actor VideoPreloadCenter {
         }
         return codec.contains("av01") ? "av1" : nil
     }
-    private nonisolated static func playbackFrameRate(_ variant: PlayVariant) -> Double {
-        SharedPlaybackVariantSelection.variantFrameRate(variant)
-    }
     private nonisolated static func qualitySummary(_ variants: [PlayVariant]) -> String {
         let summary = variants.filter(\.isPlayable).map { "\($0.quality)\($0.isProgressiveFastStart ? "p" : "d")" }
             .joined(separator: ",")
@@ -2556,6 +2553,7 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
         let parsedPixelSize = Self.parsedPixelSize(fromCacheKey: key)
         let groupKey = Self.coalescingGroupKey(forIdentity: identity)
         cache.setObject(image, forKey: key as NSString, cost: image.memoryCost)
+        var keysSnapshotForPruning: [String]?
         metadataLock.withLock { state in
             if let sourcePixelSize {
                 state.sourcePixelSizes.setValue(sourcePixelSize, forKey: identity)
@@ -2581,10 +2579,29 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
                 }
             }
             if state.keys.count > 4_096 {
-                state.keys = state.keys.filter { cache.object(forKey: $0 as NSString) != nil }
-                state.bucketsByIdentity = state.bucketsByIdentity.compactMapValues { list in
-                    let live = list.filter { cache.object(forKey: $0.cacheKey as NSString) != nil }
-                    return live.isEmpty ? nil : live
+                keysSnapshotForPruning = Array(state.keys)
+            }
+        }
+        if let keysSnapshotForPruning {
+            var deadKeys = Set<String>()
+            deadKeys.reserveCapacity(keysSnapshotForPruning.count / 2)
+            for candidate in keysSnapshotForPruning where cache.object(forKey: candidate as NSString) == nil {
+                deadKeys.insert(candidate)
+            }
+            guard !deadKeys.isEmpty else { return }
+            metadataLock.withLock { state in
+                state.keys.subtract(deadKeys)
+                var emptyGroups: [String] = []
+                for (bucketGroup, list) in state.bucketsByIdentity {
+                    let live = list.filter { !deadKeys.contains($0.cacheKey) }
+                    if live.isEmpty {
+                        emptyGroups.append(bucketGroup)
+                    } else if live.count != list.count {
+                        state.bucketsByIdentity[bucketGroup] = live
+                    }
+                }
+                for emptyGroup in emptyGroups {
+                    state.bucketsByIdentity.removeValue(forKey: emptyGroup)
                 }
             }
         }
@@ -3661,6 +3678,7 @@ actor RemoteImageCache {
     }
     private var inFlight: [ImageCacheKey: InFlightImageLoad] = [:]
     private var inFlightKeysByIdentity: [String: Set<ImageCacheKey>] = [:]
+    private var inFlightAnimatedLoads: [String: Task<RemoteImageAnimatedAsset?, Never>] = [:]
     private var hits = 0, misses = 0, stores = 0, evictions = 0, inFlightReuseCount = 0, loadTaskCount = 0
     private var failedLoads: [ImageCacheKey: Date] = [:]
     private var avifUnsupportedBaseIdentities = Set<String>()
@@ -3740,10 +3758,15 @@ actor RemoteImageCache {
         let activeLoads = Array(inFlight.values)
         inFlight.removeAll()
         inFlightKeysByIdentity.removeAll()
+        let activeAnimated = Array(inFlightAnimatedLoads.values)
+        inFlightAnimatedLoads.removeAll()
         failedLoads.removeAll()
         for load in activeLoads {
             load.task.cancel()
             load.waiters.values.forEach { $0.continuation.resume(returning: .cancelled) }
+        }
+        for task in activeAnimated {
+            task.cancel()
         }
     }
     func image(for url: URL, scale: CGFloat = 1, targetPixelSize: Int? = nil,
@@ -3789,71 +3812,92 @@ actor RemoteImageCache {
         let identity = rawURL.biliImageCacheIdentityURLString()
         let diskIdentity = RemoteImageDecodedMemoryStore.exactScopedIdentity(
             identity: identity, sourceMaxSide: rawURL.biliImageSourceMaxPixelSide)
-        if let existingURL = fastDiskCache?.existingFileURL(forIdentity: diskIdentity) {
-            let fileBytes = (try? existingURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if let decoded = await RemoteImageDecodePool.readAndDecodeFromDisk(
-                fileURL: existingURL, scale: scale, targetPixelSize: effectiveTargetPixelSize, priority: priority)
-            {
+        let animatedInFlightKey = "\(diskIdentity)#px=\(effectiveTargetPixelSize)#max=\(resolvedMaxBytes)"
+        if let existingTask = inFlightAnimatedLoads[animatedInFlightKey] {
+            return await existingTask.value
+        }
+        let existingURL = fastDiskCache?.existingFileURL(forIdentity: diskIdentity)
+        let activeSession = session
+        let activeFastDiskCache = fastDiskCache
+        let activeDecodedMemoryStore = decodedMemoryStore
+        let storeKey = cacheKey(for: url, scale: scale, targetPixelSize: targetPixelSize)
+        let task = Task.detached(priority: priority.taskPriority) { () -> RemoteImageAnimatedAsset? in
+            if let existingURL {
+                let fileBytes = (try? existingURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 let metadata = AnimatedImageMetadata.inspect(fileURL: existingURL)
-                let frameCount = metadata?.frameCount ?? 1
-                let withinLimit = fileBytes <= 0 || fileBytes <= resolvedMaxBytes
+                if let decoded = await RemoteImageDecodePool.readAndDecodeFromDisk(
+                    fileURL: existingURL, scale: scale, targetPixelSize: effectiveTargetPixelSize, priority: priority)
+                {
+                    let frameCount = metadata?.frameCount ?? 1
+                    let withinLimit = fileBytes <= 0 || fileBytes <= resolvedMaxBytes
+                    activeDecodedMemoryStore.store(
+                        decoded.image, forCacheKey: storeKey.stringKey, identity: storeKey.identity,
+                        sourcePixelSize: decoded.sourcePixelSize)
+                    return RemoteImageAnimatedAsset(
+                        image: decoded.image,
+                        fileURL: withinLimit ? existingURL : nil,
+                        frameCount: frameCount,
+                        sourcePixelSize: decoded.sourcePixelSize,
+                        didFallbackToStatic: !withinLimit)
+                }
+                guard !Task.isCancelled else { return nil }
+            }
+            var request = URLRequest(url: url)
+            request.cachePolicy = .returnCacheDataElseLoad
+            for (headerKey, headerValue) in BiliURLSessionFactory.imageHeaders() {
+                request.setValue(headerValue, forHTTPHeaderField: headerKey)
+            }
+            let outcome = await Self.fetchDataWithByteLimit(
+                session: activeSession, request: request, maxBytes: resolvedMaxBytes,
+                priority: priority.networkTaskPriority)
+            switch outcome {
+            case .oversized:
+                guard !Task.isCancelled,
+                      let fallbackString = SharedBiliImageTransport.staticThumbnailFallbackURL(
+                        for: rawURL, maxSide: targetPixelSize ?? 480),
+                      let fallbackURL = URL(string: fallbackString),
+                      fallbackURL != url,
+                      let fallbackImage = await self.load(
+                        url: fallbackURL, scale: scale, targetPixelSize: targetPixelSize, priority: priority)
+                else { return nil }
+                let fallbackPixelSize = await self.sourcePixelSize(for: fallbackURL)
+                return RemoteImageAnimatedAsset(
+                    image: fallbackImage, fileURL: nil, frameCount: 1,
+                    sourcePixelSize: fallbackPixelSize, didFallbackToStatic: true)
+            case .cancelled, .failed:
+                return nil
+            case .data(let data, let response):
+                guard !Task.isCancelled else { return nil }
+                let metadata = AnimatedImageMetadata.inspect(data: data)
+                guard let decoded = await RemoteImageDecodePool.decode(
+                    data: data, scale: scale, targetPixelSize: effectiveTargetPixelSize, priority: priority)
+                else { return nil }
+                let allowsCaching = RemoteImageResponseCachePolicy.allowsDiskPersistence(
+                    response: response, byteCount: data.count, maxBytes: max(resolvedMaxBytes, 24 * 1024 * 1024))
+                var persistedURL: URL?
+                if allowsCaching {
+                    persistedURL = await activeFastDiskCache?.storeAndReturnFileURL(data, forIdentity: diskIdentity)
+                    if let persistedURL, let metadata {
+                        AnimatedImageMetadata.storeCached(metadata, forFileURL: persistedURL)
+                    }
+                }
+                activeDecodedMemoryStore.store(
+                    decoded.image, forCacheKey: storeKey.stringKey, identity: storeKey.identity,
+                    sourcePixelSize: decoded.sourcePixelSize)
                 return RemoteImageAnimatedAsset(
                     image: decoded.image,
-                    fileURL: withinLimit ? existingURL : nil,
-                    frameCount: frameCount,
+                    fileURL: persistedURL,
+                    frameCount: metadata?.frameCount ?? 1,
                     sourcePixelSize: decoded.sourcePixelSize,
-                    didFallbackToStatic: !withinLimit)
+                    didFallbackToStatic: false)
             }
-            guard !Task.isCancelled else { return nil }
         }
-        var request = URLRequest(url: url)
-        request.cachePolicy = .returnCacheDataElseLoad
-        for (headerKey, headerValue) in BiliURLSessionFactory.imageHeaders() {
-            request.setValue(headerValue, forHTTPHeaderField: headerKey)
+        inFlightAnimatedLoads[animatedInFlightKey] = task
+        let result = await task.value
+        if inFlightAnimatedLoads[animatedInFlightKey] == task {
+            inFlightAnimatedLoads.removeValue(forKey: animatedInFlightKey)
         }
-        let outcome = await Self.fetchDataWithByteLimit(
-            session: session, request: request, maxBytes: resolvedMaxBytes, priority: priority.networkTaskPriority)
-        switch outcome {
-        case .oversized:
-            guard !Task.isCancelled,
-                  let fallbackString = SharedBiliImageTransport.staticThumbnailFallbackURL(
-                    for: rawURL, maxSide: targetPixelSize ?? 480),
-                  let fallbackURL = URL(string: fallbackString),
-                  fallbackURL != url,
-                  let fallbackImage = await load(
-                    url: fallbackURL, scale: scale, targetPixelSize: targetPixelSize, priority: priority)
-            else { return nil }
-            return RemoteImageAnimatedAsset(
-                image: fallbackImage, fileURL: nil, frameCount: 1,
-                sourcePixelSize: sourcePixelSize(for: fallbackURL), didFallbackToStatic: true)
-        case .cancelled, .failed:
-            return nil
-        case .data(let data, let response):
-            guard !Task.isCancelled else { return nil }
-            let metadata = AnimatedImageMetadata.inspect(data: data)
-            guard let decoded = await RemoteImageDecodePool.decode(
-                data: data, scale: scale, targetPixelSize: effectiveTargetPixelSize, priority: priority)
-            else { return nil }
-            let allowsCaching = RemoteImageResponseCachePolicy.allowsDiskPersistence(
-                response: response, byteCount: data.count, maxBytes: max(resolvedMaxBytes, 24 * 1024 * 1024))
-            var persistedURL: URL?
-            if allowsCaching {
-                persistedURL = await fastDiskCache?.storeAndReturnFileURL(data, forIdentity: diskIdentity)
-                if let persistedURL, let metadata {
-                    AnimatedImageMetadata.storeCached(metadata, forFileURL: persistedURL)
-                }
-            }
-            let key = cacheKey(for: url, scale: scale, targetPixelSize: targetPixelSize)
-            decodedMemoryStore.store(
-                decoded.image, forCacheKey: key.stringKey, identity: key.identity,
-                sourcePixelSize: decoded.sourcePixelSize)
-            return RemoteImageAnimatedAsset(
-                image: decoded.image,
-                fileURL: persistedURL,
-                frameCount: metadata?.frameCount ?? 1,
-                sourcePixelSize: decoded.sourcePixelSize,
-                didFallbackToStatic: false)
-        }
+        return result
     }
     private enum StreamingImageDownloadOutcome: Sendable {
         case data(Data, HTTPURLResponse)

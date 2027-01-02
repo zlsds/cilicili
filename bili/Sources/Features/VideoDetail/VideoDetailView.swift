@@ -211,12 +211,10 @@ nonisolated enum VideoDetailInitialPushOptimizationPolicy {
     static func hasActiveInlineOverlay(
         hasInstalledSplitInlineComposer: Bool,
         hasActiveModalCommentComposer: Bool,
-        hasCommentDialogSheet: Bool,
         hasCommentThreadSheet: Bool
     ) -> Bool {
         hasInstalledSplitInlineComposer
             || hasActiveModalCommentComposer
-            || hasCommentDialogSheet
             || hasCommentThreadSheet
     }
 }
@@ -1144,9 +1142,6 @@ private struct VideoDetailViewContentResolver: View {
                 if case .commentThread = sheetRoute {
                     sheetRoute = nil
                     viewModel.clearDeepLinkCommentThreadAnchor()
-                }
-                if splitColumnOverlay.commentDialogSheet != nil {
-                    splitColumnOverlay.commentDialogSheet = nil
                 }
             }
         }.onChange(of: splitColumnOverlay.isSplitColumnMode) { _, isSplit in

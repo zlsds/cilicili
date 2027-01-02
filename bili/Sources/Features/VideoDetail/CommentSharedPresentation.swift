@@ -252,7 +252,11 @@ struct CommentLikeButton: View {
     @EnvironmentObject private var dependencies: AppDependencies
     let comment: Comment
     private let likeStore: CommentLikeStateStore
-    @State private var displayState: CommentLikeDisplayState?
+    private struct BoundLikeState {
+        let key: CommentLikeEntryKey?
+        let state: CommentLikeDisplayState
+    }
+    @State private var boundDisplayState: BoundLikeState?
     @State private var isMutating = false
     @State private var fallbackErrorMessage: String?
     @State private var activeRPID: Int
@@ -267,7 +271,10 @@ struct CommentLikeButton: View {
             badge(for: CommentLikeDisplayState(isLiked: comment.likeState == 1, likeCount: max(0, comment.like ?? 0)))
         } else {
             let key = entryKey
-            let resolved = displayState ?? likeStore.resolvedState(for: comment, key: key)
+            let resolved: CommentLikeDisplayState = {
+                if let bound = boundDisplayState, bound.key == key { return bound.state }
+                return likeStore.resolvedState(for: comment, key: key)
+            }()
             let signature = SyncSignature(key: key, likeState: comment.likeState, like: comment.like)
             Group {
                 if target != nil {
@@ -281,20 +288,23 @@ struct CommentLikeButton: View {
                     badge(for: resolved)
                 }
             }.onChange(of: comment.rpid) { _, newRPID in
+                let currentKey = entryKey
                 activeRPID = newRPID
-                activeEntryKey = entryKey
+                activeEntryKey = currentKey
                 isMutating = false
                 fallbackErrorMessage = nil
-                displayState = likeStore.resolvedState(for: comment, key: entryKey)
+                boundDisplayState = BoundLikeState(
+                    key: currentKey, state: likeStore.resolvedState(for: comment, key: currentKey))
             }.onChange(of: signature) { _, newSignature in
                 activeRPID = comment.rpid
                 activeEntryKey = newSignature.key
                 guard !isMutating else { return }
-                displayState = likeStore.resolvedState(for: comment, key: newSignature.key)
+                boundDisplayState = BoundLikeState(
+                    key: newSignature.key, state: likeStore.resolvedState(for: comment, key: newSignature.key))
             }.onReceive(likeStore.didChange) { change in
                 guard change.key == key else { return }
-                if displayState != change.state {
-                    applyStateChange(change.state)
+                if boundDisplayState?.key != key || boundDisplayState?.state != change.state {
+                    applyStateChange(change.state, for: key)
                 }
             }.alert("评论点赞", isPresented: showsFallbackError) {
                 Button("好", role: .cancel) {}
@@ -306,11 +316,12 @@ struct CommentLikeButton: View {
     private func badge(for state: CommentLikeDisplayState) -> some View {
         CommentLikeBadge(isLiked: state.isLiked, likeCount: state.likeCount)
     }
-    private func applyStateChange(_ next: CommentLikeDisplayState) {
+    private func applyStateChange(_ next: CommentLikeDisplayState, for key: CommentLikeEntryKey?) {
+        let updated = BoundLikeState(key: key, state: next)
         if reduceMotion {
-            displayState = next
+            boundDisplayState = updated
         } else {
-            withAnimation(.snappy(duration: 0.2)) { displayState = next }
+            withAnimation(.snappy(duration: 0.2)) { boundDisplayState = updated }
         }
     }
     private func emitNonBlockingFeedback(_ message: String) {
@@ -336,7 +347,9 @@ struct CommentLikeButton: View {
             accountScope: interactionAccountScope, oid: target.oid, type: target.type, rpid: comment.rpid)
     }
     private var effectiveState: CommentLikeDisplayState {
-        displayState ?? likeStore.resolvedState(for: comment, key: entryKey)
+        let key = entryKey
+        if let bound = boundDisplayState, bound.key == key { return bound.state }
+        return likeStore.resolvedState(for: comment, key: key)
     }
     private var showsFallbackError: Binding<Bool> {
         Binding(
@@ -361,12 +374,12 @@ struct CommentLikeButton: View {
         activeRPID = requestedRPID
         activeEntryKey = key
         isMutating = true
-        applyStateChange(targetState)
+        applyStateChange(targetState, for: key)
         likeStore.setOverride(targetState, for: key)
         Task { @MainActor in
             defer {
                 likeStore.endMutation(for: key)
-                if activeRPID == requestedRPID && activeEntryKey == key {
+                if activeRPID == requestedRPID && activeEntryKey == key && self.entryKey == key {
                     isMutating = false
                 }
             }
@@ -381,8 +394,8 @@ struct CommentLikeButton: View {
                 } else {
                     likeStore.setOverride(previousState, for: key)
                 }
-                if activeRPID == requestedRPID && activeEntryKey == key {
-                    applyStateChange(previousState)
+                if activeRPID == requestedRPID && activeEntryKey == key && self.entryKey == key {
+                    applyStateChange(previousState, for: key)
                 }
                 emitNonBlockingFeedback("点赞未成功：\(error.localizedDescription)")
             }
@@ -1397,12 +1410,17 @@ struct CommentTranslatableBodyView: View {
 }
 
 private struct CommentTranslatableObservedBodyView: View {
+    private struct BoundTranslationEntry {
+        let rpid: Int
+        let entry: CommentTranslationStore.Entry?
+    }
     private let translationStore = CommentTranslationStore.shared
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.commentLikeTarget) private var commentLikeTarget
     @Environment(\.commentModerationContext) private var moderationContext
     @Environment(\.commentActionCoordinator) private var coordinator
     @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.isOffscreenCommentHeightMeasurement) private var isOffscreenMeasurement
     let comment: Comment
     let font: Font
     let textColor: Color
@@ -1413,9 +1431,15 @@ private struct CommentTranslatableObservedBodyView: View {
     let typographyRole: AppTypography.Role?
     let onNonLinkTap: (() -> Void)?
     let onExpand: (() -> Void)?
-    @State private var translationEntry: CommentTranslationStore.Entry?
+    @State private var boundTranslationEntry: BoundTranslationEntry?
     private var activeEntry: CommentTranslationStore.Entry? {
-        translationEntry ?? translationStore.entry(for: comment.rpid)
+        if isOffscreenMeasurement {
+            return translationStore.entry(for: comment.rpid)
+        }
+        if let bound = boundTranslationEntry, bound.rpid == comment.rpid {
+            return bound.entry
+        }
+        return translationStore.entry(for: comment.rpid)
     }
     var body: some View {
         let entry = activeEntry
@@ -1423,18 +1447,31 @@ private struct CommentTranslatableObservedBodyView: View {
             if let entry, entry.showsTranslated, let translated = entry.translatedContent { return translated }
             return comment.content
         }()
-        VStack(alignment: .leading, spacing: 0) {
+        let contentStack = VStack(alignment: .leading, spacing: 0) {
             CommentBodyText(
                 content: displayedContent, font: font, textColor: textColor, emoteSize: emoteSize,
                 leadingName: leadingName, leadingNameColor: leadingNameColor, showsLeadingUPBadge: showsLeadingUPBadge,
                 typographyRole: typographyRole, onNonLinkTap: onNonLinkTap, onExpand: onExpand)
             translationToggleButton(entry: entry).padding(.top, 4)
             CommentRichMetadataView(comment: comment, displayedContent: displayedContent)
-        }.frame(maxWidth: .infinity, alignment: .leading).onAppear { translationEntry = translationStore.entry(for: comment.rpid) }.onChange(of: comment.rpid) {
-            _, newRPID in translationEntry = translationStore.entry(for: newRPID)
-        }.onReceive(translationStore.entryChangedPublisher) { changedID in
-            guard changedID == comment.rpid else { return }
-            translationEntry = translationStore.entry(for: comment.rpid)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        if isOffscreenMeasurement {
+            contentStack
+        } else {
+            contentStack
+                .onAppear {
+                    boundTranslationEntry = BoundTranslationEntry(
+                        rpid: comment.rpid, entry: translationStore.entry(for: comment.rpid))
+                }
+                .onChange(of: comment.rpid) { _, newRPID in
+                    boundTranslationEntry = BoundTranslationEntry(
+                        rpid: newRPID, entry: translationStore.entry(for: newRPID))
+                }
+                .onReceive(translationStore.entryChangedPublisher) { changedID in
+                    guard changedID == comment.rpid else { return }
+                    boundTranslationEntry = BoundTranslationEntry(
+                        rpid: comment.rpid, entry: translationStore.entry(for: comment.rpid))
+                }
         }
     }
     private func translationToggleButton(entry: CommentTranslationStore.Entry?) -> some View {

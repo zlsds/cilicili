@@ -127,7 +127,9 @@ import UIKit
         onOuterOffsetChange?(resolvedOffset, next)
     }
     func outerDidScroll(from source: VideoDetailNestedSheetChrome, offset: CGFloat) {
-        let clamped = min(max(offset, 0), configuration.maxTravel)
+        let safeMaxTravel = configuration.maxTravel.isFinite ? max(configuration.maxTravel, 0) : 0
+        let safeOffset = offset.isFinite ? offset : outerOffset
+        let clamped = min(max(safeOffset, 0), safeMaxTravel)
         let sourceID = ObjectIdentifier(source)
         outerOffset = clamped
         for (id, chrome) in chromes where id != sourceID {
@@ -143,9 +145,11 @@ import UIKit
         for chrome in chromes.values { chrome.setSheetHeightPinnedToMaxTravel(true) }
     }
     func updateHeaderDrag(translationY: CGFloat) {
-        guard configuration.isPausedCoverMode, configuration.maxTravel > 0.5 else { return }
+        guard configuration.isPausedCoverMode, configuration.maxTravel.isFinite, configuration.maxTravel > 0.5,
+            translationY.isFinite
+        else { return }
         let clamped = min(max(headerDragStartOffset - translationY, 0), configuration.maxTravel)
-        guard abs(clamped - outerOffset) > 0.01 else { return }
+        guard clamped.isFinite, abs(clamped - outerOffset) > 0.01 else { return }
         outerOffset = clamped
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -155,16 +159,18 @@ import UIKit
         onOuterOffsetChange?(clamped, configuration)
     }
     func endHeaderDrag(translationY: CGFloat, velocityY: CGFloat) {
-        guard configuration.isPausedCoverMode, configuration.maxTravel > 0.5 else {
+        guard configuration.isPausedCoverMode, configuration.maxTravel.isFinite, configuration.maxTravel > 0.5 else {
             for chrome in chromes.values { chrome.setSheetHeightPinnedToMaxTravel(false) }
             setScrollInteracting(false)
             return
         }
-        let current = min(max(headerDragStartOffset - translationY, 0), configuration.maxTravel)
-        outerOffset = current
-        let outerVelocityPtsPerSec = -velocityY
+        let safeTranslation = translationY.isFinite ? translationY : 0
+        let safeVelocity = velocityY.isFinite ? velocityY : 0
+        let current = min(max(headerDragStartOffset - safeTranslation, 0), configuration.maxTravel)
+        outerOffset = current.isFinite ? current : 0
+        let outerVelocityPtsPerSec = -safeVelocity
         let target = VideoDetailContentSheetPolicy.snapTargetOffset(
-            currentOffset: current, velocityY: outerVelocityPtsPerSec / 1000, maxTravel: configuration.maxTravel,
+            currentOffset: outerOffset, velocityY: outerVelocityPtsPerSec / 1000, maxTravel: configuration.maxTravel,
             isPausedCoverMode: true)
         animate(to: target, duration: 0.28, initialVelocity: outerVelocityPtsPerSec)
     }
@@ -199,7 +205,11 @@ import UIKit
         initialVelocity: CGFloat = 0, onCompletion: (() -> Void)? = nil
     ) {
         cancelActiveAnimation(applyPendingConfiguration: nextConfiguration == nil)
-        let clampedTarget = min(max(targetOffset, 0), configuration.maxTravel)
+        let safeMaxTravel = configuration.maxTravel.isFinite ? max(configuration.maxTravel, 0) : 0
+        let safeTarget = targetOffset.isFinite ? targetOffset : outerOffset
+        let safeOuterOffset = outerOffset.isFinite ? outerOffset : 0
+        outerOffset = safeOuterOffset
+        let clampedTarget = min(max(safeTarget, 0), safeMaxTravel)
         guard !chromes.isEmpty, abs(clampedTarget - outerOffset) > 0.5 else {
             if let nextConfiguration {
                 updateConfiguration(nextConfiguration, targetOuterOffset: nextConfigurationOffset ?? clampedTarget)
@@ -227,9 +237,11 @@ import UIKit
         let remainingDistance = clampedTarget - outerOffset
         let distanceRatio = min(max(abs(remainingDistance) / 600, 0), 1)
         let adaptiveResponse = TimeInterval(min(max(0.30 + distanceRatio * 0.12, 0.32), 0.41))
-        let effectiveDuration: TimeInterval = reduceMotion ? min(duration, 0.16) : adaptiveResponse
+        let safeDuration = duration.isFinite ? max(duration, 0.01) : 0.26
+        let effectiveDuration: TimeInterval = reduceMotion ? min(safeDuration, 0.16) : adaptiveResponse
         // Preserve signed release velocity up to ±4800 pt/s (C^1 continuity with no velocity kink on reversal).
-        let clampedVelocity = min(max(initialVelocity, -4800), 4800)
+        let finiteVelocity = initialVelocity.isFinite ? initialVelocity : 0
+        let clampedVelocity = min(max(finiteVelocity, -4800), 4800)
         let omega0 = (2 * CGFloat.pi) / CGFloat(adaptiveResponse)
         let x0 = outerOffset - clampedTarget
         let inwardSpeed: CGFloat
@@ -241,7 +253,8 @@ import UIKit
             inwardSpeed = 0
         }
         // Adaptive critically damped frequency guarantees monotone asymptotic landing with zero brick-wall slam.
-        let omegaEff = min(max(omega0, inwardSpeed / max(abs(x0), 1)), 180)
+        let rawOmegaEff = min(max(omega0, inwardSpeed / max(abs(x0), 1)), 180)
+        let omegaEff = rawOmegaEff.isFinite ? rawOmegaEff : omega0
         activeSpringAnimation = SpringAnimationState(
             startOffset: outerOffset,
             targetOffset: clampedTarget,
@@ -264,13 +277,14 @@ import UIKit
             cancelActiveAnimation()
             return
         }
+        let safeMaxTravel = configuration.maxTravel.isFinite ? max(configuration.maxTravel, 0) : 0
         let elapsed = max(0, link.targetTimestamp - anim.startTimestamp)
         let nextOffset: CGFloat
         let isSettled: Bool
         if anim.reduceMotion {
             let progress = min(max(elapsed / max(anim.duration, 0.01), 0), 1)
             let eased = 1 - pow(1 - progress, 3)
-            nextOffset = min(max(anim.startOffset + (anim.targetOffset - anim.startOffset) * CGFloat(eased), 0), configuration.maxTravel)
+            nextOffset = min(max(anim.startOffset + (anim.targetOffset - anim.startOffset) * CGFloat(eased), 0), safeMaxTravel)
             isSettled = progress >= 1
         } else {
             let t = CGFloat(elapsed)
@@ -281,8 +295,16 @@ import UIKit
             let displacement = (x0 + c2 * t) * decay
             let velocity = (v0 - anim.omega * c2 * t) * decay
             let rawOffset = anim.targetOffset + displacement
-            nextOffset = min(max(rawOffset, 0), configuration.maxTravel)
+            guard rawOffset.isFinite, displacement.isFinite, velocity.isFinite else {
+                completeSpringAnimation(anim)
+                return
+            }
+            nextOffset = min(max(rawOffset, 0), safeMaxTravel)
             isSettled = (abs(displacement) < 0.2 && abs(velocity) < 5) || elapsed >= 1.2
+        }
+        guard nextOffset.isFinite else {
+            completeSpringAnimation(anim)
+            return
         }
         if isSettled {
             completeSpringAnimation(anim)
@@ -305,7 +327,9 @@ import UIKit
         pendingPostAnimationConfiguration = nil
         isAnimating = false
         isScrollInteracting = false
-        let clampedTarget = min(max(anim.targetOffset, 0), configuration.maxTravel)
+        let safeMaxTravel = configuration.maxTravel.isFinite ? max(configuration.maxTravel, 0) : 0
+        let safeTarget = anim.targetOffset.isFinite ? anim.targetOffset : 0
+        let clampedTarget = min(max(safeTarget, 0), safeMaxTravel)
         outerOffset = clampedTarget
         if let pendingConfig {
             configuration = pendingConfig.config
@@ -1768,12 +1792,19 @@ extension EnvironmentValues {
 
 @MainActor final class VideoDetailDescriptionCollapseAction {
     weak var scrollView: UIScrollView?
+    weak var hostingView: UIView?
 
     func scrollToTop() {
         guard let scrollView else { return }
         let top = -scrollView.adjustedContentInset.top
         guard scrollView.contentOffset.y != top else { return }
         scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: top), animated: false)
+    }
+
+    func invalidateLayout() {
+        hostingView?.invalidateIntrinsicContentSize()
+        hostingView?.setNeedsLayout()
+        scrollView?.setNeedsLayout()
     }
 }
 
@@ -1861,6 +1892,7 @@ extension EnvironmentValues {
             controller.sizingOptions = [.intrinsicContentSize]
             controller.safeAreaRegions = []
             controller.view.backgroundColor = .clear
+            collapseAction.hostingView = controller.view
             self.hostingController = controller
             self.contentConfiguration = contentConfiguration
             self.onNearBottom = onNearBottom
@@ -1965,7 +1997,7 @@ struct VideoDetailSplitDetailPane: View {
                     onShowFavoriteFolders: onShowFavoriteFolders, onShowCoinPicker: onShowCoinPicker,
                     showsSummary: true, showsRecommendations: true)
             }
-            .frame(width: layoutWidth, alignment: .leading)
+            .frame(width: layoutWidth, alignment: .topLeading)
             .padding(.top, PlaybackDetailContentMetrics.topPadding)
             .padding(.bottom, max(bottomInset, 24) + 28)
             .environmentObject(dependencies)
@@ -2229,22 +2261,6 @@ struct VideoDetailSplitSelectionSheetPayload: Identifiable {
     let selectItem: (VideoDetailCompactSelectionItem) -> Void
 }
 
-struct VideoDetailSplitCommentDialogPayload: Identifiable {
-    let id = UUID()
-    let rootComment, focusReply: Comment
-    let store: VideoDetailCommentThreadRenderStore
-    let loadDialog: (Comment, Comment) async -> Void
-    let reloadDialog: (Comment, Comment) async -> Void
-    let loadMoreDialog: (Comment, Comment) async -> Void
-    var composerExtras: RichCommentComposerExtras? = nil
-    let submitReply: (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void
-    var submitReplyWithMetadata:
-        (
-            (DynamicCommentComposerTarget, String, [DynamicCommentImage]?, RichCommentSubmissionMetadata) async throws
-                -> Void
-        )? = nil
-}
-
 struct VideoDetailSplitInlineComposerPayload {
     let ownerID: ObjectIdentifier
     let targetID: String
@@ -2266,7 +2282,6 @@ struct VideoDetailSplitUtilitySheetPayload: Identifiable {
 @MainActor final class VideoDetailSplitColumnOverlayController: ObservableObject {
     @Published var isSplitColumnMode = false
     @Published var selectionSheet: VideoDetailSplitSelectionSheetPayload?
-    @Published var commentDialogSheet: VideoDetailSplitCommentDialogPayload?
     @Published var utilitySheet: VideoDetailSplitUtilitySheetPayload?
     @Published var inlineComposer: VideoDetailSplitInlineComposerPayload?
     @Published private(set) var hasActiveModalCommentComposer = false
@@ -2279,7 +2294,7 @@ struct VideoDetailSplitUtilitySheetPayload: Identifiable {
     private var pendingSplitColumnMode: Bool?
     private var isSplitColumnModeUpdateScheduled = false
     var hasActiveOverlay: Bool {
-        selectionSheet != nil || commentDialogSheet != nil || utilitySheet != nil || inlineComposer != nil
+        selectionSheet != nil || utilitySheet != nil || inlineComposer != nil
             || hasActiveModalCommentComposer
     }
     func updateStackedBelowPlayerSheetMaxHeight(_ height: CGFloat?) { stackedBelowPlayerSheetMaxHeight = height }
@@ -2371,9 +2386,6 @@ struct VideoDetailSplitUtilitySheetPayload: Identifiable {
         if selectionSheet != nil {
             selectionSheet = nil
         }
-        if commentDialogSheet != nil {
-            commentDialogSheet = nil
-        }
         if !activeModalComposerOwnerIDs.isEmpty {
             activeModalComposerOwnerIDs.removeAll()
             hasActiveModalCommentComposer = false
@@ -2411,7 +2423,6 @@ extension EnvironmentValues {
         inlineComposerHost != nil
             || overlay.hasActiveModalCommentComposer
             || currentCommentThreadPresentation != nil
-            || overlay.commentDialogSheet != nil
     }
     private func notifyOverlayVisibilityIfNeeded() {
         viewIfLoaded?.isUserInteractionEnabled = (inlineComposerHost != nil)
@@ -2472,9 +2483,6 @@ extension EnvironmentValues {
         overlay.$isSplitColumnMode.receive(on: RunLoop.main).sink { [weak self] _ in
             guard let self else { return }
             self.syncInlineComposer(self.overlay.inlineComposer)
-        }.store(in: &cancellables)
-        overlay.$commentDialogSheet.receive(on: RunLoop.main).sink { [weak self] _ in
-            self?.notifyOverlayVisibilityIfNeeded()
         }.store(in: &cancellables)
         overlay.$hasActiveModalCommentComposer.receive(on: RunLoop.main).sink { [weak self] _ in
             self?.notifyOverlayVisibilityIfNeeded()

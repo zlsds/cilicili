@@ -324,6 +324,33 @@ nonisolated enum BiliTextWrappingPolicy {
 }
 
 nonisolated enum BiliEmoteTextRenderPathPolicy {
+    /// Conservative lower-bound check guaranteeing short pure prose will never truncate on any
+    /// phone or iPad split-column width, allowing SwiftUI `Text` to bypass `UILabel` + CoreText.
+    static func fitsConservativelyWithinLineLimit(
+        _ text: String,
+        lineLimit: Int,
+        isLargeDynamicType: Bool
+    ) -> Bool {
+        guard lineLimit > 0 else { return false }
+        if text.isEmpty { return true }
+        let maxTotalUnits = isLargeDynamicType ? min(lineLimit * 5, 24) : min(lineLimit * 6, 36)
+        guard text.utf16.count <= maxTotalUnits else { return false }
+        let conservativeUnitsPerLine = isLargeDynamicType ? 6 : 9
+        var estimatedLines = 0
+        var currentLineUnits = 0
+        for unit in text.utf16 {
+            if unit == 0x0A || unit == 0x0D {
+                estimatedLines += max(1, (currentLineUnits + conservativeUnitsPerLine - 1) / conservativeUnitsPerLine)
+                if estimatedLines >= lineLimit { return false }
+                currentLineUnits = 0
+            } else {
+                currentLineUnits += 1
+            }
+        }
+        estimatedLines += max(1, (currentLineUnits + conservativeUnitsPerLine - 1) / conservativeUnitsPerLine)
+        return estimatedLines <= lineLimit
+    }
+
     /// Resolves the lightest safe rendering path for `BiliEmoteText`.
     static func resolveRenderPath(
         text: String,
@@ -364,6 +391,11 @@ nonisolated enum BiliEmoteTextRenderPathPolicy {
             return .leadingNamePlainText
         }
         if hasOnExpand {
+            if !isAccessibilityDynamicType, let limit = resolvedLineLimit,
+                fitsConservativelyWithinLineLimit(trimmed, lineLimit: limit, isLargeDynamicType: isLargeDynamicType)
+            {
+                return .plainText
+            }
             // Preserve layout-based width & truncation detection whenever `onExpand` is supplied so
             // narrow containers (e.g. compact phones or iPad split sheets) never truncate without `… 展开`.
             return .attributedLabel
@@ -668,7 +700,27 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
         label.lineBreakMode = input.lineBreakMode
         label.lineBreakStrategy = input.lineBreakStrategy
         let renderResult = context.coordinator.render(input)
-        if context.coordinator.appliedRenderKey != renderResult.key {
+        let resolvedDisplay = BiliEmoteLabelUpdatePolicy.resolveDisplayText(
+            sourceAttributedText: renderResult.attributedString,
+            sourceKey: renderResult.key,
+            hasExpandAction: onExpand != nil,
+            lineLimit: input.lineLimit,
+            measuredWidth: context.coordinator.lastMeasuredWidth,
+            previewProvider: { width, limit in
+                context.coordinator.inlinePreview(renderResult, width: width, limit: limit, tint: input.expandTintColor)
+            },
+            previewDisplayKeyProvider: { width, limit in
+                context.coordinator.appliedPreviewDisplayKey(
+                    source: renderResult, width: width, limit: limit, tint: input.expandTintColor)
+            })
+        if resolvedDisplay.shouldApply {
+            if context.coordinator.appliedDisplayKey != resolvedDisplay.displayKey {
+                label.attributedText = resolvedDisplay.attributedText
+                label.invalidateIntrinsicContentSize()
+                context.coordinator.appliedDisplayKey = resolvedDisplay.displayKey
+            }
+            context.coordinator.appliedRenderKey = renderResult.key
+        } else if context.coordinator.appliedRenderKey != renderResult.key {
             label.attributedText = renderResult.attributedString
             label.invalidateIntrinsicContentSize()
             context.coordinator.appliedRenderKey = renderResult.key
@@ -676,11 +728,6 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
         }
         if onExpand == nil {
             label.accessibilityCustomActions = nil
-            if context.coordinator.appliedDisplayKey != renderResult.key {
-                label.attributedText = renderResult.attributedString
-                label.invalidateIntrinsicContentSize()
-                context.coordinator.appliedDisplayKey = renderResult.key
-            }
         }
         context.coordinator.currentInput = input
         context.coordinator.activeOnExpand = onExpand
@@ -700,6 +747,9 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
         }
         context.coordinator.lastMeasuredWidth = width
         uiView.preferredMaxLayoutWidth = width
+        uiView.numberOfLines = input.lineLimit ?? 0
+        uiView.lineBreakMode = input.lineBreakMode
+        uiView.lineBreakStrategy = input.lineBreakStrategy
         if let onExpand, let limit = input.lineLimit {
             let source = context.coordinator.render(input)
             let preview = context.coordinator.inlinePreview(
@@ -718,6 +768,13 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
                         return true
                     }
                 ]
+        } else {
+            let source = context.coordinator.render(input)
+            if context.coordinator.appliedDisplayKey != source.key {
+                uiView.attributedText = source.attributedString
+                context.coordinator.appliedRenderKey = source.key
+                context.coordinator.appliedDisplayKey = source.key
+            }
         }
         let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         return CGSize(width: width, height: ceil(size.height))

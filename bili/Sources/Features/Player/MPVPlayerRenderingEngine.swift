@@ -1980,6 +1980,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var startupTapPollEpoch: UInt64 = 0
         private var lastVolumePercent: Double = 100
         private var lastMuted: Bool = false
+        private var lastAudioSilencedAt: CFTimeInterval? = CACurrentMediaTime()
         private var lastAspect: MPVVideoAspectConfiguration?
         private var lastVideoTrackMode: String?
         private var lastAppliedCacheSecs: Int = 0
@@ -2770,6 +2771,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     self.cancelStartupTapRecheckLocked()
                     self.nativeStartupTap.clear()
                     Self.setFlagProperty(handle, "pause", true)
+                    if self.lastAudioSilencedAt == nil {
+                        self.lastAudioSilencedAt = CACurrentMediaTime()
+                    }
                     self.audioOutputPauseFence &+= 1
                     self.audioStartupTrace = nil
                     return
@@ -2781,6 +2785,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 guard self.unpauseAuthorization.isCurrent(ticket) else { return }
                 let status = Self.setFlagProperty(handle, "pause", false)
+                if status >= 0, !self.lastMuted, self.lastVolumePercent > 0.01 {
+                    self.lastAudioSilencedAt = nil
+                }
                 self.captureAudioOutputAfterUnpause(handle, unpauseStatus: status)
                 if status >= 0, self.nativeStartupTap.isActive {
                     self.nativeStartupTap.isPaused = false
@@ -2881,6 +2888,55 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard let handle = self.mpv else { return }
                 Self.setDoubleProperty(handle, "volume", volumePercent)
                 Self.setFlagProperty(handle, "mute", isMuted)
+                if isMuted || volumePercent <= 0.01 {
+                    if self.lastAudioSilencedAt == nil { self.lastAudioSilencedAt = CACurrentMediaTime() }
+                } else if Self.flagProperty(handle, "pause") == false {
+                    self.lastAudioSilencedAt = nil
+                }
+            }
+        }
+
+        /// Ramps volume smoothly to 0 on the off-MainActor runtime queue before muting/pausing
+        /// so CoreAudio's `ao_audiounit` never suffers a hard non-zero DC-step click on navigation exit.
+        private func rampAudioToSilenceLocked(_ handle: OpaquePointer, ensureRenderQuantumFlush: Bool) {
+            let isUnpaused = Self.flagProperty(handle, "pause") == false
+            let wasAudible = isUnpaused && !self.lastMuted && self.lastVolumePercent > 0.01
+            if wasAudible {
+                let baseVolume = self.lastVolumePercent
+                for factor in [0.60, 0.25, 0.0] {
+                    Self.setDoubleProperty(handle, "volume", baseVolume * factor)
+                    usleep(6_000)
+                }
+                Self.setFlagProperty(handle, "mute", true)
+                self.lastVolumePercent = 0
+                self.lastMuted = true
+                self.lastAudioSilencedAt = CACurrentMediaTime()
+            } else if !self.lastMuted || self.lastVolumePercent > 0.01 {
+                Self.setDoubleProperty(handle, "volume", 0)
+                Self.setFlagProperty(handle, "mute", true)
+                self.lastVolumePercent = 0
+                self.lastMuted = true
+                if self.lastAudioSilencedAt == nil { self.lastAudioSilencedAt = CACurrentMediaTime() }
+            }
+            if ensureRenderQuantumFlush, let silencedAt = self.lastAudioSilencedAt {
+                let elapsed = CACurrentMediaTime() - silencedAt
+                let minimumFlushSeconds = 0.025
+                if elapsed < minimumFlushSeconds {
+                    let remainingMicros = useconds_t(max(0, min(minimumFlushSeconds - elapsed, minimumFlushSeconds)) * 1_000_000)
+                    if remainingMicros > 0 { usleep(remainingMicros) }
+                }
+            }
+        }
+
+        func softMuteAndPauseForNavigation() {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                self.cancelStartupTapRecheckLocked()
+                self.nativeStartupTap.clear()
+                self.audioOutputPauseFence &+= 1
+                self.audioStartupTrace = nil
+                self.rampAudioToSilenceLocked(handle, ensureRenderQuantumFlush: false)
+                Self.setFlagProperty(handle, "pause", true)
             }
         }
 
@@ -3081,8 +3137,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if self.pacing != nil { self.pacingBoundary(.stop, handle) }
                     self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                     // Foreground stop is intentionally asynchronous. The
-                    // runtime queue performs the GPU detach operations before
-                    // destroying mpv, while the main actor stays responsive.
+                    // runtime queue performs a bounded off-MainActor audio silence
+                    // flush and GPU detach before destroying mpv, preventing pops.
+                    self.rampAudioToSilenceLocked(handle, ensureRenderQuantumFlush: true)
                     Self.setFlagProperty(handle, "pause", true)
                     Self.setPropertyString(handle, "vid", "no")
                     mpv_set_wakeup_callback(handle, nil, nil)
@@ -5902,7 +5959,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     // MARK: - PlayerRenderingEngine Properties
 
     var hasMedia: Bool { !isStopped && hasLoadedOrLoadingMedia }
-    var needsMediaRecovery: Bool { !isStopped && hasFailedCurrentMedia }
+    var needsMediaRecovery: Bool { !isStopped && (hasFailedCurrentMedia || videoRangeRelay?.isClosed == true) }
     var canRetainPausedMediaAcrossAppBackground: Bool { true }
     var playbackErrorMessage: String? { lastErrorMessage }
     var lastFailureReason: HLSBridgeFailureReason? { lastPlaybackFailureReason }
@@ -8421,8 +8478,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 
     func suspendForNavigation() {
         invalidateTapMeasurement(reason:"navigation")
-        pauseInternal(deactivatesAudioSession: false, notifiesStateChange: true)
-        setTemporaryAudioSuppressed(true)
+        isTemporaryAudioSuppressed = true
+        pauseInternal(deactivatesAudioSession: false, notifiesStateChange: true, usesSoftNavigationFadeOut: true)
     }
 
     func stop() {
@@ -9101,7 +9158,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     cancelPresentationWindow()
                     return
                 }
-                if isRefreshPausedFrame {
+                if isRefreshPausedFrame || !shouldPlay || isTemporaryAudioSuppressed {
                     observedAudioURLHost = nil
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
@@ -9114,11 +9171,19 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     #endif
                     cancelPresentationWindow()
                     updatePresentationActivity()
-                    if !isStopped, !hasFailedCurrentMedia {
+                    if !isRefreshPausedFrame {
+                        // Mark media for recovery on next foreground resume without surfacing a
+                        // terminal audio error while there is no active playback intent.
+                        hasFailedCurrentMedia = true
+                    }
+                    if !isStopped, (isRefreshPausedFrame ? !hasFailedCurrentMedia : true) {
                         publishPlaybackState(.paused)
                     }
                     if let source {
-                        let diagMessage = "mpvAudioRecovery=acceptedLocalSeekRetiredDeferred source=pausedRedraw host=\(hostLabel) target=\(String(format: "%.2f", safeTarget)) generation=\(generation) handoffAccepted=0 outcome=pausedKeepFrame"
+                        let deferredSource = isRefreshPausedFrame
+                            ? "pausedRedraw"
+                            : (isTemporaryAudioSuppressed ? "navigationSuspended" : "inactiveIntent")
+                        let diagMessage = "mpvAudioRecovery=acceptedLocalSeekRetiredDeferred source=\(deferredSource) host=\(hostLabel) target=\(String(format: "%.2f", safeTarget)) generation=\(generation) handoffAccepted=0 outcome=pausedKeepFrame"
                         PlayerMetricsLog.record(
                             .manifestStage,
                             metricsID: source.metricsID,
@@ -10057,7 +10122,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #endif
     }
 
-    private func pauseInternal(deactivatesAudioSession: Bool, notifiesStateChange: Bool) {
+    private func pauseInternal(deactivatesAudioSession: Bool, notifiesStateChange: Bool, usesSoftNavigationFadeOut: Bool = false) {
         guard !isStopped else { return }
         retireReferenceRetainedAudio()
         if activeForegroundStartupGrant != nil || videoStartupAuthorizationSeed?.foregroundGrant != nil || referenceAudioAdmission != nil || referenceReadyTransportAuthority != nil {
@@ -10071,7 +10136,11 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         updatePresentationActivity()
         onPlaybackIntentChange?(false)
         #if canImport(Libmpv)
-            runtime?.setPaused(true)
+            if usesSoftNavigationFadeOut {
+                runtime?.softMuteAndPauseForNavigation()
+            } else {
+                runtime?.setPaused(true)
+            }
         #endif
         if deactivatesAudioSession {
             deactivateAudioSessionIfPossible()

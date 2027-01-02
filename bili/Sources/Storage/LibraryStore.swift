@@ -281,6 +281,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var videoDetailNavigationLatencyDiagnosticsEnabled = false
     @Published private(set) var playerControlEdgeScrimEnabled = true
     @Published private(set) var showsVideoDetailNetworkDiagnosticsButton = false
+    @Published var showsFirstFrameTimingHUD = false {
+        didSet {
+            guard oldValue != showsFirstFrameTimingHUD else { return }
+            userDefaults.set(showsFirstFrameTimingHUD, forKey: Self.showsFirstFrameTimingHUDKey)
+        }
+    }
     @Published private(set) var showsVideoDetailPinnedProgressBar = false
     @Published private(set) var bottomProgressBarMode: PlayerBottomProgressBarMode = .inlineOnly
     @Published private(set) var portraitFeedControlsPinned = defaultPortraitFeedControlsPinned
@@ -455,6 +461,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let videoDetailNavigationLatencyDiagnosticsEnabledKey = "cc.bili.videoDetail.navigationLatencyDiagnosticsEnabled.v1"
     nonisolated static let playerControlEdgeScrimEnabledKey = "cc.bili.playback.controlEdgeScrimEnabled.v1"
     private static let showsVideoDetailNetworkDiagnosticsButtonKey = "cc.bili.videoDetail.showsNetworkDiagnosticsButton.v1"
+    private static let showsFirstFrameTimingHUDKey = "cc.bili.playback.showsFirstFrameTimingHUD.v1"
     nonisolated static let showsVideoDetailPinnedProgressBarKey = PlayerBottomProgressBarMode.legacyPinnedKey
     nonisolated static let bottomProgressBarModeKey = PlayerBottomProgressBarMode.storageKey
     private static let portraitFeedControlsPinnedKey = "cc.bili.videoDetail.portraitFeedControlsPinned.v1"
@@ -625,7 +632,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated static let supportedVideoQualities = BiliVideoQuality.supportedQualities
     nonisolated static let supportedLiveQualities = LiveStreamQuality.supportedQualities
     nonisolated static let playbackCDNProbeRefreshIntervalRange: ClosedRange<Int> = 15...1440
-    nonisolated static let defaultPlaybackCDNProbeRefreshIntervalMinutes = 1440
+    nonisolated static let defaultPlaybackCDNProbeRefreshIntervalMinutes = 60
     nonisolated static let supportedRecommendMinimumDurations = VideoRecommendationFilterStorage.durations
     nonisolated static let supportedRecommendMinimumViews = VideoRecommendationFilterStorage.views
     nonisolated static let supportedRecommendMinimumLikeRatios = VideoRecommendationFilterStorage.likeRatios
@@ -652,7 +659,15 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     var effectivePreferredLiveQuality: Int? {
         effectivePreferredLiveQuality(for: PlaybackEnvironment.current.networkClass)
     }
-    var automaticPlaybackCDNRecommendation: PlaybackCDNPreference? { playbackCDNRecommendation(allowExpired: true) }
+    var automaticPlaybackCDNRecommendation: PlaybackCDNPreference? { playbackCDNRecommendation(allowExpired: false) }
+    var expiredPlaybackCDNRecommendation: PlaybackCDNPreference? {
+        guard automaticPlaybackCDNRecommendation == nil else { return nil }
+        return playbackCDNRecommendation(allowExpired: true)
+    }
+    var isPlaybackCDNProbeSnapshotExpired: Bool {
+        guard let snapshot = playbackCDNProbeSnapshotForCurrentContext else { return false }
+        return snapshot.isExpired(freshnessInterval: playbackCDNProbeRefreshInterval)
+    }
     var playbackCDNProbeSnapshotForCurrentContext: PlaybackCDNProbeSnapshot? {
         playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
     }
@@ -906,6 +921,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         playerControlEdgeScrimEnabled = readBool(Self.playerControlEdgeScrimEnabledKey, default: true)
         showsVideoDetailNetworkDiagnosticsButton = readBool(
             Self.showsVideoDetailNetworkDiagnosticsButtonKey, default: false)
+        showsFirstFrameTimingHUD = readBool(Self.showsFirstFrameTimingHUDKey, default: false)
         showsVideoDetailPinnedProgressBar = readBool(Self.showsVideoDetailPinnedProgressBarKey, default: false)
         bottomProgressBarMode = PlayerBottomProgressBarMode.readStored(in: userDefaults)
         portraitFeedControlsPinned = readBool(
@@ -1140,7 +1156,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         return progress.playbackTime
     }
     func localPlaybackProgress(for video: VideoItem, duration: TimeInterval?) -> StoredPlaybackProgress? {
-        guard !incognitoModeEnabled, let bvid = video.bvid.trimmedNil else { return nil }
+        guard !incognitoModeEnabled, !guestModeEnabled, let bvid = video.bvid.trimmedNil else { return nil }
         ensurePlaybackProgressLoaded()
         guard let progress = playbackProgressByBVID[bvid], progress.playbackTime.isFinite,
             progress.playbackTime >= TimeInterval(playbackHistorySyncThresholdSeconds)
@@ -1151,15 +1167,20 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         return progress
     }
     func recordSessionWatchedVideo(bvid: String) {
-        if !incognitoModeEnabled, let normalized = bvid.trimmedNil { sessionWatchedBVIDs.insert(normalized) }
+        if !incognitoModeEnabled, !guestModeEnabled, let normalized = bvid.trimmedNil {
+            sessionWatchedBVIDs.insert(normalized)
+        }
+    }
+    func clearSessionWatchedVideos() {
+        sessionWatchedBVIDs.removeAll()
     }
     func watchedVideoBVIDs() -> Set<String> {
-        guard !incognitoModeEnabled else { return [] }
+        guard !incognitoModeEnabled, !guestModeEnabled else { return [] }
         ensurePlaybackProgressLoaded()
         return sessionWatchedBVIDs.union(playbackProgressByBVID.keys)
     }
     func localCompletionRatio(for bvid: String, fallbackDuration: Int? = nil) -> Double? {
-        guard !incognitoModeEnabled, let normalized = bvid.trimmedNil else { return nil }
+        guard !incognitoModeEnabled, !guestModeEnabled, let normalized = bvid.trimmedNil else { return nil }
         ensurePlaybackProgressLoaded()
         guard let entry = playbackProgressByBVID[normalized], entry.playbackTime.isFinite, entry.playbackTime >= 0
         else { return nil }
@@ -1346,10 +1367,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
         return liveProbeOwner.failedHosts(context:context,now:now,freshnessInterval:interval)
     }
-    func liveHealthyRealProbeUPOSHosts(now: Date = Date()) -> [String] {
-        let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
-        return liveProbeOwner.healthyRealUPOSHosts(context:context,now:now,freshnessInterval:interval)
-    }
     func liveHealthyUPOSRescueHosts(now: Date = Date()) -> [String] {
         let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
         return liveProbeOwner.healthyUPOSRescueHosts(context:context,now:now,freshnessInterval:interval)
@@ -1442,6 +1459,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func flushPendingPersistence() {
         playbackProgressStorage.flushPendingWrites()
         Self.pgcIdentityPersistenceQueue.sync {}
+        Self.cdnProbePersistenceQueue.sync {}
     }
     private func persistPlaybackProgress() {
         if playbackProgressByBVID.count > Self.maxStoredPlaybackProgressCount {
@@ -1693,6 +1711,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         store(\.showsVideoDetailNetworkDiagnosticsButton, isEnabled,
             key: Self.showsVideoDetailNetworkDiagnosticsButtonKey)
     }
+    func setShowsFirstFrameTimingHUD(_ isEnabled: Bool) {
+        store(\.showsFirstFrameTimingHUD, isEnabled, key: Self.showsFirstFrameTimingHUDKey)
+    }
     func setShowsVideoDetailPinnedProgressBar(_ isEnabled: Bool) {
         store(\.showsVideoDetailPinnedProgressBar, isEnabled, key: Self.showsVideoDetailPinnedProgressBarKey)
         storeRaw(
@@ -1762,7 +1783,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setGuestModeEnabled(_ isEnabled: Bool) {
         let changed = guestModeEnabled != isEnabled
         store(\.guestModeEnabled, isEnabled, key: Self.guestModeEnabledKey)
-        if changed { invalidateActiveProbeHintAndEpoch() }
+        if changed {
+            sessionWatchedBVIDs.removeAll()
+            invalidateActiveProbeHintAndEpoch()
+        }
     }
     @available(*, deprecated, message: "Multi-account routing is always enabled")
     func setMultiAccountExperimentEnabled(_ isEnabled: Bool) {

@@ -102,48 +102,6 @@ struct CommentEmbeddedHeaderBar: View {
     }
 }
 
-private struct CommentEmbeddedSinglePageContainer<Content: View>: View {
-    @Environment(\.openAppURLAction) private var openAppURL
-    @State private var profileRoute: EmbeddedCommentOwnerProfileRoute?
-    let title: String
-    let onDismiss: () -> Void
-    let onRefresh: () -> Void
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        content()
-            .environment(\.openVideoOwnerRouteAction, openProfile)
-            .environment(\.openAppURLAction) { url in
-                if let owner = AppLinkRouter.userOwner(from: url) {
-                    openProfile(owner)
-                } else {
-                    openAppURL?(url)
-                }
-            }
-            .environment(\.openVideoAction, nil)
-            .environment(\.openLiveRoomAction, nil)
-            .environment(\.openPgcSeasonRouteAction, nil)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                CommentEmbeddedHeaderBar(
-                    title: title,
-                    showsBackButton: false,
-                    refreshAccessibilityLabel: "刷新对话",
-                    onLeadingAction: onDismiss,
-                    onRefresh: onRefresh
-                )
-            }
-            .softTopScrollEdgeContainer()
-            .nativeBottomScrollEdgeBlur(isEnabled: false)
-            .sheet(item: $profileRoute) { item in
-                EmbeddedCommentOwnerProfileSheetContent(item: item) { profileRoute = nil }
-            }
-    }
-
-    private func openProfile(_ owner: VideoOwner) {
-        if owner.mid > 0 { profileRoute = EmbeddedCommentOwnerProfileRoute(owner: owner) }
-    }
-}
-
 private struct CommentEmbeddedDialogSlideOverlay<DestinationContent: View>: View {
     @ObservedObject var navState: CommentEmbeddedNavigationState
     let backgroundColor: Color
@@ -561,84 +519,13 @@ extension View {
     }
 }
 
-struct CommentDialogSheet: View {
-    @EnvironmentObject private var dependencies: AppDependencies
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.videoDetailSplitSheetDismiss) private var splitSheetDismiss
-    @Environment(\.isEmbeddedInVideoDetailCommentPopup) private var isEmbeddedInVideoDetailCommentPopup
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
-    let rootComment: Comment
-    let focusReply: Comment
-    let store: VideoDetailCommentThreadRenderStore
-    let loadDialog: (Comment, Comment) async -> Void
-    let reloadDialog: (Comment, Comment) async -> Void
-    var loadMoreDialog: (Comment, Comment) async -> Void = { _, _ in }
-    var composerExtras: RichCommentComposerExtras? = nil
-    let submitReply: (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void
-    var submitReplyWithMetadata:
-        (
-            (DynamicCommentComposerTarget, String, [DynamicCommentImage]?, RichCommentSubmissionMetadata) async throws
-                -> Void
-        )? = nil
-    @State private var composerTarget: DynamicCommentComposerTarget?
-    @StateObject private var richCommentDrafts = RichCommentDraftStore()
-    @StateObject private var commentActionCoordinator = CommentActionCoordinator()
-    var body: some View {
-        dialogHostContainer
-            .environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
-            .environment(\.commentLongPressActionsEnabled, longPressCommentActionsEnabled)
-            .environment(\.commentReplyChainProvider) {
-                dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: focusReply)
-            }.commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
-            .richCommentReplyComposer(
-                target: $composerTarget, drafts: richCommentDrafts, dependencies: dependencies, extras: composerExtras,
-                submitReply: submitReply, submitReplyWithMetadata: submitReplyWithMetadata,
-                wrapSubmit: submitAndReloadDialog)
-    }
-    @ViewBuilder private var dialogHostContainer: some View {
-        if isEmbeddedInVideoDetailCommentPopup {
-            CommentEmbeddedSinglePageContainer(
-                title: "查看对话",
-                onDismiss: dismissDialog,
-                onRefresh: { Task { await reloadDialog(rootComment, focusReply) } }
-            ) {
-                CommentDialogPageView(
-                    rootComment: rootComment, focusReply: focusReply, store: store, loadDialog: loadDialog,
-                    reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
-                    enablesPullDownDismiss: false,
-                    onPanelDismiss: nil)
-            }
-        } else {
-            CommentOwnerProfileNavigationContainer(title: "查看对话") {
-                CommentDialogPageView(
-                    rootComment: rootComment, focusReply: focusReply, store: store, loadDialog: loadDialog,
-                    reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
-                    enablesPullDownDismiss: splitSheetDismiss != nil,
-                    onPanelDismiss: dismissDialog)
-            }.commentSheetPresentation(
-                onDismiss: dismissDialog,
-                onRefresh: { Task { await reloadDialog(rootComment, focusReply) } }
-            )
-        }
-    }
-    private func dismissDialog() { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } }
-    private func submitAndReloadDialog(_ action: () async throws -> Void) async throws {
-        let previousIDs = store.dialogSnapshot(for: rootComment, reply: focusReply).items.map(\.id)
-        try await action()
-        if store.dialogSnapshot(for: rootComment, reply: focusReply).items.map(\.id) == previousIDs {
-            await reloadDialog(rootComment, focusReply)
-        }
-    }
-}
-
 private struct CommentDialogPageView: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let rootComment: Comment
     let focusReply: Comment
-    let store: VideoDetailCommentThreadRenderStore
+    @ObservedObject var store: VideoDetailCommentThreadRenderStore
     let loadDialog: (Comment, Comment) async -> Void
     let reloadDialog: (Comment, Comment) async -> Void
     let loadMoreDialog: (Comment, Comment) async -> Void
@@ -656,7 +543,7 @@ private struct CommentDialogPageView: View {
     ) {
         self.rootComment = rootComment
         self.focusReply = focusReply
-        self.store = store
+        _store = ObservedObject(wrappedValue: store)
         self.loadDialog = loadDialog
         self.reloadDialog = reloadDialog
         self.loadMoreDialog = loadMoreDialog
@@ -697,7 +584,7 @@ private struct CommentDialogPageView: View {
                     isScrollAtTop: isScrollAtTop,
                     onDismiss: { onPanelDismiss?() }))
             .defersRemoteImageLoadsDuringFastScroll().nativeTopScrollEdgeEffect().task(
-                id: store.contentRevision
+                id: "\(rootComment.id)-\(focusReply.id)"
             ) { await loadDialog(rootComment, focusReply) }.onAppear {
                 scrollToFocusedReply(using: proxy, replyIDs: replyIDs, animated: false)
             }.onChange(of: replyIDs) { _, newIDs in scrollToFocusedReply(using: proxy, replyIDs: newIDs, animated: true)

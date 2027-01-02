@@ -618,12 +618,10 @@ enum DanmakuFrameRatePolicy {
             isLoadShedding: isLoadShedding, isLowPowerMode: isLowPowerMode,
             isThermallyConstrained: isThermallyConstrained,
             isThermallyElevated: isThermallyElevated))
-        if requestedFrameRate == .auto {
-            let resolvedPref = min(Float(30), baseFPS)
-            let resolvedMin = min(Float(10), resolvedPref)
-            return CAFrameRateRange(minimum: resolvedMin, maximum: resolvedPref, preferred: resolvedPref)
-        }
-        return CAFrameRateRange(minimum: baseFPS, maximum: baseFPS, preferred: baseFPS)
+        // Anchored top/bottom danmaku are stationary; cap to 10...30Hz so they never pin ProMotion at 60/120Hz.
+        let resolvedPref = min(Float(30), baseFPS)
+        let resolvedMin = min(Float(10), resolvedPref)
+        return CAFrameRateRange(minimum: resolvedMin, maximum: resolvedPref, preferred: resolvedPref)
     }
 }
 

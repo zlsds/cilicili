@@ -553,6 +553,7 @@ struct HomeView: View {
                     usesDuoVerticalBar: usesDuoVerticalBar,
                     showsFeedRefreshButton: isFeedPage && HomeFloatingRefreshPolicy.showsTopBarRefreshButton(
                         userInterfaceIdiom: idiom, placement: padRefreshButtonPlacement),
+                    feedRefreshViewModel: activeViewModel,
                     isRefreshingFeed: activeViewModel.isRefreshing || activeViewModel.isUserRefreshing,
                     feedRefreshAccessibilityLabel: activeViewModel.mode == .popular ? "刷新热门" : "刷新推荐",
                     onRefreshFeed: {

@@ -333,7 +333,7 @@ struct RootMineNavigationDestination: View {
             .environment(\.isRootTabContent, false).frame(maxWidth: .infinity, maxHeight: .infinity)
         if embedded {
             content.environment(\.isEmbeddedMineRoot, true)
-                .background(Color(uiColor: .systemBackground))
+                .background(Color(uiColor: .systemGroupedBackground))
         } else {
             content.toolbarVisibility(.visible, for: .navigationBar)
                 .background(Color(uiColor: .systemBackground).ignoresSafeArea())

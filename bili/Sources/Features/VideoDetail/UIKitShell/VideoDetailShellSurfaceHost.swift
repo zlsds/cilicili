@@ -2695,6 +2695,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @State private var pendingPortraitCastAfterFullscreenExit = false
     @State private var pendingPortraitCastTask: Task<Void, Never>?
     @State private var hasSelectableSubtitleTracks = false
+    @State private var showsFirstFrameTimingHUD = false
+    @State private var firstFrameTimingRevision = 0
+    @State private var isFirstFrameDiagnosticsSheetPresented = false
     @ObservedObject private var chapterStore: VideoChapterStore
     @State private var presentedChapterPicker: VideoChapterPresentationIdentity?
     @State private var presentedChapterSheet: VideoChapterSheetRequest?
@@ -3187,14 +3190,68 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 renderContext: renderContext, visibilityActions: visibilityActions,
                 speedActions: speedActions, onSurfaceSingleTap: onSurfaceSingleTap
             ).zIndex(1)
+            let showsFirstFramePill =
+                showsFirstFrameTimingHUD && !runtimeSettings.playerPerformanceOverlayEnabled
+            let firstFrameHUD: VideoDetailFirstFrameTimingPresentation? = {
+                guard showsFirstFramePill else { return nil }
+                _ = firstFrameTimingRevision
+                return VideoDetailFirstFrameTimingPresentation.make(
+                    detailViewModel: detailViewModel, playerViewModel: viewModel)
+            }()
             BiliPlayerSurfaceOverlayLayer(
                 state: surfaceOverlayChromeState(
                     chromeState, context: renderContext, renderState: renderState),
                 speedBoostModel: renderContext.speedBoostModel,
                 seekPreviewModel: renderContext.seekPreviewModel, onUnlockSpeedBoost: speedActions.unlock,
                 chapterTimeline: render.timeline,
-                fullscreenBottomInset: isFullscreenOverlayActive ? layout.fullscreenInsets.bottom : 0
-            ).zIndex(2)
+                fullscreenBottomInset: isFullscreenOverlayActive ? layout.fullscreenInsets.bottom : 0,
+                showsFirstFrameTimingHUD: showsFirstFramePill,
+                firstFrameBadgeText: firstFrameHUD?.badgeText,
+                firstFrameBadgeDotColor: firstFrameHUD?.dotColor,
+                firstFrameCopyDetailsText: firstFrameHUD?.copyDetailsText,
+                onTapFirstFrameBadge: { isFirstFrameDiagnosticsSheetPresented = true }
+            )
+                .onAppear {
+                    if showsFirstFrameTimingHUD != libraryStore.showsFirstFrameTimingHUD {
+                        showsFirstFrameTimingHUD = libraryStore.showsFirstFrameTimingHUD
+                    }
+                }
+                .onReceive(libraryStore.$showsFirstFrameTimingHUD.removeDuplicates()) { isEnabled in
+                    if showsFirstFrameTimingHUD != isEnabled {
+                        showsFirstFrameTimingHUD = isEnabled
+                        if isEnabled { firstFrameTimingRevision &+= 1 }
+                    }
+                }
+                .onReceive(viewModel.firstFrameElapsedMillisecondsPublisher.removeDuplicates()) { _ in
+                    guard showsFirstFrameTimingHUD else { return }
+                    firstFrameTimingRevision &+= 1
+                }
+                .onReceive(viewModel.hasPresentedPlaybackPublisher.removeDuplicates()) { _ in
+                    guard showsFirstFrameTimingHUD else { return }
+                    firstFrameTimingRevision &+= 1
+                }
+                .onReceive(
+                    NotificationCenter.default.publisher(for: StartupTapMeasurementLedger.snapshotDidChangeNotification)
+                ) { notification in
+                    guard showsFirstFrameTimingHUD else { return }
+                    let ownerID = detailViewModel.startupDiagnosticsOwnerID
+                    let matchesSingle =
+                        (notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDUserInfoKey] as? UUID)
+                        == ownerID
+                    let matchesBatch =
+                        (notification.userInfo?[StartupTapMeasurementLedger.snapshotOwnerIDsUserInfoKey]
+                        as? Set<UUID>)?.contains(ownerID) == true
+                    guard matchesSingle || matchesBatch else { return }
+                    firstFrameTimingRevision &+= 1
+                }
+                .sheet(isPresented: $isFirstFrameDiagnosticsSheetPresented) {
+                    PlaybackNetworkDiagnosticsSheet(
+                        diagnosticsStore: detailViewModel.networkDiagnosticsRenderStore,
+                        relatedStore: detailViewModel.relatedRenderStore,
+                        libraryStore: libraryStore
+                    ).softTopScrollEdgeContainer()
+                }
+                .zIndex(2)
             if isPortraitFeedChromeActive, !isScreenLocked {
                 let safeInsets = fullscreenSafeAreaInsets()
                 PortraitFeedLegibilityScrim(

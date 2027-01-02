@@ -616,17 +616,58 @@ private struct NavigationHistoryTitleProbe: UIViewControllerRepresentable {
 }
 
 @MainActor final class SystemBackGestureDelegateLease {
+    private final class RootDelegateRecord {
+        weak var navigationController: UINavigationController?
+        weak var rootEdgePopDelegate: UIGestureRecognizerDelegate?
+        weak var rootContentPopDelegate: UIGestureRecognizerDelegate?
+        var activeLeaseCount = 0
+
+        init(
+            navigationController: UINavigationController,
+            rootEdgePopDelegate: UIGestureRecognizerDelegate?,
+            rootContentPopDelegate: UIGestureRecognizerDelegate?
+        ) {
+            self.navigationController = navigationController
+            self.rootEdgePopDelegate = rootEdgePopDelegate
+            self.rootContentPopDelegate = rootContentPopDelegate
+        }
+    }
+
+    private static var rootRecords: [ObjectIdentifier: RootDelegateRecord] = [:]
+
     private weak var navigationController: UINavigationController?
     private weak var ownerObject: AnyObject?
-    private var inheritedEdgePopDelegate, inheritedContentPopDelegate: UIGestureRecognizerDelegate?
+    private weak var inheritedEdgePopDelegate: UIGestureRecognizerDelegate?
+    private weak var inheritedContentPopDelegate: UIGestureRecognizerDelegate?
+    private var trackedNavigationID: ObjectIdentifier?
+
+    isolated deinit {
+        release()
+    }
+
     func acquire(in navigationController: UINavigationController, owner: UIGestureRecognizerDelegate) {
         let ownerObject = owner as AnyObject
         if self.navigationController !== navigationController || self.ownerObject !== ownerObject {
             release()
+            Self.pruneStaleRootRecords()
+            let navID = ObjectIdentifier(navigationController)
+            let record: RootDelegateRecord
+            if let existing = Self.rootRecords[navID], existing.navigationController === navigationController {
+                record = existing
+            } else {
+                let created = RootDelegateRecord(
+                    navigationController: navigationController,
+                    rootEdgePopDelegate: navigationController.interactivePopGestureRecognizer?.delegate,
+                    rootContentPopDelegate: navigationController.interactiveContentPopGestureRecognizer?.delegate)
+                Self.rootRecords[navID] = created
+                record = created
+            }
+            record.activeLeaseCount += 1
             self.navigationController = navigationController
             self.ownerObject = ownerObject
-            inheritedEdgePopDelegate = navigationController.interactivePopGestureRecognizer?.delegate
-            inheritedContentPopDelegate = navigationController.interactiveContentPopGestureRecognizer?.delegate
+            self.trackedNavigationID = navID
+            self.inheritedEdgePopDelegate = record.rootEdgePopDelegate
+            self.inheritedContentPopDelegate = record.rootContentPopDelegate
         }
         for recognizer in [
             navigationController.interactivePopGestureRecognizer,
@@ -636,22 +677,40 @@ private struct NavigationHistoryTitleProbe: UIViewControllerRepresentable {
             recognizer.delegate = owner
         }
     }
+
     func release() {
-        if let navigationController, let ownerObject {
-            if let edge = navigationController.interactivePopGestureRecognizer,
-                edge.delegate as AnyObject === ownerObject
+        let nav = navigationController
+        let navID = trackedNavigationID
+        let record = navID.flatMap { Self.rootRecords[$0] }
+        let fallbackEdge = record?.rootEdgePopDelegate ?? inheritedEdgePopDelegate
+        let fallbackContent = record?.rootContentPopDelegate ?? inheritedContentPopDelegate
+
+        if let nav {
+            if let edge = nav.interactivePopGestureRecognizer,
+               edge.delegate == nil || (ownerObject != nil && edge.delegate as AnyObject === ownerObject)
             {
-                edge.delegate = inheritedEdgePopDelegate
+                edge.delegate = fallbackEdge
             }
-            if let content = navigationController.interactiveContentPopGestureRecognizer,
-                content.delegate as AnyObject === ownerObject
+            if let content = nav.interactiveContentPopGestureRecognizer,
+               content.delegate == nil || (ownerObject != nil && content.delegate as AnyObject === ownerObject)
             {
-                content.delegate = inheritedContentPopDelegate
+                content.delegate = fallbackContent
+            }
+        }
+        if let navID, let record {
+            record.activeLeaseCount = max(0, record.activeLeaseCount - 1)
+            if record.activeLeaseCount == 0 {
+                Self.rootRecords.removeValue(forKey: navID)
             }
         }
         navigationController = nil
         ownerObject = nil
         inheritedEdgePopDelegate = nil
         inheritedContentPopDelegate = nil
+        trackedNavigationID = nil
+    }
+
+    private static func pruneStaleRootRecords() {
+        rootRecords = rootRecords.filter { $0.value.navigationController != nil }
     }
 }

@@ -591,7 +591,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
     @Published private(set) var usesVerticalRailInTwoColumnSplit = false
     private var pendingUsesVerticalRailInTwoColumnSplit: Bool?
     private var isVerticalRailUpdateScheduled = false
-    @Published var rootSafeAreaInsets = UIEdgeInsets.zero
+    @Published var rootSafeAreaInsets: UIEdgeInsets =
+        UIApplication.shared.playbackDetailForegroundKeyWindow?.safeAreaInsets ?? .zero
     private(set) var lastEmbeddedSafeAreaInsets: UIEdgeInsets?
     private(set) var interactiveScrollOffset: CGFloat = 0
     private var cancellables = Set<AnyCancellable>()
@@ -2828,11 +2829,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
     }
     private func bindCompactOverlayVisibility() {
-        splitColumnOverlay.$commentDialogSheet.receive(on: RunLoop.main).sink { [weak self] _ in
-            guard let self else { return }
-            self.syncCommentPopupPresentation(animated: true)
-            self.syncInlineOverlayVisibility()
-        }.store(in: &cancellables)
         splitColumnOverlay.$hasActiveModalCommentComposer.receive(on: RunLoop.main).sink { [weak self] _ in
             self?.syncInlineOverlayVisibility()
         }.store(in: &cancellables)
@@ -2855,7 +2851,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
         let isActive = VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
             hasInstalledSplitInlineComposer: isSplitSheetContainerInstalled && splitSheetContainer.hasVisibleOverlay,
             hasActiveModalCommentComposer: splitColumnOverlay.hasActiveModalCommentComposer,
-            hasCommentDialogSheet: splitColumnOverlay.commentDialogSheet != nil,
             hasCommentThreadSheet: hasCommentThreadSheet || hasActiveCommentPopup)
         guard isActive != lastReportedInlineOverlayActive else { return }
         lastReportedInlineOverlayActive = isActive
@@ -2889,9 +2884,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     private func syncCommentPopupPresentation(animated: Bool) {
         let activePresentation: VideoDetailCommentPopupPresentation?
-        if let dialog = splitColumnOverlay.commentDialogSheet {
-            activePresentation = .commentDialog(dialog)
-        } else if case .commentThread(let thread) = sheetRoute.wrappedValue {
+        if case .commentThread(let thread) = sheetRoute.wrappedValue {
             activePresentation = .commentThread(thread)
         } else {
             activePresentation = nil
@@ -2909,9 +2902,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             lastSheetRouteID = nil
             sheetRoute.wrappedValue = nil
             viewModel.clearDeepLinkCommentThreadAnchor()
-        }
-        if splitColumnOverlay.commentDialogSheet?.id == dismissedID {
-            splitColumnOverlay.commentDialogSheet = nil
         }
         var hasOtherActiveThreadRoute = false
         if case .commentThread(let current) = sheetRoute.wrappedValue, current.id != dismissedID {
@@ -2935,9 +2925,6 @@ struct VideoRotationFrameReportFloatingWindow: View {
             lastSheetRouteID = nil
             sheetRoute.wrappedValue = nil
             viewModel.clearDeepLinkCommentThreadAnchor()
-        }
-        if splitColumnOverlay.commentDialogSheet != nil {
-            splitColumnOverlay.commentDialogSheet = nil
         }
         if isSplitSheetContainerInstalled {
             splitSheetContainer.updateCommentThreadPresentation(nil)
@@ -3686,6 +3673,14 @@ struct VideoRotationFrameReportFloatingWindow: View {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isViewActive = true
+        if animated, let coordinator = transitionCoordinator ?? navigationController?.transitionCoordinator,
+            coordinator.isAnimated, !coordinator.isInteractive
+        {
+            contentController.contentModel.setContentUpdatesDeferred(true)
+            coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                self?.contentController.contentModel.setContentUpdatesDeferred(false)
+            }
+        }
         beginStartupTransitionObservation(animated: animated)
         reassertPortraitFeedPresentationIfNeeded()
         updateOrientationLock()
@@ -3765,6 +3760,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isViewActive = true
+        contentController.contentModel.setContentUpdatesDeferred(false)
         rotationFocusGeneration &+= 1
         rememberSettledInterfaceOrientation()
         let currentHidden = prefersStatusBarHidden
@@ -3972,11 +3968,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         if transitionCoordinator.isInteractive {
             transitionCoordinator.notifyWhenInteractionChanges { [weak self] context in
-                if context.isCancelled, let self,
-                    self.contentController.viewModel.navigationLifecycleGeneration == navigationGeneration {
+                guard let self,
+                    self.contentController.viewModel.navigationLifecycleGeneration == navigationGeneration
+                else { return }
+                if context.isCancelled {
                     self.didRegisterNavigationStopCompletion = false
                     self.contentController.viewModel.clearExitingVideoDetailRoute()
                     self.contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
+                } else if !attemptHandoff() {
+                    // Interactive pop is committed (~250-350ms before completion); begin soft audio
+                    // fade-out and pause now so ao_audiounit drains cleanly before mpv_terminate_destroy.
+                    self.contentController.viewModel.stopPlaybackForNavigation()
                 }
             }
         } else {

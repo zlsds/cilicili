@@ -120,10 +120,25 @@ extension BiliAPIClient: SearchAPIProviding {}
     static let maxMatchedHistorySuggestions = 2
     private static let searchHistoryStorageKey = "bili.search.recentHistory"
     private static let paginationPrefetchWindow = 4
+    private static let scopeResultCacheLimit = 12
+    private static let scopeResultCacheTTL: TimeInterval = 120
+    private struct ScopeResultCacheKey: Hashable {
+        let keyword: String
+        let scope: SearchScope
+        let order: SearchSortOrder
+    }
+    private struct ScopeResultCacheEntry {
+        let results: [SearchResultItem]
+        let page: Int
+        let hasMore: Bool
+        let cachedAt: Date
+    }
     private let api: any SearchAPIProviding
     private let historyDefaults: UserDefaults
     private let debouncer = TaskDebouncer()
-    private var activeSearchTask, coverPrefetchTask: Task<Void, Never>?
+    private var activeSearchTask, activeLoadMoreTask, coverPrefetchTask: Task<Void, Never>?
+    private var scopeResultCache: [ScopeResultCacheKey: ScopeResultCacheEntry] = [:]
+    private var scopeResultCacheOrder: [ScopeResultCacheKey] = []
     private var page = 1
     private var lastKeyword = ""
     @Published private(set) var hasMore = false
@@ -216,7 +231,9 @@ extension BiliAPIClient: SearchAPIProviding {}
         let scope = selectedScope
         let order = selectedOrder
         let task = Task<Void, Never> { [weak self] in
-            await self?.performSearch(keyword: term, generation: generation, scope: scope, order: order)
+            await self?.performSearch(
+                keyword: term, generation: generation, scope: scope, order: order,
+                preservesExistingResults: preservesExistingResults)
         }
         activeSearchTask = task
         await withTaskCancellationHandler {
@@ -247,13 +264,23 @@ extension BiliAPIClient: SearchAPIProviding {}
     }
     func selectScope(_ scope: SearchScope, animation: Animation? = nil) async {
         guard selectedScope != scope else { return }
+        cacheCurrentScopeResults()
         if let animation { withAnimation(animation) { selectedScope = scope } } else { selectedScope = scope }
-        if !lastKeyword.isEmpty { await search(lastKeyword, preservesExistingResults: false) }
+        guard !lastKeyword.isEmpty else { return }
+        if restoreCachedScopeResults(keyword: lastKeyword, scope: scope, order: selectedOrder) {
+            return
+        }
+        await search(lastKeyword, preservesExistingResults: false)
     }
     func selectOrder(_ order: SearchSortOrder) async {
         guard selectedOrder != order else { return }
+        cacheCurrentScopeResults()
         selectedOrder = order
-        if selectedScope.supportsOrder, !lastKeyword.isEmpty { await search(lastKeyword, preservesExistingResults: true) }
+        guard selectedScope.supportsOrder, !lastKeyword.isEmpty else { return }
+        if restoreCachedScopeResults(keyword: lastKeyword, scope: selectedScope, order: order) {
+            return
+        }
+        await search(lastKeyword, preservesExistingResults: true)
     }
     func retryLoadMore() async {
         await loadMoreIfNeeded(current: results.last)
@@ -283,29 +310,52 @@ extension BiliAPIClient: SearchAPIProviding {}
         let order = selectedOrder
         page = nextPage
         state = .loading
-        do {
-            let more = try await fetchResults(keyword: keyword, page: nextPage, scope: scope, order: order)
-            guard generation == searchGeneration else { return }
-            let existing = Set(results.map(\.id))
-            let unique = more.filter { !existing.contains($0.id) }
-            if more.isEmpty || unique.isEmpty { hasMore = false }
-            if !unique.isEmpty {
-                results.append(contentsOf: unique)
-                resultsRevision &+= 1
-                scheduleCoverPrefetch(for: unique)
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.searchGeneration == generation {
+                    self.activeLoadMoreTask = nil
+                    if self.state.isLoading {
+                        self.page = max(1, self.page - 1)
+                        self.state = .loaded
+                    }
+                }
             }
-            state = .loaded
-        } catch is CancellationError {
-            guard generation == searchGeneration else { return }
-            page = max(1, page - 1)
-            state = .loaded
-        } catch {
-            guard generation == searchGeneration else { return }
-            page = max(1, page - 1)
-            state = .failed(error.localizedDescription)
+            do {
+                let more = try await self.fetchResults(keyword: keyword, page: nextPage, scope: scope, order: order)
+                try Task.checkCancellation()
+                guard generation == self.searchGeneration else { return }
+                let existing = Set(self.results.map(\.id))
+                let unique = more.filter { !existing.contains($0.id) }
+                if more.isEmpty || unique.isEmpty { self.hasMore = false }
+                if !unique.isEmpty {
+                    self.results.append(contentsOf: unique)
+                    self.resultsRevision &+= 1
+                    self.scheduleCoverPrefetch(for: unique)
+                }
+                self.state = .loaded
+                self.cacheCurrentScopeResults()
+            } catch is CancellationError {
+                guard generation == self.searchGeneration else { return }
+                self.page = max(1, self.page - 1)
+                self.state = .loaded
+            } catch {
+                guard generation == self.searchGeneration else { return }
+                self.page = max(1, self.page - 1)
+                self.state = .failed(error.localizedDescription)
+            }
+        }
+        activeLoadMoreTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
     }
-    private func performSearch(keyword: String, generation: Int, scope: SearchScope, order: SearchSortOrder) async {
+    private func performSearch(
+        keyword: String, generation: Int, scope: SearchScope, order: SearchSortOrder,
+        preservesExistingResults: Bool = false
+    ) async {
         do {
             let fetched = try await fetchResults(keyword: keyword, page: 1, scope: scope, order: order)
             try Task.checkCancellation()
@@ -314,10 +364,15 @@ extension BiliAPIClient: SearchAPIProviding {}
             scheduleCoverPrefetch(for: fetched)
             hasMore = !fetched.isEmpty
             state = .loaded
-        } catch is CancellationError { if generation == searchGeneration { state = .idle } } catch {
+            cacheCurrentScopeResults()
+        } catch is CancellationError {
+            if generation == searchGeneration { state = results.isEmpty ? .idle : .loaded }
+        } catch {
             if generation == searchGeneration {
-                updateResults([])
-                hasMore = false
+                if !preservesExistingResults {
+                    updateResults([])
+                    hasMore = false
+                }
                 state = .failed(error.localizedDescription)
             }
         }
@@ -377,9 +432,41 @@ extension BiliAPIClient: SearchAPIProviding {}
         results = values
         resultsRevision &+= 1
     }
+    private func cacheCurrentScopeResults() {
+        guard !lastKeyword.isEmpty, state == .loaded else { return }
+        let effectiveOrder: SearchSortOrder = selectedScope.supportsOrder ? selectedOrder : .comprehensive
+        let key = ScopeResultCacheKey(keyword: lastKeyword, scope: selectedScope, order: effectiveOrder)
+        scopeResultCache[key] = ScopeResultCacheEntry(
+            results: results, page: page, hasMore: hasMore, cachedAt: Date())
+        scopeResultCacheOrder.removeAll { $0 == key }
+        scopeResultCacheOrder.append(key)
+        while scopeResultCacheOrder.count > Self.scopeResultCacheLimit {
+            let evicted = scopeResultCacheOrder.removeFirst()
+            scopeResultCache.removeValue(forKey: evicted)
+        }
+    }
+    private func restoreCachedScopeResults(keyword: String, scope: SearchScope, order: SearchSortOrder) -> Bool {
+        let effectiveOrder: SearchSortOrder = scope.supportsOrder ? order : .comprehensive
+        let key = ScopeResultCacheKey(keyword: keyword, scope: scope, order: effectiveOrder)
+        guard let entry = scopeResultCache[key] else { return false }
+        guard Date().timeIntervalSince(entry.cachedAt) <= Self.scopeResultCacheTTL else {
+            scopeResultCache.removeValue(forKey: key)
+            scopeResultCacheOrder.removeAll { $0 == key }
+            return false
+        }
+        invalidateSearchRequests()
+        page = entry.page
+        hasMore = entry.hasMore
+        updateResults(entry.results)
+        state = .loaded
+        scheduleCoverPrefetch(for: entry.results)
+        return true
+    }
     private func invalidateSearchRequests() {
         activeSearchTask?.cancel()
         activeSearchTask = nil
+        activeLoadMoreTask?.cancel()
+        activeLoadMoreTask = nil
         coverPrefetchTask?.cancel()
         coverPrefetchTask = nil
         searchGeneration &+= 1
@@ -414,15 +501,11 @@ extension BiliAPIClient: SearchAPIProviding {}
 @MainActor final class SearchViewModelHolder: ObservableObject {
     @Published var viewModel: SearchViewModel?
     private var scopeCancellable: AnyCancellable?
-    private var queryCancellable: AnyCancellable?
     func configure(api: BiliAPIClient) {
         guard viewModel == nil else { return }
         let viewModel = SearchViewModel(api: api)
         self.viewModel = viewModel
         scopeCancellable = viewModel.$selectedScope.removeDuplicates().dropFirst().sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
-        queryCancellable = viewModel.$query.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.objectWillChange.send()
         }
     }
