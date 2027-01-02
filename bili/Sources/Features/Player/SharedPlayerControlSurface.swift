@@ -776,6 +776,7 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
     let onScrubEnded: (Double) -> Void
     var onFineScrubScaleChanged: ((Double) -> Void)? = nil
     @State private var activeFineScrubSession: FineScrubSession?
+    @State private var hasActiveUnprotectedScrub = false
     @State private var protectedIntent = PlayerProtectedProgressIntent.pending
     @GestureState private var touchActive = false
     private var usesEdgeDragOnly: Bool { protectsLandscapeProgress && requiresIntentionalDrag }
@@ -791,10 +792,15 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
                         if protectsLandscapeProgress {
                             protectedIntent.update(value.translation)
                             guard protectedIntent == .horizontal else { return }
+                        } else {
+                            hasActiveUnprotectedScrub = true
                         }
                         onScrubChanged(resolvedScrubChangedProgress(for: value, width: proxy.size.width))
                     }.onEnded { value in
-                        defer { protectedIntent = .pending }
+                        defer {
+                            protectedIntent = .pending
+                            hasActiveUnprotectedScrub = false
+                        }
                         if isEnabled {
                             if protectsLandscapeProgress {
                                 guard protectedIntent.permitsCommitOnRelease(value.translation,
@@ -819,19 +825,8 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
         }.padding(.top, verticalHitPadding)
             .padding(.bottom, protectsLandscapeProgress ? 0 : (bottomHitPaddingOverride ?? verticalHitPadding))
             .onChange(of: touchActive) { _, active in
-#if os(macOS)
-                if !active, usesFineScrubbing, !protectsLandscapeProgress {
-                    DispatchQueue.main.async {
-                        // Ordinary mouseUp cleared the fine session in onEnded. A cancelled
-                        // drag lost its mouseUp: unwind the preview without committing a seek.
-                        guard !touchActive, activeFineScrubSession != nil else { return }
-                        activeFineScrubSession = nil
-                        onFineScrubScaleChanged?(1.0)
-                        onScrubCancelled?()
-                    }
-                }
-#endif
-                if protectsLandscapeProgress, !active {
+                guard !active else { return }
+                if protectsLandscapeProgress {
                     // A system-cancelled drag does not get onEnded. Defer across that
                     // normal release callback, then roll back only a still-active drag.
                     DispatchQueue.main.async {
@@ -841,17 +836,29 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
                         activeFineScrubSession = nil
                         onFineScrubScaleChanged?(1.0)
                     }
+                } else if hasActiveUnprotectedScrub || activeFineScrubSession != nil {
+                    DispatchQueue.main.async {
+                        // Ordinary release cleared the active session in onEnded. A cancelled
+                        // drag lost its onEnded: unwind the scrub without committing a seek.
+                        guard !touchActive, hasActiveUnprotectedScrub || activeFineScrubSession != nil else { return }
+                        hasActiveUnprotectedScrub = false
+                        activeFineScrubSession = nil
+                        onFineScrubScaleChanged?(1.0)
+                        onScrubCancelled?()
+                    }
                 }
             }
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled {
                     protectedIntent = .pending
+                    hasActiveUnprotectedScrub = false
                     activeFineScrubSession = nil
                     onFineScrubScaleChanged?(1.0)
                 }
             }
             .onDisappear {
                 protectedIntent = .pending
+                hasActiveUnprotectedScrub = false
                 activeFineScrubSession = nil
                 onFineScrubScaleChanged?(1.0)
             }

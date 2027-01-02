@@ -45,8 +45,7 @@ struct MineView: View {
                 if hasBack {
                     isSearching = false
                 }
-            }.navigationTitle(UIDevice.current.userInterfaceIdiom == .pad ? "" : AppTab.mine.title)
-                .toolbarBackground(UIDevice.current.userInterfaceIdiom == .pad ? .hidden : .automatic, for: .navigationBar)
+            }.navigationTitle("").toolbarBackground(.hidden, for: .navigationBar)
                 .toolbarVisibility(.visible, for: .navigationBar).toolbarTitleDisplayMode(.inline).sheet(item: $loginSheet) {
             sheet in
             if let viewModel = holder.viewModel {
@@ -225,6 +224,107 @@ private struct MineAccountRefreshTaskID: Hashable {
     let mainCredentialVersion, historyCredentialVersion, interactionCredentialVersion: Int
 }
 
+struct MinePadSidebarView: View {
+    @EnvironmentObject private var dependencies: AppDependencies
+    @EnvironmentObject private var sessionStore: SessionStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ObservedObject var holder: MineViewModelHolder
+    @Binding var searchText: String
+    var isSearchFocused: FocusState<Bool>.Binding
+    let selectedRoute: MineOverlayRoute?
+    let onSelectRoute: (MineOverlayRoute) -> Void
+    @State private var loginSheet: LoginSheet?
+    @State private var loadedMainAccountCredentialVersion: Int?
+    @State private var loadedHistoryAccountCredentialVersion: Int?
+    @State private var loadedInteractionAccountCredentialVersion: Int?
+
+    var body: some View {
+        Group {
+            if let viewModel = holder.viewModel, let accountMessageViewModel = holder.accountMessageViewModel {
+                MineContentView(
+                    viewModel: viewModel, accountMessageViewModel: accountMessageViewModel, sessionStore: sessionStore,
+                    libraryStore: dependencies.libraryStore, onQRCodeLogin: { loginSheet = .qrCode },
+                    onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web },
+                    onOpenRoute: onSelectRoute,
+                    searchText: $searchText, isSearchFocused: isSearchFocused,
+                    titleState: nil,
+                    usesNativeSearchBar: true,
+                    searchPlacement: .sidebar,
+                    isSearching: nil
+                )
+                .environment(\.mineWideSelectedRoute, horizontalSizeClass == .regular ? selectedRoute : nil)
+                .environment(\.mineSplitPaneHorizontalInset, horizontalSizeClass == .regular ? 10 : nil)
+                .task(
+                    id: MineAccountRefreshTaskID(
+                        mainCredentialVersion: sessionStore.playbackCredentialVersion,
+                        historyCredentialVersion: sessionStore.historyAccountCredentialVersion,
+                        interactionCredentialVersion: sessionStore.interactionAccountCredentialVersion)
+                ) {
+                    guard sessionStore.isLoggedIn else {
+                        loadedMainAccountCredentialVersion = nil
+                        loadedHistoryAccountCredentialVersion = nil
+                        loadedInteractionAccountCredentialVersion = nil
+                        return
+                    }
+                    let mainVersion = sessionStore.playbackCredentialVersion
+                    let historyVersion = sessionStore.historyAccountCredentialVersion
+                    let interactionVersion = sessionStore.interactionAccountCredentialVersion
+                    let mainChanged = loadedMainAccountCredentialVersion != mainVersion
+                    let historyChanged = loadedHistoryAccountCredentialVersion != historyVersion
+                    let interactionChanged = loadedInteractionAccountCredentialVersion != interactionVersion
+                    loadedMainAccountCredentialVersion = mainVersion
+                    loadedHistoryAccountCredentialVersion = historyVersion
+                    loadedInteractionAccountCredentialVersion = interactionVersion
+                    if mainChanged {
+                        async let userRefresh: Void = viewModel.refreshUser()
+                        async let unreadRefresh: Void = accountMessageViewModel.refreshUnread()
+                        _ = await (userRefresh, unreadRefresh)
+                        return
+                    }
+                    let historyNeeds = historyChanged && viewModel.historyState == .loaded
+                    let watchLaterNeeds = historyChanged && viewModel.watchLaterState == .loaded
+                    let favoritesNeed = interactionChanged && viewModel.favoriteState == .loaded
+                    if historyNeeds || watchLaterNeeds || favoritesNeed {
+                        async let h: Void = historyNeeds ? viewModel.refreshHistory() : ()
+                        async let w: Void = watchLaterNeeds ? viewModel.refreshWatchLater() : ()
+                        async let f: Void = favoritesNeed ? viewModel.refreshFavorites() : ()
+                        _ = await (h, w, f)
+                    }
+                }
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemGroupedBackground))
+                    .task {
+                        holder.configure(
+                            api: dependencies.api, sessionStore: sessionStore,
+                            accountMessageService: dependencies.accountMessageService)
+                    }
+            }
+        }
+        .navigationTitle(AppTab.mine.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.automatic, for: .navigationBar)
+        .toolbarVisibility(.visible, for: .navigationBar)
+        .navigationSplitViewColumnWidth(min: 280, ideal: 304, max: 344)
+        .sheet(item: $loginSheet) { sheet in
+            if let viewModel = holder.viewModel {
+                switch sheet {
+                case .web:
+                    BiliWebLoginView { cookies in
+                        Task {
+                            await viewModel.completeWebLogin(with: cookies)
+                            loginSheet = nil
+                        }
+                    }
+                case .qrCode: QRCodeLoginView(viewModel: viewModel)
+                case .sms: SMSLoginView(viewModel: viewModel)
+                }
+            }
+        }
+    }
+}
+
 private enum LoginSheet: Identifiable, Hashable {
     case qrCode, sms, web
     var id: Self { self }
@@ -361,6 +461,7 @@ struct MineContentView: View {
     var isSearchFocused: FocusState<Bool>.Binding
     var titleState: FeedChromeTitleState? = nil
     var usesNativeSearchBar: Bool = true
+    var searchPlacement: SearchFieldPlacement = .automatic
     var isSearching: Binding<Bool>? = nil
     @State private var isConfirmingLogout = false
     @State private var selectedRelationKind: MineAccountRelationKind?
@@ -401,11 +502,13 @@ struct MineContentView: View {
         if usesNativeSearchBar {
             if let isSearching {
                 formContent
-                    .searchable(text: $searchText, isPresented: isSearching, prompt: "搜索设置与功能")
+                    .searchable(
+                        text: $searchText, isPresented: isSearching, placement: searchPlacement,
+                        prompt: "搜索设置与功能")
                     .searchFocused(isSearchFocused)
             } else {
                 formContent
-                    .searchable(text: $searchText, prompt: "搜索设置与功能")
+                    .searchable(text: $searchText, placement: searchPlacement, prompt: "搜索设置与功能")
                     .searchFocused(isSearchFocused)
             }
         } else {
@@ -691,6 +794,7 @@ private struct MineAccountSwitcherMenu: View {
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.mineSplitPaneHorizontalInset) private var mineSplitPaneHorizontalInset
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var sessionStore: SessionStore
     let onOpenRoute: (MineOverlayRoute) -> Void
     let onLogoutAll: () -> Void
@@ -705,123 +809,146 @@ private struct MineAccountSwitcherMenu: View {
         let uidValue = sessionStore.user?.mid ?? 0
         let copyableUID = MinePresentationPolicy.copyableUIDString(mid: uidValue)
         let isCompactRail = mineSplitPaneHorizontalInset != nil
+        let stacksVertically = dynamicTypeSize.isAccessibilitySize
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: isCompactRail ? 8 : 10) {
-                if let currentOwner, let openVideoOwnerRoute {
-                    Button {
-                        Haptics.light()
-                        openVideoOwnerRoute(currentOwner)
-                    } label: {
-                        MineLoggedInHeaderView(
-                            avatarURLString: sessionStore.user?.face,
-                            username: sessionStore.user?.uname ?? "已登录",
-                            uidText: "UID \(uidValue)",
-                            showsSpaceChevron: !isCompactRail,
-                            avatarSide: isCompactRail ? 44 : 56
-                        ).frame(maxWidth: .infinity, minHeight: MinePresentationPolicy.minimumInteractiveHitHeight, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("\(currentOwner.name)，UID \(uidValue)")
-                        .accessibilityHint("轻点查看个人空间")
-                        .accessibilityIdentifier("mine.account.profileSpace")
-                } else {
-                    MineLoggedInHeaderView(
-                        avatarURLString: sessionStore.user?.face,
-                        username: sessionStore.user?.uname ?? "已登录",
-                        uidText: "UID \(uidValue)",
-                        showsSpaceChevron: false,
-                        avatarSide: isCompactRail ? 44 : 56
-                    ).frame(maxWidth: .infinity, alignment: .leading)
+            if stacksVertically {
+                VStack(alignment: .leading, spacing: 10) {
+                    accountHeaderContent(uidValue: uidValue, isCompactRail: isCompactRail)
+                    accountSwitcherMenuButton(
+                        uidValue: uidValue, copyableUID: copyableUID, isCompactRail: isCompactRail,
+                        isAccessibilityLayout: true)
                 }
-
-                Menu {
-                    Section("当前账号") {
-                        if let currentOwner, let openVideoOwnerRoute {
-                            Button {
-                                openVideoOwnerRoute(currentOwner)
-                            } label: {
-                                Label("查看个人空间", systemImage: "person.crop.rectangle")
-                            }
-                        }
-                        if let copyableUID {
-                            Button {
-                                copyUID(copyableUID)
-                            } label: {
-                                Label("复制 UID（\(copyableUID)）", systemImage: "doc.on.doc")
-                            }
-                        }
-                    }
-                    Section("切换主账号") {
-                        ForEach(sessionStore.accounts) { account in
-                            Button {
-                                do {
-                                    try sessionStore.selectMainAccount(mid: account.mid)
-                                    inlineErrorMessage = nil
-                                    Haptics.success()
-                                } catch {
-                                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
-                                    inlineErrorMessage = error.localizedDescription
-                                    AccessibilityNotification.Announcement("切换账号失败：\(error.localizedDescription)").post()
-                                }
-                            } label: {
-                                Label(
-                                    account.displayName,
-                                    systemImage: account.mid == sessionStore.mainAccountMID
-                                        ? "checkmark.circle.fill" : "person.circle")
-                            }
-                        }
-                    }
-                    Section {
-                        Button {
-                            onOpenRoute(.accountManagement)
-                        } label: {
-                            Label("账号管理", systemImage: "person.2")
-                        }
-                        Button(role: .destructive, action: onLogoutAll) {
-                            Label(
-                                sessionStore.accounts.count > 1 ? "退出所有账号" : "退出登录",
-                                systemImage: "rectangle.portrait.and.arrow.right")
-                        }
-                    }
-                } label: {
-                    let chipTitle = isCompactRail && copiedUID == nil
-                        ? (sessionStore.accounts.count > 1 ? "切换" : "账号")
-                        : MinePresentationPolicy.accountActionChipTitle(
-                            accountCount: sessionStore.accounts.count, copiedUID: copiedUID)
-                    HStack(spacing: 4) {
-                        if copiedUID != nil {
-                            Image(systemName: "checkmark").font(.caption2.weight(.bold))
-                        }
-                        Text(chipTitle).font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
-                        if copiedUID == nil {
-                            Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .foregroundStyle(copiedUID != nil ? Color.green : Color.primary)
-                    .padding(.horizontal, isCompactRail ? 9 : 11)
-                    .frame(minHeight: 34)
-                    .background(
-                        (copiedUID != nil ? Color.green.opacity(0.12) : Color(.secondarySystemFill)),
-                        in: Capsule()
-                    )
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-                }.buttonStyle(.plain).frame(minHeight: MinePresentationPolicy.minimumInteractiveHitHeight)
-                    .accessibilityLabel("切换账号或复制 UID")
-                    .accessibilityIdentifier("mine.account.switcherMenu")
+            } else {
+                HStack(spacing: isCompactRail ? 8 : 10) {
+                    accountHeaderContent(uidValue: uidValue, isCompactRail: isCompactRail)
+                    accountSwitcherMenuButton(
+                        uidValue: uidValue, copyableUID: copyableUID, isCompactRail: isCompactRail,
+                        isAccessibilityLayout: false)
+                }
             }
 
             if let inlineErrorMessage {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                         .accessibilityHidden(true)
-                    Text(inlineErrorMessage).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Text(inlineErrorMessage).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 }.padding(.top, 2)
             }
         }.onDisappear {
             resetTask?.cancel()
             resetTask = nil
         }
+    }
+    @ViewBuilder private func accountHeaderContent(uidValue: Int, isCompactRail: Bool) -> some View {
+        if let currentOwner, let openVideoOwnerRoute {
+            Button {
+                Haptics.light()
+                openVideoOwnerRoute(currentOwner)
+            } label: {
+                MineLoggedInHeaderView(
+                    avatarURLString: sessionStore.user?.face,
+                    username: sessionStore.user?.uname ?? "已登录",
+                    uidText: "UID \(uidValue)",
+                    showsSpaceChevron: !isCompactRail,
+                    avatarSide: isCompactRail ? 44 : 56
+                ).frame(maxWidth: .infinity, minHeight: MinePresentationPolicy.minimumInteractiveHitHeight, alignment: .leading)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("\(currentOwner.name)，UID \(uidValue)")
+                .accessibilityHint("轻点查看个人空间")
+                .accessibilityIdentifier("mine.account.profileSpace")
+        } else {
+            MineLoggedInHeaderView(
+                avatarURLString: sessionStore.user?.face,
+                username: sessionStore.user?.uname ?? "已登录",
+                uidText: "UID \(uidValue)",
+                showsSpaceChevron: false,
+                avatarSide: isCompactRail ? 44 : 56
+            ).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+    private func accountSwitcherMenuButton(
+        uidValue: Int, copyableUID: String?, isCompactRail: Bool, isAccessibilityLayout: Bool
+    ) -> some View {
+        Menu {
+            Section("当前账号") {
+                if let currentOwner, let openVideoOwnerRoute {
+                    Button {
+                        openVideoOwnerRoute(currentOwner)
+                    } label: {
+                        Label("查看个人空间", systemImage: "person.crop.rectangle")
+                    }
+                }
+                if let copyableUID {
+                    Button {
+                        copyUID(copyableUID)
+                    } label: {
+                        Label("复制 UID（\(copyableUID)）", systemImage: "doc.on.doc")
+                    }
+                }
+            }
+            Section("切换主账号") {
+                ForEach(sessionStore.accounts) { account in
+                    Button {
+                        do {
+                            try sessionStore.selectMainAccount(mid: account.mid)
+                            inlineErrorMessage = nil
+                            Haptics.success()
+                        } catch {
+                            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                            inlineErrorMessage = error.localizedDescription
+                            AccessibilityNotification.Announcement("切换账号失败：\(error.localizedDescription)").post()
+                        }
+                    } label: {
+                        Label(
+                            account.displayName,
+                            systemImage: account.mid == sessionStore.mainAccountMID
+                                ? "checkmark.circle.fill" : "person.circle")
+                    }
+                }
+            }
+            Section {
+                Button {
+                    onOpenRoute(.accountManagement)
+                } label: {
+                    Label("账号管理", systemImage: "person.2")
+                }
+                Button(role: .destructive, action: onLogoutAll) {
+                    Label(
+                        sessionStore.accounts.count > 1 ? "退出所有账号" : "退出登录",
+                        systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            }
+        } label: {
+            let chipTitle = isCompactRail && copiedUID == nil
+                ? (sessionStore.accounts.count > 1 ? "切换" : "账号")
+                : MinePresentationPolicy.accountActionChipTitle(
+                    accountCount: sessionStore.accounts.count, copiedUID: copiedUID)
+            HStack(spacing: 4) {
+                if copiedUID != nil {
+                    Image(systemName: "checkmark").font(.caption2.weight(.bold))
+                }
+                Text(chipTitle).font(.caption.weight(.semibold)).monospacedDigit()
+                    .lineLimit(isAccessibilityLayout ? 2 : 1)
+                    .minimumScaleFactor(isAccessibilityLayout ? 0.85 : 1)
+                if copiedUID == nil {
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .foregroundStyle(copiedUID != nil ? Color.green : Color.primary)
+            .padding(.horizontal, isCompactRail ? 9 : 11)
+            .padding(.vertical, isAccessibilityLayout ? 6 : 0)
+            .frame(minHeight: isAccessibilityLayout ? MinePresentationPolicy.minimumInteractiveHitHeight : 34)
+            .background(
+                (copiedUID != nil ? Color.green.opacity(0.12) : Color(.secondarySystemFill)),
+                in: Capsule()
+            )
+            .padding(.vertical, isAccessibilityLayout ? 0 : 5)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).frame(minHeight: MinePresentationPolicy.minimumInteractiveHitHeight)
+            .accessibilityLabel("切换账号或复制 UID")
+            .accessibilityIdentifier("mine.account.switcherMenu")
     }
     private func copyUID(_ uid: String) {
         UIPasteboard.general.string = uid
@@ -846,25 +973,31 @@ private struct MineAccountSwitcherMenu: View {
 }
 
 struct MineLoggedInHeaderView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let avatarURLString: String?
     let username, uidText: String
     var showsSpaceChevron = false
     var avatarSide: CGFloat = 56
     var body: some View {
-        HStack(spacing: avatarSide < 50 ? 10 : 12) {
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        HStack(alignment: isAccessibility ? .top : .center, spacing: avatarSide < 50 ? 10 : 12) {
             AvatarRemoteImage(urlString: avatarURLString, pixelSize: 128) {
                 Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
             }.frame(width: avatarSide, height: avatarSide).clipShape(Circle()).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Text(username).font(.headline).foregroundStyle(.primary).lineLimit(1)
+                HStack(alignment: isAccessibility ? .firstTextBaseline : .center, spacing: 4) {
+                    Text(username).font(.headline).foregroundStyle(.primary)
+                        .lineLimit(isAccessibility ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                     if showsSpaceChevron {
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                             .foregroundStyle(.tertiary).accessibilityHidden(true)
                     }
                 }
                 Text(showsSpaceChevron ? "\(uidText) · 个人空间" : uidText)
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    .lineLimit(isAccessibility ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }.padding(.vertical, 4)
     }

@@ -1380,7 +1380,7 @@ nonisolated enum MPVStandbyHandlePolicy {
 /// ever modifying `StartupDrawableQualification.acceptsDrawable` or backdating `armedAt`.
 nonisolated struct MPVNativeStartupTapQualifier: Sendable {
     static let recheckDelaysMs: [Int] = [
-        8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 12, 14,
+        5, 5, 6, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 12, 14,
     ]
 
     private(set) var context: MPVNativeStartupTapContext?
@@ -1402,7 +1402,7 @@ nonisolated struct MPVNativeStartupTapQualifier: Sendable {
 
     var isVideoReadyForQualification: Bool {
         videoReconfigured && videoWidth > 1 && videoHeight > 1
-            && sawPlaybackRestart && !isPaused && !isCoreIdle && !isPausedForCache
+            && sawPlaybackRestart && !isPaused && !isPausedForCache
     }
 
     mutating func begin(_ context: MPVNativeStartupTapContext?) {
@@ -1975,6 +1975,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var lastRequestedSpeed: Double = 1.0
         private var lastSpeedStatus: Int32 = 0
         private var hasAppliedScaletempoFilter = false
+        private var lastAppliedAudioBufferOption: String?
         private var nativeStartupTap = MPVNativeStartupTapQualifier()
         private var startupTapPollWorkItem: DispatchWorkItem?
         private var startupTapPollEpoch: UInt64 = 0
@@ -2148,9 +2149,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
             // Keep pitch preservation enabled; mount scaletempo2 lazily only when playback rate != 1.0x
             // to avoid extra audio-filter startup buffering on default 1.0x opens.
-            // Keep libmpv's proven 200ms iOS ao_audiounit buffer to avoid initial fill underrun stalls.
+            // Use 100ms ao_audiounit buffer on local/wired routes to trim unpause clock-start latency,
+            // retaining 200ms on wireless (AirPlay/Bluetooth/CarAudio) routes to avoid underruns.
+            let initialAudioBuffer = MPVPlayerRenderingEngine.resolvedAudioBufferOption()
             Self.setOptionString(handle, "audio-pitch-correction", "yes")
-            Self.setOptionString(handle, "audio-buffer", MPVPlayerRenderingEngine.audioBufferOption)
+            Self.setOptionString(handle, "audio-buffer", initialAudioBuffer)
+            self.lastAppliedAudioBufferOption = initialAudioBuffer
             self.hasAppliedScaletempoFilter = false
 
             // Buffering & responsive high-resolution seeking
@@ -2208,6 +2212,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             cancelStartupTapRecheckLocked()
             nativeStartupTap.clear()
             hasAppliedScaletempoFilter = false
+            lastAppliedAudioBufferOption = nil
             if pacing != nil { pacingBoundary(.stop, handle) }
             Self.setFlagProperty(handle, "pause", true)
             Self.setPropertyString(handle, "vid", "no")
@@ -2618,6 +2623,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
                 // A new load gates any older speed command without touching
                 // the audio route; the generation lives on this mpv handle.
+                let resolvedAudioBuffer = MPVPlayerRenderingEngine.resolvedAudioBufferOption()
+                if self.lastAppliedAudioBufferOption != resolvedAudioBuffer {
+                    Self.setPropertyString(handle, "audio-buffer", resolvedAudioBuffer)
+                    self.lastAppliedAudioBufferOption = resolvedAudioBuffer
+                }
                 if !MPVPlayerRenderingEngine.requiresAudioTimeStretchFilter(for: request.playbackRate),
                    self.hasAppliedScaletempoFilter
                 {
@@ -5544,8 +5554,25 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 @MainActor final class MPVPlayerRenderingEngine: PlayerRenderingEngine {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
-    nonisolated static let audioBufferOption = "0.2"
+    nonisolated static let audioBufferOption = "0.10"
+    nonisolated static let wirelessAudioBufferOption = "0.2"
     nonisolated static let initialTargetColorspaceHintOption = "yes"
+
+    nonisolated static func audioBufferOption(for portTypes: [AVAudioSession.Port]) -> String {
+        let usesWirelessOutput = portTypes.contains { port in
+            switch port {
+            case .airPlay, .bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .carAudio:
+                return true
+            default:
+                return false
+            }
+        }
+        return usesWirelessOutput ? wirelessAudioBufferOption : audioBufferOption
+    }
+
+    nonisolated static func resolvedAudioBufferOption() -> String {
+        audioBufferOption(for: AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType))
+    }
 
     nonisolated static func requiresAudioTimeStretchFilter(for rate: Double) -> Bool {
         rate.isFinite && abs(rate - 1.0) >= 0.001
@@ -6799,7 +6826,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         cachedHwdecCurrent = nil
 
         audioSession.prewarmIfNeeded { [weak self] in
-            guard let self, self.isCurrentGeneration(generation), let owner = self.viewModel else { return false }
+            guard let self, self.isCurrentGeneration(generation), !self.hasFailedCurrentMedia,
+                  let owner = self.viewModel else { return false }
             guard owner.wantsAutoplay,
                   !self.isVideoSurfaceSuspendedForBackgroundPlayback,
                   source.playbackContentMode == .audioOnly || UIApplication.shared.applicationState == .active
@@ -9151,7 +9179,10 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 }
             case let .acceptedLocalAudioSeekRetired(target, rawURL, isRefreshPausedFrame):
                 let safeTarget = target.isFinite ? max(target, 0) : 0
-                let shouldPlay = isRefreshPausedFrame ? false : wantsPlayback
+                let isUserScrubPreservingPlayback = !isRefreshPausedFrame
+                    && (viewModel?.preservesPlaybackIntentDuringUserScrub == true)
+                let shouldPlay = isRefreshPausedFrame ? false : (wantsPlayback || isUserScrubPreservingPlayback)
+                let isAudioSuppressedWithoutUserScrub = isTemporaryAudioSuppressed && !isUserScrubPreservingPlayback
                 let hostLabel = MPVDeclaredAutoRoutePlan.hostOnlyLabel(rawURL)
                 if let source {
                     PlayerMetricsLog.record(
@@ -9170,7 +9201,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     cancelPresentationWindow()
                     return
                 }
-                if isRefreshPausedFrame || !shouldPlay || isTemporaryAudioSuppressed {
+                if isRefreshPausedFrame || !shouldPlay || isAudioSuppressedWithoutUserScrub {
                     observedAudioURLHost = nil
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
@@ -9194,7 +9225,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     if let source {
                         let deferredSource = isRefreshPausedFrame
                             ? "pausedRedraw"
-                            : (isTemporaryAudioSuppressed ? "navigationSuspended" : "inactiveIntent")
+                            : (isAudioSuppressedWithoutUserScrub ? "navigationSuspended" : "inactiveIntent")
                         let diagMessage = "mpvAudioRecovery=acceptedLocalSeekRetiredDeferred source=\(deferredSource) host=\(hostLabel) target=\(String(format: "%.2f", safeTarget)) generation=\(generation) handoffAccepted=0 outcome=pausedKeepFrame"
                         PlayerMetricsLog.record(
                             .manifestStage,

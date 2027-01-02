@@ -873,6 +873,12 @@ struct PlaybackCDNSelectionSettingsView: View {
                 MineSettingsToggle("排除 MCDN 线路", info: "开启时视频和音频均不使用 MCDN 地址；关闭后允许接口下发的 MCDN 备用地址。",
                     get: { libraryStore.excludeBiliMCDN }, set: { libraryStore.setExcludeBiliMCDN($0) })
                     .accessibilityIdentifier("mine.settings.playback.excludeBiliMCDN")
+                MineSettingsToggle(
+                    "慢速 estgoss 同源镜像加速",
+                    info: "仅当线路仅有慢速 estgoss 对象存储节点时，尝试同云厂商高速镜像；不跨云改写，异常自动回退原地址（默认关闭）。",
+                    get: { libraryStore.allowSameOriginEstgMirrorAcceleration },
+                    set: { libraryStore.setAllowSameOriginEstgMirrorAcceleration($0) })
+                    .accessibilityIdentifier("mine.settings.playback.sameOriginEstgMirror")
             }
             Section("国内地区偏好") {
                 MineRegionalProvinceCDNEditor(

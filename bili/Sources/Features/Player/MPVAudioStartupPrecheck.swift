@@ -653,6 +653,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         let lease: BackupProbeLease
         let limit: Int
         let preferDeferredPrimaryForOpenAudio: Bool
+        let deduplicateConcurrentHosts: Bool
         let primaryHedgeDelayNanoseconds: UInt64
         var secondaryHedgeReleased: Bool
         var hedgeTimerScheduled = false
@@ -669,6 +670,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         var frozenWinner: (index: Int, url: URL, completedAt: ContinuousClock.Instant)?
         var nextIndex = 0
         var deferredMCDNIndices: [Int] = []
+        var deferredSameHostIndices: [Int] = []
         var inFlight = 0
         var activeCleanIndices = Set<Int>()
         var inFlightURLs: [Int: URL] = [:]
@@ -695,6 +697,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             sameTrackBackupURLs: Set<URL>,
             lease: BackupProbeLease,
             preferDeferredPrimaryForOpenAudio: Bool = false,
+            deduplicateConcurrentHosts: Bool = false,
             primaryHedgeDelayNanoseconds: UInt64 = 0,
             probe: @escaping @Sendable (URL) async -> ProbeDisposition,
             onTransportFailure: (@Sendable (String, String) -> Void)?,
@@ -708,6 +711,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             self.sameTrackBackupURLs = sameTrackBackupURLs
             self.lease = lease
             self.preferDeferredPrimaryForOpenAudio = preferDeferredPrimaryForOpenAudio
+            self.deduplicateConcurrentHosts = deduplicateConcurrentHosts
             self.primaryHedgeDelayNanoseconds = primaryHedgeDelayNanoseconds
             self.secondaryHedgeReleased = primaryHedgeDelayNanoseconds == 0
             self.limit = max(1, min(maxConcurrency, runnableURLs.count+(compatibleHedge == nil ? 0:1)))
@@ -803,6 +807,19 @@ nonisolated enum MPVAudioStartupPrecheck {
                 probedCount: probedCount)
         }
 
+        private func hasLaunchableDeferredSameHostLocked() -> Bool {
+            guard !deferredSameHostIndices.isEmpty else { return false }
+            let activeHosts = Set(inFlightURLs.values.compactMap { $0.host?.lowercased().emptyToNil })
+            return deferredSameHostIndices.contains { idx in
+                let candidate = runnableURLs[idx]
+                if candidate.isPCDNOrMCDNURL, inFlight > 0, !activeCleanIndices.isEmpty {
+                    return false
+                }
+                guard let host = candidate.host?.lowercased().emptyToNil else { return true }
+                return !activeHosts.contains(host)
+            }
+        }
+
         func launchNext() {
             if ContinuousClock.now >= deadline {
                 handleDeadlineExpired()
@@ -812,6 +829,9 @@ nonisolated enum MPVAudioStartupPrecheck {
             lock.withLock {
                 guard !winnerFrozen, !probesCompleted, !deadlineExpired, !lease.isActiveDisposed() else { return }
                 let effectiveLimit = secondaryHedgeReleased ? limit : 1
+                var activeHosts = deduplicateConcurrentHosts
+                    ? Set(inFlightURLs.values.compactMap { $0.host?.lowercased().emptyToNil })
+                    : []
                 var toLaunch: [(index: Int, url: URL)] = []
                 while inFlight + (compatibleInFlight ? 1 : 0) < effectiveLimit {
                     if nextIndex < runnableURLs.count {
@@ -822,17 +842,58 @@ nonisolated enum MPVAudioStartupPrecheck {
                             deferredMCDNIndices.append(idx)
                             continue
                         }
+                        if deduplicateConcurrentHosts,
+                           let host = url.host?.lowercased().emptyToNil,
+                           activeHosts.contains(host)
+                        {
+                            deferredSameHostIndices.append(idx)
+                            continue
+                        }
                         inFlight += 1
                         inFlightURLs[idx] = url
+                        if deduplicateConcurrentHosts, let host = url.host?.lowercased().emptyToNil {
+                            activeHosts.insert(host)
+                        }
                         if !url.isPCDNOrMCDNURL {
                             activeCleanIndices.insert(idx)
                         }
                         toLaunch.append((idx, url))
-                    } else if !deferredMCDNIndices.isEmpty, activeCleanIndices.isEmpty {
-                        let idx = deferredMCDNIndices.removeFirst()
+                    } else if let pos = deferredSameHostIndices.firstIndex(where: { idx in
+                        let candidate = runnableURLs[idx]
+                        if candidate.isPCDNOrMCDNURL, inFlight > 0, !activeCleanIndices.isEmpty {
+                            return false
+                        }
+                        guard deduplicateConcurrentHosts, let host = candidate.host?.lowercased().emptyToNil else {
+                            return true
+                        }
+                        return !activeHosts.contains(host)
+                    }) {
+                        let idx = deferredSameHostIndices.remove(at: pos)
                         let url = runnableURLs[idx]
                         inFlight += 1
                         inFlightURLs[idx] = url
+                        if deduplicateConcurrentHosts, let host = url.host?.lowercased().emptyToNil {
+                            activeHosts.insert(host)
+                        }
+                        if !url.isPCDNOrMCDNURL {
+                            activeCleanIndices.insert(idx)
+                        }
+                        toLaunch.append((idx, url))
+                    } else if !deferredMCDNIndices.isEmpty, activeCleanIndices.isEmpty,
+                              let pos = deferredMCDNIndices.firstIndex(where: { idx in
+                                  guard deduplicateConcurrentHosts,
+                                        let host = runnableURLs[idx].host?.lowercased().emptyToNil
+                                  else { return true }
+                                  return !activeHosts.contains(host)
+                              })
+                    {
+                        let idx = deferredMCDNIndices.remove(at: pos)
+                        let url = runnableURLs[idx]
+                        inFlight += 1
+                        inFlightURLs[idx] = url
+                        if deduplicateConcurrentHosts, let host = url.host?.lowercased().emptyToNil {
+                            activeHosts.insert(host)
+                        }
                         toLaunch.append((idx, url))
                     } else {
                         break
@@ -841,8 +902,15 @@ nonisolated enum MPVAudioStartupPrecheck {
                 if !secondaryHedgeReleased, !hedgeTimerScheduled, inFlight > 0,
                    nextIndex < runnableURLs.count
                 {
-                    hedgeTimerScheduled = true
-                    shouldScheduleHedge = true
+                    let hasDistinctHostCandidate = !deduplicateConcurrentHosts
+                        || runnableURLs[nextIndex...].contains { candidate in
+                            guard let host = candidate.host?.lowercased().emptyToNil else { return true }
+                            return !activeHosts.contains(host)
+                        }
+                    if hasDistinctHostCandidate {
+                        hedgeTimerScheduled = true
+                        shouldScheduleHedge = true
+                    }
                 }
                 for item in toLaunch {
                     let task = Task.detached(priority: .userInitiated) {
@@ -883,7 +951,8 @@ nonisolated enum MPVAudioStartupPrecheck {
         /// one for the hedge. It can never delay a primary probe or winner.
         private func canLaunchCompatibleLocked()->Bool {
             compatibleHedge != nil && !compatibleStarted && !winnerFrozen && !probesCompleted && !deadlineExpired
-                && nextIndex==runnableURLs.count && deferredMCDNIndices.isEmpty && inFlight>0 && inFlight<limit
+                && nextIndex==runnableURLs.count && deferredMCDNIndices.isEmpty && deferredSameHostIndices.isEmpty
+                && inFlight>0 && inFlight<limit
                 && (runnableURLs.count<maxConcurrency || !deadIndices.subtracting(transientDeadIndices).isEmpty)
         }
         private func launchCompatibleIfSpare(){
@@ -1122,7 +1191,9 @@ nonisolated enum MPVAudioStartupPrecheck {
                     // immediately release secondary candidate(s) without waiting out the hedge delay.
                     secondaryHedgeReleased = true
                 }
-                if nextIndex < runnableURLs.count || (!deferredMCDNIndices.isEmpty && activeCleanIndices.isEmpty) || canLaunchCompatibleLocked() {
+                if nextIndex < runnableURLs.count || hasLaunchableDeferredSameHostLocked()
+                    || (!deferredMCDNIndices.isEmpty && activeCleanIndices.isEmpty) || canLaunchCompatibleLocked()
+                {
                     shouldLaunchMore = true
                 }
                 if inFlight == 0 && !shouldLaunchMore {
@@ -1245,6 +1316,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
         compatibleHedge:CompatibleHedge?=nil,
         preferDeferredPrimaryForOpenAudio: Bool = false,
+        deduplicateConcurrentHosts: Bool? = nil,
         primaryHedgeDelayNanoseconds: UInt64 = 0,
         probe: @escaping @Sendable (URL) async -> ProbeDisposition,
         onTransportFailure: (@Sendable (String, String) -> Void)? = nil
@@ -1307,6 +1379,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             sameTrackBackupURLs: sameTrackBackupURLs,
             lease: lease,
             preferDeferredPrimaryForOpenAudio: preferDeferredPrimaryForOpenAudio,
+            deduplicateConcurrentHosts: deduplicateConcurrentHosts ?? preferDeferredPrimaryForOpenAudio,
             primaryHedgeDelayNanoseconds: primaryHedgeDelayNanoseconds,
             probe: probe,
             onTransportFailure: onTransportFailure,compatibleHedge:compatibleHedge)

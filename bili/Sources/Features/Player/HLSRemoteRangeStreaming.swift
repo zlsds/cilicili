@@ -1006,7 +1006,7 @@ nonisolated struct HLSVerifiedStartupPrefix: Sendable {
             guard seekEpoch==0,cid>0,!bvid.isEmpty,networkSelection.isAutomatic,
                   videoScope.sessionID==attempt.uuidString,videoScope.accountScope==accountScope,
                   videoScope.isAutomaticSelection,videoScope.representationID==rep,
-                  ([audio.baseURL]+(audio.backupURL ?? [])).contains(winner.absoluteString),
+                  networkSelection.admitsMediaURL(winner,for:audio),
                   networkSelection.permitsDeclaredMediaURL(winner) else{return nil}
             let audioScope=MPVStableVideoRangeRelayScope(sessionID:videoScope.sessionID,accountScope:accountScope,
                 representationID:MPVStableVideoRangeRelay.experimentalAudioRepresentationID(audio),

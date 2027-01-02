@@ -4800,6 +4800,20 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard engine.hasMedia else {
             play()
             return }
+        if engine.needsMediaRecovery {
+            failedAttemptFenceActive = false
+            isPreparing = false
+            isBuffering = true
+            playbackPhase = .recovering
+            if referencePlaybackContext != nil, engine.lastFailureReason == nil,
+               onAcceptedLocalAudioSeekRetired?(max(currentTime, 0), true) == true {
+                return
+            }
+            rebuildMediaAfterPlaybackInterruption(
+                allowsDetachedSurface: allowsPlaybackRecoveryWithDetachedSurface,
+                explicitReferenceRetry: referencePlaybackContext != nil && engine.lastFailureReason == nil)
+            return
+        }
         resumePreparedPlaybackAfterSeek()
     }
     @discardableResult func applyStartupResumeTime(_ time: TimeInterval, reason: String) -> Bool {
@@ -5727,12 +5741,32 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 baselineContext: recoveryBaselineContext)
         }
     }
+    /// True while an interactive scrub temporarily pauses/mutes transport for a
+    /// playing player (not navigation-suspended or user-paused).
+    var preservesPlaybackIntentDuringUserScrub: Bool {
+        isUserSeeking && shouldResumePlaybackAfterUserScrub && navigationAudioSuspension == nil
+    }
+
     private func finishCommittedUserSeek(
         shouldResumeAfterSeek: Bool, externalAudioEpoch: UInt64?, clearPendingReveal: Bool,
         seekReason: String, appliedTime: TimeInterval?, targetProgress: Double, startedAt: CFTimeInterval,
         engineElapsedMilliseconds: Double, baselineContext: String) {
         isPreparing = false
         if shouldResumeAfterSeek, canResumeCommittedScrub(externalAudioEpoch: externalAudioEpoch) {
+            if engine.needsMediaRecovery {
+                committedSeekRevealAudioPermit = nil
+                scrubExternalAudioEpoch = nil
+                cancelSeekRecoveryTracking()
+                isUserSeeking = false
+                shouldResumePlaybackAfterUserScrub = false
+                clearPendingUserSeekRevealTarget()
+                engine.setTemporaryAudioSuppressed(false)
+                if let appliedTime, appliedTime.isFinite, appliedTime >= 0 {
+                    _ = updatePlaybackTime(appliedTime, force: true, countsAsNaturalPlayback: false, isExplicitSeek: true)
+                }
+                resumePlaybackAfterUserSeek()
+                return
+            }
             if usesNativePlaybackSurfaceController {
                 isUserSeeking = false
                 isBuffering = false
@@ -7664,7 +7698,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             playbackPhase = .ended
         case .failed(let message): cancelDeferredBufferingIndicator()
             cancelStartupStallTimers()
-            let intentBeforeFailure = wantsAutoplay || isPlaying
+            let intentBeforeFailure = wantsAutoplay || isPlaying || preservesPlaybackIntentDuringUserScrub
             failurePlaybackIntentSnapshot = (
                 intent: intentBeforeFailure, engineCallbackGeneration: engineCallbackGeneration)
             defer { failurePlaybackIntentSnapshot = nil }

@@ -924,7 +924,7 @@ nonisolated enum MacReferencePlaybackMode {
             }else{
                 (movie,selected,searchReceipt)=try await catalog.resolveSearchVideo(
                     bvid:bvid,aid:aid,page:page,cid:cid,expectedAuth:auth,
-                    permitsExplicitRawOverlap:requestedEntry == nil || requestedEntry == .newOpen || requestedEntry == .manualPage,
+                    permitsExplicitRawOverlap:requestedEntry == nil || requestedEntry == .newOpen || requestedEntry == .manualPage || (requestedEntry == .historyContinuation && (cid ?? 0) > 0),
                     referenceOwner:ownerAuthority,referenceConfirmedAt:confirmedAt)
                 searchReturnedAt=CACurrentMediaTime()
             }

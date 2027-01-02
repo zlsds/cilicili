@@ -97,6 +97,7 @@ struct DynamicContentRoot: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @Environment(\.isRootTabContent) private var isRootTabContent
+    @Environment(\.rootHiddenPageSwitcher) private var rootHiddenPageSwitcher
     let api: BiliAPIClient
     let libraryStore: LibraryStore
     @ObservedObject var sessionStore: SessionStore
@@ -296,9 +297,19 @@ struct DynamicContentRoot: View {
             usesRootNavigationToolbar ? .visible : (isRootTabContent ? .hidden : .visible), for: .navigationBar
         )
         .toolbarTitleDisplayMode(.inline)
+        .toolbarBackground(
+            (UIDevice.current.userInterfaceIdiom == .pad && usesRootNavigationToolbar && rootHiddenPageSwitcher == nil)
+                ? .automatic : .hidden,
+            for: .navigationBar
+        )
+        .navigationTitle(
+            (UIDevice.current.userInterfaceIdiom == .pad && usesRootNavigationToolbar && rootHiddenPageSwitcher == nil)
+                ? activeFeedKind.pageTitle : ""
+        )
         .rootFloatingFeedTitle(
             activeFeedKind.pageTitle, state: titleState, accessibilityID: "dynamic.feed.title",
             isEnabled: usesRootNavigationToolbar
+                && !(UIDevice.current.userInterfaceIdiom == .pad && rootHiddenPageSwitcher == nil)
         )
         .toolbar {
             if usesRootNavigationToolbar && sessionStore.isLoggedIn && visibleLayoutModes.count > 1 {

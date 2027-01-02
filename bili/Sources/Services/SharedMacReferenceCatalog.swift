@@ -269,12 +269,12 @@ nonisolated struct MacDeclaredPlaybackPlan:Sendable {
                 let video:[URL]
                 if networkSelection.isAutomatic {
                     let route=MPVDeclaredAutoRoutePlan.resolve(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs,
-                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion)
+                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion,allowSameOriginEstgMirrorAcceleration:networkSelection.allowSameOriginEstgMirrorAcceleration)
                     video=([selected]+route.orderedURLs).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}
                 } else { video=[selected] }
                 guard let audio=v.audioURL,let audioStream=v.audioStream,networkSelection.permitsDeclaredMediaURL(audio) else{continue}
                 let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:audioStream,selectedURL:audio,advertised:data.dash?.audio ?? [],isAutomaticSelection:networkSelection.isAutomatic,scope:scope,
-                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,hint:probeEvidence.hint,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion)
+                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,hint:probeEvidence.hint,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:rankedRegion,allowSameOriginEstgMirrorAcceleration:networkSelection.allowSameOriginEstgMirrorAcceleration)
                 guard !video.isEmpty,plan.hasDeclaredCandidates else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
@@ -816,7 +816,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
     private func currentLiveProbeContext()->SharedPlaybackCDNLiveProbeOwner.Context{
         let auth=snapshot(),network=SharedDeclaredPlaybackNetworkSelection.current(defaults:referenceAuthority.defaults)
         let accountScope="\(auth.version)|\(auth.accountMID.map(String.init) ?? "guest")|\(auth.isLoggedIn)|\(auth.isPurposeEnabled)"
-        let settings=[network.mode,network.customHost ?? "-",network.protocolFamily,network.excludeBiliMCDN ? "excludeMCDN1":"excludeMCDN0",PlaybackStreamSourcePreference.stored(in:referenceAuthority.defaults).rawValue,
+        let settings=[network.mode,network.customHost ?? "-",network.protocolFamily,network.excludeBiliMCDN ? "excludeMCDN1":"excludeMCDN0",network.allowSameOriginEstgMirrorAcceleration ? "estgMirror1":"estgMirror0",PlaybackStreamSourcePreference.stored(in:referenceAuthority.defaults).rawValue,
             VideoCodecPreference.stored(in:referenceAuthority.defaults).rawValue,PlaybackHardwareDecodePolicy.stored(in:referenceAuthority.defaults) ? "hw1":"hw0",
             PlaybackAudioURLPolicy.stored(in:referenceAuthority.defaults) ? "backup1":"backup0"].joined(separator:"|")
         return .init(scope:.current(),accountScope:accountScope,settingsConfigToken:settings,usesAutomaticCDN:network.isAutomatic,
@@ -1540,7 +1540,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                 isAutomaticSelection:true,scope:key.scope.network,
                 knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
                 softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
-                preferredHealthyVideoHost:base.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,hint:probeEvidence.hint,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
+                preferredHealthyVideoHost:base.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,hint:probeEvidence.hint,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN,allowSameOriginEstgMirrorAcceleration:key.scope.networkSelection.allowSameOriginEstgMirrorAcceleration)
             if plan.runnableURLs.contains(receipt.url) {
                 let preferred=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:([receipt.url]+plan.runnableURLs).removingDuplicates(),knownFailedURLs:plan.knownFailedURLs)
                 if let retained=base.retaining(source).replacingRecoveryAudio(stream:stream,candidates:preferred,excluded:[],compatibility:true,continuity:receipt.settings){return retained}
@@ -1822,7 +1822,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             !MPVAudioCompatibilityPolicy.sameSpec(candidate.stream,failed) else{return nil}
         let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:candidate.stream,selectedURL:candidate.url,
             advertised:[candidate.stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailed,
-            softDemotedHosts:soft,preferredHealthyVideoHost:videoHost,prefersBackupAudioURL:source.backup,hint:currentLiveProbeEvidence().hint,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN)
+            softDemotedHosts:soft,preferredHealthyVideoHost:videoHost,prefersBackupAudioURL:source.backup,hint:currentLiveProbeEvidence().hint,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN,allowSameOriginEstgMirrorAcceleration:videoPlan.networkSelection.allowSameOriginEstgMirrorAcceleration)
         return videoPlan.replacingRecoveryAudio(stream:candidate.stream,candidates:plan,excluded:excluded,compatibility:true)
     }
     func isCurrent(_ plan:MacDeclaredPlaybackPlan)->Bool{
@@ -1857,6 +1857,11 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         guard SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() != enabled else{return}
         UserDefaults.standard.set(enabled,forKey:SharedDeclaredPlaybackNetworkSelection.excludeBiliMCDNStorageKey)
         cancelStartupWarmup();retireLiveCDNProbe(invalidateEvidence:true)
+    }
+    func setAllowSameOriginEstgMirrorAcceleration(_ enabled:Bool){
+        guard SharedDeclaredPlaybackNetworkSelection.allowsSameOriginEstgMirrorAcceleration() != enabled else{return}
+        UserDefaults.standard.set(enabled,forKey:SharedDeclaredPlaybackNetworkSelection.sameOriginEstgMirrorStorageKey)
+        cancelStartupWarmup()
     }
     func setPlaybackNetworkAddressFamilyPreference(_ preference:PlaybackNetworkAddressFamilyPreference){
         guard SharedDeclaredPlaybackNetworkSelection.current().protocolFamily != preference.rawValue else{return}
@@ -4125,7 +4130,16 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         scheduleRiskEpochSync()
         let detailRequest=try protectedGETRequest(BiliContentEndpoint.detailPath,detailQuery,auth:auth,purpose:.playback)
         let resolvedRequestedEntry=entryDecision?.entry ?? requestedEntry
-        let permitsExplicitRawOverlap=resolvedRequestedEntry == nil || resolvedRequestedEntry == .newOpen || resolvedRequestedEntry == .manualPage
+        let hasExplicitResumeCID:Bool = {
+            guard resolvedRequestedEntry == .historyContinuation else { return false }
+            if let cid, cid > 0 { return true }
+            if let seed, let seedCID = seed.startupCID, seedCID > 0 { return true }
+            return false
+        }()
+        let permitsExplicitRawOverlap=resolvedRequestedEntry == nil
+            || resolvedRequestedEntry == .newOpen
+            || resolvedRequestedEntry == .manualPage
+            || hasExplicitResumeCID
         return OffMainMissPreparation(
             targetBVID:targetBVID,admission:admission,seed:seed,explicitCID:cid,
             requestedEntry:requestedEntry,entryDecision:entryDecision,requestedResume:requestedResume,
@@ -4292,7 +4306,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         }
 
         if prep.seed == nil {
-            if (entry == .newOpen || entry == .manualPage),
+            if (entry == .newOpen || entry == .manualPage || entry == .historyContinuation),
                let reservation=linkReservation,let selectedCID,reservation.part.cid==selectedCID,
                reservation.verify(admission:prep.admission,authoritativeBVID:item.bvid,
                    authoritativeAID:item.aid,defaultCID:item.cid,pages:item.pages,currentScope:prep.key),
@@ -4818,7 +4832,8 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         // Preference changes fence pending and cold results alike; never select using a different profile from the query.
         guard startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
         let takenSearchReceipt:(details:Details,preloadedWBI:PreloadedSearchWBI?,viewNetworkWindow:(start:Double,end:Double)?)?
-        if entryIntent == .newOpen || entryIntent == .manualPage {
+        if entryIntent == .newOpen || entryIntent == .manualPage
+            || (entryIntent == .historyContinuation && selectedCID != nil) {
             takenSearchReceipt=resolvedSearchReceipt?.takeWithPreloadedWBI(expectedKey:key,account:auth,selectedCID:selectedCID)
         }else if entryIntent == .historyContinuation || entryIntent == .recovery || entryIntent == .evictedReturn {
             // Already-verified exact part metadata is not a warm PlayURL or
