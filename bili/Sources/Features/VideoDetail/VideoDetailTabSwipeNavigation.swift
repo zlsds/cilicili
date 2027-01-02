@@ -183,38 +183,21 @@ import UIKit
 
 @MainActor enum VideoDetailContentSheetPolicy {
     static let snapFlickVelocityThreshold: CGFloat = 0.35
-    static let nativeFastFlickVelocityThreshold: CGFloat = 0.45
     static let snapProjectionMilliseconds: CGFloat = 140
     static let playingSnapProjectionMilliseconds: CGFloat = 180
-    static let maxNormalizedSpringVelocity: CGFloat = 18
 
     static func snapTargetOffset(
         currentOffset: CGFloat, velocityY: CGFloat, maxTravel: CGFloat, isPausedCoverMode: Bool
     ) -> CGFloat {
-        guard maxTravel > 0.5 else { return 0 }
-        let clamped = min(max(currentOffset, 0), maxTravel)
-        if velocityY >= snapFlickVelocityThreshold { return maxTravel }
-        if velocityY <= -snapFlickVelocityThreshold { return 0 }
+        guard maxTravel.isFinite, maxTravel > 0.5 else { return 0 }
+        let safeOffset = currentOffset.isFinite ? currentOffset : 0
+        let safeVelocity = velocityY.isFinite ? velocityY : 0
+        let clamped = min(max(safeOffset, 0), maxTravel)
+        if safeVelocity >= snapFlickVelocityThreshold { return maxTravel }
+        if safeVelocity <= -snapFlickVelocityThreshold { return 0 }
         let projectionMilliseconds = isPausedCoverMode ? snapProjectionMilliseconds : playingSnapProjectionMilliseconds
-        let projected = clamped + velocityY * projectionMilliseconds
+        let projected = clamped + safeVelocity * projectionMilliseconds
         return projected >= maxTravel * 0.5 ? maxTravel : 0
-    }
-
-    static func normalizedSpringInitialVelocity(
-        velocityPointsPerSecond: CGFloat, remainingDistance: CGFloat
-    ) -> CGFloat {
-        guard abs(remainingDistance) > 0.5 else { return 0 }
-        let raw = velocityPointsPerSecond / remainingDistance
-        return min(max(raw, 0), maxNormalizedSpringVelocity)
-    }
-
-    static func usesNativeDecelerationForMidTravelFlick(
-        currentOffset: CGFloat, targetOffset: CGFloat, velocityY: CGFloat
-    ) -> Bool {
-        let delta = targetOffset - currentOffset
-        if delta > 0.5 { return velocityY >= nativeFastFlickVelocityThreshold }
-        if delta < -0.5 { return velocityY <= -nativeFastFlickVelocityThreshold }
-        return false
     }
 
     static func shouldBeginVerticalPan(velocity: CGPoint, translation: CGPoint) -> Bool {
@@ -713,19 +696,22 @@ nonisolated enum VideoDetailTabSwipeNavigationPolicy {
         shouldCommit: Bool, from startTab: VideoDetailContentTab, to targetTab: VideoDetailContentTab,
         currentOffset: CGFloat, velocityX: CGFloat, containerWidth: CGFloat, commitSelection: @escaping () -> Void
     ) {
-        let width = max(containerWidth, 1)
+        let width = containerWidth.isFinite ? max(containerWidth, 1) : 1
+        let safeOffset = currentOffset.isFinite ? currentOffset : 0
+        let safeVelocityX = velocityX.isFinite ? velocityX : 0
         let finalTab = shouldCommit ? targetTab : startTab
         let finalDetailX: CGFloat = (finalTab == .detail) ? 0 : -width
         let finalCommentsX: CGFloat = (finalTab == .comments) ? 0 : width
         let currentDetailX = VideoDetailTabSwipeNavigationPolicy.pageOffsetX(
-            for: .detail, selection: startTab, dragOffset: currentOffset, isTransitionActive: true,
+            for: .detail, selection: startTab, dragOffset: safeOffset, isTransitionActive: true,
             containerWidth: width)
         let signedDelta = finalDetailX - currentDetailX
-        guard abs(signedDelta) > 0.5 else {
+        guard signedDelta.isFinite, abs(signedDelta) > 0.5 else {
             completeTransition(finalTab: finalTab, commitCallback: shouldCommit ? commitSelection : nil)
             return
         }
-        let unitVelocity = min(max(velocityX / signedDelta, 0), 18)
+        let rawUnitVelocity = safeVelocityX / signedDelta
+        let unitVelocity = rawUnitVelocity.isFinite ? min(max(rawUnitVelocity, 0), 18) : 0
         let timing = UISpringTimingParameters(dampingRatio: 1.0, initialVelocity: CGVector(dx: unitVelocity, dy: 0))
         let animator = UIViewPropertyAnimator(duration: 0.26, timingParameters: timing)
         animator.isInterruptible = true
@@ -736,8 +722,8 @@ nonisolated enum VideoDetailTabSwipeNavigationPolicy {
             self?.detailSlideView?.transform = CGAffineTransform(translationX: finalDetailX, y: 0)
             self?.commentsSlideView?.transform = CGAffineTransform(translationX: finalCommentsX, y: 0)
         }
-        animator.addCompletion { [weak self] _ in
-            guard let self, self.activeAnimator === animator else { return }
+        animator.addCompletion { [weak self, weak animator] _ in
+            guard let self, let animator, self.activeAnimator === animator else { return }
             self.completeTransition(finalTab: finalTab, commitCallback: shouldCommit ? commitSelection : nil)
         }
         animator.startAnimation()
@@ -1236,7 +1222,12 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
             })
     }
     @ViewBuilder private func page(for tab: VideoDetailContentTab) -> some View {
-        let mountsPageContent = mountsSecondaryContent || (tab == .comments && selection == .comments)
+        let mountsPageContent: Bool = {
+            if tab == .comments {
+                return selection == .comments || (mountsSecondaryContent && swipeTabSwitchEnabled)
+            }
+            return mountsSecondaryContent
+        }()
         let pageContent = { content(tab, mountsPageContent) }
         let toolbarClearance = VideoDetailBottomBarClearancePolicy.extraBottomInset(
             isPad: UIDevice.current.userInterfaceIdiom == .pad, segmentedPickerHeight: segmentedPickerHeight)

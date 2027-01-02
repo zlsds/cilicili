@@ -352,20 +352,32 @@ struct LibraryVideoSortMenu: View {
     }
 }
 
-private enum LibraryVideoDateFormatter {
-    @MainActor private static let formatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
-        return formatter
+private nonisolated enum LibraryVideoDateFormatter {
+    private static let lock = NSLock()
+    private static let calendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        return cal
     }()
-    @MainActor private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm"
-        return formatter
-    }()
-    @MainActor static func string(from date: Date) -> String { formatter.string(from: date) }
-    @MainActor static func timeString(from date: Date) -> String { timeFormatter.string(from: date) }
+    private static let twoDigits: [String] = (0..<60).map { $0 < 10 ? "0\($0)" : "\($0)" }
+    @inline(__always) private static func pad2(_ value: Int) -> String {
+        (0..<60).contains(value) ? twoDigits[value] : String(value)
+    }
+    static func string(from date: Date) -> String {
+        let comps = lock.withLock {
+            calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        }
+        guard let y = comps.year, let m = comps.month, let d = comps.day, let h = comps.hour, let min = comps.minute
+        else { return "" }
+        return "\(y)/\(m)/\(d) \(pad2(h)):\(pad2(min))"
+    }
+    static func timeString(from date: Date) -> String {
+        let comps = lock.withLock {
+            calendar.dateComponents([.hour, .minute], from: date)
+        }
+        guard let h = comps.hour, let min = comps.minute else { return "" }
+        return "\(pad2(h)):\(pad2(min))"
+    }
 }
 
 struct LibraryVideoRow: View {
@@ -409,13 +421,11 @@ struct LibraryVideoRow: View {
                     AccountLibraryPresentationPolicy.showsCoverProgress(for: item.playbackProgress),
                     let progress = item.playbackProgress
                 {
-                    GeometryReader { proxy in
-                        ZStack(alignment: .leading) {
-                            Color.black.opacity(0.45)
-                            appTintColor.frame(width: proxy.size.width * min(max(progress, 0), 1))
-                        }
+                    ZStack(alignment: .leading) {
+                        Color.black.opacity(0.45)
+                        appTintColor.frame(width: coverSize.width * min(max(progress, 0), 1))
                     }
-                    .frame(height: 3)
+                    .frame(width: coverSize.width, height: 3, alignment: .leading)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
                 }
@@ -639,10 +649,15 @@ private struct AccountLibraryToastBanner: View {
 private struct ConditionalSearchableModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
+    var isPresented: Binding<Bool>? = nil
     let prompt: String
     func body(content: Content) -> some View {
         if isEnabled {
-            content.searchable(text: $text, prompt: prompt)
+            if let isPresented {
+                content.searchable(text: $text, isPresented: isPresented, prompt: prompt)
+            } else {
+                content.searchable(text: $text, prompt: prompt)
+            }
         } else {
             content
         }
@@ -943,8 +958,11 @@ struct AccountLibraryTitleScrollSample: Equatable {
 private struct AccountLibraryNavigationChromeModifier: ViewModifier {
     let title: String
     let isRootTabContent: Bool
+    let isEmbeddedMineRoot: Bool
     func body(content: Content) -> some View {
-        if isRootTabContent {
+        if isEmbeddedMineRoot {
+            content
+        } else if isRootTabContent {
             content.navigationTitle("").navigationBarTitleDisplayMode(.inline)
                 .toolbarBackground(.hidden, for: .navigationBar)
                 .toolbarVisibility(.visible, for: .navigationBar)
@@ -965,6 +983,7 @@ struct AccountLibraryVideoManagementModifier: ViewModifier {
     @Binding var editMode: EditMode
     let reload: () async -> Void
     var isRootTab = false
+    var isEmbeddedSplitPane = false
     @State private var confirmsRemoval = false
     @State private var transferAction: LibraryVideoManagementAction?
     func body(content: Content) -> some View {
@@ -1048,7 +1067,7 @@ struct AccountLibraryVideoManagementModifier: ViewModifier {
             content.environment(\.editMode, $editMode).toolbar {
                 if enabled {
                     if editMode.isEditing {
-                        ToolbarItem(placement: .topBarLeading) {
+                        ToolbarItem(placement: isEmbeddedSplitPane ? .topBarTrailing : .topBarLeading) {
                             Button(selection.count == selectableIDs.count ? "取消全选" : "全选") {
                                 selection = selection.count == selectableIDs.count ? [] : selectableIDs
                             }.tint(.primary).foregroundStyle(.primary).accessibilityIdentifier("library.manage.selectAll")
@@ -1177,13 +1196,19 @@ struct AccountLibraryListPage: View {
     @State private var editMode: EditMode = .inactive
     @State private var confirmsClear = false
     @State private var searchText = ""
+    @State private var isSearchBarPresented = false
     @State private var sortOrder: LibraryVideoOrder = .original
     @State private var viewingFilter: WatchLaterViewingFilter = .all
     @State private var historyFilter: AccountHistoryFilter = .all
     @State private var rowActionNotice: SearchActionFeedbackNotice?
     var body: some View {
-        let supportsNativeSearch = (kind == .history || kind == .watchLater) && sessionStore.isLoggedIn
+        let supportsSearch = (kind == .history || kind == .watchLater) && sessionStore.isLoggedIn
+        let supportsNativeSearch = supportsSearch && !isEmbeddedMineRoot
+        let supportsInlineEmbeddedSearch = supportsSearch && isEmbeddedMineRoot
         List(selection: managementEnabled ? $selectedIDs : nil) {
+            if supportsInlineEmbeddedSearch {
+                embeddedInlineSearchSection
+            }
             if kind == .history && sessionStore.isLoggedIn && !items.isEmpty {
                 historySections
             } else {
@@ -1204,7 +1229,7 @@ struct AccountLibraryListPage: View {
             }
         }.modifier(
             ConditionalSearchableModifier(
-                isEnabled: supportsNativeSearch, text: $searchText,
+                isEnabled: supportsNativeSearch, text: $searchText, isPresented: $isSearchBarPresented,
                 prompt: kind == .history ? "搜索观看记录" : "搜索已加载的稍后再看")
         ).modifier(
             AccountLibraryVideoManagementModifier(
@@ -1212,14 +1237,15 @@ struct AccountLibraryListPage: View {
                 folders: viewModel.favoriteFolders, selection: $selectedIDs, editMode: $editMode, reload: reload,
                 // Embedded Mine detail is a root within its rail. It uses the
                 // existing top management actions, not a pushed-page bottom toolbar.
-                isRootTab: isRootTabContent || isEmbeddedMineRoot)
+                isRootTab: isRootTabContent || isEmbeddedMineRoot,
+                isEmbeddedSplitPane: isEmbeddedMineRoot)
         ).modifier(
             FavoriteFolderManagementModifier(
                 viewModel: viewModel, controller: viewModel.libraryManagement,
                 enabled: kind == .favorites && sessionStore.isLoggedIn)
         ).onChange(of: searchText) { _, _ in selectedIDs = [] }.onChange(of: sortOrder) { _, _ in selectedIDs = [] }
             .onChange(of: viewingFilter) { _, _ in selectedIDs = [] }
-            .contentMargins(.top, isRootTabContent ? 0 : nil, for: .scrollContent)
+            .contentMargins(.top, (isRootTabContent || isEmbeddedMineRoot) ? 0 : nil, for: .scrollContent)
             .formScrollsToTopOnRootTabReselection()
             .onScrollGeometryChange(for: AccountLibraryTitleScrollSample.self) { geometry in
                 AccountLibraryTitleScrollSample.quantized(
@@ -1235,9 +1261,12 @@ struct AccountLibraryListPage: View {
             .scrollDismissesKeyboard(.interactively).standardPageHorizontalContentMargins()
             .rootFloatingFeedTitle(
                 kind.title, state: titleState, accessibilityID: "library.\(kind.accessibilityKey).title",
-                isEnabled: isRootTabContent, hasAttachedTopSearchBar: supportsNativeSearch
+                isEnabled: isRootTabContent && !isSearchBarPresented, hasAttachedTopSearchBar: supportsNativeSearch,
+                alignsToReadableMaxWidth: AdaptiveLayoutPolicy.formListMaxWidth
             )
-            .modifier(AccountLibraryNavigationChromeModifier(title: kind.title, isRootTabContent: isRootTabContent))
+            .modifier(
+                AccountLibraryNavigationChromeModifier(
+                    title: kind.title, isRootTabContent: isRootTabContent, isEmbeddedMineRoot: isEmbeddedMineRoot))
             .confirmationDialog(
                 "清空稍后再看？", isPresented: $confirmsClear, titleVisibility: .visible
             ) {
@@ -1317,6 +1346,32 @@ struct AccountLibraryListPage: View {
             }.refreshable { await reload() }
                 .lowThresholdPullToRefresh(isEnabled: sessionStore.isLoggedIn) { await reload() }
     }
+    private var embeddedInlineSearchSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").font(.body.weight(.medium)).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField(kind == .history ? "搜索观看记录" : "搜索已加载的稍后再看", text: $searchText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .accessibilityIdentifier("library.\(kind.accessibilityKey).inlineSearch")
+                if !searchText.isEmpty {
+                    Button {
+                        Haptics.light()
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("清除搜索")
+                }
+            }
+            .frame(minHeight: 44)
+            .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 6))
+            .listRowBackground(Color(.tertiarySystemFill))
+            .listRowSeparator(.hidden)
+        }
+    }
     @ViewBuilder private var historySections: some View {
         let filteredItems = visibleItems
         let groups = AccountHistoryPresentationPolicy.groupedSections(from: filteredItems)
@@ -1338,7 +1393,7 @@ struct AccountLibraryListPage: View {
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("library.history.filter")
-            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         } footer: {
@@ -1421,12 +1476,23 @@ struct AccountLibraryListPage: View {
         }
     }
     private func historyRow(_ item: AccountVideoEntry, bucket: AccountHistoryDateBucket) -> some View {
-        let timestampOverride = AccountHistoryPresentationPolicy.rowTimestampText(
-            title: kind.timestampTitle,
-            savedAt: item.savedAt,
-            bucket: bucket,
-            timeString: LibraryVideoDateFormatter.timeString(from: item.savedAt),
-            fullDateTimeString: LibraryVideoDateFormatter.string(from: item.savedAt))
+        let timestampOverride: String =
+            switch bucket {
+            case .today, .yesterday:
+                AccountHistoryPresentationPolicy.rowTimestampText(
+                    title: kind.timestampTitle,
+                    savedAt: item.savedAt,
+                    bucket: bucket,
+                    timeString: LibraryVideoDateFormatter.timeString(from: item.savedAt),
+                    fullDateTimeString: "")
+            case .earlier:
+                AccountHistoryPresentationPolicy.rowTimestampText(
+                    title: kind.timestampTitle,
+                    savedAt: item.savedAt,
+                    bucket: bucket,
+                    timeString: "",
+                    fullDateTimeString: LibraryVideoDateFormatter.string(from: item.savedAt))
+            }
         let displayToken = viewModel.historyDisplayToken
         let canDelete = sessionStore.isLoggedIn && item.historyDeleteKID != nil && viewModel.deletingHistoryID == nil
         return AccountLibraryManagedVideoRow(
@@ -1483,6 +1549,7 @@ struct AccountLibraryListPage: View {
                 LibraryEmptyRow(
                     title: isSearching ? "已加载的稍后再看中没有匹配结果" : viewingFilter.emptyTitle, systemImage: "magnifyingglass")
             }
+            let lastVisibleID = visibleItems.last?.id
             ForEach(visibleItems) { item in
                 AccountLibraryManagedVideoRow(
                     item: item, timestampTitle: kind.timestampTitle, isEditing: managementEnabled && editMode.isEditing,
@@ -1498,7 +1565,11 @@ struct AccountLibraryListPage: View {
                         await viewModel.libraryManagement.perform(entries: [item], source: nil, action: .remove)
                         await reload()
                     }
-                }.task { if kind == .history { await viewModel.loadMoreHistoryIfNeeded(current: item) } }
+                }.onAppear {
+                    if kind == .history, item.id == lastVisibleID {
+                        Task { await viewModel.loadMoreHistoryIfNeeded(current: item) }
+                    }
+                }
             }
             if state.isLoading {
                 LibraryLoadingRow(title: kind.loadingTitle)
@@ -1660,6 +1731,7 @@ struct FavoriteFolderContentPage: View {
             if isSearching && arrangedItems.isEmpty {
                 LibraryEmptyRow(title: "已加载的收藏中没有匹配结果", systemImage: "magnifyingglass")
             }
+            let lastArrangedID = arrangedItems.last?.id
             ForEach(arrangedItems) { item in
                 AccountLibraryManagedVideoRow(
                     item: item, timestampTitle: "收藏时间", isEditing: managementEnabled && editMode.isEditing,
@@ -1675,8 +1747,10 @@ struct FavoriteFolderContentPage: View {
                         await viewModel.libraryManagement.perform(entries: [item], source: folder, action: .remove)
                         await reload()
                     }
-                }.task {
-                    if !usesLocalArrangement { await viewModel.loadMoreFavoriteFolderIfNeeded(folder, current: item) }
+                }.onAppear {
+                    if !usesLocalArrangement, item.id == lastArrangedID {
+                        Task { await viewModel.loadMoreFavoriteFolderIfNeeded(folder, current: item) }
+                    }
                 }
             }
             let loadMoreState = viewModel.favoriteFolderLoadMoreStates[folder.id] ?? .idle

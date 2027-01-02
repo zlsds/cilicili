@@ -564,7 +564,7 @@ import XCTest
                   "rcount": 3,
                   "ctime": 1730000000,
                   "member": {"mid": "42", "uname": "测试用户", "avatar": ""},
-                  "content": {"message": "这是一条用于验证双栏评论回复弹窗文本宽度的长评论内容，应该完整贴合弹窗可用宽度进行换行，而不会在右侧留出大片空白。"}
+                  "content": {"message": "这是一条用于验证双栏评论回复弹窗文本宽度的长评论内容，应该完整贴合弹窗可用宽度进行换行，而不会在右侧留出大片空白。 https://b23.tv/split"}
                 }
                 """.utf8))
         let deps = AppDependencies()

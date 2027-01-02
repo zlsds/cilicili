@@ -170,7 +170,31 @@ nonisolated struct MacRelatedReturnStack {
     mutating func clear() { entries.removeAll() }
 }
 
+@MainActor final class MacPlaybackClockStore: ObservableObject {
+    @Published var position: Double = 0
+    @Published var duration: Double = 0
+    @Published var sliderValue: Double = 0
+    @Published var editingSeek: Bool = false
+    @Published var gesturePreviewSeconds: Double?
+    @Published var playbackDiagnostics = MacPlaybackDiagnosticsSnapshot()
+
+    var nativeControlDuration: TimeInterval? {
+        duration > 0 && duration.isFinite ? duration : nil
+    }
+    var nativeSeekActualTime: Double { position }
+    var displayCurrentTime: Double {
+        let time = editingSeek ? sliderValue : (gesturePreviewSeconds ?? position)
+        return time.isFinite ? min(max(0, time), nativeControlDuration ?? Double(Int32.max)) : 0
+    }
+    var displayProgress: Double {
+        nativeControlDuration.map { min(1, displayCurrentTime / $0) } ?? 0
+    }
+}
+
 @MainActor final class WindowState: ObservableObject {
+    let playbackClock = MacPlaybackClockStore()
+    @Published private(set) var isScrubbingOrPreviewing = false
+    @Published private(set) var hasPlayableDuration = false
     let seekUndo = PlayerSeekUndoController()
     private var relatedReturnStack = MacRelatedReturnStack()
     enum Section: String, CaseIterable, Identifiable {
@@ -222,17 +246,49 @@ nonisolated struct MacRelatedReturnStack {
     var panelLoading:Bool{shelfPanel == .comments ? commentsLoading:relatedLoading}
     @Published var related=[Movie]()
     @Published var dynamicItems=[DynamicFeedItem]()
-    @Published var position:Double=0
-    @Published var duration:Double=0
+    var position: Double {
+        get { playbackClock.position }
+        set { playbackClock.position = newValue }
+    }
+    var duration: Double {
+        get { playbackClock.duration }
+        set {
+            playbackClock.duration = newValue
+            syncDurationEdge()
+        }
+    }
     @Published var playbackPaused=false
     @Published var speed:Double=1
     @Published var speedBoostPhase: PlayerSpeedBoostPhase = .idle
     @Published var speedBoostRate: Double = PlayerSpeedBoostPolicy.defaultBoostRate
     @Published var isSpeedBoostLockHighlighted = false
     @Published var volume:Double=100
-    @Published var sliderValue:Double=0
-    @Published var editingSeek=false
-    @Published var gesturePreviewSeconds:Double?
+    var sliderValue: Double {
+        get { playbackClock.sliderValue }
+        set { playbackClock.sliderValue = newValue }
+    }
+    var editingSeek: Bool {
+        get { playbackClock.editingSeek }
+        set {
+            playbackClock.editingSeek = newValue
+            syncScrubbingEdge()
+        }
+    }
+    var gesturePreviewSeconds: Double? {
+        get { playbackClock.gesturePreviewSeconds }
+        set {
+            playbackClock.gesturePreviewSeconds = newValue
+            syncScrubbingEdge()
+        }
+    }
+    private func syncScrubbingEdge() {
+        let next = playbackClock.editingSeek || playbackClock.gesturePreviewSeconds != nil
+        if isScrubbingOrPreviewing != next { isScrubbingOrPreviewing = next }
+    }
+    private func syncDurationEdge() {
+        let next = playbackClock.nativeControlDuration != nil
+        if hasPlayableDuration != next { hasPlayableDuration = next }
+    }
     private var page=1
     private var recommendIndex=0
     private var recommendCursor=BiliAppRecommendCursor()
@@ -273,7 +329,7 @@ nonisolated struct MacRelatedReturnStack {
               context.mediaID==generation,context.bvid==current?.bvid,context.cid==currentCID,
               context.auth==catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose),
               context.network.isCurrent() else{return nil}
-        return chapterStore.timeline(forCID:currentCID,duration:nativeControlDuration)
+        return chapterStore.timeline(forCID:currentCID,duration:playbackClock.nativeControlDuration)
     }
     private var relatedRawVideos=[VideoItem]()
     private var relatedPagination=VideoDetailRelatedPaginationEngine()
@@ -386,7 +442,10 @@ nonisolated struct MacRelatedReturnStack {
     @Published var audioSwitchCount=0
     @Published var selectedAudioHost:String?
     @Published private(set) var selectedAudioSpecification:MacObservedAudioSpec?
-    @Published private var playbackDiagnostics = MacPlaybackDiagnosticsSnapshot()
+    var playbackDiagnostics: MacPlaybackDiagnosticsSnapshot {
+        get { playbackClock.playbackDiagnostics }
+        set { playbackClock.playbackDiagnostics = newValue }
+    }
     private var lastDiagLogClock:CFTimeInterval=0
     private var mediaOpenClock:CFTimeInterval?
     private let startupMeasurementOwner=UUID()
@@ -3939,6 +3998,9 @@ nonisolated struct MacRelatedReturnStack {
     private var visiblePreloadSelection=StableVisiblePreloadSelection<DesktopCatalog.StartupWarmKey>()
     private var stableVisiblePreloadBudget=StableVisiblePreloadBudget()
     private var feedScrollSettleTask:Task<Void,Never>?
+    private var visiblePreloadScheduleTask:Task<Void,Never>?
+    private var needsVisiblePreloadReschedule=false
+    private static let visiblePreloadCoalesceNanoseconds:UInt64=100_000_000
     private(set) var visibleFeedGeneration=UUID()
     private var visibleFeedMovies:[String:Movie]=[:]
     private var visibleFeedCandidates:[String:MacFeedPreloadCandidate]=[:]
@@ -4033,14 +4095,32 @@ nonisolated struct MacRelatedReturnStack {
             centerDistanceNormalized:centerDistanceNormalized,
             signedCenterOffsetNormalized:signedCenterOffsetNormalized,
             firstVisibleAt:firstVisibleAt)
-        scheduleVisibleTop1Preload()
+        requestVisibleTop1PreloadSchedule()
     }
     func removeVisibleFeedCard(bvid:String,generation:UUID){
         guard generation==visibleFeedGeneration else{return}
         visibleFeedCandidates.removeValue(forKey:bvid)
         visibleFeedMovies.removeValue(forKey:bvid)
         catalog.cancelPendingStartupWarmup(for:bvid,preservingPressed:true)
-        scheduleVisibleTop1Preload()
+        requestVisibleTop1PreloadSchedule()
+    }
+    private func requestVisibleTop1PreloadSchedule(){
+        needsVisiblePreloadReschedule=true
+        let now=CACurrentMediaTime()
+        if (now-feedScrollState.lastChangedAt)<=0.25,
+           abs(feedScrollState.velocityPointsPerSecond)>MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond {
+            return
+        }
+        guard visiblePreloadScheduleTask==nil else{return}
+        let owner=visibleFeedGeneration
+        visiblePreloadScheduleTask=Task(priority:.utility){@MainActor [weak self] in
+            do{try await Task.sleep(nanoseconds:Self.visiblePreloadCoalesceNanoseconds)}catch{return}
+            guard let self,!Task.isCancelled else{return}
+            self.visiblePreloadScheduleTask=nil
+            guard self.visibleFeedGeneration==owner,self.needsVisiblePreloadReschedule else{return}
+            self.needsVisiblePreloadReschedule=false
+            self.scheduleVisibleTop1Preload()
+        }
     }
     func noteFeedScrollOffset(_ offsetY:Double,generation:UUID){
         guard generation==visibleFeedGeneration,current==nil,fileTitle==nil else{return}
@@ -4066,14 +4146,20 @@ nonisolated struct MacRelatedReturnStack {
             guard let self,!Task.isCancelled,self.visibleFeedGeneration==owner else{return}
             self.feedScrollState = .settled
             self.feedScrollSettleTask=nil
+            self.visiblePreloadScheduleTask?.cancel()
+            self.visiblePreloadScheduleTask=nil
+            self.needsVisiblePreloadReschedule=false
             self.scheduleVisibleTop1Preload()
         }
         if abs(velocityPointsPerSecond) > MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond {
+            visiblePreloadScheduleTask?.cancel()
+            visiblePreloadScheduleTask=nil
+            needsVisiblePreloadReschedule=false
             cancelVisibleTop1Preload()
             startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
             catalog.cancelPendingStartupWarmup(preservingPressed:true)
         } else {
-            scheduleVisibleTop1Preload()
+            requestVisibleTop1PreloadSchedule()
         }
     }
     private func scheduleVisibleTop1Preload(){
@@ -4231,6 +4317,8 @@ nonisolated struct MacRelatedReturnStack {
         visiblePreloadTask?.cancel();visiblePreloadTask=nil;visiblePreloadSelection.clear()
     }
     private func retireViewportStartup(){
+        visiblePreloadScheduleTask?.cancel();visiblePreloadScheduleTask=nil
+        needsVisiblePreloadReschedule=false
         cancelVisibleTop1Preload()
         visibleFeedGeneration=UUID()
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
@@ -4269,6 +4357,7 @@ nonisolated struct MacRelatedReturnStack {
 #endif
     private var accountScopes:[BiliAccountPurpose:BiliAccountCredentialSnapshot]=[:]
     init(){
+        CiliDesktopAppDelegate.register(self)
         accountScopes=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
         Task { @MainActor [weak self] in
             self?.reloadHistory()
@@ -4283,6 +4372,35 @@ nonisolated struct MacRelatedReturnStack {
         #if DEBUG
         if MacDynamicRailFixture.enabled { section = .dynamic }
         #endif
+    }
+    deinit {
+        searchResolveTask?.cancel()
+        supplementalTask?.cancel()
+        subtitleTask?.cancel()
+        commentTask?.cancel()
+        relatedTask?.cancel()
+        startupSidecarDeadlineTask?.cancel()
+        startupHoverTask?.cancel()
+        visiblePreloadTask?.cancel()
+        visiblePreloadScheduleTask?.cancel()
+        feedScrollSettleTask?.cancel()
+        closeCompletion?.cancel()
+        loadTask?.cancel()
+#if canImport(Libmpv)
+        reconnectConnectivityObserver?.cancel()
+        audioPrecheckTask?.cancel()
+        experimentalAudioPrepareTask?.cancel()
+        audioRecoveryRefreshTask?.cancel()
+        earlyAudioFreshTask?.cancel()
+        earlyAudioVerificationTask?.cancel()
+        audioLaunchTask?.cancel()
+        surfaceWaitTask?.cancel()
+        relayStartTask?.cancel()
+        relayStartOp?.cancel()
+        overlappedAudioDeliveryTask?.cancel()
+        playbackCompletionTask?.cancel()
+        manualSwitchTask?.cancel()
+#endif
     }
     func reloadHistory(){history=localHistory.entries}
     private func dynamicBrowseContext()->DynamicBrowseContext{
@@ -5117,7 +5235,10 @@ nonisolated struct MacRelatedReturnStack {
     func close() {
         relatedReturnStack.clear()
         cancelSearchResolution()
-        closePlayback(preservingStartupWarmFor: nil)
+        closePlayback(preservingStartupWarmFor: nil, flushHistory: true)
+    }
+    func closeForTermination() {
+        close()
     }
     func openRelated(_ movie: Movie, preservingPlayerFullscreen: Bool = false, userTap: Bool = false) {
         if let previous = current, previous.bvid != movie.bvid {
@@ -5138,7 +5259,7 @@ nonisolated struct MacRelatedReturnStack {
         open(prior.movie, preferredCID: prior.cid, accountResume: prior.seconds,
             entryIntent: .evictedReturn, playbackIntentOverride: prior.wantsPlayback, rateOverride: prior.rate)
     }
-    private func closePlayback(preservingStartupWarmFor bvid: String?, preservingPlayerFullscreen: Bool = false) {
+    private func closePlayback(preservingStartupWarmFor bvid: String?, preservingPlayerFullscreen: Bool = false, flushHistory: Bool = false) {
         cancelStartupSidecarGate()
         invalidateStartupTap("closed")
         activeDiagnosticsTapID=nil
@@ -5171,10 +5292,13 @@ nonisolated struct MacRelatedReturnStack {
         stopRelay();nativeSurface?.metalLayer.clear()
 #endif
         generation=UUID();loadTask?.cancel();observation=nil
+        closeCompletion?.cancel();closeCompletion=nil
 #if !canImport(Libmpv)
         player.pause();player.replaceCurrentItem(with:nil)
 #endif
-        localHistory.flushPendingWrites()
+        if flushHistory {
+            localHistory.flushPendingWrites()
+        }
 #if canImport(Libmpv)
         if let plan=activePlan,catalog.isCurrent(plan),let movie=current,let cid=currentCID,
            let owner=closingHistoryOwner,catalog.historyWriteOwner()==owner,owner.scope==localHistory.writeScope{
@@ -5692,7 +5816,7 @@ nonisolated struct MacRelatedReturnStack {
         // is migrated, do not unexpectedly navigate to a new video from that setting on Mac.
         guard order != .pause,order != .autoPlayRelated else{return}
         let item=VideoItem(bvid:movie.bvid,aid:detail.aid ?? movie.aid,title:detail.title ?? movie.title,
-            pic:movie.pic,desc:detail.desc,duration:movie.duration,pubdate:nil,owner:detail.owner,
+            pic:movie.pic,desc:detail.desc,duration:movie.duration,pubdate:detail.pubdate ?? movie.pubdate,owner:detail.owner,
             stat:detail.stat,cid:detail.cid,pages:detail.pages,dimension:detail.dimension,
             pgcSeasonID:movie.pgcSeasonID,pgcEpisodeID:movie.pgcEpisodeID,ugcSeason:detail.ugcSeason)
         let token=playbackCompletionID
@@ -5974,10 +6098,23 @@ nonisolated struct MacRelatedReturnStack {
     func available(_ c:DesktopCommand)->Bool{switch c{case .togglePlayback,.backwards,.forwards,.slower,.faster:ready;case .comments:currentDetail?.aid != nil || current?.aid != nil;case .playerFullscreen:canTogglePlayerFullscreen;case .navigateBack:current != nil || fileTitle != nil;default:true}}
 
 }
-struct CommandTarget { let model:WindowState; let canSeek:Bool; let isPlayerFullscreen:Bool }
+struct CommandTarget { weak var model:WindowState?; let canSeek:Bool; let isPlayerFullscreen:Bool }
 struct WindowContext: FocusedValueKey { typealias Value = CommandTarget }
 extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowContext.self]} set {self[WindowContext.self]=newValue} } }
+@MainActor private final class CiliDesktopAppDelegate: NSObject, NSApplicationDelegate {
+    private static let activeWindows = NSHashTable<WindowState>.weakObjects()
+    static func register(_ state: WindowState) {
+        activeWindows.add(state)
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        for state in Self.activeWindows.allObjects {
+            state.closeForTermination()
+        }
+        MacLocalHistory(catalog: DesktopCatalog.shared, defaults: .standard).flushPendingWrites()
+    }
+}
 @main struct CiliDesktop: App {
+    @NSApplicationDelegateAdaptor(CiliDesktopAppDelegate.self) private var appDelegate
     @StateObject var shortcuts = Shortcuts()
     @AppStorage(AppAppearanceMode.storageKey) private var appearance = AppAppearanceMode.system
     var body:some Scene {
@@ -5999,9 +6136,9 @@ struct DesktopCommands: Commands {
     @ViewBuilder func item(_ c:DesktopCommand)->some View {
         let b = shortcuts.map.values[c] ?? c.initial
         let title=c == .playerFullscreen && current?.isPlayerFullscreen == true ? "退出播放器全屏" : c.title
-        Button(title) { current?.model.perform(c) }
+        Button(title) { current?.model?.perform(c) }
           .keyboardShortcut(KeyEquivalent(Character(b.key)),modifiers: [.command, b.option ? .option : [], b.shift ? .shift : []])
-          .disabled(current?.model.available(c) != true)
+          .disabled(current?.model?.available(c) != true)
     }
     var body:some Commands {
         CommandGroup(after:.newItem) { item(.openFile) }
@@ -6010,16 +6147,16 @@ struct DesktopCommands: Commands {
             Divider()
             item(.favorites);item(.watchLater);item(.history)
             Divider()
-            Button("搜索") { current?.model.requestFocusSearch() }
+            Button("搜索") { current?.model?.requestFocusSearch() }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(current == nil)
+                .disabled(current?.model == nil)
             item(.refresh)
             item(.navigateBack)
         }
         CommandMenu("播放") { item(.togglePlayback);Divider();item(.backwards);item(.forwards);Divider();item(.slower);item(.faster);Divider();item(.comments);Divider();item(.playerFullscreen)
             // Escape is offered only in player-immersive mode; native window fullscreen
             // retains the OS menu command and its Ctrl-Command-F shortcut.
-            Button("退出播放器全屏 (Esc)"){current?.model.exitPlayerFullscreen()}
+            Button("退出播放器全屏 (Esc)"){current?.model?.exitPlayerFullscreen()}
                 .keyboardShortcut(.escape,modifiers:[])
                 .disabled(current?.isPlayerFullscreen != true)
         }
@@ -6059,6 +6196,7 @@ struct BrowserWindow: View {
     @State private var isDiagnosticsSheetPresented = false
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
     @AppStorage(PlayerBottomProgressBarMode.storageKey) private var bottomProgressBarMode=PlayerBottomProgressBarMode.readStored()
+    @AppStorage("cc.bili.playback.showsFirstFrameTimingHUD.v1") private var showsFirstFrameTimingHUD = false
     @State private var idleBottomDragging=false
     @State private var idleBottomScope:PlayerSeekUndoScope?
     @State private var playerControlsHovered = false
@@ -6236,6 +6374,7 @@ struct BrowserWindow: View {
                         if let error=state.listIssue {VStack(alignment:.leading,spacing:8){Text(error).font(.callout).foregroundStyle(.secondary);Button("重试"){Task{await state.refresh()}}.modifier(DesktopGlassControls())}}
                         LazyVGrid(columns:dynamicColumns,alignment:.leading,spacing:MacDynamicFeedLayoutPolicy.columnSpacing){
                             ForEach(state.dynamicItems){item in
+                                let preloadMovie: Movie? = (item.archive?.asVideoItem(author:item.author) ?? item.original?.archive?.asVideoItem(author:item.original?.author)).map(Movie.init)
                                 MacDynamicFeedCard(item:item,state:state,onOpenVideo:{movie in
                                     #if DEBUG
                                     if MacDynamicRailFixture.enabled { return }
@@ -6256,20 +6395,19 @@ struct BrowserWindow: View {
                                     #if DEBUG
                                     if MacDynamicRailFixture.enabled { return }
                                     #endif
-                                    guard let archive=item.archive?.asVideoItem(author:item.author) ?? item.original?.archive?.asVideoItem(author:item.original?.author) else{return}
-                                    let movie=Movie(archive)
-                                    if hovering { state.prepareCardStartup(movie,intent:.visibleCandidate) }
-                                    else { state.endCardStartupHover(movie) }
+                                    guard let preloadMovie else{return}
+                                    if hovering { state.prepareCardStartup(preloadMovie,intent:.visibleCandidate) }
+                                    else { state.endCardStartupHover(preloadMovie) }
                                 }
                                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("mac.dynamic.viewport")) } action: { _, frame in
                                     #if DEBUG
                                     if MacDynamicRailFixture.enabled { return }
                                     #endif
-                                    guard let archive=item.archive?.asVideoItem(author:item.author) ?? item.original?.archive?.asVideoItem(author:item.original?.author) else{return}
-                                    state.updateVisibleFeedCard(Movie(archive),frame:frame,viewportHeight:proxy.size.height,generation:preloadGeneration)
+                                    guard let preloadMovie else{return}
+                                    state.updateVisibleFeedCard(preloadMovie,frame:frame,viewportHeight:proxy.size.height,generation:preloadGeneration)
                                 }
                                 .onDisappear {
-                                    if let bvid=item.archive?.bvid ?? item.original?.archive?.bvid {
+                                    if let bvid=preloadMovie?.bvid {
                                         state.removeVisibleFeedCard(bvid:bvid,generation:preloadGeneration)
                                     }
                                 }
@@ -6400,7 +6538,7 @@ struct BrowserWindow: View {
         playerShelf.flatMap { playerShelfAvailability.contains($0) ? $0 : nil }
     }
     private var pinsPlayerChrome: Bool {
-        !state.ready || state.playbackPaused || state.editingSeek || state.gesturePreviewSeconds != nil
+        !state.ready || state.playbackPaused || state.isScrubbingOrPreviewing
             || playerControlsHovered || playerTopControlsHovered || playerMorePopover
             || manualMenu || speedPopover || volumePopover || subtitlePopover || presentedPlayerShelf != nil || voiceOverEnabled
     }
@@ -6414,8 +6552,8 @@ struct BrowserWindow: View {
             let showsIdleBottom=state.ready && bottomProgressBarMode.showsIdleHairline(
                 isFullscreen:fullscreen,isControlsContainerVisible:activeControlsVisible,
                 isLive:false,isAudioOnly:false,isScreenLocked:false,isCollapsedChrome:false,
-                isLayoutTransitioning:false,isPictureInPicture:false,hasDuration:state.nativeControlDuration != nil)
-            let gestureOverlayBlocked = blockingError || state.loadingPlayback || state.editingSeek
+                isLayoutTransitioning:false,isPictureInPicture:false,hasDuration:state.hasPlayableDuration)
+            let gestureOverlayBlocked = blockingError || state.loadingPlayback || state.isScrubbingOrPreviewing
                 || manualMenu || speedPopover || volumePopover || subtitlePopover || presentedPlayerShelf != nil || playerMorePopover
             // Hover is not a hard interruption after a native picture press.
             // Initial admission still hit-tests the actual native surface.
@@ -6534,6 +6672,20 @@ struct BrowserWindow: View {
                 } else if idleBottomDragging || showsIdleBottom {
                     idleBottomProgressBar(fullscreen:fullscreen)
                 }
+                if showsFirstFrameTimingHUD, (state.current != nil || state.fileTitle != nil), !blockingError {
+                    let showingTopBar = activeControlsVisible && !idleBottomDragging
+                        && state.speedBoostPhase == .idle && proxy.size.height >= metrics.controlHeight + 100
+                    MacFirstFrameTimingPill(state: state) {
+                        isDiagnosticsSheetPresented = true
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.trailing, min(metrics.horizontalEdgeInset, fullscreen ? 32 : 20))
+                    .padding(.top, showingTopBar
+                        ? (fullscreen ? 16 : 10) + metrics.controlHeight + 8
+                        : (fullscreen ? 16 : 10))
+                    .environment(\.colorScheme, .dark)
+                    .zIndex(7)
+                }
                 if !blockingError && state.ready {
                     let showingTransport = activeControlsVisible && !idleBottomDragging
                     let trackInset = showingTransport ? min(metrics.horizontalEdgeInset, fullscreen ? 32 : 20) : 0
@@ -6625,11 +6777,13 @@ struct BrowserWindow: View {
                 playerMorePopover.toggle();playerChrome.activity()
             }.popover(isPresented:$playerMorePopover,arrowEdge:.top) {
                 ScrollView {
-                    VStack(alignment:.leading,spacing:8) {
+                    VStack(alignment:.leading,spacing:10) {
+                        MacFirstFrameTimingMenuHeader(state: state, showsHUD: $showsFirstFrameTimingHUD)
+                        Divider()
                         Text("网络诊断").font(.headline)
-                        diagnosticsPane
+                        MacDiagnosticsPane(state: state, clock: state.playbackClock)
                     }.padding(12)
-                }.frame(width:330,height:360).environment(\.colorScheme,windowColorScheme)
+                }.frame(width:330,height:400).environment(\.colorScheme,windowColorScheme)
             }
         }
     }
@@ -6657,7 +6811,7 @@ struct BrowserWindow: View {
     private func idleBottomProgressBar(fullscreen:Bool) -> some View {
         let mediaID=state.generation
         let owns={state.generation==mediaID && state.ready}
-        return PlayerBottomEdgeIdleProgressBar(clock:state,canSeek:state.ready && state.nativeControlDuration != nil,
+        return PlayerBottomEdgeIdleProgressBar(clock:state.playbackClock,canSeek:state.ready && state.hasPlayableDuration,
             isFullscreen:fullscreen,onScrubStart:{progress in
                 guard owns(),let scope=state.seekUndoScope else{return}
                 idleBottomScope=scope
@@ -6700,13 +6854,14 @@ struct BrowserWindow: View {
         let attempt = state.generation
         let isCurrent = { state.generation == attempt && state.ready }
         let sections = desktopShelfSections
-        return PlayerNativePlaybackControls(clock: state, seekUndo: state.seekUndo, metrics: metrics, layout: .standard,
-            allowsPlay: state.ready, canSeek: state.ready && state.duration > 0, isPlaying: state.ready && !state.playbackPaused,
+        return MacObservedClockView(clock: state.playbackClock) { clock in
+        PlayerNativePlaybackControls(clock: clock, seekUndo: state.seekUndo, metrics: metrics, layout: .standard,
+            allowsPlay: state.ready, canSeek: state.ready && state.hasPlayableDuration, isPlaying: state.ready && !state.playbackPaused,
             isDanmakuEnabled: false, showsDanmakuButton: false, canToggleFullscreen: true,
             isFullscreenActive: state.isPlayerFullscreen,
             controlsLeadingAccessory: sections.isEmpty ? nil : AnyView(
                 PlayerNativeShelfTabs(availableSections: sections, selection: presentedPlayerShelf,
-                    chapterTitle: state.chapterTimeline?.current(at:state.position)?.title,
+                    chapterTitle: state.chapterTimeline?.current(at:clock.position)?.title,
                     showsCards: presentedPlayerShelf != nil, onSelect: { selection in
                         speedPopover = false; volumePopover = false; playerMorePopover = false
                         if !state.isPlayerFullscreen && (selection == .chapters || selection == .episodes) {
@@ -6826,6 +6981,7 @@ struct BrowserWindow: View {
             .id(attempt)
             .environment(\.playerBottomEdgeButtonRowInsets, EdgeInsets())
             .accessibilityIdentifier("ui.mac.player.transport")
+        }
     }
 
     private var desktopShelfSections: [VideoDetailFullscreenShelfSection] {
@@ -6840,15 +6996,16 @@ struct BrowserWindow: View {
     @ViewBuilder private func desktopShelfContent(_ section: VideoDetailFullscreenShelfSection) -> some View {
         if let movie = state.current, let detail = state.currentDetail {
             let model = VideoItem(bvid: movie.bvid, aid: detail.aid, title: detail.title ?? movie.title, pic: movie.pic,
-                desc: detail.desc, duration: movie.duration, pubdate: nil, owner: detail.owner, stat: detail.stat,
+                desc: detail.desc, duration: movie.duration, pubdate: detail.pubdate ?? movie.pubdate, owner: detail.owner, stat: detail.stat,
                 cid: detail.cid, pages: detail.pages, dimension: detail.dimension,
                 pgcSeasonID: movie.pgcSeasonID, pgcEpisodeID: movie.pgcEpisodeID, ugcSeason: detail.ugcSeason)
             let items = detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).map(\.item) } ?? []
             let next = Array(state.related.filter { $0.id != movie.id }.prefix(12)).map {
                 VideoItem(bvid: $0.bvid, aid: $0.aid, title: $0.title, pic: $0.pic, desc: nil, duration: $0.duration,
-                    pubdate: nil, owner: nil, stat: nil, cid: nil, pages: nil, dimension: nil)
+                    pubdate: $0.pubdate, owner: nil, stat: nil, cid: nil, pages: nil, dimension: nil)
             }
-            let activeChapterID = state.chapterTimeline?.current(at: state.position)?.id
+            MacObservedClockView(clock: state.playbackClock) { clock in
+            let activeChapterID = state.chapterTimeline?.current(at: clock.position)?.id
             PlayerNativeShelfCards(selection: section, detail: model, selectedCID: state.currentCID,
                 pages: MacEpisodeListSelection.multiPageItems(from: detail.pages), seasonItems: items,
                 nextItems: next, pgcItems: detail.pgcEpisodes,
@@ -6909,21 +7066,13 @@ struct BrowserWindow: View {
                     }
                 })
                 .padding(.top, 6)
+            }
         }
     }
 #endif
     static func clock(_ value:Double)->String{
         let s=Int(max(0,min(value.isFinite ? value:0,864000)))
         return BiliFormatters.clockDuration(s, padLeadingMinutes: false)
-    }
-    private var diagnosticsPane: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(state.diagnosticsText).font(.caption).monospacedDigit().textSelection(.enabled)
-            Button("复制网络诊断") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(state.diagnosticsText, forType: .string)
-            }.controlSize(.small)
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
     @ViewBuilder private var playbackError: some View {
         if let error = state.playbackIssue {
@@ -6947,7 +7096,7 @@ struct BrowserWindow: View {
         return MacPlayerDetailLayout(fullscreen: state.isPlayerFullscreen, tab: detailTab,
             navigationActivationID: navigationActivation,
             allowsBackSwipe: (state.current != nil || state.fileTitle != nil) && !state.isPlayerFullscreen
-                && !state.editingSeek && state.gesturePreviewSeconds == nil && state.speedBoostPhase != .boosting
+                && !state.isScrubbingOrPreviewing && state.speedBoostPhase != .boosting
                 && !manualMenu && !speedPopover && !volumePopover && !playerMorePopover
                 && !isDiagnosticsSheetPresented && presentedPlayerShelf == nil,
             onBackSwipe: {
@@ -7010,7 +7159,7 @@ struct BrowserWindow: View {
                         Button("关闭") { isDiagnosticsSheetPresented = false }
                             .keyboardShortcut(.cancelAction)
                     }
-                    ScrollView { diagnosticsPane }
+                    ScrollView { MacDiagnosticsPane(state: state, clock: state.playbackClock) }
                 }
                 .padding(16)
                 .frame(width: 400, height: 360)
@@ -7067,6 +7216,14 @@ struct BrowserWindow: View {
                                 accountEpoch: state.detailInteractionEpoch))
                     }
                     if state.current != nil {
+                        if let exact = BiliFormatters.exactDateTime(state.currentDetail?.pubdate ?? state.current?.pubdate), !exact.isEmpty {
+                            Label("发布于 \(exact)", systemImage: "calendar")
+                                .font(MacDetailType.font(.metadata))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("ui.mac.player.detail.publishTime")
+                        }
                         if let desc = state.currentDetail?.desc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             MacCollapsibleDescription(text: desc, isExpanded: $isDescriptionExpanded)
                         }
@@ -7184,6 +7341,144 @@ struct BrowserWindow: View {
 
 
 }
+private struct MacObservedClockView<Content: View>: View {
+    @ObservedObject var clock: MacPlaybackClockStore
+    @ViewBuilder let content: (MacPlaybackClockStore) -> Content
+    var body: some View { content(clock) }
+}
+
+private struct MacDiagnosticsPane: View {
+    @ObservedObject var state: WindowState
+    @ObservedObject var clock: MacPlaybackClockStore
+
+    var body: some View {
+        let _ = clock.playbackDiagnostics
+        let text = state.diagnosticsText
+        VStack(alignment: .leading, spacing: 8) {
+            Text(text).font(.caption).monospacedDigit().textSelection(.enabled)
+            Button("复制网络诊断") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }.controlSize(.small)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct MacFirstFrameTimingSummary: Equatable {
+    let valueText: String
+    let detailText: String
+    let dotColor: Color
+    let exportText: String
+
+    @MainActor
+    static func make(state: WindowState) -> MacFirstFrameTimingSummary {
+        let presentation = state.startupDiagnosticsPresentation
+        let hostLabel: String? = {
+            let label = MPVStableVideoRangeRelay.strictCDNHostLabel(for: state.selectedRoute?.host)
+            return (label.isEmpty || label == "unknown" || label == "other" || label == "未知") ? nil : label
+        }()
+        let isResume = presentation.totalEvidenceKind == .resumeUnqualifiedFrame
+            || presentation.totalEvidenceKind == .excludedResume
+        let baseValue: String
+        let dotColor: Color
+        if let ms = presentation.totalMs, ms.isFinite, ms >= 0 {
+            let rounded = Int(ms.rounded())
+            baseValue = isResume ? "(续播) \(rounded)ms" : "\(rounded)ms"
+            if rounded < 1400 { dotColor = .green }
+            else if rounded < 2500 { dotColor = .orange }
+            else { dotColor = .red }
+        } else if state.playbackIssue != nil || presentation.totalEvidenceKind == .failed {
+            baseValue = "失败"
+            dotColor = .red
+        } else if state.loadingPlayback || presentation.totalEvidenceKind == .pending {
+            baseValue = "…"
+            dotColor = .secondary
+        } else {
+            baseValue = "-"
+            dotColor = .secondary
+        }
+        let detailText = hostLabel.map { "\(baseValue) · \($0)" } ?? baseValue
+        let exportText = presentation.exportLines.joined(separator: "\n")
+        return MacFirstFrameTimingSummary(
+            valueText: baseValue,
+            detailText: detailText,
+            dotColor: dotColor,
+            exportText: exportText
+        )
+    }
+}
+
+private struct MacFirstFrameTimingMenuHeader: View {
+    @ObservedObject var state: WindowState
+    @Binding var showsHUD: Bool
+
+    var body: some View {
+        let summary = MacFirstFrameTimingSummary.make(state: state)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(summary.dotColor)
+                    .frame(width: 7, height: 7)
+                Text("首帧耗时")
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 8)
+                Text(summary.detailText)
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(summary.exportText, forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("复制首帧耗时")
+                .accessibilityLabel("复制首帧耗时")
+            }
+            .accessibilityIdentifier("ui.mac.player.more.firstFrame")
+            Toggle("显示首帧耗时角标", isOn: $showsHUD)
+                .controlSize(.small)
+                .accessibilityIdentifier("ui.mac.player.more.firstFrameHUDToggle")
+        }
+    }
+}
+
+private struct MacFirstFrameTimingPill: View {
+    @ObservedObject var state: WindowState
+    let onTap: () -> Void
+
+    var body: some View {
+        let summary = MacFirstFrameTimingSummary.make(state: state)
+        Button(action: onTap) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(summary.dotColor)
+                    .frame(width: 6, height: 6)
+                Text("首帧 \(summary.detailText)")
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(0.56), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+        .help("点击查看网络诊断与 6 段首帧耗时")
+        .contextMenu {
+            Button("复制首帧耗时") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(summary.exportText, forType: .string)
+            }
+        }
+        .accessibilityLabel("首帧耗时 \(summary.detailText)")
+        .accessibilityIdentifier("ui.mac.player.firstFrameHUD")
+    }
+}
+
 @MainActor final class EditState: ObservableObject { @Published var editing:DesktopCommand?; @Published var message="" }
 struct KeysSettings: View {
     @EnvironmentObject var shortcuts:Shortcuts

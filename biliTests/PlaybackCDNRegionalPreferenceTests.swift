@@ -207,7 +207,7 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
         XCTAssertEqual(observed.storageValue,PlaybackCDNRegionalPreference.automatic.storageValue)
         XCTAssertEqual(route([neighbor,localCarrier,local,mcdn],preference:observed).orderedURLs,
             [local,localCarrier,primary,neighbor])
-        let better=[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:30)]
+        let better=[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:50)]
         XCTAssertEqual(route([local],preference:observed,health:better).primaryURL,primary)
         let nearTie=[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:14)]
         XCTAssertEqual(route([local],preference:observed,health:nearTie).primaryURL,local)
@@ -444,8 +444,9 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
         let tie=route([local],preference:preferred,
             health:[primary.host!:health(primary,trusted:true,score:10),local.host!:health(local,trusted:true,score:10)])
         XCTAssertEqual(tie.primaryURL,local)
+        // Single clean <180ms sample qualifies for Tier 0 and outranks an unmeasured 0-sample regional host.
         let partial=route([local],preference:preferred,health:[primary.host!:health(primary,trusted:false,score:100)])
-        XCTAssertEqual(partial.primaryURL,local)
+        XCTAssertEqual(partial.primaryURL,primary)
         let live=route([local],preference:preferred,hint:.init(preference:.cos,isFresh:true,ageSeconds:1))
         XCTAssertEqual(live.primaryURL,primary)
         XCTAssertEqual(route([local],preference:preferred,requested:.baseURL).primaryURL,primary)
@@ -488,10 +489,10 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
     func testConfiguredRegionalCleanTrustedSixPointBandIsAnchoredAndDeterministic() {
         let permutations=[[primary,localCarrier,neighbor],[primary,neighbor,localCarrier],
             [localCarrier,primary,neighbor],[localCarrier,neighbor,primary],[neighbor,primary,localCarrier],[neighbor,localCarrier,primary]]
-        // Only the actual clean 6.0 point band qualifies, not chained near ties.
+        // Only the actual clean 30.0 point band qualifies, not chained near ties.
         let h=[primary.host!:health(primary,trusted:true,score:100),
-               neighbor.host!:health(neighbor,trusted:true,score:106),
-               localCarrier.host!:health(localCarrier,trusted:true,score:106.5)]
+               neighbor.host!:health(neighbor,trusted:true,score:130),
+               localCarrier.host!:health(localCarrier,trusted:true,score:130.5)]
         for order in permutations {
             func actual(_ preference:PlaybackCDNRegionalPreference)->[URL] {
                 MPVDeclaredAutoRoutePlan.resolve(primary:order[0],backups:Array(order.dropFirst()),
@@ -502,10 +503,10 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
             XCTAssertEqual(actual(.automatic),[primary,neighbor,localCarrier])
         }
         let material=[primary.host!:health(primary,trusted:true,score:100),
-                      local.host!:health(local,trusted:true,score:106.0001)]
+                      local.host!:health(local,trusted:true,score:130.0001)]
         XCTAssertEqual(route([local],preference:preferred,health:material).primaryURL,primary)
         let atBoundary=[primary.host!:health(primary,trusted:true,score:100),
-                        local.host!:health(local,trusted:true,score:106)]
+                        local.host!:health(local,trusted:true,score:130)]
         XCTAssertEqual(route([local],preference:preferred,health:atBoundary).primaryURL,local)
         for adverse in [health(local,trusted:true,score:101,failures:1),
                         health(local,trusted:true,score:101,slow:1),
@@ -519,7 +520,7 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
         for count in 1...2 {
             let clean=health(local,trusted:false,score:99,samples:count)
             XCTAssertEqual(route([local],preference:preferred,health:[local.host!:clean]).primaryURL,local)
-            XCTAssertEqual(route([local],preference:.automatic,health:[local.host!:clean]).primaryURL,primary)
+            XCTAssertEqual(route([local],preference:.automatic,health:[local.host!:clean]).primaryURL,local)
         }
         for adverse in [health(local,trusted:false,score:99,failures:1),
                         health(local,trusted:false,score:99,slow:1),
@@ -698,12 +699,12 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
                 healthSummary:{host,_ in summaries[host] ?? .empty(host:host)},
                 isCellularNetwork:false,excludeBiliMCDN:true,regionalPreference:preference).runnableURLs
         }
-        // 1) Two clean tier1TrustedClean audio candidates within cleanTrustedScoreBand (6.0)
-        // prefer the carrier/region-matched cn-* host across input permutations and cannot chain past anchor+6.0.
+        // 1) Two clean tier1TrustedClean audio candidates within cleanTrustedScoreBand (30.0)
+        // prefer the carrier/region-matched cn-* host across input permutations and cannot chain past anchor+30.0.
         let anchoredSummaries=[
             other.host!:health(other,trusted:true,score:100),
-            neighbor.host!:health(neighbor,trusted:true,score:106),
-            localCarrier.host!:health(localCarrier,trusted:true,score:106.5)
+            neighbor.host!:health(neighbor,trusted:true,score:130),
+            localCarrier.host!:health(localCarrier,trusted:true,score:130.5)
         ]
         for order in [[other,localCarrier,neighbor],[other,neighbor,localCarrier],
                       [localCarrier,other,neighbor],[localCarrier,neighbor,other],
@@ -713,21 +714,21 @@ final class PlaybackCDNRegionalPreferenceTests:XCTestCase {
             XCTAssertEqual(try plan(order,preference:.automatic,summaries:anchoredSummaries),
                 [other,neighbor,localCarrier])
         }
-        // Within 6.0 band: localCarrier (bj+ct) beats local (bj+cu) and farther other (sh+ct).
+        // Within 30.0 band: localCarrier (bj+ct) beats local (bj+cu) and farther other (sh+ct).
         let inBand=[
             other.host!:health(other,trusted:true,score:100),
-            local.host!:health(local,trusted:true,score:104),
-            localCarrier.host!:health(localCarrier,trusted:true,score:105.5)
+            local.host!:health(local,trusted:true,score:118),
+            localCarrier.host!:health(localCarrier,trusted:true,score:125.5)
         ]
         XCTAssertEqual(try plan([other,local,localCarrier],preference:preferred,summaries:inBand),
             [localCarrier,local,other])
         // Explicit backup-audio preference keeps declared backup order without regional re-ranking.
         XCTAssertEqual(try plan([other,local,localCarrier],preference:preferred,backup:true,summaries:inBand),
             [local,localCarrier,other])
-        // 2) Beyond cleanTrustedScoreBand (> 6.0): faster/higher-scored candidate wins.
+        // 2) Beyond cleanTrustedScoreBand (> 30.0): faster/higher-scored candidate wins.
         let outOfBand=[
             other.host!:health(other,trusted:true,score:100),
-            localCarrier.host!:health(localCarrier,trusted:true,score:106.0001)
+            localCarrier.host!:health(localCarrier,trusted:true,score:130.0001)
         ]
         XCTAssertEqual(try plan([other,localCarrier],preference:preferred,summaries:outOfBand),
             [other,localCarrier])

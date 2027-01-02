@@ -1,22 +1,6 @@
 import Foundation
 import SwiftUI
 
-nonisolated enum PlayerHardwareKeyboardCommand: String, CaseIterable, Equatable, Sendable {
-    case togglePlayPause
-    case seekBackward
-    case seekForward
-    case toggleFullscreen
-    case toggleMute
-    case toggleDanmaku
-    var seekDeltaSeconds: Double? {
-        switch self {
-        case .seekBackward: -5
-        case .seekForward: 5
-        default: nil
-        }
-    }
-}
-
 nonisolated enum PlayerHardwareKeyboardPolicy {
     static let defaultSeekStepSeconds: Double = 5
     static func shouldHandleCommand(isTextInputActive: Bool, hasBlockingModal: Bool) -> Bool {

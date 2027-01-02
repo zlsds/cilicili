@@ -355,17 +355,31 @@ nonisolated struct PlaybackCDNRouteHealthSummary: Equatable, Sendable {
     // Derived from the existing bounded sample ring; not persisted or scored separately.
     var totalFailures: Int? = nil
     var medianRecentNativeRangeBodyMilliseconds: Int? = nil
+    var ewmaStartupMilliseconds: Int? = nil
+    var historicalPriorStartupMilliseconds: Int? = nil
+    var historicalPriorSamples: Int = 0
+
+    var effectiveStartupMilliseconds: Int? {
+        ewmaStartupMilliseconds ?? averageStartupMilliseconds
+    }
 
     var hasHealthyRangeEvidence: Bool {
         !isDegraded && recentFailures == 0 && recentBufferingEvents == 0
             && (goodStartups > 0 || medianRecentNativeRangeBodyMilliseconds != nil)
     }
 
-    static func empty(host: String) -> PlaybackCDNRouteHealthSummary {
+    static func empty(
+        host: String,
+        historicalPriorStartupMilliseconds: Int? = nil,
+        historicalPriorSamples: Int = 0
+    ) -> PlaybackCDNRouteHealthSummary {
         PlaybackCDNRouteHealthSummary(
             host: host, trustedSamples: 0, recentFailures: 0, goodStartups: 0, slowStartups: 0, bufferingEvents: 0,
             recentBufferingEvents: 0, averageStartupMilliseconds: nil, score: .infinity, isDegraded: false,
-            isTrustedCandidate: false, totalFailures: 0)
+            isTrustedCandidate: false, totalFailures: 0,
+            ewmaStartupMilliseconds: nil,
+            historicalPriorStartupMilliseconds: historicalPriorStartupMilliseconds,
+            historicalPriorSamples: historicalPriorSamples)
     }
 }
 
@@ -478,6 +492,36 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             carrier:carriers.count==1 ? carriers.first:nil))
     }
 
+    private static func computeEWMA(_ values: [Int], alpha: Double = 0.45) -> Int? {
+        guard let first = values.first else { return nil }
+        var acc = Double(first)
+        for value in values.dropFirst() {
+            acc = alpha * Double(value) + (1.0 - alpha) * acc
+        }
+        return Int(acc.rounded())
+    }
+
+    private func historicalPrior(
+        host: String, scope: PlaybackCDNRouteHealthScope, now: Date
+    ) -> (startupMs: Int, sampleCount: Int)? {
+        guard !scope.isUnknown else { return nil }
+        let networkPrefix = "\(scope.networkClass)|\(scope.protocolFamily)|"
+        let hostSuffix = "|\(host)"
+        var startupValues: [(Date, Int)] = []
+        for (rawKey, list) in historicalSamplesByKey where rawKey.hasPrefix(networkPrefix) && rawKey.hasSuffix(hostSuffix) {
+            for sample in list where sample.succeeded && sample.isStartup && !sample.buffered {
+                let age = now.timeIntervalSince(sample.recordedAt)
+                guard age >= 0, age <= Self.sampleTTL, sample.recordedAt <= now.addingTimeInterval(120),
+                      let ms = sample.startupMilliseconds, ms > 0 else { continue }
+                startupValues.append((sample.recordedAt, ms))
+            }
+        }
+        guard !startupValues.isEmpty else { return nil }
+        let sorted = startupValues.sorted { $0.0 < $1.0 }
+        guard let ewma = Self.computeEWMA(sorted.map(\.1), alpha: 0.45) else { return nil }
+        return (ewma, sorted.count)
+    }
+
     func summary(host rawHost: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date())
         -> PlaybackCDNRouteHealthSummary
     {
@@ -487,7 +531,13 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         let samples = (samplesByKey[Self.key(host: host, scope: scope)] ?? []).filter {
             now.timeIntervalSince($0.recordedAt) <= Self.sampleTTL && $0.recordedAt <= now.addingTimeInterval(120)
         }
-        guard !samples.isEmpty else { return .empty(host: host) }
+        guard !samples.isEmpty else {
+            let prior = historicalPrior(host: host, scope: scope, now: now)
+            return .empty(
+                host: host,
+                historicalPriorStartupMilliseconds: prior?.startupMs,
+                historicalPriorSamples: prior?.sampleCount ?? 0)
+        }
         let recent = samples.filter { now.timeIntervalSince($0.recordedAt) <= Self.recentWindow }
         let recentCandidates = samples.filter { now.timeIntervalSince($0.recordedAt) <= Self.candidateWindow }
         let failures = samples.filter { !$0.succeeded }.count
@@ -500,18 +550,31 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         let recentBuffering = recent.filter { $0.succeeded && $0.buffered }.count
         let durations = startups.compactMap(\.startupMilliseconds)
         let nativeRangeDurations = recent.compactMap(\.nativeVideoLegToFirstObservedBodyMilliseconds).sorted()
+        let medianNativeRangeBody = nativeRangeDurations.isEmpty
+            ? nil : nativeRangeDurations[(nativeRangeDurations.count - 1) / 2]
         let averageStartup =
             durations.isEmpty ? nil : Int((Double(durations.reduce(0, +)) / Double(durations.count)).rounded())
+        let ewmaSourceStartups = recentCandidates.filter { $0.succeeded && $0.isStartup }
+        let orderedStartupDurations = (ewmaSourceStartups.isEmpty ? startups : ewmaSourceStartups)
+            .sorted { $0.recordedAt < $1.recordedAt }
+            .compactMap(\.startupMilliseconds)
+        let rawEWMA = Self.computeEWMA(orderedStartupDurations, alpha: 0.45)
+        let ewmaStartup: Int?
+        if let rawEWMA, let medianNativeRangeBody, orderedStartupDurations.count < 3 {
+            ewmaStartup = Int((0.7 * Double(rawEWMA) + 0.3 * Double(medianNativeRangeBody)).rounded())
+        } else {
+            ewmaStartup = rawEWMA ?? medianNativeRangeBody
+        }
         let count = Double(samples.count)
         let failureRate = (Double(failures) + 0.05) / (count + 2.0)
         let bufferingRate = (Double(bufferingEvents) + 0.05) / (count + 2.0)
         let slowStartupRate = startups.isEmpty ? 0.25 : (Double(slowStartups) + 0.05) / (Double(startups.count) + 2.0)
-        let latencyTerm = min(Double(averageStartup ?? 1_600), 2_500) * 0.60
+        let effectiveStartup = ewmaStartup ?? averageStartup
+        let singleSampleUncertaintyPenalty = samples.count == 1 ? 18.0 : 0.0
+        let latencyTerm = min(Double(effectiveStartup ?? 1_600) + singleSampleUncertaintyPenalty, 2_500) * 1.0
         let recentPenalty = Double(min(recentFailures, 4)) * 120 + Double(min(recentBuffering, 4)) * 70
-        let confidenceBonus = min(count, 4) * 6
         let score =
-            failureRate * 1_400 + bufferingRate * 900 + slowStartupRate * 500 + latencyTerm + recentPenalty
-            - confidenceBonus
+            failureRate * 1_400 + bufferingRate * 900 + slowStartupRate * 350 + latencyTerm + recentPenalty
         let recovered = Self.hasRecovered(samples: samples, now: now)
         let hasSustainedDegradation =
             (failures >= 2 && recentFailures > 0)
@@ -524,8 +587,8 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             slowStartups: slowStartups, bufferingEvents: bufferingEvents, recentBufferingEvents: recentBuffering,
             averageStartupMilliseconds: averageStartup, score: score, isDegraded: isDegraded,
             isTrustedCandidate: recentCandidates.count >= Self.minimumCandidateSamples, totalFailures: failures,
-            medianRecentNativeRangeBodyMilliseconds: nativeRangeDurations.isEmpty
-                ? nil : nativeRangeDurations[(nativeRangeDurations.count - 1) / 2])
+            medianRecentNativeRangeBodyMilliseconds: medianNativeRangeBody,
+            ewmaStartupMilliseconds: ewmaStartup)
     }
 
     mutating func orderedURLs(
@@ -1097,6 +1160,151 @@ nonisolated final class MPVVideoRedirectHostAvoidance: @unchecked Sendable {
         lock.withLock {
             entries.removeAll()
             highestGeneration = 0
+        }
+    }
+}
+
+/// Ephemeral per-network-generation soft-demotion of UPOS hosts that exhibited a single severe
+/// slow verified startup (>= 350ms) or 2 consecutive hedge losses. Soft demotion puts the host
+/// into Tier 3 for 300s without hard-blocking playback when no faster declared candidate exists.
+nonisolated final class MPVSlowStartupHostAvoidance: @unchecked Sendable {
+    static let shared = MPVSlowStartupHostAvoidance()
+    static let defaultTTL: TimeInterval = 300
+    static let singleStrikeSlowStartupThresholdMilliseconds = 350
+    static let consecutiveHedgeLossThreshold = 2
+
+    private struct Key: Hashable, Sendable {
+        let scopeKey: String
+        let host: String
+    }
+
+    private struct Entry: Sendable {
+        let generation: UInt64
+        var expiresAt: Date?
+        var consecutiveHedgeLosses: Int
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+    private var highestGeneration: UInt64 = 0
+
+    private static func normalizedHost(_ raw: String?) -> String? {
+        PlaybackCDNRouteEndpoint.hostOnly(raw)
+    }
+
+    func recordVerifiedStartup(
+        host rawHost: String?,
+        startupMilliseconds: Int,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        now: Date = Date()
+    ) {
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost), startupMilliseconds >= 0 else { return }
+        lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return }
+            if scope.networkGeneration > highestGeneration {
+                highestGeneration = scope.networkGeneration
+                entries.removeAll()
+            }
+            pruneLocked(now: now)
+            let key = Key(scopeKey: scope.key, host: host)
+            if startupMilliseconds >= Self.singleStrikeSlowStartupThresholdMilliseconds {
+                let expiry = now.addingTimeInterval(Self.defaultTTL)
+                let nextExpiry = max(entries[key]?.expiresAt ?? .distantPast, expiry)
+                entries[key] = Entry(generation: scope.networkGeneration, expiresAt: nextExpiry, consecutiveHedgeLosses: 0)
+            } else if startupMilliseconds < 180 {
+                entries.removeValue(forKey: key)
+            }
+        }
+    }
+
+    func recordHedgeLoss(
+        host rawHost: String?,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        ttl: TimeInterval = defaultTTL,
+        now: Date = Date()
+    ) {
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost), ttl > 0 else { return }
+        lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return }
+            if scope.networkGeneration > highestGeneration {
+                highestGeneration = scope.networkGeneration
+                entries.removeAll()
+            }
+            pruneLocked(now: now)
+            let key = Key(scopeKey: scope.key, host: host)
+            var entry = entries[key] ?? Entry(generation: scope.networkGeneration, expiresAt: nil, consecutiveHedgeLosses: 0)
+            entry.consecutiveHedgeLosses += 1
+            if entry.consecutiveHedgeLosses >= Self.consecutiveHedgeLossThreshold {
+                let expiry = now.addingTimeInterval(ttl)
+                entry.expiresAt = max(entry.expiresAt ?? .distantPast, expiry)
+            }
+            entries[key] = entry
+        }
+    }
+
+    func markAvoided(
+        host rawHost: String?,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        ttl: TimeInterval = defaultTTL,
+        now: Date = Date()
+    ) {
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost), ttl > 0 else { return }
+        lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return }
+            if scope.networkGeneration > highestGeneration {
+                highestGeneration = scope.networkGeneration
+                entries.removeAll()
+            }
+            pruneLocked(now: now)
+            let key = Key(scopeKey: scope.key, host: host)
+            let expiry = now.addingTimeInterval(ttl)
+            let nextExpiry = max(entries[key]?.expiresAt ?? .distantPast, expiry)
+            entries[key] = Entry(
+                generation: scope.networkGeneration,
+                expiresAt: nextExpiry,
+                consecutiveHedgeLosses: entries[key]?.consecutiveHedgeLosses ?? 0)
+        }
+    }
+
+    func avoidedHosts(scope: PlaybackCDNRouteHealthScope = .current(), now: Date = Date()) -> Set<String> {
+        guard !scope.isUnknown else { return [] }
+        return lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return [] }
+            return Set(entries.compactMap { key, entry in
+                guard key.scopeKey == scope.key,
+                      entry.generation == scope.networkGeneration,
+                      let expiresAt = entry.expiresAt,
+                      expiresAt > now
+                else { return nil }
+                return key.host
+            })
+        }
+    }
+
+    func isAvoided(host rawHost: String?, scope: PlaybackCDNRouteHealthScope = .current(), now: Date = Date()) -> Bool {
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost) else { return false }
+        return lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return false }
+            let key = Key(scopeKey: scope.key, host: host)
+            guard let entry = entries[key],
+                  entry.generation == scope.networkGeneration,
+                  let expiresAt = entry.expiresAt
+            else { return false }
+            return expiresAt > now
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            entries.removeAll()
+            highestGeneration = 0
+        }
+    }
+
+    private func pruneLocked(now: Date) {
+        entries = entries.filter { _, entry in
+            entry.generation == highestGeneration
+                && ((entry.expiresAt.map { $0 > now } ?? false) || entry.consecutiveHedgeLosses > 0)
         }
     }
 }

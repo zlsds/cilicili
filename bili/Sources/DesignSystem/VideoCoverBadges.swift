@@ -130,15 +130,6 @@ extension EnvironmentValues {
     @Entry var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
 }
 
-enum VideoCoverBadgeContrastBacking {
-    static let storageKey = "cc.bili.display.videoCoverBadgeContrastBackingOpacity.v1"
-    static let defaultOpacity = 0.35
-    static let opacityRange: ClosedRange<Double> = 0...0.8
-    static func normalized(_ opacity: Double) -> Double {
-        min(max(opacity, opacityRange.lowerBound), opacityRange.upperBound)
-    }
-}
-
 nonisolated enum VideoCoverLegibilityPolicy {
     static let usesMicroCapsuleInStandardMode = true
     static let standardMicroCapsuleOpacity: Double = 0.62
@@ -265,9 +256,6 @@ extension View {
         modifier(VideoCoverReadableBackingModifier(shape: shape, style: style))
     }
     func videoCoverBadgeForeground(opacity _: Double) -> some View { biliLiquidGlassForeground(shadowOpacity: 0) }
-    func videoCoverReadableBacking<S: InsettableShape>(style: VideoCoverBadgeGlassStyle, in shape: S) -> some View {
-        modifier(VideoCoverReadableBackingModifier(shape: shape, style: style))
-    }
 }
 
 

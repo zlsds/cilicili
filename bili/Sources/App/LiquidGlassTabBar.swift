@@ -50,13 +50,7 @@ extension View {
         }
     }
     @ViewBuilder func visibleInlineNavigationTitle(_ title: String) -> some View {
-        navigationTitle(title).navigationBarTitleDisplayMode(.inline)
-    }
-    @ViewBuilder func hiddenInlineNavigationTitle() -> some View {
-        navigationTitle("").navigationBarTitleDisplayMode(.inline).toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1).accessibilityHidden(true) }
-            }
+        modifier(VisibleInlineNavigationTitleModifier(title: title))
     }
     @ViewBuilder func nativeTopScrollEdgeEffect(
         hidesRootNavigationTitle: Bool = true,
@@ -267,6 +261,19 @@ private struct RootFloatingNavigationTitleModifier<Accessory: View>: ViewModifie
         accessory().opacity(isTitleHidden ? 0 : 1)
             .scaleEffect(isTitleHidden && !reduceMotion ? 0.92 : 1, anchor: .trailing)
             .allowsHitTesting(!isTitleHidden)
+    }
+}
+
+private struct VisibleInlineNavigationTitleModifier: ViewModifier {
+    @Environment(\.isEmbeddedMineRoot) private var isEmbeddedMineRoot
+    let title: String
+    func body(content: Content) -> some View {
+        if isEmbeddedMineRoot {
+            content.navigationTitle("").navigationBarTitleDisplayMode(.inline)
+                .contentMargins(.top, 0, for: .scrollContent)
+        } else {
+            content.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        }
     }
 }
 

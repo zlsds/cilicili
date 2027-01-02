@@ -783,7 +783,10 @@ struct RootTabView: View {
                 ).environment(\.rootHiddenPageSwitcher, nil).toolbarBackground(.hidden, for: .navigationBar)
                     .toolbarColorScheme(navigationBarColorScheme, for: .navigationBar).navigationTitle("")
                     .navigationHistoryTitle(AppTab.search.title).toolbarTitleDisplayMode(.inline).searchable(
-                        text: rootSearchQueryBinding, prompt: searchViewModelHolder.viewModel?.searchPrompt ?? "搜索"
+                        text: rootSearchQueryBinding,
+                        placement: UIDevice.current.userInterfaceIdiom == .pad
+                            ? .navigationBarDrawer(displayMode: .always) : .automatic,
+                        prompt: searchViewModelHolder.viewModel?.searchPrompt ?? "搜索"
                     ).searchPresentationToolbarBehavior(.avoidHidingContent).searchFocused($isRootSearchFocused)
                     .onSubmit(of: .search) {
                         isRootSearchFocused = false

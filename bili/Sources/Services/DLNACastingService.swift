@@ -804,48 +804,56 @@ private nonisolated final class DLNALocalMediaProxyServer: @unchecked Sendable {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         let newListener = try NWListener(using: parameters, on: .any)
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self, !self.isStopped else {
-                    newListener.cancel()
-                    continuation.resume(throwing: DLNACastError.proxyStartFailed("服务已停止"))
-                    return
-                }
-                self.listener = newListener
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
                 let resumeGate = OSAllocatedUnfairLock(initialState: false)
-                newListener.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        let shouldResume = resumeGate.withLock { flag -> Bool in
-                            guard !flag else { return false }
-                            flag = true
-                            return true
-                        }
-                        guard shouldResume else { return }
-                        guard let port = newListener.port?.rawValue,
-                              let url = URL(string: "http://\(lanInfo.address):\(port)/cast/\(self.token)/\(self.filename)")
-                        else {
-                            continuation.resume(throwing: DLNACastError.proxyStartFailed("端口分配失败"))
-                            return
-                        }
-                        continuation.resume(returning: url)
-                    case .failed(let error):
-                        let shouldResume = resumeGate.withLock { flag -> Bool in
-                            guard !flag else { return false }
-                            flag = true
-                            return true
-                        }
-                        guard shouldResume else { return }
-                        continuation.resume(throwing: DLNACastError.proxyStartFailed(error.localizedDescription))
-                    default:
-                        break
+                let resumeOnce: @Sendable (Result<URL, Error>) -> Void = { result in
+                    let shouldResume = resumeGate.withLock { flag -> Bool in
+                        guard !flag else { return false }
+                        flag = true
+                        return true
                     }
+                    guard shouldResume else { return }
+                    continuation.resume(with: result)
                 }
-                newListener.newConnectionHandler = { [weak self] connection in
-                    self?.handleConnection(connection)
+                queue.async { [weak self] in
+                    guard let self, !self.isStopped else {
+                        newListener.cancel()
+                        resumeOnce(.failure(DLNACastError.proxyStartFailed("服务已停止")))
+                        return
+                    }
+                    self.listener = newListener
+                    newListener.stateUpdateHandler = { [weak self] state in
+                        switch state {
+                        case .ready:
+                            guard let self, !self.isStopped else {
+                                resumeOnce(.failure(CancellationError()))
+                                return
+                            }
+                            guard let port = newListener.port?.rawValue,
+                                  let url = URL(string: "http://\(lanInfo.address):\(port)/cast/\(self.token)/\(self.filename)")
+                            else {
+                                resumeOnce(.failure(DLNACastError.proxyStartFailed("端口分配失败")))
+                                return
+                            }
+                            resumeOnce(.success(url))
+                        case .failed(let error):
+                            resumeOnce(.failure(DLNACastError.proxyStartFailed(error.localizedDescription)))
+                        case .cancelled:
+                            resumeOnce(.failure(CancellationError()))
+                        default:
+                            break
+                        }
+                    }
+                    newListener.newConnectionHandler = { [weak self] connection in
+                        self?.handleConnection(connection)
+                    }
+                    newListener.start(queue: self.queue)
                 }
-                newListener.start(queue: self.queue)
+            }
+        } onCancel: {
+            queue.async {
+                newListener.cancel()
             }
         }
     }

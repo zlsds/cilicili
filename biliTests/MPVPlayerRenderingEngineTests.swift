@@ -1280,19 +1280,16 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         // Compact portrait inline-overlay visibility remains accurate even without splitSheetContainer installed (P1-2).
         XCTAssertFalse(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
             hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: false,
-            hasCommentDialogSheet: false, hasCommentThreadSheet: false))
+            hasCommentThreadSheet: false))
         XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
             hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: true,
-            hasCommentDialogSheet: false, hasCommentThreadSheet: false))
+            hasCommentThreadSheet: false))
         XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
             hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: false,
-            hasCommentDialogSheet: true, hasCommentThreadSheet: false))
-        XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
-            hasInstalledSplitInlineComposer: false, hasActiveModalCommentComposer: false,
-            hasCommentDialogSheet: false, hasCommentThreadSheet: true))
+            hasCommentThreadSheet: true))
         XCTAssertTrue(VideoDetailInitialPushOptimizationPolicy.hasActiveInlineOverlay(
             hasInstalledSplitInlineComposer: true, hasActiveModalCommentComposer: false,
-            hasCommentDialogSheet: false, hasCommentThreadSheet: false))
+            hasCommentThreadSheet: false))
     }
 
     func testIOSAudioBufferOptionLazyScaletempo2AndAudioSessionPrewarmGuard() {

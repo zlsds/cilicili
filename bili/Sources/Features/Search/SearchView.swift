@@ -50,10 +50,15 @@ struct SearchView: View {
         self.onSubmit = onSubmit
     }
     var body: some View {
-        let showsFloatingTitle = isRootTabContent && (usesTabBarSearchIntegration || !isSearching)
+        let isPadIdiom = UIDevice.current.userInterfaceIdiom == .pad
+        let hasTopSearchBar = !usesTabBarSearchIntegration || isPadIdiom
+        let showsFloatingTitle =
+            isRootTabContent
+            && ((usesTabBarSearchIntegration && !isPadIdiom) || (!isSearching && !isSearchFocused.wrappedValue))
         let base = searchContent.rootFloatingFeedTitle(
             AppTab.search.title, state: titleState, accessibilityID: "search.feed.title", isEnabled: showsFloatingTitle,
-            hasAttachedTopSearchBar: !usesTabBarSearchIntegration
+            hasAttachedTopSearchBar: hasTopSearchBar,
+            alignsToReadableMaxWidth: isPadIdiom ? AdaptiveLayoutPolicy.searchResultsMaxWidth : nil
         ).toolbar {
             if isRootTabContent, let viewModel = holder.viewModel {
                 ToolbarItem(placement: .topBarTrailing) {

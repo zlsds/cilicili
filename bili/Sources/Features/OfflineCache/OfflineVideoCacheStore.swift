@@ -48,7 +48,7 @@ private actor OfflineManifestWriter {
 
     let rootDirectory: URL
     @Published private(set) var entries: [OfflineVideoEntry] = []
-    @Published private(set) var progressByID: [String: Double] = [:]
+    private(set) var progressByID: [String: Double] = [:]
 
     private let manifestWriter = OfflineManifestWriter()
     private var writeGeneration: UInt64 = 0
@@ -56,6 +56,7 @@ private actor OfflineManifestWriter {
     private var initialLoadTask: Task<Void, Never>?
     private var hasLoadedManifest = false
     private var hasDeferredManifestWrite = false
+    private var verifiedLocalVideoURLByID: [String: URL] = [:]
     private struct ByteSnapshot {
         var downloadedVideoBytes: Int64?
         var expectedVideoBytes: Int64?
@@ -90,20 +91,25 @@ private actor OfflineManifestWriter {
             Self.ensureRootDirectoryExcludedFromBackup(at: self.rootDirectory)
             loadAndReconcileFromDisk()
         } else {
-            let directory = self.rootDirectory
-            let primaryURL = directory.appendingPathComponent(Self.manifestFileName, isDirectory: false)
-            let backupURL = directory.appendingPathComponent(Self.manifestBackupFileName, isDirectory: false)
-            let read = Task.detached(priority: .userInitiated) {
-                Self.ensureRootDirectoryExcludedFromBackup(at: directory)
-                return Self.loadAndReconcileEntries(
-                    rootDirectory: directory, manifestURL: primaryURL, backupURL: backupURL)
-            }
-            initialLoadTask = Task { @MainActor [weak self] in
-                let result = await read.value
-                guard let self else { return }
-                self.initialLoadTask = nil
-                self.applyInitialManifest(result)
-            }
+            scheduleAsyncManifestLoadIfNeeded()
+        }
+    }
+
+    private func scheduleAsyncManifestLoadIfNeeded() {
+        guard !hasLoadedManifest, initialLoadTask == nil else { return }
+        let directory = rootDirectory
+        let primaryURL = directory.appendingPathComponent(Self.manifestFileName, isDirectory: false)
+        let backupURL = directory.appendingPathComponent(Self.manifestBackupFileName, isDirectory: false)
+        let read = Task.detached(priority: .userInitiated) {
+            Self.ensureRootDirectoryExcludedFromBackup(at: directory)
+            return Self.loadAndReconcileEntries(
+                rootDirectory: directory, manifestURL: primaryURL, backupURL: backupURL)
+        }
+        initialLoadTask = Task { @MainActor [weak self] in
+            let result = await read.value
+            guard let self else { return }
+            self.initialLoadTask = nil
+            self.applyInitialManifest(result)
         }
     }
 
@@ -215,16 +221,22 @@ private actor OfflineManifestWriter {
 
     private func rebuildIndexes() {
         var map: [Int: String] = [:]
+        var verifiedVideos: [String: URL] = [:]
         for entry in entries where entry.status == .completed {
             map[entry.cid] = entry.id
+            if let relative = entry.videoTrack?.relativeFileName, !relative.isEmpty {
+                verifiedVideos[entry.id] = entryDirectory(for: entry)
+                    .appendingPathComponent(relative, isDirectory: false)
+            }
         }
         cidToEntryID = map
+        verifiedLocalVideoURLByID = verifiedVideos
     }
 
     private func scheduleManifestWrite(writeBackup: Bool = true) {
         guard hasLoadedManifest else {
             hasDeferredManifestWrite = true
-            if initialLoadTask == nil { loadAndReconcileFromDisk() }
+            scheduleAsyncManifestLoadIfNeeded()
             return
         }
         writeGeneration &+= 1
@@ -263,20 +275,20 @@ private actor OfflineManifestWriter {
 
     func completedEntry(bvid: String, cid: Int) -> OfflineVideoEntry? {
         guard let found = entry(bvid: bvid, cid: cid), found.status == .completed else { return nil }
-        guard localVideoURL(for: found) != nil else { return nil }
+        guard verifiedLocalVideoURLByID[found.id] != nil else { return nil }
         return found
     }
 
     func completedEntry(for bvid: String) -> OfflineVideoEntry? {
         entries
-            .filter { $0.bvid == bvid && $0.status == .completed && localVideoURL(for: $0) != nil }
+            .filter { $0.bvid == bvid && $0.status == .completed && verifiedLocalVideoURLByID[$0.id] != nil }
             .sorted { $0.pageIndex < $1.pageIndex }
             .first
     }
 
     func completedEntries(for bvid: String) -> [OfflineVideoEntry] {
         entries
-            .filter { $0.bvid == bvid && $0.status == .completed && localVideoURL(for: $0) != nil }
+            .filter { $0.bvid == bvid && $0.status == .completed && verifiedLocalVideoURLByID[$0.id] != nil }
             .sorted { $0.pageIndex < $1.pageIndex }
     }
 
@@ -369,20 +381,6 @@ private actor OfflineManifestWriter {
               let records = try? JSONDecoder().decode([OfflineDanmakuRecord].self, from: data)
         else { return nil }
         return records.map { $0.toDanmakuItem() }
-    }
-
-    func loadDanmakuSegmentAsync(cid: Int, segmentIndex: Int) async -> [DanmakuItem]? {
-        guard let entryID = cidToEntryID[cid],
-              let entry = entry(id: entryID),
-              entry.status == .completed
-        else { return nil }
-        let url = danmakuSegmentURL(for: entry, segmentIndex: segmentIndex)
-        return await Task.detached(priority: .userInitiated) {
-            guard let data = try? Data(contentsOf: url),
-                  let records = try? JSONDecoder().decode([OfflineDanmakuRecord].self, from: data)
-            else { return nil }
-            return records.map { $0.toDanmakuItem() }
-        }.value
     }
 
     // MARK: - Mutations
@@ -563,6 +561,7 @@ private actor OfflineManifestWriter {
         entries.removeAll()
         progressByID.removeAll()
         cidToEntryID.removeAll()
+        verifiedLocalVideoURLByID.removeAll()
         lastPositionPersistAtByID.removeAll()
         latestByteSnapshotByID.removeAll()
         scheduleManifestWrite()

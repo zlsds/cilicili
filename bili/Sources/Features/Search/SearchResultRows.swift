@@ -507,8 +507,19 @@ struct SearchResultRouteRow: View {
 
 struct SearchArticleResultRow: View {
     let article: SearchArticleItem
+    private let publishDate: String
+    private let plainDescription: String?
+    init(article: SearchArticleItem) {
+        self.article = article
+        self.publishDate = BiliFormatters.publishDate(article.pubTime)
+        if let raw = article.description, !raw.isEmpty {
+            let cleaned = raw.removingHTMLTags()
+            self.plainDescription = cleaned.isEmpty ? nil : cleaned
+        } else {
+            self.plainDescription = nil
+        }
+    }
     var body: some View {
-        let publishDate = BiliFormatters.publishDate(article.pubTime)
         HStack(alignment: .top, spacing: 10) {
             SearchPosterCover(
                 sourceURLString: article.imageURLs.first?.normalizedBiliURL(),
@@ -524,8 +535,8 @@ struct SearchArticleResultRow: View {
                     if let author = article.author, !author.isEmpty { Text(author) }
                     if publishDate != "-" { Text(publishDate) }
                 }.appTypography(.metadata, fallback: .caption).foregroundStyle(.secondary).lineLimit(1)
-                if let description = article.description, !description.isEmpty {
-                    Text(description.removingHTMLTags()).appTypography(.settingsSubtitle, fallback: .caption)
+                if let plainDescription {
+                    Text(plainDescription).appTypography(.settingsSubtitle, fallback: .caption)
                         .foregroundStyle(.secondary).lineLimit(1)
                 }
                 HStack(spacing: 12) {
@@ -549,6 +560,17 @@ struct SearchMediaResultRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let media: SearchMediaItem
     let kind: String
+    private let plainDescription: String?
+    init(media: SearchMediaItem, kind: String) {
+        self.media = media
+        self.kind = kind
+        if let raw = media.description, !raw.isEmpty {
+            let cleaned = raw.removingHTMLTags()
+            self.plainDescription = cleaned.isEmpty ? nil : cleaned
+        } else {
+            self.plainDescription = nil
+        }
+    }
     var body: some View {
         let isAX = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: .top, spacing: 10) {
@@ -586,8 +608,8 @@ struct SearchMediaResultRow: View {
                     Text(stylesText).appTypography(.tertiaryMetadata, fallback: .caption2).foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                if let description = media.description, !description.isEmpty {
-                    Text(description.removingHTMLTags()).appTypography(.settingsSubtitle, fallback: .caption)
+                if let plainDescription {
+                    Text(plainDescription).appTypography(.settingsSubtitle, fallback: .caption)
                         .foregroundStyle(.secondary).lineLimit(2)
                 }
             }.frame(maxWidth: .infinity, minHeight: 102, alignment: .topLeading)

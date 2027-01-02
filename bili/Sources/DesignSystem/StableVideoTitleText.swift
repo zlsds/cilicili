@@ -160,6 +160,7 @@ final class StableTitleTextKitView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         if bounds.width > 1, lastMeasuredWidth != Self.effectiveWidth(bounds.width) {
+            invalidateIntrinsicContentSize()
             setNeedsDisplay()
         }
     }
@@ -344,7 +345,7 @@ private struct StableVideoTitleLabel: UIViewRepresentable {
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         return view
     }
-    func updateUIView(_ view: StableTitleTextKitView, context: Context) {
+    private func syncViewIfNeeded(_ view: StableTitleTextKitView, context: Context) {
         let isDarkMode = colorScheme == .dark
         let signature = Signature(
             title: title, fontName: font.fontName, pointSize: font.pointSize, textColor: textColor,
@@ -362,7 +363,11 @@ private struct StableVideoTitleLabel: UIViewRepresentable {
             lineSpacing: lineSpacing
         )
     }
+    func updateUIView(_ view: StableTitleTextKitView, context: Context) {
+        syncViewIfNeeded(view, context: context)
+    }
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: StableTitleTextKitView, context: Context) -> CGSize? {
+        syncViewIfNeeded(uiView, context: context)
         guard
             let width = context.coordinator.measuredWidth(
                 proposedWidth: proposal.width, preferredWidth: preferredWidth, boundsWidth: uiView.bounds.width)
@@ -518,11 +523,15 @@ enum InlineTextExpansion {
                 isUsingScratchLayout = false
             }
         }
-        func lineEnd(after limit: Int) -> Int? {
+        var lastLineRect: CGRect?
+        func lineEnd(after limit: Int, captureLineAt targetLine: Int? = nil) -> Int? {
             var count = 0
             var end: Int?
-            manager.enumerateLineFragments(forGlyphRange: manager.glyphRange(for: container)) { _, _, _, range, stop in
+            manager.enumerateLineFragments(forGlyphRange: manager.glyphRange(for: container)) { rect, _, _, range, stop in
                 count += 1
+                if let targetLine, count == targetLine {
+                    lastLineRect = rect
+                }
                 if count == limit {
                     end = manager.characterIndexForGlyph(at: range.location)
                     stop.pointee = true
@@ -530,7 +539,7 @@ enum InlineTextExpansion {
             }
             return end
         }
-        guard let initialEnd = lineEnd(after: lineLimit + 1), initialEnd > 0 else {
+        guard let initialEnd = lineEnd(after: lineLimit + 1, captureLineAt: lineLimit), initialEnd > 0 else {
             if let cacheKey { previewCache.setObject(PreviewCacheEntry(nil), forKey: cacheKey as NSString) }
             return nil
         }
@@ -543,6 +552,20 @@ enum InlineTextExpansion {
         let actionRange = NSRange(location: 2, length: (title as NSString).length)
         suffix.addAttribute(.biliMentionURL, value: link, range: actionRange)
         suffix.addAttribute(.foregroundColor, value: tint, range: actionRange)
+        let suffixWidth = ceil(suffix.boundingRect(
+            with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil
+        ).width)
+        var estimatedCharEnd: Int?
+        if let lineRect = lastLineRect {
+            let probeX = max(0, width - suffixWidth - 2)
+            let glyphIndex = manager.glyphIndex(
+                for: CGPoint(x: probeX, y: lineRect.midY), in: container, fractionOfDistanceThroughGlyph: nil)
+            let charIndex = manager.characterIndexForGlyph(at: glyphIndex)
+            if charIndex > 0, charIndex <= initialEnd {
+                estimatedCharEnd = charIndex
+            }
+        }
         var boundaries: [Int] = []
         boundaries.reserveCapacity(initialEnd)
         var cursor = 0
@@ -554,12 +577,8 @@ enum InlineTextExpansion {
             }
             cursor = max(next, cursor + 1)
         }
-        var winningCandidate: NSAttributedString?
-        var low = 0
-        var high = boundaries.count - 1
-        while low <= high {
-            let mid = (low + high) / 2
-            let end = boundaries[mid]
+        func evaluateCandidate(at boundaryIndex: Int) -> NSAttributedString? {
+            let end = boundaries[boundaryIndex]
             let candidate = NSMutableAttributedString(
                 attributedString: text.attributedSubstring(from: NSRange(location: 0, length: end)))
             candidate.append(suffix)
@@ -570,12 +589,56 @@ enum InlineTextExpansion {
             if lineEnd(after: lineLimit + 1) == nil, glyphs.location != NSNotFound, glyphs.length > 0 {
                 manager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: &line)
                 if NSMaxRange(glyphs) <= NSMaxRange(line) {
-                    winningCandidate = candidate
-                    low = mid + 1
-                    continue
+                    return candidate
                 }
             }
-            high = mid - 1
+            return nil
+        }
+        var winningCandidate: NSAttributedString?
+        var low = 0
+        var high = boundaries.count - 1
+        if let estimatedCharEnd, !boundaries.isEmpty {
+            // Probe near the glyph-estimated cutoff first to avoid ~10 full layout passes.
+            var estIndex = boundaries.count - 1
+            var lo = 0
+            var hi = boundaries.count - 1
+            while lo <= hi {
+                let m = (lo + hi) / 2
+                if boundaries[m] <= estimatedCharEnd {
+                    estIndex = m
+                    lo = m + 1
+                } else {
+                    hi = m - 1
+                }
+            }
+            if let hit = evaluateCandidate(at: estIndex) {
+                winningCandidate = hit
+                low = estIndex + 1
+                // If the very next boundary fails, we've found the exact maximum in just 2 passes.
+                if low <= high {
+                    if let nextHit = evaluateCandidate(at: low) {
+                        winningCandidate = nextHit
+                        low += 1
+                    } else {
+                        high = estIndex
+                    }
+                }
+            } else {
+                high = estIndex - 1
+                if high >= 0, let prevHit = evaluateCandidate(at: high) {
+                    winningCandidate = prevHit
+                    low = high + 1
+                }
+            }
+        }
+        while low <= high {
+            let mid = (low + high) / 2
+            if let candidate = evaluateCandidate(at: mid) {
+                winningCandidate = candidate
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
         }
         let resolved = winningCandidate ?? suffix
         if let cacheKey { previewCache.setObject(PreviewCacheEntry(resolved), forKey: cacheKey as NSString) }

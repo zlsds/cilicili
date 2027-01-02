@@ -86,6 +86,13 @@ nonisolated enum MineAccountStatPolicy {
     private var lastHistoryValidation: ContinuousClock.Instant?
     private var historyReadID: AccountReadID?
     private var historyReadGeneration = 0
+    private var favoriteReadGeneration = 0
+    private var watchLaterReadGeneration = 0
+    private var favoriteFolderReadGenerations: [Int: Int] = [:]
+    private var favoriteFolderLoadMoreGenerations: [Int: Int] = [:]
+    private static func isCancellation(_ error: Error) -> Bool {
+        Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
     var visibleAccountHistory: [AccountVideoEntry] {
         historyReadID == AccountReadID(api.requestSnapshot(purpose: .historyRead)) ? accountHistory : []
     }
@@ -303,14 +310,27 @@ nonisolated enum MineAccountStatPolicy {
         let revision = api.libraryStore.accountFavoriteChangeRevision
         let identity = api.requestSnapshot(purpose: .interaction)
         guard sessionStore.isLoggedIn else { return }
+        favoriteReadGeneration &+= 1
+        let generation = favoriteReadGeneration
         favoriteState = .loading
+        defer {
+            if favoriteReadGeneration == generation, favoriteState.isLoading {
+                favoriteState = accountFavorites.isEmpty ? .idle : .loaded
+            }
+        }
         do {
             let folders = try await api.fetchFavoriteFolders()
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
+            try Task.checkCancellation()
+            guard favoriteReadGeneration == generation,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else {
                 return
             }
             let favorites = try await api.fetchAccountFavorites(knownFolders: folders)
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
+            try Task.checkCancellation()
+            guard favoriteReadGeneration == generation,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else {
                 return
             }
             libraryManagement.setDisplayedContext(identity, purpose: .interaction)
@@ -318,7 +338,10 @@ nonisolated enum MineAccountStatPolicy {
             accountFavorites = favorites
             favoriteState = .loaded
         } catch {
-            if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
+            guard favoriteReadGeneration == generation else { return }
+            if Self.isCancellation(error) {
+                favoriteState = accountFavorites.isEmpty ? .idle : .loaded
+            } else if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
                 favoriteState = .failed(error.localizedDescription)
             }
         }
@@ -327,17 +350,30 @@ nonisolated enum MineAccountStatPolicy {
         let revision = api.libraryStore.accountWatchLaterChangeRevision
         let identity = api.requestSnapshot(purpose: .historyRead)
         guard sessionStore.isLoggedIn else { return }
+        watchLaterReadGeneration &+= 1
+        let generation = watchLaterReadGeneration
         watchLaterState = .loading
+        defer {
+            if watchLaterReadGeneration == generation, watchLaterState.isLoading {
+                watchLaterState = accountWatchLater.isEmpty ? .idle : .loaded
+            }
+        }
         do {
             let entries = try await api.fetchAccountWatchLater()
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .historyRead) else {
+            try Task.checkCancellation()
+            guard watchLaterReadGeneration == generation,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .historyRead)
+            else {
                 return
             }
             libraryManagement.setDisplayedContext(identity, purpose: .historyRead)
             accountWatchLater = Self.uniqued(entries)
             watchLaterState = .loaded
         } catch {
-            if await libraryReadMayApply(identity: identity, revision: revision, purpose: .historyRead) {
+            guard watchLaterReadGeneration == generation else { return }
+            if Self.isCancellation(error) {
+                watchLaterState = accountWatchLater.isEmpty ? .idle : .loaded
+            } else if await libraryReadMayApply(identity: identity, revision: revision, purpose: .historyRead) {
                 watchLaterState = .failed(error.localizedDescription)
             }
         }
@@ -346,6 +382,9 @@ nonisolated enum MineAccountStatPolicy {
         let revision = api.libraryStore.accountFavoriteChangeRevision
         let identity = api.requestSnapshot(purpose: .interaction)
         guard sessionStore.isLoggedIn else { return }
+        let generation = (favoriteFolderReadGenerations[folder.id] ?? 0) &+ 1
+        favoriteFolderReadGenerations[folder.id] = generation
+        favoriteFolderLoadMoreGenerations[folder.id] = (favoriteFolderLoadMoreGenerations[folder.id] ?? 0) &+ 1
         favoriteFolderEntryStates[folder.id] = .loading
         favoriteFolderLoadMoreStates[folder.id] = .idle
         let loadedPages = max(favoriteFolderPages[folder.id] ?? 1, 1)
@@ -354,6 +393,14 @@ nonisolated enum MineAccountStatPolicy {
         let folderID = folder.id
         let pageSize = accountLibraryPageSize
         let api = api
+        defer {
+            if favoriteFolderReadGenerations[folderID] == generation,
+               favoriteFolderEntryStates[folderID]?.isLoading == true
+            {
+                let hasCached = !(favoriteFolderEntries[folderID]?.isEmpty ?? true)
+                favoriteFolderEntryStates[folderID] = hasCached ? .loaded : .idle
+            }
+        }
         do {
             async let foldersTask = api.fetchFavoriteFolders()
             let pagesByNumber: [Int: AccountVideoEntryPage] = try await withThrowingTaskGroup(
@@ -374,7 +421,10 @@ nonisolated enum MineAccountStatPolicy {
                 return results
             }
             let folders = try await foldersTask
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
+            try Task.checkCancellation()
+            guard favoriteFolderReadGenerations[folderID] == generation,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else {
                 return
             }
             var entries: [AccountVideoEntry] = []
@@ -394,7 +444,11 @@ nonisolated enum MineAccountStatPolicy {
             favoriteFolderPages[folder.id] = finalPage
             favoriteFolderEntryStates[folder.id] = .loaded
         } catch {
-            if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
+            guard favoriteFolderReadGenerations[folderID] == generation else { return }
+            if Self.isCancellation(error) {
+                let hasCached = !(favoriteFolderEntries[folderID]?.isEmpty ?? true)
+                favoriteFolderEntryStates[folderID] = hasCached ? .loaded : .idle
+            } else if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
                 favoriteFolderEntryStates[folder.id] = .failed(error.localizedDescription)
             }
         }
@@ -442,28 +496,44 @@ nonisolated enum MineAccountStatPolicy {
     func loadMoreFavoriteFolder(_ folder: FavoriteFolder) async {
         let revision = api.libraryStore.accountFavoriteChangeRevision
         let identity = api.requestSnapshot(purpose: .interaction)
-        guard sessionStore.isLoggedIn, favoriteFolderHasMore[folder.id] == true,
-            !(favoriteFolderEntryStates[folder.id]?.isLoading ?? false),
-            !(favoriteFolderLoadMoreStates[folder.id]?.isLoading ?? false)
+        let folderID = folder.id
+        guard sessionStore.isLoggedIn, favoriteFolderHasMore[folderID] == true,
+            !(favoriteFolderEntryStates[folderID]?.isLoading ?? false),
+            !(favoriteFolderLoadMoreStates[folderID]?.isLoading ?? false)
         else { return }
-        let nextPage = (favoriteFolderPages[folder.id] ?? 1) + 1
-        favoriteFolderLoadMoreStates[folder.id] = .loading
+        let generation = (favoriteFolderLoadMoreGenerations[folderID] ?? 0) &+ 1
+        favoriteFolderLoadMoreGenerations[folderID] = generation
+        let nextPage = (favoriteFolderPages[folderID] ?? 1) + 1
+        favoriteFolderLoadMoreStates[folderID] = .loading
+        defer {
+            if favoriteFolderLoadMoreGenerations[folderID] == generation,
+               favoriteFolderLoadMoreStates[folderID]?.isLoading == true
+            {
+                favoriteFolderLoadMoreStates[folderID] = .idle
+            }
+        }
         do {
             let page = try await api.fetchFavoriteFolderVideoPage(
-                folderID: folder.id, page: nextPage, pageSize: accountLibraryPageSize)
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
+                folderID: folderID, page: nextPage, pageSize: accountLibraryPageSize)
+            try Task.checkCancellation()
+            guard favoriteFolderLoadMoreGenerations[folderID] == generation,
+                await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction)
+            else {
                 return
             }
-            let previousCount = favoriteFolderEntries[folder.id]?.count ?? 0
-            favoriteFolderEntries[folder.id] = Self.appendingUnique(
-                page.entries, to: favoriteFolderEntries[folder.id] ?? [])
-            favoriteFolderPages[folder.id] = nextPage
-            favoriteFolderHasMore[folder.id] =
-                page.hasMore && (favoriteFolderEntries[folder.id]?.count ?? 0) > previousCount
-            favoriteFolderLoadMoreStates[folder.id] = .idle
+            let previousCount = favoriteFolderEntries[folderID]?.count ?? 0
+            favoriteFolderEntries[folderID] = Self.appendingUnique(
+                page.entries, to: favoriteFolderEntries[folderID] ?? [])
+            favoriteFolderPages[folderID] = nextPage
+            favoriteFolderHasMore[folderID] =
+                page.hasMore && (favoriteFolderEntries[folderID]?.count ?? 0) > previousCount
+            favoriteFolderLoadMoreStates[folderID] = .idle
         } catch {
-            if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
-                favoriteFolderLoadMoreStates[folder.id] = .failed(error.localizedDescription)
+            guard favoriteFolderLoadMoreGenerations[folderID] == generation else { return }
+            if Self.isCancellation(error) {
+                favoriteFolderLoadMoreStates[folderID] = .idle
+            } else if await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) {
+                favoriteFolderLoadMoreStates[folderID] = .failed(error.localizedDescription)
             }
         }
     }
@@ -632,6 +702,9 @@ nonisolated enum MineAccountStatPolicy {
             && current.cookieHeader == identity.cookieHeader
     }
     private func resetFavoriteLibraryState() {
+        favoriteReadGeneration &+= 1
+        favoriteFolderReadGenerations.removeAll()
+        favoriteFolderLoadMoreGenerations.removeAll()
         favoriteFolders = []
         accountFavorites = []
         favoriteFolderEntries = [:]
@@ -643,6 +716,7 @@ nonisolated enum MineAccountStatPolicy {
     }
     private func resetAccountLibraryState() {
         historyReadGeneration &+= 1
+        watchLaterReadGeneration &+= 1
         historyReadID = nil
         invalidateHistoryDisplay()
         accountHistory = []

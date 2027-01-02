@@ -395,19 +395,6 @@ final class VideoDetailCommentPopupBindingTests: XCTestCase {
         XCTAssertEqual(popup.activePresentationID, second.id)
     }
 
-    func testDismissAllDoesNotPublishRedundantNilDialog() {
-        let overlay = VideoDetailSplitColumnOverlayController()
-        var emissions = 0
-        let cancellable = overlay.$commentDialogSheet.dropFirst().sink { _ in
-            emissions += 1
-        }
-        defer { cancellable.cancel() }
-
-        overlay.dismissAll()
-        overlay.dismissAll()
-        XCTAssertEqual(emissions, 0)
-    }
-
     // MARK: - 3. Continuous Pull-Down Handoff
 
     private func installVerticalScrollView(in popup: VideoDetailCommentPopupContainerController, bounces: Bool) -> UIScrollView {

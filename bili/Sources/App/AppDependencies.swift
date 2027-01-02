@@ -29,14 +29,6 @@ import UIKit
         }
     }
 
-    func waitForPending() async {
-        while let task = pendingTask {
-            let observedSequence = latestSequence
-            await task.value
-            if latestSequence == observedSequence { break }
-        }
-    }
-
     deinit {
         pendingTask?.cancel()
     }
@@ -121,6 +113,24 @@ import UIKit
         sessionStore.$playbackCredentialVersion.dropFirst().sink { [weak self] _ in
             HomeFeedSnapshotStorage.shared.clear()
             BiliCommentFirstPageCache.shared.clear()
+            self?.libraryStore.clearSessionWatchedVideos()
+            if self?.sessionStore.isLoggedIn == false {
+                Self.clearPartitionedPersistedWBIKeys()
+            }
+            Task {
+                await PlayURLCache.shared.invalidateForLoginStateChange()
+                await VideoPreloadCenter.shared.clearPlayURLCache()
+                await self?.api.resetPlaybackAuthorizationState()
+                await self?.api.reconcileHomeRecommendScope()
+                self?.homeRecommendDiagnosticsStore.reset()
+                HomeRecommendFeedbackCenter.shared.reset()
+            }
+        }.store(in: &sessionCancellables)
+        libraryStore.$guestModeEnabled.removeDuplicates().dropFirst().sink { [weak self] _ in
+            HomeFeedSnapshotStorage.shared.clear()
+            BiliCommentFirstPageCache.shared.clear()
+            self?.libraryStore.clearSessionWatchedVideos()
+            Self.clearPartitionedPersistedWBIKeys()
             Task {
                 await PlayURLCache.shared.invalidateForLoginStateChange()
                 await VideoPreloadCenter.shared.clearPlayURLCache()
@@ -170,16 +180,39 @@ import UIKit
             }
         }.store(in: &sessionCancellables)
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
-            self?.libraryStore.flushPendingPersistence()
-            HomeFeedSnapshotStorage.shared.flushPendingSaves()
-            StageOneBaselineMetricsStore.shared.flushPendingSaves()
-            HomeRecommendFeedbackCenter.shared.flushPendingSaves()
-            self?.homeRecommendDiagnosticsStore.flushPendingSaves()
-            PlayerPerformanceStore.shared.flushPendingPersistenceForBackground()
-            // Notification observer order is unspecified. Drain both stores before eviction.
-            DailyPicksDiskStore.shared.flushPendingWrites()
-            MemoryPressureEvictionCoordinator.evictForBackground()
+            guard let self else { return }
+            let libraryStore = self.libraryStore
+            let homeRecommendDiagnosticsStore = self.homeRecommendDiagnosticsStore
+            var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+            bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "cc.bili.background-flush") {
+                if bgTaskID != .invalid {
+                    let expired = bgTaskID
+                    bgTaskID = .invalid
+                    UIApplication.shared.endBackgroundTask(expired)
+                }
+            }
             Task(priority: .utility) {
+                defer {
+                    Task { @MainActor in
+                        if bgTaskID != .invalid {
+                            let completed = bgTaskID
+                            bgTaskID = .invalid
+                            UIApplication.shared.endBackgroundTask(completed)
+                        }
+                    }
+                }
+                await MainActor.run {
+                    MacLocalHistory.flushStandardPendingWrites()
+                    libraryStore.flushPendingPersistence()
+                    HomeFeedSnapshotStorage.shared.flushPendingSaves()
+                    StageOneBaselineMetricsStore.shared.flushPendingSaves()
+                    HomeRecommendFeedbackCenter.shared.flushPendingSaves()
+                    homeRecommendDiagnosticsStore.flushPendingSaves()
+                    PlayerPerformanceStore.shared.flushPendingPersistenceForBackground()
+                    // Notification observer order is unspecified. Drain both stores before eviction.
+                    DailyPicksDiskStore.shared.flushPendingWrites()
+                    MemoryPressureEvictionCoordinator.evictForBackground()
+                }
                 await PlayerDiagnosticsFileWriter.shared.flushNow()
                 await LocalHLSBridge.flushSourcePreferencesForBackground()
             }
@@ -221,6 +254,17 @@ import UIKit
         networkPreconnectTask?.cancel()
         startupWarmupTask?.cancel()
         startupMaintenanceTask?.cancel()
+    }
+    private static func clearPartitionedPersistedWBIKeys(userDefaults: UserDefaults = .standard) {
+        let prefixes = [
+            "cc.bili.desktop.persisted-wbi-keys.v1",
+            "cc.bili.persisted-wbi-keys.v1",
+        ]
+        for key in userDefaults.dictionaryRepresentation().keys
+            where prefixes.contains(where: { key.hasPrefix($0) })
+        {
+            userDefaults.removeObject(forKey: key)
+        }
     }
     nonisolated static func needsImmediateWBIWarmup(for feedSource: HomeRecommendFeedSourcePreference) -> Bool {
         feedSource == .web

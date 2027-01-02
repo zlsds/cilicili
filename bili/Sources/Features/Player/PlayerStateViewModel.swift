@@ -1494,6 +1494,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let pauseGeneration: Int
         let seekGeneration: UInt64
         let restoreTime: TimeInterval
+        let backgroundedAt: CFTimeInterval = CACurrentMediaTime()
         var surfaceRestored = false
     }
     // The stream source is immutable for this view model. Engine/media generations
@@ -4165,8 +4166,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         failurePlaybackIntentSnapshot = (
             intent: intentBeforeFailure, engineCallbackGeneration: engineCallbackGeneration)
         defer { failurePlaybackIntentSnapshot = nil }
-        onPlaybackFailureWithReason?(message, failureReason)
-        onPlaybackFailure?(message)
+        if !recoverReferencePlaybackFailure(reason: failureReason, preservedIntent: intentBeforeFailure) {
+            onPlaybackFailureWithReason?(message, failureReason)
+            onPlaybackFailure?(message)
+        }
     }
     private func acceptFirstFramePresentationFallback(currentTime playbackTime: TimeInterval?, source: String) -> Bool {
         guard !isTerminated, !hasPresentedPlayback, !isPlaybackSurfaceReady, engine.hasMedia, errorMessage == nil,
@@ -4464,6 +4467,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return
         }
         promoteFailedRetainedPausedNativeBackgroundIfNeeded()
+        let retainedBackgroundPause = currentRetainedPausedNativeBackground
         retainedPausedNativeForBackground = nil
         let isRestartingStoppedBackgroundPlayback = isPlaybackStoppedForAppBackground
         let stoppedBackgroundResumeTime: TimeInterval? = isRestartingStoppedBackgroundPlayback
@@ -4500,17 +4504,52 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if !engine.hasMedia {
             prepareMediaAndPlay()
             return }
+        if referenceNativeRecoveryTask != nil {
+            isPreparing = false
+            isBuffering = true
+            playbackPhase = .recovering
+            return }
         if mediaPreparationTask != nil {
             isPreparing = true
             isBuffering = hasPresentedPlayback
             playbackPhase = hasPresentedPlayback ? .buffering : .preparing
             return }
+        if !isLocalOfflineStreamSource, !isLiveStream, hasExpiredSignedPlaybackDeclaration {
+            failedAttemptFenceActive = false
+            isPreparing = false
+            isBuffering = true
+            playbackPhase = .recovering
+            if refreshExpiredReferenceMPVDeclarationIfNeeded(preservedIntent: true) {
+                return
+            }
+            if referencePlaybackContext == nil {
+                let expiredReason = HLSBridgeFailureReason(
+                    layer: .remoteRange, category: .urlExpired, statusCode: 403,
+                    urlHost: streamSource.videoURL?.host?.lowercased(),
+                    rangeDescription: nil, underlyingDescription: "signedPlaybackDeclarationExpired")
+                onPlaybackFailureWithReason?(expiredReason.playbackMessage, expiredReason)
+                return
+            }
+        }
+        if engine.needsMediaRecovery {
+            failedAttemptFenceActive = false
+            isPreparing = false
+            isBuffering = true
+            playbackPhase = .recovering
+            rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: allowsPlaybackRecoveryWithDetachedSurface)
+            return
+        }
         failedAttemptFenceActive = false
         startPausedSeekRecoveryForPlaybackIfNeeded()
         startPreparedPlayback()
         syncStandbyPictureInPictureAnchorIfNeeded()
         if let stoppedBackgroundResumeTime {
             scheduleStoppedAppBackgroundResumeRecovery(from: stoppedBackgroundResumeTime)
+        } else if let retainedBackgroundPause {
+            let baselineTime = max(engine.snapshot(durationHint: durationHint).currentTime ?? retainedBackgroundPause.restoreTime, 0)
+            scheduleRetainedBackgroundResumeProgressGuard(
+                from: baselineTime,
+                backgroundDuration: max(0, CACurrentMediaTime() - retainedBackgroundPause.backgroundedAt))
         }
     }
     var standbyPreviewAVPlayer: AVPlayer? { engine.danmakuSyncPlayer }
@@ -5001,7 +5040,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         appBackgroundPlaybackRestoreTime = nil
         cancelAppBackgroundSurfaceRecovery()
         cancelAppBackgroundResumeRecovery()
-        silenceAudioForNavigationIfNeeded()
+        silenceAudioForNavigationIfNeeded(appliesImmediateMute: false)
         cancelScrubSeekTasks(resetUserSeeking: true)
         mediaPreparationTask?.cancel()
         mediaPreparationTask = nil
@@ -5935,7 +5974,101 @@ enum PlayerScrubInteractionSource: String, Sendable {
         navigationAudioSuspension?.isMuted = muted
         invalidatePictureInPicturePlaybackState()
     }
-    private func silenceAudioForNavigationIfNeeded() {
+    private var hasExpiredSignedPlaybackDeclaration: Bool {
+        if let manifest = referencePlaybackContext?.currentPlan.manualManifest {
+            return !PlayURLMediaExpiration.isReusable(expirationDate: manifest.expiresAt)
+        }
+        let now = Date().timeIntervalSince1970
+        for url in [streamSource.videoURL, streamSource.audioURL].compactMap({ $0 }) where !url.isFileURL {
+            if let expiry = PlayURLMediaExpiration.expirationTimestamp(in: url.absoluteString),
+               expiry.isFinite, expiry - now <= PlayURLMediaExpiration.safetyMargin {
+                return true
+            }
+        }
+        return false
+    }
+    @discardableResult private func refreshExpiredReferenceMPVDeclarationIfNeeded(preservedIntent: Bool) -> Bool {
+        guard let context = referencePlaybackContext,
+              let candidate = engine as? MPVPlayerRenderingEngine,
+              !isUserSeeking else { return false }
+        if referenceNativeRecoveryTask != nil { return true }
+        guard let fence = referenceOwnerFence(for: candidate, tracksPlaybackIntent: false) else { return false }
+        let recovery = context.recoveryOwner, initialPlan = context.currentPlan, base = streamSourceForPreparation()
+        let current: @MainActor @Sendable () -> Bool = { [weak self, weak candidate, weak context] in
+            guard let self, let candidate, let context, self.referencePlaybackContext === context,
+                  self.referenceOwnerFenceIsCurrent(fence, for: candidate), context.recoveryOwner === recovery,
+                  !self.isUserSeeking else { return false }
+            return true
+        }
+        guard let ticket = recovery.reserveDeclaredRefresh(
+            plan: initialPlan, trigger: .expiredSignedManifest,
+            ownerCurrent: current(), actualNativeTerminal: false)
+        else { return false }
+        let taskID = UUID(); referenceNativeRecoveryTaskID = taskID
+        candidate.stop()
+        isPreparing = false; isBuffering = true; playbackPhase = .recovering
+        PlayerMetricsLog.record(.playbackRecovery, metricsID: metricsID, title: title,
+            message: "stage=expiredSignedDeclarationRefresh status=started")
+        referenceNativeRecoveryTask = Task { @MainActor [weak self, weak candidate, weak context] in
+            defer { recovery.abandonDeclaredRefresh(ticket) }
+            guard let self, let candidate, let context else { return }
+            defer {
+                if self.referenceNativeRecoveryTaskID == taskID {
+                    self.referenceNativeRecoveryTask = nil; self.referenceNativeRecoveryTaskID = nil
+                }
+            }
+            do {
+                let result = try await recovery.resolveDeclaredRefresh(ticket, ownerCurrent: current)
+                guard current(), !Task.isCancelled,
+                      context.commitRecoveredPlan(
+                        result.plan, expected: initialPlan, ownerID: self.referencePlaybackOwnerID, base: base,
+                        apply: { self.commitReferenceRecoveredSource(expected: base, replacement: $0, fence: fence, engine: candidate) }) != nil
+                else { throw CancellationError() }
+                self.finishReferenceNativeRebuild(candidate, context: context, preservedIntent: preservedIntent)
+            } catch {
+                guard current(), !Task.isCancelled else { return }
+                let reason = HLSBridgeFailureReason(
+                    layer: .remoteRange, category: .urlExpired, statusCode: 403,
+                    urlHost: base.videoURL?.host?.lowercased(),
+                    rangeDescription: nil, underlyingDescription: "expiredSignedDeclarationRefreshFailed")
+                self.recordPlaybackFailure(message: error.localizedDescription, reason: reason)
+                self.playbackPhase = .failed(self.errorMessage); self.wantsAutoplay = false; self.isBuffering = false
+                self.onPlaybackFailureWithReason?(self.errorMessage, self.lastFailureReason)
+                self.onPlaybackFailure?(self.errorMessage)
+            }
+        }
+        return true
+    }
+    private func scheduleRetainedBackgroundResumeProgressGuard(from baselineTime: TimeInterval, backgroundDuration: TimeInterval) {
+        cancelAppBackgroundResumeRecovery()
+        let recoveryGen = appBackgroundResumeRecoveryGeneration
+        let mediaGen = mediaPreparationGeneration
+        let surfaceGen = surfaceAttachmentGeneration
+        let delayNanoseconds: UInt64 = backgroundDuration >= 60 ? 1_800_000_000 : 2_500_000_000
+        appBackgroundResumeRecoveryTask = Task { @MainActor [weak self] in
+            guard let self, await self.awaitAppBackgroundRecoveryStep(
+                delay: delayNanoseconds, recoveryGeneration: recoveryGen,
+                mediaGeneration: mediaGen, surfaceGeneration: surfaceGen)
+            else { return }
+            let playbackTime = self.engine.snapshot(durationHint: self.durationHint).currentTime ?? self.currentTime
+            let renderedTime = self.engine.currentRenderedVideoTime()
+            let didAdvance = (renderedTime.map { $0.isFinite && $0 > baselineTime + 0.05 } == true)
+                || (playbackTime.isFinite && playbackTime > baselineTime + 0.12)
+            self.clearAppBackgroundResumeRecoveryTaskIfCurrent(generation: recoveryGen)
+            guard !didAdvance else { return }
+            self.isPreparing = false
+            self.isBuffering = true
+            self.playbackPhase = .recovering
+            PlayerMetricsLog.record(.playbackRecovery, metricsID: self.metricsID, title: self.title,
+                message: "stage=retainedBackgroundResumeStalled status=recovering baseline=\(String(format: "%.2fs", baselineTime)) bgSeconds=\(String(format: "%.1f", backgroundDuration))")
+            if !self.isLocalOfflineStreamSource, !self.isLiveStream, self.hasExpiredSignedPlaybackDeclaration,
+               self.refreshExpiredReferenceMPVDeclarationIfNeeded(preservedIntent: true) {
+                return
+            }
+            self.rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: self.allowsPlaybackRecoveryWithDetachedSurface)
+        }
+    }
+    private func silenceAudioForNavigationIfNeeded(appliesImmediateMute: Bool = true) {
         let snapshot = engine.snapshot(durationHint: durationHint)
         let resumeTime = max(snapshot.currentTime ?? 0, currentTime)
         navigationAudioSuspension = NavigationAudioSuspension.updated(
@@ -5947,7 +6080,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
             wantsAutoplay: wantsAutoplay,
             isPlaying: isPlaying,
             snapshotIsPlaying: snapshot.isPlaying && playbackPhase != .paused)
-        engine.setTemporaryAudioSuppressed(true)
+        if appliesImmediateMute {
+            engine.setTemporaryAudioSuppressed(true)
+        }
     }
     func setSponsorBlockSegments(_ segments: [SponsorBlockSegment], isEnabled: Bool,
         preservesSkippedIDs: Bool = false,

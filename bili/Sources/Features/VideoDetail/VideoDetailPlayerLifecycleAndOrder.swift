@@ -1838,6 +1838,9 @@ extension VideoDetailViewModel {
         }
         isPlaybackTerminatedForNavigation = true
         isPlaybackInvalidatedForNavigation = true
+        initialLoadTask?.cancel()
+        initialLoadTask = nil
+        cancelReferenceLiveCDNProbe()
         if isAwaitingRelatedVideoReturnPlayback {
             stablePlayerViewModel?.stopPictureInPictureIfNeeded()
             stablePlayerViewModel?.pauseForNavigation()

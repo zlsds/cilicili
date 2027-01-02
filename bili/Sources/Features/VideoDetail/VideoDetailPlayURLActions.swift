@@ -346,6 +346,7 @@ extension VideoDetailViewModel {
     ) async {
         guard !isPlaybackInvalidatedForNavigation, !Task.isCancelled,
               let loadID = playURLLoadCoordinator.begin(entryIntent: entryIntent, continuing: continuingLoadID) else { return }
+        let loadGeneration = playURLLoadGeneration
         // A new logical owner never inherits a cancellable per-load request.
         // API/preload brokers still coalesce independently by exact signed scope.
         if startupPlayURLRequest != nil { cancelStartupPlayURLTask() }
@@ -412,6 +413,7 @@ extension VideoDetailViewModel {
         }
         let pageNumber = selectedPageNumber
         let loadBVID = detail.bvid
+        guard playURLLoadGeneration == loadGeneration else { return }
         let cacheLookupGeneration=startupPlayURLGeneration
         let cacheContext = currentCacheApplyContext()
         let rootOwner = PlayURLLoadOwner(bvid: loadBVID, cid: cid, page: pageNumber,
@@ -988,13 +990,6 @@ extension VideoDetailViewModel {
                     ).rawValue, "source": loadedSource, "q": reqQ, "variantCount": variantCount,
                 ])
         #endif
-        if let trace = await VideoPreloadCenter.shared.takeRelatedEarlyPlayURLPrefetchTrace(for: detail.bvid) {
-            PlayerMetricsLog.record(
-                .startupScheduler, metricsID: detail.bvid, title: detail.title,
-                message: RelatedPlaybackEarlyPlayURLPrefetchPolicy.diagnosticMessage(
-                    event: "consumed", targetBVID: detail.bvid, disposition: trace.disposition,
-                    leadMilliseconds: trace.leadMilliseconds()))
-        }
         return loadedSignpost
     }
     private func recordPlayURLResolution(_ data: PlayURLData, bvid: String, source: String,

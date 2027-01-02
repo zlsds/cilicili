@@ -359,6 +359,12 @@ struct MinePlaybackSettingsView: View {
             MineSettingsToggle(
                 "播放性能诊断", get: { libraryStore.playerPerformanceOverlayEnabled },
                 set: { libraryStore.setPlayerPerformanceOverlayEnabled($0) })
+            MineSettingsToggle(
+                "显示首帧耗时角标",
+                info: "在播放器右上角显示轻量首帧耗时胶囊，点按可查看完整启动链路诊断。",
+                get: { libraryStore.showsFirstFrameTimingHUD },
+                set: { libraryStore.setShowsFirstFrameTimingHUD($0) })
+                .accessibilityIdentifier("mine.settings.playback.showsFirstFrameTimingHUD")
             Button {
                 Haptics.light()
                 av1HardwareDecodeProbe = PlaybackCodecPolicy.av1HardwareDecodeProbe
@@ -853,6 +859,7 @@ struct PlaybackCDNSelectionSettingsView: View {
     @StateObject private var viewModel = PlaybackCDNSelectionViewModel()
     var body: some View {
         List {
+            liveSessionRoutingSection
             probeControlSection
             ForEach([PlaybackCDNGroup.smart, .domestic, .overseas], id: \.title) { group in
                 Section {
@@ -867,9 +874,11 @@ struct PlaybackCDNSelectionSettingsView: View {
                     get: { libraryStore.excludeBiliMCDN }, set: { libraryStore.setExcludeBiliMCDN($0) })
                     .accessibilityIdentifier("mine.settings.playback.excludeBiliMCDN")
             }
-            Section("国内地区偏好"){
-                PlaybackRegionalCDNPreferenceEditor(read:{libraryStore.regionalCDNPreference(for:$0)},
-                    save:{libraryStore.setRegionalCDNPreference($0,for:$1)})
+            Section("国内地区偏好") {
+                MineRegionalProvinceCDNEditor(
+                    read: { libraryStore.regionalCDNPreference(for: $0) },
+                    save: { libraryStore.setRegionalCDNPreference($0, for: $1) },
+                    tint: libraryStore.appTintColor)
             }
             Section("音频线路") {
                 MineSettingsToggle(
@@ -883,6 +892,91 @@ struct PlaybackCDNSelectionSettingsView: View {
             .onChange(of: libraryStore.currentPlaybackCDNProbeDisplayIdentity) { _, _ in
                 viewModel.resetForChangedContext(libraryStore.currentPlaybackCDNProbeDisplayIdentity)
             }.onDisappear { viewModel.stopProbe() }
+    }
+    private var liveSessionRoutingSection: some View {
+        let scope = PlaybackCDNRouteHealthScope.current()
+        let topOrigins = PlaybackCDNRouteHealthStore.shared.topHealthyPreconnectOrigins(scope: scope, limit: 3)
+        let topEntries: [(host: String, ms: Int?, samples: Int)] = topOrigins.compactMap { url in
+            guard let host = url.host else { return nil }
+            let summary = PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope)
+            return (host, summary.averageStartupMilliseconds, summary.trustedSamples)
+        }
+        let learnedRegion = PlaybackCDNRouteHealthStore.shared.learnedRegionalPreference(scope: scope)
+        let zoneProfile = BiliFirstPartyZoneLookup.shared.cachedProfile(scope: scope)
+        let zoneSummaryText: String = {
+            var parts: [String] = []
+            if let province = zoneProfile?.province, !province.isEmpty {
+                parts.append(province)
+            }
+            if let carrier = zoneProfile?.operatorHint {
+                let carrierName: String = switch carrier {
+                case .telecom: "电信"
+                case .unicom: "联通"
+                case .mobile: "移动"
+                }
+                parts.append(carrierName)
+            }
+            return parts.isEmpty ? "待播放后自动识别" : parts.joined(separator: " · ")
+        }()
+        let regionalHitSummary: String = learnedRegion.regionCodes.isEmpty
+            ? "未下发省内 cn-* 节点，已按实测延迟优选高速镜像"
+            : "已命中 \(learnedRegion.displayTitle)"
+        return Section {
+            if topEntries.isEmpty {
+                Text("本会话暂无实测节点，播放视频后会自动记录最快已签发线路。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(topEntries.enumerated()), id: \.element.host) { index, item in
+                    HStack(spacing: 8) {
+                        Text("#\(index + 1)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(index == 0 ? libraryStore.appTintColor : .secondary)
+                            .frame(width: 22, alignment: .leading)
+                        Text(Self.shortHostLabel(item.host))
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        if let ms = item.ms {
+                            Text("\(ms) ms")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .foregroundStyle(ms < 180 ? .green : (ms < 250 ? .orange : .secondary))
+                        } else {
+                            Text("健康")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                MineSettingsLabel("地区节点命中")
+                Spacer(minLength: 8)
+                Text(regionalHitSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+            HStack(spacing: 8) {
+                MineSettingsLabel("网络出口摘要")
+                Spacer(minLength: 8)
+                Text(zoneSummaryText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+        } header: {
+            MineSettingsSectionHeader(
+                "本会话实时路由",
+                info: "仅统计当前网络下 B 站实际签发并播放验证过的节点（不展示 IP）；慢镜像会被自动沉底。")
+        }
+    }
+    private static func shortHostLabel(_ host: String) -> String {
+        if let range = host.range(of: ".bilivideo.", options: .caseInsensitive) {
+            return String(host[..<range.lowerBound])
+        }
+        return host
     }
     private var probeControlSection: some View {
         Section {
@@ -979,6 +1073,11 @@ struct PlaybackCDNSelectionSettingsView: View {
                             Text("当前优选").font(.caption2.weight(.medium)).padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(libraryStore.appTintColor.opacity(0.14), in: Capsule()).foregroundStyle(
                                     libraryStore.appTintColor)
+                        } else if libraryStore.playbackCDNPreference == .automatic,
+                            libraryStore.expiredPlaybackCDNRecommendation == preference
+                        {
+                            Text("历史参考（已过期）").font(.caption2.weight(.medium)).padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color(.secondarySystemFill), in: Capsule()).foregroundStyle(.secondary)
                         }
                     }
                     if let subtitle = rowSubtitle(for: preference, result: result) {
@@ -1039,17 +1138,244 @@ struct PlaybackCDNSelectionSettingsView: View {
     }
     private var activeSelectionSummary: String {
         if libraryStore.playbackCDNPreference == .automatic {
-            guard let recommended = libraryStore.automaticPlaybackCDNRecommendation else { return "自动选择（自动避开 PCDN）" }
-            if let result = viewModel.result(for: recommended, libraryStore: libraryStore) {
-                return "自动 · \(recommended.title)（\(result.formattedMetricsSummary)）"
+            if let recommended = libraryStore.automaticPlaybackCDNRecommendation {
+                if let result = viewModel.result(for: recommended, libraryStore: libraryStore) {
+                    return "自动 · \(recommended.title)（\(result.formattedMetricsSummary)）"
+                }
+                return "自动 · \(recommended.title)"
             }
-            return "自动 · \(recommended.title)"
+            if libraryStore.isPlaybackCDNProbeSnapshotExpired {
+                return "自动选择（历史测速已过期，按实时延迟优选）"
+            }
+            return "自动选择（自动避开 PCDN）"
         }
         let preference = libraryStore.playbackCDNPreference
         if let result = viewModel.result(for: preference, libraryStore: libraryStore), result.didSucceed {
             return "\(preference.title)（\(result.formattedMetricsSummary)）"
         }
         return preference.title
+    }
+}
+
+private struct MineRegionalProvinceCDNEditor: View {
+    private struct ProvinceOption: Identifiable {
+        let code: String
+        let name: String
+        var id: String { code }
+    }
+    private enum CarrierOption: String, CaseIterable, Identifiable {
+        case auto = ""
+        case telecom = "ct"
+        case unicom = "cu"
+        case mobile = "cm"
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .auto: "自动"
+            case .telecom: "电信"
+            case .unicom: "联通"
+            case .mobile: "移动"
+            }
+        }
+    }
+    private static let allProvinces: [ProvinceOption] = RegionalProvinceData.provinces
+        .map { code, info in
+            ProvinceOption(code: code, name: info.labels.first ?? code.uppercased())
+        }
+        .sorted { $0.code < $1.code }
+
+    let read: (PlaybackCDNRegionalPreference.NetworkLane) -> PlaybackCDNRegionalPreference
+    let save: (PlaybackCDNRegionalPreference, PlaybackCDNRegionalPreference.NetworkLane) -> Void
+    let tint: Color
+
+    @State private var lane = PlaybackCDNRegionalPreference.NetworkLane.local
+    @State private var selectedRegions: [String] = []
+    @State private var customRegionsText = ""
+    @State private var carrierText = ""
+    @State private var saved = PlaybackCDNRegionalPreference.automatic
+    @State private var showsProvinceSheet = false
+    @State private var showsAdvancedManualInput = false
+
+    private var draft: PlaybackCDNRegionalPreference? {
+        .configuration(regions: customRegionsText, carrier: carrierText)
+    }
+
+    private var selectedCarrierOption: CarrierOption {
+        CarrierOption(rawValue: carrierText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .auto
+    }
+
+    private func loadDraft() {
+        let value = read(lane)
+        saved = value
+        selectedRegions = value.regionCodes
+        customRegionsText = value.regionCodes.joined(separator: ", ")
+        carrierText = value.carrierCode ?? ""
+    }
+
+    private func toggleProvince(_ code: String) {
+        if let idx = selectedRegions.firstIndex(of: code) {
+            selectedRegions.remove(at: idx)
+        } else {
+            selectedRegions.append(code)
+        }
+        customRegionsText = selectedRegions.joined(separator: ", ")
+    }
+
+    private func displayName(for code: String) -> String {
+        RegionalProvinceData.provinces[code]?.labels.first ?? code.uppercased()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("地区偏好网络", selection: $lane) {
+                ForEach(PlaybackCDNRegionalPreference.NetworkLane.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Button {
+                showsProvinceSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    Text("选择省份")
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Text(selectedRegions.isEmpty ? "自动" : selectedRegions.map(displayName(for:)).joined(separator: "、"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("playback.cdn.regional.provincePicker")
+
+            Picker("运营商偏好", selection: Binding(
+                get: { selectedCarrierOption },
+                set: { carrierText = $0.rawValue }
+            )) {
+                ForEach(CarrierOption.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            DisclosureGroup("高级：手动输入代码（兼容旧格式）", isExpanded: $showsAdvancedManualInput) {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("地区代码（如 bj,tj）", text: $customRegionsText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("playback.cdn.regional.regions")
+                        .onChange(of: customRegionsText) { _, next in
+                            if let parsed = PlaybackCDNRegionalPreference.configuration(regions: next, carrier: carrierText) {
+                                selectedRegions = parsed.regionCodes
+                            }
+                        }
+                    TextField("运营商代码（可留空，如 ct/cu/cm）", text: $carrierText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("playback.cdn.regional.carrier")
+                }
+                .padding(.top, 4)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            HStack {
+                Text("当前：" + saved.displayTitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !selectedRegions.isEmpty || !carrierText.isEmpty {
+                    Button("恢复自动") {
+                        selectedRegions = []
+                        customRegionsText = ""
+                        carrierText = ""
+                        save(.automatic, lane)
+                        loadDraft()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Button("保存") {
+                    if let draft {
+                        save(draft, lane)
+                        loadDraft()
+                    }
+                }
+                .disabled(draft == nil || draft == saved)
+                .accessibilityIdentifier("playback.cdn.regional.save")
+            }
+
+            if draft == nil {
+                Text("请输入逗号分隔的国内地区代码；留空地区和运营商可恢复自动。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text("当 B 站下发 cn-* 省内节点时优先匹配所选省份与运营商；若当前仅下发商业镜像（upos-sz-*），则自动按实时首包延迟把慢镜像沉底，优选最快节点。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .onAppear {
+            lane = .current(isCellularNetwork: CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
+            loadDraft()
+        }
+        .onChange(of: lane) { _, _ in loadDraft() }
+        .sheet(isPresented: $showsProvinceSheet) {
+            NavigationStack {
+                List {
+                    Section {
+                        Button {
+                            selectedRegions = []
+                            customRegionsText = ""
+                        } label: {
+                            HStack {
+                                Text("自动（不限省份）").foregroundStyle(.primary)
+                                Spacer()
+                                if selectedRegions.isEmpty {
+                                    Image(systemName: "checkmark").foregroundStyle(tint)
+                                }
+                            }
+                        }
+                    }
+                    Section("国内省份（可多选，按选择顺序优先）") {
+                        ForEach(Self.allProvinces) { province in
+                            let selectedIndex = selectedRegions.firstIndex(of: province.code)
+                            Button {
+                                toggleProvince(province.code)
+                            } label: {
+                                HStack {
+                                    Text(province.name).foregroundStyle(.primary)
+                                    Text(province.code)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if let selectedIndex {
+                                        Text("#\(selectedIndex + 1)")
+                                            .font(.caption2.weight(.semibold).monospacedDigit())
+                                            .foregroundStyle(tint)
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(tint)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("选择国内省份")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showsProvinceSheet = false }
+                    }
+                }
+            }
+        }
     }
 }
 

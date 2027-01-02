@@ -403,12 +403,16 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
     private let activateOperation: (@MainActor () -> Bool)?
     private let asyncActivateOperation: (@Sendable () -> Bool)?
     private let deactivationGraceNanoseconds: UInt64
+    private static let ownedDeactivationTrailingCoalesceWindowSeconds: TimeInterval = 0.35
     private var pendingDeactivation, pendingActivation, pendingGraceDeactivation: Task<Void, Never>?
     private var activePermit: PlaybackAudioSessionPermit?
     private(set) var activationEpoch: UInt64 = 0
     // A later owned deactivation must not erase any external invalidation.
     private(set) var externalInvalidationEpoch: UInt64 = 0
     private var lastExternalInvalidation: PlaybackAudioActivationInvalidation = .unknown
+    private var ownedDeactivationEpoch: UInt64 = 0
+    private var coalescedOwnedDeactivationEpoch: UInt64 = 0
+    private var lastOwnedDeactivationCompletedAt: CFTimeInterval?
     private var isSessionActive: Bool { activePermit != nil }
     var playbackPermit: PlaybackAudioSessionPermit? { isActiveForPlayback ? activePermit : nil }
     private func clearActivePermit() {
@@ -519,7 +523,20 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
             // epoch. A new activation cannot start before that operation drains.
             // An unowned/delayed app signal after it drains remains unsafe.
             if pendingDeactivation != nil, !isSessionActive {
+                coalescedOwnedDeactivationEpoch = ownedDeactivationEpoch
                 PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=appInactive coalesced=1 epoch=\(activationEpoch)")
+            } else if let graceTask = pendingGraceDeactivation {
+                graceTask.cancel()
+                pendingGraceDeactivation = nil
+                clearActivePermit()
+                PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=appInactive coalesced=1 epoch=\(activationEpoch)")
+            } else if !isSessionActive,
+                      ownedDeactivationEpoch > 0,
+                      coalescedOwnedDeactivationEpoch != ownedDeactivationEpoch,
+                      let completedAt = lastOwnedDeactivationCompletedAt,
+                      CACurrentMediaTime() - completedAt <= Self.ownedDeactivationTrailingCoalesceWindowSeconds {
+                coalescedOwnedDeactivationEpoch = ownedDeactivationEpoch
+                PlayerMetricsLog.diagnostic("audioSessionSignalV1 reason=appInactive coalesced=1 trailingOwned=1 epoch=\(activationEpoch)")
             } else { invalidateActiveState(reason: .unownedAppInactive) }
         case .systemInterruption: invalidateActiveState(reason: .systemInterruption)
         case .outputLost: invalidateActiveState(reason: .outputLost)
@@ -563,6 +580,9 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
     private func performSystemDeactivation(completion: @escaping @MainActor (Double, Bool) -> Void) {
         guard pendingDeactivation == nil else { return }
         activationEpoch &+= 1
+        ownedDeactivationEpoch &+= 1
+        let myOwnedDeactivationEpoch = ownedDeactivationEpoch
+        lastOwnedDeactivationCompletedAt = nil
         clearActivePermit()
         let operation = deactivateOperation
         pendingDeactivation = Task {
@@ -574,6 +594,9 @@ nonisolated enum PlaybackAudioActivationOutcome: Equatable, Sendable {
                 }
             }
             pendingDeactivation = nil
+            if result.1, ownedDeactivationEpoch == myOwnedDeactivationEpoch {
+                lastOwnedDeactivationCompletedAt = CACurrentMediaTime()
+            }
             completion(result.0, result.1)
         }
     }

@@ -100,12 +100,12 @@ nonisolated struct MacCommentPreview: Decodable, Identifiable, Equatable, Sendab
         likeState = liked ? 1 : 0
     }
 }
-private struct MacContentRow<Value:Decodable>:Decodable{
+private nonisolated struct MacContentRow<Value:Decodable>:Decodable{
     let value:Value?
     init(from decoder:Decoder)throws{value=try? Value(from:decoder)}
 }
 typealias MacCommentTarget = CommentSubjectIdentity
-struct MacCommentPage: Decodable, Sendable {
+nonisolated struct MacCommentPage: Decodable, Sendable {
     private let page: CommentPage
     private let policy: BiliCommentFilterPolicy
     init(_ page: CommentPage, policy: BiliCommentFilterPolicy = CommentFilterStorage.stored()) {
@@ -137,7 +137,7 @@ struct MacCommentPage: Decodable, Sendable {
         return CommentThreadPaginationPolicy.hasMoreNumberedReplies(page: page, requestedPage: requestedPage)
     }
 }
-private struct MacRelatedPage:Decodable{
+private nonisolated struct MacRelatedPage:Decodable,Sendable{
     let items:[VideoItem]
     init(_ items:[VideoItem]){self.items=items}
     init(from decoder:Decoder)throws{
@@ -484,15 +484,17 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         let title: String?
         let owner: VideoOwner?
         let stat: VideoStat?
+        let pubdate: Int?
 
         enum CodingKeys: String, CodingKey {
-            case bvid, cid, desc, pages, dimension, aid, ugcSeason = "ugc_season", title, owner, stat
+            case bvid, cid, desc, pages, dimension, aid, ugcSeason = "ugc_season", title, owner, stat, pubdate, ctime
         }
 
         init(cid: Int, desc: String?, pages: [VideoPage]?, dimension: VideoDimension?, aid: Int?,
-             ugcSeason: UgcSeason? = nil, title: String? = nil, owner: VideoOwner? = nil, stat: VideoStat? = nil, bvid: String? = nil, pgcEpisodes: [VideoItem] = []) {
+             ugcSeason: UgcSeason? = nil, title: String? = nil, owner: VideoOwner? = nil, stat: VideoStat? = nil, bvid: String? = nil, pgcEpisodes: [VideoItem] = [], pubdate: Int? = nil) {
             self.cid = cid; self.bvid = bvid; self.desc = desc; self.pages = pages; self.dimension = dimension; self.aid = aid
             self.ugcSeason = ugcSeason; self.title = title; self.owner = owner; self.stat = stat; self.pgcEpisodes = pgcEpisodes
+            self.pubdate = pubdate
         }
 
         init(from decoder: Decoder) throws {
@@ -508,6 +510,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             title = c.lossyStr(.title)
             owner = c.soft(.owner)
             stat = c.soft(.stat)
+            pubdate = CatalogMetadata.publication(c.lossyInt(.pubdate)) ?? CatalogMetadata.publication(c.lossyInt(.ctime))
         }
     }
     // One speculative ordinary startup package. Never retains a player, URL
@@ -820,7 +823,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             excludeBiliMCDN:network.excludeBiliMCDN)
     }
     private var liveProbeFreshness:TimeInterval{
-        let minutes=referenceAuthority.defaults.object(forKey:"cc.bili.playback.cdnProbeRefreshIntervalMinutes.v1") as? Int ?? 1440
+        let minutes=referenceAuthority.defaults.object(forKey:"cc.bili.playback.cdnProbeRefreshIntervalMinutes.v1") as? Int ?? 60
         return TimeInterval(min(max(minutes,15),1440)*60)
     }
     private func currentLiveProbeEvidence()->SharedPlaybackCDNLiveProbeOwner.Evidence{
@@ -852,17 +855,20 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         // Avoid repeated partial/failed background runs during rapid feed navigation.
         if let last=lastLiveCDNProbeAttempt,last.context==context,now.timeIntervalSince(last.at)<15*60{return}
         let declared=manifest.data.playbackMediaURLStrings
-        let urls=SharedCDNPlaybackProbeCandidates.urls(for:plan.variant).filter{
+        let urls=SharedCDNPlaybackProbeCandidates.urls(for:plan.variant,excludeBiliMCDN:context.excludeBiliMCDN).filter{
             declared.contains($0.absoluteString) && BiliDeclaredMediaPolicy.acceptsRelay($0)
         }
         guard !urls.isEmpty else{return}
+        let unobservedDeclaredURLs = Self.unobservedUniqueHostDeclaredURLs(from: urls, scope: context.scope, now: now)
         let verified=liveCDNProbe.verifiedHint(context:context,now:now,freshnessInterval:freshness) != nil
         let degraded=verified && liveCDNProbe.automaticHint(context:context,now:now,freshnessInterval:freshness).preference==nil
         let due=liveCDNProbe.snapshot?.isExpired(now:now,freshnessInterval:freshness) ?? true
-        guard SharedPlaybackRefreshPolicy.canProbeAfterFirstFrame(usesAutomaticCDN:true,hasPlaybackURLs:true,
-            hasVerifiedHint:verified,isHintDegraded:degraded,isRefreshDue:due) else{return}
+        let runsSnapshotProbe = SharedPlaybackRefreshPolicy.canProbeAfterFirstFrame(usesAutomaticCDN:true,hasPlaybackURLs:true,
+            hasVerifiedHint:verified,isHintDegraded:degraded,isRefreshDue:due)
+        guard runsSnapshotProbe || !unobservedDeclaredURLs.isEmpty else{return}
         let token=liveCDNProbe.begin(context),id=UUID()
-        lastLiveCDNProbeAttempt=(context,now);liveCDNProbeTaskID=id;liveCDNProbeSource=source;liveCDNProbeTaskContext=context
+        if runsSnapshotProbe { lastLiveCDNProbeAttempt=(context,now) }
+        liveCDNProbeTaskID=id;liveCDNProbeSource=source;liveCDNProbeTaskContext=context
         let family=PlaybackNetworkAddressFamilyPreference(rawValue:context.scope.protocolFamily) ?? .automatic
         let preferences=Set(PlaybackCDNPreference.allCases.filter(SharedDeclaredPlaybackNetworkSelection.supportsMacSelection))
         let expiresAt=manifest.expiresAt
@@ -882,23 +888,113 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             guard !Task.isCancelled,authorized() else{return}
             let session=SharedPlaybackTransport.makePlaybackCDNProbeSession(speedTest:true)
             defer{session.invalidateAndCancel()}
-            let result=await PlaybackCDNProbeService.$isAuthorized.withValue(authorized){
-                await PlaybackCDNProbeService.$allowedPreferences.withValue(preferences){
-                    await PlaybackCDNProbeService.$prefixReader.withValue({request,count,bare in
-                        try await SharedBoundedPrefixProbe.read(request,limit:count,smallBareHostLimit:bare,session:session)
-                    }){
-                        await PlaybackCDNProbeService.recommendedSnapshot(addressFamilyPreference:family,
-                            playbackURLs:urls,networkServiceType:.background)
+            if runsSnapshotProbe {
+                let result=await PlaybackCDNProbeService.$isAuthorized.withValue(authorized){
+                    await PlaybackCDNProbeService.$allowedPreferences.withValue(preferences){
+                        await PlaybackCDNProbeService.$prefixReader.withValue({request,count,bare in
+                            try await SharedBoundedPrefixProbe.read(request,limit:count,smallBareHostLimit:bare,session:session)
+                        }){
+                            await PlaybackCDNProbeService.recommendedSnapshot(addressFamilyPreference:family,
+                                playbackURLs:urls,networkServiceType:.background)
+                        }
+                    }
+                }
+                if !Task.isCancelled,authorized(),
+                   let committed=self.liveCDNProbe.commit(result,token:token,context:context) {
+                    MacPlaybackDiagLogger.write(["event":"liveCDNProbe","bvid":bvid,"resultCount":result.results.count,
+                        "verifiedHint":self.liveCDNProbe.activeHint != nil,
+                        "recommendation":self.liveCDNProbe.activeHint?.preference.rawValue ?? "-",
+                        "displayCandidate":committed.snapshot?.recommendedPreference?.rawValue ?? "-"])
+                }
+            }
+            // Lightweight declared-only 1-byte Range probe for all eligible declared hosts
+            // (including estgoss/estgcos/mirrorbdb/cn-* outside the 20-item static enum)
+            // that still have 0 current-generation samples in PlaybackCDNRouteHealthStore.
+            let remainingUnobserved = Self.unobservedUniqueHostDeclaredURLs(from: urls, scope: context.scope, now: Date())
+            if !remainingUnobserved.isEmpty, !Task.isCancelled, authorized() {
+                let probedCount = await Self.probeUnobservedDeclaredHostsToRouteHealth(
+                    urls: remainingUnobserved, scope: context.scope, session: session, authorized: authorized)
+                if probedCount > 0 {
+                    MacPlaybackDiagLogger.write(["event":"liveCDNDeclaredRangeProbe","bvid":bvid,"probedCount":probedCount])
+                }
+            }
+        }
+    }
+
+    private static func unobservedUniqueHostDeclaredURLs(
+        from urls: [URL], scope: PlaybackCDNRouteHealthScope, now: Date
+    ) -> [URL] {
+        var seenHosts = Set<String>()
+        var result: [URL] = []
+        result.reserveCapacity(min(urls.count, 4))
+        for url in urls {
+            guard let host = PlaybackCDNRouteEndpoint.hostOnly(url.host),
+                  seenHosts.insert(host).inserted
+            else { continue }
+            let summary = PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+            guard summary.trustedSamples == 0 else { continue }
+            result.append(url)
+            if result.count >= 4 { break }
+        }
+        return result
+    }
+
+    private nonisolated static func probeUnobservedDeclaredHostsToRouteHealth(
+        urls: [URL],
+        scope: PlaybackCDNRouteHealthScope,
+        session: URLSession,
+        authorized: @escaping @MainActor @Sendable () -> Bool
+    ) async -> Int {
+        guard !urls.isEmpty, !scope.isUnknown else { return 0 }
+        let maxConcurrency = 2
+        var recordedCount = 0
+        await withTaskGroup(of: (URL, Int)?.self) { group in
+            var nextIndex = 0
+            func enqueueNext() {
+                guard nextIndex < urls.count else { return }
+                let targetURL = urls[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    guard !Task.isCancelled, await authorized() else { return nil }
+                    var request = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+                    request.httpShouldHandleCookies = false
+                    request.networkServiceType = .background
+                    request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                    request.setValue(BiliSharedPlayURLQuery.userAgent(for: .web), forHTTPHeaderField: "User-Agent")
+                    request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+                    let startedAt = CACurrentMediaTime()
+                    do {
+                        let (http, byteCount) = try await SharedBoundedPrefixProbe.read(
+                            request, limit: 1, smallBareHostLimit: 0, session: session)
+                        guard http.statusCode == 206, byteCount == 1 else { return nil }
+                        let rttMs = max(1, Int(((CACurrentMediaTime() - startedAt) * 1_000).rounded()))
+                        return (targetURL, rttMs)
+                    } catch {
+                        return nil
                     }
                 }
             }
-            guard !Task.isCancelled,authorized(),
-                  let committed=self.liveCDNProbe.commit(result,token:token,context:context) else{return}
-            MacPlaybackDiagLogger.write(["event":"liveCDNProbe","bvid":bvid,"resultCount":result.results.count,
-                "verifiedHint":self.liveCDNProbe.activeHint != nil,
-                "recommendation":self.liveCDNProbe.activeHint?.preference.rawValue ?? "-",
-                "displayCandidate":committed.snapshot?.recommendedPreference?.rawValue ?? "-"])
+            for _ in 0..<min(maxConcurrency, urls.count) { enqueueNext() }
+            for await outcome in group {
+                enqueueNext()
+                guard let (probedURL, rttMs) = outcome,
+                      !Task.isCancelled,
+                      scope.isCurrent(),
+                      await authorized()
+                else { continue }
+                PlaybackCDNRouteHealthStore.shared.record(
+                    url: probedURL,
+                    scope: scope,
+                    succeeded: true,
+                    isStartup: true,
+                    slowStartup: rttMs >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds,
+                    startupMilliseconds: rttMs)
+                MPVSlowStartupHostAvoidance.shared.recordVerifiedStartup(
+                    host: probedURL.host, startupMilliseconds: rttMs, scope: scope)
+                recordedCount += 1
+            }
         }
+        return recordedCount
     }
 
     private var startupPressureUntil:Date?
@@ -1808,6 +1904,23 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         }
         return req
     }
+    private static let offMainDecodeByteThreshold = 8_192
+
+    private nonisolated struct DecodedTransferBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    private nonisolated static func decodeOffMainIfLarge<Payload: Decodable>(
+        _ type: Payload.Type, from bytes: Data
+    ) async throws -> Payload {
+        if bytes.count < offMainDecodeByteThreshold {
+            return try JSONDecoder.bili.decode(type, from: bytes)
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            DecodedTransferBox(value: try JSONDecoder.bili.decode(type, from: bytes))
+        }.value.value
+    }
+
     private func get<T:Decodable>(_ route:String,_ params:[String:String],_:T.Type,auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose,
             base:URL?=nil,anonymous:Bool=false,allowGuestNav:Bool=false,emptyPayload:T?=nil,
             referer:String?=nil,userAgent:String?=nil,
@@ -1840,7 +1953,9 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         try validate(epoch)
         guard extraFence?() ?? true else{throw CatalogError.changedScope}
         guard http.statusCode==200 else{throw BiliAPIError.api(code:http.statusCode,message:nil)}
-        let envelope=try JSONDecoder.bili.decode(BiliResponse<T>.self,from:bytes)
+        let envelope=try await Self.decodeOffMainIfLarge(BiliResponse<T>.self,from:bytes)
+        try validate(epoch)
+        guard extraFence?() ?? true else{throw CatalogError.changedScope}
         if allowGuestNav,route=="/x/web-interface/nav",!auth.isLoggedIn,envelope.code == -101,let payload=envelope.payload {return(payload,http)}
         if envelope.code==0,envelope.payload==nil,let emptyPayload{return(emptyPayload,http)}
         return (try envelope.unwrap(),http)
@@ -2326,7 +2441,9 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         await risk.recordHTTPResponse(http, for: req, expectedEpoch: fence.epoch)
         try validate(epoch)
         guard http.statusCode == 200 else { throw BiliAPIError.api(code: http.statusCode, message: nil) }
-        return try JSONDecoder.bili.decode(BiliResponse<T>.self, from: bytes)
+        let decoded = try await Self.decodeOffMainIfLarge(BiliResponse<T>.self, from: bytes)
+        try validate(epoch)
+        return decoded
     }
 
     func relatedScope(for auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose = .main)->SharedRelatedScope{
@@ -3160,7 +3277,8 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         try validate(epoch);guard fence() else{throw CatalogError.changedScope}
         guard response.statusCode==200 else{throw BiliAPIError.api(code:response.statusCode,message:nil)}
         guard let json=result.json else{throw result.receivedByteCount==0 ? BiliAPIError.emptyData:BiliAPIError.missingPayload}
-        let envelope=try JSONDecoder.bili.decode(BiliResponse<PlayURLData>.self,from:Data(json.utf8))
+        let envelope=try await Self.decodeOffMainIfLarge(BiliResponse<PlayURLData>.self,from:Data(json.utf8))
+        try validate(epoch);guard fence() else{throw CatalogError.changedScope}
         let data=try SharedPlayURLCodecPolicy.requirePlayablePayload(envelope.unwrap())
         try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:

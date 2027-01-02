@@ -258,7 +258,8 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
         await viewModel.loadInitial()
         viewModel.lastUserRefreshDate = nil
         await viewModel.refreshFromUserPull()
-        XCTAssertEqual(viewModel.lastSeenMarkerIndex, 20)
+        // 1 RTT returning 12 items satisfies userRefreshMinimumFreshCount (8) without blocking for a 2nd RTT.
+        XCTAssertEqual(viewModel.lastSeenMarkerIndex, 12)
     }
 
     @MainActor private func makeAPI(recommendSource: HomeRecommendFeedSourcePreference) -> BiliAPIClient {

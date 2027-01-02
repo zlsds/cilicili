@@ -49,6 +49,8 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
     private var cachedCellCount = -1
     private var cachedLastItemID: String?
     private var cachedRowSpacing: CGFloat = -1
+    private var cachedItemsRevision: Int?
+    private var cachedCellIDs: [String] = []
     func columns(
         for items: [DynamicFeedItem], columnCount: Int, cardWidth: CGFloat, rowSpacing: CGFloat = 10,
         dynamicTypeSize: DynamicTypeSize = .large, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
@@ -64,18 +66,27 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
     }
     func columns(
         for cells: [DynamicFeedCellModel], columnCount: Int, cardWidth: CGFloat, rowSpacing: CGFloat = 10,
-        dynamicTypeSize: DynamicTypeSize = .large, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
+        dynamicTypeSize: DynamicTypeSize = .large, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue,
+        itemsRevision: Int? = nil
     ) -> [[DynamicFeedCellModel]] {
         let count = max(1, columnCount)
         let firstID = cells.first?.id
         let lastID = cells.last?.id
-        if !cells.isEmpty, cells.count == cachedCellCount, lastColumnCount == count,
-            lastDynamicTypeSize == dynamicTypeSize, lastVideoCoverAspectRatio == videoCoverAspectRatio,
-            abs(lastCardWidth - cardWidth) <= 0.5,
-            cachedRowSpacing == rowSpacing, lastFirstItemID == firstID, cachedLastItemID == lastID,
-            cachedCellBuckets.count == count
-        {
-            return cachedCellBuckets
+        let geometryMatches = !cells.isEmpty && cells.count == cachedCellCount && lastColumnCount == count
+            && lastDynamicTypeSize == dynamicTypeSize && lastVideoCoverAspectRatio == videoCoverAspectRatio
+            && abs(lastCardWidth - cardWidth) <= 0.5
+            && cachedRowSpacing == rowSpacing && lastFirstItemID == firstID && cachedLastItemID == lastID
+            && cachedCellBuckets.count == count
+        if geometryMatches {
+            if let itemsRevision {
+                if cachedItemsRevision == itemsRevision {
+                    return cachedCellBuckets
+                }
+            } else if cachedCellIDs.count == cells.count,
+                      zip(cachedCellIDs, cells).allSatisfy({ $0 == $1.id })
+            {
+                return cachedCellBuckets
+            }
         }
         let buckets = buildColumns(
             entries: cells, columnCount: count, cardWidth: cardWidth, rowSpacing: rowSpacing,
@@ -90,6 +101,8 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
             cachedCellCount = cells.count
             cachedLastItemID = lastID
             cachedRowSpacing = rowSpacing
+            cachedItemsRevision = itemsRevision
+            cachedCellIDs = itemsRevision == nil ? cells.map(\.id) : []
         }
         return buckets
     }
@@ -132,6 +145,8 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         cachedCellCount = -1
         cachedLastItemID = nil
         cachedRowSpacing = -1
+        cachedItemsRevision = nil
+        cachedCellIDs = []
     }
     static func visualAspectRatio(
         for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel,
@@ -290,7 +305,7 @@ struct DynamicWaterfallFeedView: View {
         let columns = planner.columns(
             for: cells, columnCount: effectiveColumns, cardWidth: cardWidth,
             rowSpacing: DynamicGridCardMetrics.rowSpacing, dynamicTypeSize: dynamicTypeSize,
-            videoCoverAspectRatio: videoCoverAspectRatio)
+            videoCoverAspectRatio: videoCoverAspectRatio, itemsRevision: viewModel.itemsRevision)
         HStack(alignment: .top, spacing: DynamicGridCardMetrics.columnSpacing) {
             ForEach(0..<columns.count, id: \.self) { columnIndex in
                 LazyVStack(spacing: DynamicGridCardMetrics.rowSpacing) {

@@ -76,6 +76,11 @@ actor StreamingAnimatedImageDecoder {
         return CGImageSourceGetCount(source)
     }
 
+    func releaseSource() {
+        source = nil
+        didOpenSource = false
+    }
+
     func decodeFrame(at index: Int) -> DecodedFrame? {
         guard !Task.isCancelled, let source = openSourceIfNeeded() else { return nil }
         let count = CGImageSourceGetCount(source)
@@ -121,13 +126,6 @@ struct ZoomyAnimatedImageDecodeBudget: Equatable {
         return isConstrained
             ? Self(maximumFrameCount: 14, maximumPixelSize: min(target, 900), maximumDecodedPixels: 9_000_000)
             : Self(maximumFrameCount: 24, maximumPixelSize: min(target, 1_280), maximumDecodedPixels: 18_000_000)
-    }
-    func sampledFrameIndices(frameCount: Int, maximumFrameCount: Int? = nil) -> [Int] {
-        guard frameCount > 0 else { return [] }
-        let selected = min(frameCount, max(maximumFrameCount ?? self.maximumFrameCount, 1))
-        guard selected > 1 else { return [0] }
-        guard selected < frameCount else { return Array(0..<frameCount) }
-        return (0..<selected).map { $0 * (frameCount - 1) / (selected - 1) }
     }
 }
 
@@ -292,6 +290,7 @@ nonisolated enum AnimatedImageAutoplayPolicy {
 
     private var activeLeases: [UUID: () -> Void] = [:]
     private var leaseOrder: [UUID] = []
+    private var resumeHandlers: [UUID: () -> Void] = [:]
     private var isSceneActive: Bool
     private var reduceMotion: Bool
     private var observers: [NSObjectProtocol] = []
@@ -315,17 +314,24 @@ nonisolated enum AnimatedImageAutoplayPolicy {
             Task { @MainActor [weak self] in
                 self?.isSceneActive = true
                 self?.enforceLimit()
+                self?.notifyResumableObservers()
             }
         })
         observers.append(center.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.enforceLimit() }
+            Task { @MainActor [weak self] in
+                self?.enforceLimit()
+                self?.notifyResumableObservers()
+            }
         })
         observers.append(center.addObserver(
             forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.enforceLimit() }
+            Task { @MainActor [weak self] in
+                self?.enforceLimit()
+                self?.notifyResumableObservers()
+            }
         })
         observers.append(center.addObserver(
             forName: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil, queue: .main
@@ -333,8 +339,24 @@ nonisolated enum AnimatedImageAutoplayPolicy {
             Task { @MainActor [weak self] in
                 self?.reduceMotion = UIAccessibility.isReduceMotionEnabled
                 self?.enforceLimit()
+                self?.notifyResumableObservers()
             }
         })
+    }
+
+    func registerResumable(id: UUID, handler: @escaping () -> Void) {
+        resumeHandlers[id] = handler
+    }
+
+    func unregisterResumable(id: UUID) {
+        resumeHandlers.removeValue(forKey: id)
+    }
+
+    private func notifyResumableObservers() {
+        guard maxConcurrentPlayers > 0 else { return }
+        for handler in Array(resumeHandlers.values) {
+            handler()
+        }
     }
 
     var activePlayerCount: Int { activeLeases.count }
@@ -393,13 +415,16 @@ final class StreamingAnimatedUIImageView: UIView {
     private var hasLease = false
     private var animatedDecoder: StreamingAnimatedImageDecoder?
     private var animationTask: Task<Void, Never>?
+    private var activeAnimationTaskID: UUID?
     private var animationFrameIndex = 0
     private var animationFrameDelay: TimeInterval = AnimatedImageFrameTiming.defaultDelay
 
     var image: UIImage? {
         didSet {
             guard image !== oldValue else { return }
-            imageView.image = image
+            if animationTask == nil || imageView.image == nil {
+                imageView.image = image
+            }
         }
     }
 
@@ -413,10 +438,18 @@ final class StreamingAnimatedUIImageView: UIView {
         isOpaque = false
         backgroundColor = .clear
         addSubview(imageView)
+        AnimatedImagePlaybackCoordinator.shared.registerResumable(id: leaseID) { [weak self] in
+            self?.updatePlaybackState()
+        }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    isolated deinit {
+        stopPlaybackAndReleaseLease()
+        AnimatedImagePlaybackCoordinator.shared.unregisterResumable(id: leaseID)
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -432,16 +465,30 @@ final class StreamingAnimatedUIImageView: UIView {
         }
     }
 
-    func configureStreamingAnimation(fileURL: URL?, maxPixelSize: Int, isActive: Bool) {
-        if animatedFileURL != fileURL || animatedMaxPixelSize != maxPixelSize {
+    func configureStreamingAnimation(fileURL: URL?, fallbackImage: UIImage? = nil, maxPixelSize: Int, isActive: Bool) {
+        let clampedMaxPixelSize = max(maxPixelSize, 1)
+        if animatedFileURL != fileURL || animatedMaxPixelSize != clampedMaxPixelSize {
             stopPlaybackAndReleaseLease()
             animatedFileURL = fileURL
-            animatedMaxPixelSize = max(maxPixelSize, 1)
+            animatedMaxPixelSize = clampedMaxPixelSize
             animatedDecoder = fileURL.map {
                 StreamingAnimatedImageDecoder(fileURL: $0, maxPixelSize: self.animatedMaxPixelSize)
             }
             animationFrameIndex = 0
             animationFrameDelay = AnimatedImageFrameTiming.defaultDelay
+            if let fallbackImage {
+                image = fallbackImage
+                imageView.image = fallbackImage
+            } else if fileURL == nil {
+                imageView.image = image
+            } else {
+                imageView.image = nil
+            }
+        } else if let fallbackImage, image !== fallbackImage {
+            image = fallbackImage
+            if animationTask == nil {
+                imageView.image = fallbackImage
+            }
         }
         wantsAnimation = isActive && fileURL != nil
         updatePlaybackState()
@@ -462,13 +509,33 @@ final class StreamingAnimatedUIImageView: UIView {
         }
         if !hasLease {
             hasLease = AnimatedImagePlaybackCoordinator.shared.acquire(id: leaseID) { [weak self] in
-                self?.hasLease = false
-                self?.animationTask?.cancel()
-                self?.animationTask = nil
+                guard let self else { return }
+                self.hasLease = false
+                self.activeAnimationTaskID = nil
+                self.animationTask?.cancel()
+                self.animationTask = nil
+                if let decoder = self.animatedDecoder {
+                    Task { await decoder.releaseSource() }
+                }
             }
         }
         guard hasLease, animationTask == nil else { return }
+        let taskID = UUID()
+        activeAnimationTaskID = taskID
         animationTask = Task { [weak self] in
+            defer {
+                if let self, self.activeAnimationTaskID == taskID {
+                    self.activeAnimationTaskID = nil
+                    self.animationTask = nil
+                    if self.hasLease {
+                        AnimatedImagePlaybackCoordinator.shared.release(id: self.leaseID)
+                        self.hasLease = false
+                    }
+                    if let decoder = self.animatedDecoder {
+                        Task { await decoder.releaseSource() }
+                    }
+                }
+            }
             let total = await decoder.frameCount()
             guard total > 1, !Task.isCancelled else { return }
             while !Task.isCancelled {
@@ -491,11 +558,15 @@ final class StreamingAnimatedUIImageView: UIView {
     }
 
     private func stopPlaybackAndReleaseLease() {
+        activeAnimationTaskID = nil
         animationTask?.cancel()
         animationTask = nil
         if hasLease {
             AnimatedImagePlaybackCoordinator.shared.release(id: leaseID)
             hasLease = false
+        }
+        if let decoder = animatedDecoder {
+            Task { await decoder.releaseSource() }
         }
     }
 }
@@ -525,16 +596,15 @@ struct StreamingAnimatedImageRepresentable: UIViewRepresentable {
         let view = StreamingAnimatedUIImageView()
         view.displayContentMode = contentMode
         view.image = fallbackImage
-        view.configureStreamingAnimation(fileURL: fileURL, maxPixelSize: maxPixelSize, isActive: isActive)
+        view.configureStreamingAnimation(
+            fileURL: fileURL, fallbackImage: fallbackImage, maxPixelSize: maxPixelSize, isActive: isActive)
         return view
     }
 
     func updateUIView(_ view: StreamingAnimatedUIImageView, context _: Context) {
         view.displayContentMode = contentMode
-        if view.image == nil, let fallbackImage {
-            view.image = fallbackImage
-        }
-        view.configureStreamingAnimation(fileURL: fileURL, maxPixelSize: maxPixelSize, isActive: isActive)
+        view.configureStreamingAnimation(
+            fileURL: fileURL, fallbackImage: fallbackImage, maxPixelSize: maxPixelSize, isActive: isActive)
     }
 
     static func dismantleUIView(_ view: StreamingAnimatedUIImageView, coordinator _: ()) {

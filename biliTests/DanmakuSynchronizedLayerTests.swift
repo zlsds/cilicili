@@ -935,15 +935,15 @@ import XCTest
                 displayMaximum: 120, isLoadShedding: false, isLowPowerMode: false, isThermallyConstrained: true), 30)
         let scroll120 = DanmakuFrameRatePolicy.scrollingFrameRateRange(
             displayMaximum: 120, isLoadShedding: false, isLowPowerMode: false, isThermallyConstrained: false)
-        XCTAssertEqual(scroll120.minimum, 120)
+        XCTAssertEqual(scroll120.minimum, 60)
         XCTAssertEqual(scroll120.preferred, 120)
         XCTAssertEqual(scroll120.maximum, 120)
         let scrollCompact = DanmakuFrameRatePolicy.scrollingFrameRateRange(
             displayMaximum: 120, isLoadShedding: false, isLowPowerMode: false, isThermallyConstrained: false,
             isCompactInlineViewport: true)
-        XCTAssertEqual(scrollCompact.minimum, 120)
-        XCTAssertEqual(scrollCompact.preferred, 120)
-        XCTAssertEqual(scrollCompact.maximum, 120)
+        XCTAssertEqual(scrollCompact.minimum, 60)
+        XCTAssertEqual(scrollCompact.preferred, 60)
+        XCTAssertEqual(scrollCompact.maximum, 60)
         let scrollRequested60 = DanmakuFrameRatePolicy.scrollingFrameRateRange(
             displayMaximum: 120, requestedFrameRate: .fps60,
             isLoadShedding: false, isLowPowerMode: false, isThermallyConstrained: false)
@@ -959,14 +959,14 @@ import XCTest
         XCTAssertEqual(scrollLoadShed.maximum, 30)
         let static120 = DanmakuFrameRatePolicy.staticFrameRateRange(
             displayMaximum: 120, isLoadShedding: false, isLowPowerMode: false, isThermallyConstrained: false)
-        XCTAssertEqual(static120, CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120))
+        XCTAssertEqual(static120, CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30))
         let static60 = DanmakuFrameRatePolicy.staticFrameRateRange(
             displayMaximum: 120, requestedFrameRate: .fps60,
             isLoadShedding: false, isLowPowerMode: false, isThermallyConstrained: false)
-        XCTAssertEqual(static60, CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60))
+        XCTAssertEqual(static60, CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30))
         let staticLoadShed = DanmakuFrameRatePolicy.staticFrameRateRange(
             displayMaximum: 120, isLoadShedding: true, isLowPowerMode: false, isThermallyConstrained: false)
-        XCTAssertEqual(staticLoadShed.minimum, 30)
+        XCTAssertEqual(staticLoadShed.minimum, 10)
         XCTAssertEqual(staticLoadShed.preferred, 30)
         XCTAssertEqual(staticLoadShed.maximum, 30)
     }
@@ -1138,8 +1138,9 @@ import XCTest
 
         let whiteImage = try XCTUnwrap(view.debugActiveBulletContents(for: whiteItem.id))
         let whiteFrame = try XCTUnwrap(view.debugActiveBulletFrame(for: whiteItem.id))
-        XCTAssertEqual(CGFloat(whiteImage.width), whiteFrame.width * screenScale, accuracy: 0.5)
-        XCTAssertEqual(CGFloat(whiteImage.height), whiteFrame.height * screenScale, accuracy: 0.5)
+        let glyphScale = min(screenScale, 2.0)
+        XCTAssertEqual(CGFloat(whiteImage.width), whiteFrame.width * glyphScale, accuracy: 0.5)
+        XCTAssertEqual(CGFloat(whiteImage.height), whiteFrame.height * glyphScale, accuracy: 0.5)
         XCTAssertEqual(whiteFrame.minY * screenScale, (whiteFrame.minY * screenScale).rounded(), accuracy: 0.01)
 
         let whitePixels = try Self.rgbaBytes(for: whiteImage)
@@ -1272,12 +1273,13 @@ import XCTest
         view.debugScheduleForTesting(at: 9.0)
         XCTAssertEqual(view.activeDanmakuCount, 0)
         XCTAssertEqual(view.pooledLayerCount, 3)
-        XCTAssertEqual(view.debugContainerSublayerCount, 0)
+        // Pooled layers stay hidden in containerLayer (avoiding CA superlayer detach/reattach churn) until reused or stop().
+        XCTAssertEqual(view.debugContainerSublayerCount, 3)
 
         view.debugScheduleForTesting(at: 11.0)
         XCTAssertEqual(view.activeDanmakuCount, 1)
         XCTAssertEqual(view.pooledLayerCount, 2)
-        XCTAssertEqual(view.debugContainerSublayerCount, 1)
+        XCTAssertEqual(view.debugContainerSublayerCount, 3)
 
         view.stop()
         XCTAssertEqual(view.debugContainerSublayerCount, 0)
@@ -2013,9 +2015,9 @@ import XCTest
             CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60))
         XCTAssertEqual(
             view.debugFirstStaticAnimationFrameRateRange,
-            CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60))
+            CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30))
 
-        // 跟随屏幕模式在 120Hz 屏幕上锁定 120Hz
+        // 跟随屏幕模式在 120Hz 屏幕上自适应 60...120Hz，静止弹幕恒定 10...30Hz
         let autoFollowSettings = DanmakuSettings(
             hidesInPortrait: false, danmakuKit: DanmakuKitRenderSettings(preferredFrameRate: .auto))
         view.apply(configuration: DanmakuOverlayConfiguration(
@@ -2027,19 +2029,19 @@ import XCTest
         XCTAssertNotNil(view.debugPlayerClockLayer)
         XCTAssertEqual(
             view.debugFirstScrollAnimationFrameRateRange,
-            CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120))
+            CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120))
         XCTAssertEqual(
             view.debugFirstStaticAnimationFrameRateRange,
-            CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120))
+            CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30))
 
-        // 切至紧凑竖屏内联小窗（<=500x360）仍保持 120Hz
+        // 切至紧凑竖屏内联小窗（<=500x360）自动限 60Hz 降功耗
         view.frame = CGRect(x: 0, y: 0, width: 390, height: 220)
         view.layoutIfNeeded()
         XCTAssertEqual(
             view.debugFirstScrollAnimationFrameRateRange,
-            CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120))
+            CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60))
 
-        // 切回横屏并开启 2.0x 倍速（即便旧调用方传入 isLoadShedding=true）仍保持 120Hz
+        // 切回横屏并开启 2.0x 倍速（即便旧调用方传入 isLoadShedding=true）仍保持 60...120Hz
         view.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
         view.layoutIfNeeded()
         clockSnapshot = (mediaTime: 0.5, isAdvancing: true, rate: 2.0)
@@ -2049,9 +2051,9 @@ import XCTest
             settings: autoFollowSettings, topInset: 0, bottomInset: 0))
         XCTAssertEqual(
             view.debugFirstScrollAnimationFrameRateRange,
-            CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120))
+            CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120))
 
-        // 用户手动切换帧率档位（60fps / 90fps）：在屏滚动与静止弹幕立即统一刷新
+        // 用户手动切换帧率档位（60fps / 90fps）：在屏滚动弹幕立即刷新，静止弹幕仍限 10...30Hz
         clockSnapshot = (mediaTime: 0.6, isAdvancing: true, rate: 1.0)
         view.apply(configuration: DanmakuOverlayConfiguration(
             items: [scrollItem, staticItem], itemsRevision: 1, currentTime: 0.6, isPlaying: true, playbackRate: 1.0,
@@ -2065,7 +2067,7 @@ import XCTest
             CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60))
         XCTAssertEqual(
             view.debugFirstStaticAnimationFrameRateRange,
-            CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60))
+            CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30))
 
         view.apply(configuration: DanmakuOverlayConfiguration(
             items: [scrollItem, staticItem], itemsRevision: 1, currentTime: 0.7, isPlaying: true, playbackRate: 1.0,
@@ -2079,7 +2081,7 @@ import XCTest
             CAFrameRateRange(minimum: 90, maximum: 90, preferred: 90))
         XCTAssertEqual(
             view.debugFirstStaticAnimationFrameRateRange,
-            CAFrameRateRange(minimum: 90, maximum: 90, preferred: 90))
+            CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30))
 
         // 1.0x 真实降载模式（Seek/缓冲）：在屏与新入场弹幕降为 30Hz；退出降载后恢复用户所选 90Hz
         clockSnapshot = (mediaTime: 15.0, isAdvancing: true, rate: 1.0)

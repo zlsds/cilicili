@@ -1344,16 +1344,7 @@ struct PlayerChapterMarks: View {
 
 
 #if os(macOS)
-typealias NativeControlClock = WindowState
-extension WindowState {
-    var nativeControlDuration: TimeInterval? { duration > 0 && duration.isFinite ? duration : nil }
-    var nativeSeekActualTime: Double { position }
-    var displayCurrentTime: Double {
-        let time = editingSeek ? sliderValue : (gesturePreviewSeconds ?? position)
-        return time.isFinite ? min(max(0,time),nativeControlDuration ?? Double(Int32.max)) : 0
-    }
-    var displayProgress: Double { nativeControlDuration.map { min(1, displayCurrentTime / $0) } ?? 0 }
-}
+typealias NativeControlClock = MacPlaybackClockStore
 @MainActor private enum NativePlayerTactile {
     static func light() { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
 }
@@ -1481,7 +1472,8 @@ nonisolated enum PlayerShelfInfoPresentationPolicy {
             parts.append("\(BiliFormatters.compactCount(viewCount))观看")
         }
         if let pubdate, pubdate > 0 {
-            let date = BiliFormatters.compactNumericDate(pubdate)
+            let exact = BiliFormatters.exactDateTime(pubdate) ?? ""
+            let date = exact.isEmpty ? BiliFormatters.compactNumericDate(pubdate) : exact
             if !date.isEmpty { parts.append(date) }
         }
         return parts.joined(separator: " · ")
@@ -1845,11 +1837,14 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                                     .font(.caption.weight(.medium).monospacedDigit())
                                     .foregroundStyle(.white.opacity(0.76))
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.9)
+                                    .minimumScaleFactor(0.85)
                                     .truncationMode(.tail)
+                                    .layoutPriority(0)
                             }
                             ForEach(badges) { badge in
                                 infoSpecBadge(badge)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .layoutPriority(1)
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)

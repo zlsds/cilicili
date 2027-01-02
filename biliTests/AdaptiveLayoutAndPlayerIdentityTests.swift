@@ -479,7 +479,6 @@ import XCTest
         XCTAssertFalse(overlay.isSplitColumnMode)
         XCTAssertFalse(overlay.hasActiveOverlay)
         XCTAssertNil(overlay.selectionSheet)
-        XCTAssertNil(overlay.commentDialogSheet)
         XCTAssertNil(overlay.inlineComposer)
         XCTAssertEqual(dismissedCount, 1)
     }

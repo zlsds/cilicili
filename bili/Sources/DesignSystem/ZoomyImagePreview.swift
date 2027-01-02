@@ -137,12 +137,12 @@ struct ZoomyThumbnailImageView: UIViewRepresentable {
         return imageView
     }
     func updateUIView(_ imageView: ZoomyThumbnailUIImageView, context _: Context) {
-        imageView.image = image
         imageView.displayContentMode = contentMode
         imageView.contentAlignment = contentAlignment
         imageView.layer.cornerRadius = cornerRadius
         imageView.configureStreamingAnimation(
-            fileURL: animatedFileURL, maxPixelSize: animatedMaxPixelSize, isActive: isAnimationActive)
+            fileURL: animatedFileURL, fallbackImage: image, maxPixelSize: animatedMaxPixelSize,
+            isActive: isAnimationActive)
         if let sourceAnchor, sourceAnchor.view !== imageView {
             sourceAnchor.view = imageView
         }
@@ -170,6 +170,7 @@ final class ZoomyThumbnailUIImageView: UIView {
     private var hasLease = false
     private var animatedDecoder: StreamingAnimatedImageDecoder?
     private var animationTask: Task<Void, Never>?
+    private var activeAnimationTaskID: UUID?
     private var animationFrameIndex = 0
     private var animationFrameDelay: TimeInterval = AnimatedImageFrameTiming.defaultDelay
 
@@ -201,11 +202,19 @@ final class ZoomyThumbnailUIImageView: UIView {
         super.init(frame: frame)
         clipsToBounds = true
         addSubview(imageView)
+        AnimatedImagePlaybackCoordinator.shared.registerResumable(id: leaseID) { [weak self] in
+            self?.updatePlaybackState()
+        }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    isolated deinit {
+        stopPlaybackAndReleaseLease()
+        AnimatedImagePlaybackCoordinator.shared.unregisterResumable(id: leaseID)
     }
 
     override var intrinsicContentSize: CGSize { .zero }
@@ -224,19 +233,30 @@ final class ZoomyThumbnailUIImageView: UIView {
         }
     }
 
-    func configureStreamingAnimation(fileURL: URL?, maxPixelSize: Int, isActive: Bool) {
-        if animatedFileURL != fileURL || animatedMaxPixelSize != max(maxPixelSize, 1) {
+    func configureStreamingAnimation(fileURL: URL?, fallbackImage: UIImage? = nil, maxPixelSize: Int, isActive: Bool) {
+        let clampedMaxPixelSize = max(maxPixelSize, 1)
+        if animatedFileURL != fileURL || animatedMaxPixelSize != clampedMaxPixelSize {
             stopPlaybackAndReleaseLease()
             animatedFileURL = fileURL
-            animatedMaxPixelSize = max(maxPixelSize, 1)
+            animatedMaxPixelSize = clampedMaxPixelSize
             animatedDecoder = fileURL.map {
                 StreamingAnimatedImageDecoder(fileURL: $0, maxPixelSize: self.animatedMaxPixelSize)
             }
             animationFrameIndex = 0
             animationFrameDelay = AnimatedImageFrameTiming.defaultDelay
-            if fileURL == nil {
+            if let fallbackImage {
+                image = fallbackImage
+                imageView.image = fallbackImage
+            } else {
                 imageView.image = image
             }
+            updateImageViewLayout()
+        } else if let fallbackImage, image !== fallbackImage {
+            image = fallbackImage
+            if animationTask == nil {
+                imageView.image = fallbackImage
+            }
+            updateImageViewLayout()
         }
         wantsAnimation = isActive && fileURL != nil
         updatePlaybackState()
@@ -257,13 +277,33 @@ final class ZoomyThumbnailUIImageView: UIView {
         }
         if !hasLease {
             hasLease = AnimatedImagePlaybackCoordinator.shared.acquire(id: leaseID) { [weak self] in
-                self?.hasLease = false
-                self?.animationTask?.cancel()
-                self?.animationTask = nil
+                guard let self else { return }
+                self.hasLease = false
+                self.activeAnimationTaskID = nil
+                self.animationTask?.cancel()
+                self.animationTask = nil
+                if let decoder = self.animatedDecoder {
+                    Task { await decoder.releaseSource() }
+                }
             }
         }
         guard hasLease, animationTask == nil else { return }
+        let taskID = UUID()
+        activeAnimationTaskID = taskID
         animationTask = Task { [weak self] in
+            defer {
+                if let self, self.activeAnimationTaskID == taskID {
+                    self.activeAnimationTaskID = nil
+                    self.animationTask = nil
+                    if self.hasLease {
+                        AnimatedImagePlaybackCoordinator.shared.release(id: self.leaseID)
+                        self.hasLease = false
+                    }
+                    if let decoder = self.animatedDecoder {
+                        Task { await decoder.releaseSource() }
+                    }
+                }
+            }
             let total = await decoder.frameCount()
             guard total > 1, !Task.isCancelled else { return }
             while !Task.isCancelled {
@@ -286,11 +326,15 @@ final class ZoomyThumbnailUIImageView: UIView {
     }
 
     private func stopPlaybackAndReleaseLease() {
+        activeAnimationTaskID = nil
         animationTask?.cancel()
         animationTask = nil
         if hasLease {
             AnimatedImagePlaybackCoordinator.shared.release(id: leaseID)
             hasLease = false
+        }
+        if let decoder = animatedDecoder {
+            Task { await decoder.releaseSource() }
         }
     }
 
@@ -493,9 +537,13 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                 viewerLoadTask = nil
                 animatedAsset = nil
                 viewerGroup?.unregister(anchor: sourceAnchor, itemID: resolvedViewerItemID)
-                isSourceContentHidden = false
-                if isViewerPresented { viewerGroup?.activeItemID = nil }
-                onViewerPresentationChange?(false)
+                if !isViewerPresented {
+                    isSourceContentHidden = false
+                    if viewerGroup?.activeItemID == resolvedViewerItemID {
+                        viewerGroup?.activeItemID = nil
+                    }
+                    onViewerPresentationChange?(false)
+                }
                 if loader.image == nil { loader.reset() }
             }.background {
                 if hasMountedPresenter {

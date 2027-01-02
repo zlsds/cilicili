@@ -29,6 +29,7 @@ private enum RecommendationUndoRecord {
     @Published private(set) var canUndoRecommendationFeedback = false
     @Published private(set) var isSubmittingRecommendationFeedback = false
     static let userRefreshRecommendationCount = 20
+    static let userRefreshMinimumFreshCount = 8
     private static let paginationPrefetchWindow = 6
     private static let metadataHydrationLookaheadBehind = 2
     private static let metadataHydrationLookaheadAhead = 12
@@ -302,9 +303,11 @@ private enum RecommendationUndoRecord {
             pageCoordinator.advanceRefreshCursor(for: requestedMode)
         }
         do {
-            let refreshLimit = preservesExisting ? Self.userRefreshRecommendationCount : nil
+            let minimumFreshCount = preservesExisting ? Self.userRefreshMinimumFreshCount : nil
+            let maximumFreshCount = preservesExisting ? Self.userRefreshRecommendationCount : nil
             let refreshed = try await pageCoordinator.fetchFreshPage(
-                for: requestedMode, replacing: previousIDs, minimumFreshCount: refreshLimit, maximumFreshCount: refreshLimit, isCurrent: current)
+                for: requestedMode, replacing: previousIDs, minimumFreshCount: minimumFreshCount,
+                maximumFreshCount: maximumFreshCount, isCurrent: current)
             guard current() else { return }
             guard !refreshed.isEmpty else {
                 if previousVideos.isEmpty { await restoreCachedVideosIfAvailable() }

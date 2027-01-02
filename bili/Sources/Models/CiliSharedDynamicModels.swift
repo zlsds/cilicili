@@ -2900,11 +2900,30 @@ nonisolated enum BiliFormatters {
         if seconds < 3600 { return "\(seconds / 60)分钟前" }
         if seconds < 86_400 { return "\(seconds / 3600)小时前" }
         if seconds < 604_800 { return "\(seconds / 86_400)天前" }
-        return formatDate(date, relativeTo: now, usesShortCrossYear: true)
+        let (comps, nowYear) = calendarLock.withLock {
+            (
+                gregorianCalendar.dateComponents([.year, .month, .day], from: date),
+                gregorianCalendar.component(.year, from: now)
+            )
+        }
+        guard let year = comps.year, let month = comps.month, let day = comps.day else { return "" }
+        if year == nowYear { return "\(twoDigits(month))-\(twoDigits(day))" }
+        return "\(twoDigits(year % 100))-\(twoDigits(month))-\(twoDigits(day))"
     }
     static func publishDate(_ timestamp: Int?) -> String {
         guard let timestamp, timestamp > 0 else { return "-" }
         return formatDate(Date(timeIntervalSince1970: TimeInterval(timestamp)), relativeTo: Date())
+    }
+    static func exactDateTime(_ timestamp: Int?) -> String? {
+        guard let timestamp, timestamp > 0 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let comps = calendarLock.withLock {
+            gregorianCalendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        }
+        guard let year = comps.year, let month = comps.month, let day = comps.day,
+            let hour = comps.hour, let minute = comps.minute, let second = comps.second
+        else { return nil }
+        return "\(fourDigits(year))-\(twoDigits(month))-\(twoDigits(day)) \(twoDigits(hour)):\(twoDigits(minute)):\(twoDigits(second))"
     }
     static func compactNumericDate(_ timestamp: Int?) -> String {
         guard let timestamp, timestamp > 0 else { return "" }
@@ -2925,23 +2944,17 @@ nonisolated enum BiliFormatters {
         return "\(fourDigits(y))-\(twoDigits(m))-\(twoDigits(d)) \(twoDigits(h)):\(twoDigits(min))"
     }
     private static func formatDate(_ date: Date, relativeTo now: Date, usesShortCrossYear: Bool = false) -> String {
-        let nowReference = now.timeIntervalSinceReferenceDate
         let (comps, nowYear) = calendarLock.withLock {
-            let comps = gregorianCalendar.dateComponents([.year, .month, .day], from: date)
-            let currentYear: Int
-            if let cachedCurrentYear, abs(nowReference - cachedCurrentYearTimestamp) < 60 {
-                currentYear = cachedCurrentYear
-            } else {
-                let resolved = gregorianCalendar.component(.year, from: now)
-                cachedCurrentYear = resolved
-                cachedCurrentYearTimestamp = nowReference
-                currentYear = resolved
-            }
-            return (comps, currentYear)
+            (
+                gregorianCalendar.dateComponents([.year, .month, .day], from: date),
+                gregorianCalendar.component(.year, from: now)
+            )
         }
         guard let year = comps.year, let month = comps.month, let day = comps.day else { return "-" }
         if year == nowYear { return "\(month)月\(day)日" }
-        return usesShortCrossYear ? "\(twoDigits(year % 100))/\(month)/\(day)" : "\(year)年\(month)月\(day)日"
+        return usesShortCrossYear
+            ? "\(twoDigits(year % 100))-\(twoDigits(month))-\(twoDigits(day))"
+            : "\(year)年\(month)月\(day)日"
     }
 }
 

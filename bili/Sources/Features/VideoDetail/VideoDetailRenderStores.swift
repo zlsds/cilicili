@@ -114,6 +114,7 @@ struct VideoDetailFavoriteFolderRenderSnapshot: Equatable {
 struct VideoDetailDisplayMetrics: Equatable {
     var publishDateText = "-"
     var publishDateSubtitleText: String?
+    var exactPublishDateTimeText = ""
     var likeTitle = "-"
     var coinTitle = "-"
     var favoriteTitle = "-"
@@ -122,6 +123,7 @@ struct VideoDetailDisplayMetrics: Equatable {
     init(video: VideoItem) {
         publishDateText = BiliFormatters.publishDate(video.pubdate)
         publishDateSubtitleText = publishDateText == "-" ? nil : "投稿于 \(publishDateText)"
+        exactPublishDateTimeText = BiliFormatters.exactDateTime(video.pubdate) ?? ""
         likeTitle = BiliFormatters.compactCount(video.stat?.like)
         coinTitle = BiliFormatters.compactCount(video.stat?.coin)
         favoriteTitle = BiliFormatters.compactCount(video.stat?.favorite)

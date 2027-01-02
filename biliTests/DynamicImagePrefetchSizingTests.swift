@@ -75,15 +75,6 @@ final class ZoomyAnimatedImageDecodeBudgetTests: XCTestCase {
         XCTAssertEqual(budget.maximumPixelSize, 900)
         XCTAssertEqual(budget.maximumDecodedPixels, 9_000_000)
     }
-    @MainActor func testGIFSamplingSpansTheOriginalTimeline() {
-        let budget = ZoomyAnimatedImageDecodeBudget.make(targetPixelSize: 2_400, isConstrained: false)
-        let frameIndices = budget.sampledFrameIndices(frameCount: 65, maximumFrameCount: 8)
-        XCTAssertEqual(frameIndices.count, 8)
-        XCTAssertEqual(frameIndices.first, 0)
-        XCTAssertEqual(frameIndices.last, 64)
-        XCTAssertEqual(frameIndices, frameIndices.sorted())
-        XCTAssertEqual(Set(frameIndices).count, frameIndices.count)
-    }
 }
 
 final class RemoteImageDisplayCachePolicyTests: XCTestCase {

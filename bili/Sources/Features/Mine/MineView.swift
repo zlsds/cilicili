@@ -45,7 +45,9 @@ struct MineView: View {
                 if hasBack {
                     isSearching = false
                 }
-            }.toolbarVisibility(.visible, for: .navigationBar).toolbarTitleDisplayMode(.inline).sheet(item: $loginSheet) {
+            }.navigationTitle(UIDevice.current.userInterfaceIdiom == .pad ? "" : AppTab.mine.title)
+                .toolbarBackground(UIDevice.current.userInterfaceIdiom == .pad ? .hidden : .automatic, for: .navigationBar)
+                .toolbarVisibility(.visible, for: .navigationBar).toolbarTitleDisplayMode(.inline).sheet(item: $loginSheet) {
             sheet in
             if let viewModel = holder.viewModel {
                 switch sheet {
@@ -69,6 +71,12 @@ struct MineView: View {
                 selected: holder.selectedWideRoute, isWideSplit: layout != nil, isLoggedIn: sessionStore.isLoggedIn)
             let showsRail = layout != nil || effectiveRoute == nil
             HStack(spacing: 0) {
+                let railHeaderLeading: CGFloat = {
+                    if let layout { return layout.railInset + 16 }
+                    return AdaptiveLayoutPolicy.standardPageLeadingMargin(
+                        containerSize: proxy.size, horizontalSizeClass: horizontalSizeClass,
+                        maxContentWidth: AdaptiveLayoutPolicy.formListMaxWidth, adaptiveEnabled: true) + 16
+                }()
                 if showsRail {
                     VStack(alignment: .leading, spacing: 0) {
                         // The iPad rail owns its title and its scrolling content. The
@@ -76,7 +84,7 @@ struct MineView: View {
                         Text(AppTab.mine.title).font(.title2.weight(.semibold))
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, (layout?.railInset ?? 16) + 12)
+                            .padding(.horizontal, railHeaderLeading)
                             .padding(.top, 8).padding(.bottom, 10)
                             .accessibilityIdentifier("mine.feed.title")
                             .accessibilityAddTraits(.isHeader)
@@ -85,7 +93,7 @@ struct MineView: View {
                                 isSearchFocused.wrappedValue = false
                                 holder.selectedWideRoute = next
                             } : nil, tracksFloatingTitle: false, usesNativeSearchBar: false)
-                            .environment(\.mineSplitPaneHorizontalInset, layout?.railInset ?? 16)
+                            .environment(\.mineSplitPaneHorizontalInset, layout?.railInset)
                             .environment(\.mineWideSelectedRoute, layout != nil ? effectiveRoute : nil)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
@@ -96,9 +104,18 @@ struct MineView: View {
                 }
                 if layout != nil { Divider().frame(width: MineSplitPaneLayout.dividerWidth) }
                 if let route = effectiveRoute {
-                    VStack(spacing: 0) {
-                        // Preserve the selected detail when a Stage Manager resize or
-                        // rotation collapses the split. This back action returns to Mine.
+                    let detailWidth = layout?.detailWidth ?? proxy.size.width
+                    let detailHeaderLeading: CGFloat = {
+                        if let layout {
+                            return AdaptiveLayoutPolicy.readableHorizontalContentMargin(
+                                containerWidth: layout.detailWidth, baseInset: layout.detailInset,
+                                maxContentWidth: AdaptiveLayoutPolicy.formListMaxWidth, adaptiveEnabled: true) + 16
+                        }
+                        return AdaptiveLayoutPolicy.standardPageLeadingMargin(
+                            containerSize: proxy.size, horizontalSizeClass: horizontalSizeClass,
+                            maxContentWidth: AdaptiveLayoutPolicy.formListMaxWidth, adaptiveEnabled: true)
+                    }()
+                    VStack(alignment: .leading, spacing: 0) {
                         if layout == nil {
                             HStack {
                                 Button {
@@ -108,17 +125,25 @@ struct MineView: View {
                                         .frame(minHeight: MinePresentationPolicy.minimumInteractiveHitHeight)
                                 }.accessibilityIdentifier("mine.split.back")
                                 Spacer(minLength: 0)
-                            }.padding(.horizontal, 16)
+                            }.padding(.horizontal, detailHeaderLeading)
+                        } else {
+                            Text(route.navigationDisplayTitle)
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, detailHeaderLeading)
+                                .padding(.top, 8).padding(.bottom, 10)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityIdentifier("mine.split.detailTitle")
                         }
-                        // Existing destination supplies its own native title/toolbar;
-                        // do not duplicate it with an extra visible Text header.
                         RootMineNavigationDestination(route: route, holder: holder, libraryStore: dependencies.libraryStore,
                             sessionStore: sessionStore, api: dependencies.api, embedded: true)
-                            .environment(\.mineSplitPaneHorizontalInset, layout?.detailInset ?? 16)
+                            .environment(\.mineSplitPaneHorizontalInset, layout?.detailInset)
                             // A RootTab reselect belongs to the left list, not its detail.
                             .environment(\.rootTabScrollRequest, nil)
                     }.id(route)
-                        .frame(width: layout?.detailWidth ?? proxy.size.width,
+                        .background(Color(uiColor: .systemGroupedBackground))
+                        .frame(width: detailWidth,
                             height: proxy.size.height, alignment: .topLeading)
                         .clipped()
                 } else if let layout {
@@ -269,7 +294,8 @@ nonisolated struct MineSplitPaneLayout: Equatable, Sendable {
     let railWidth, detailWidth, railInset, detailInset: CGFloat
     static func resolve(width: CGFloat, isRegular: Bool) -> Self? {
         guard isRegular, width.isFinite, width >= minimumWidth else { return nil }
-        let rail = min(344, max(280, floor(width * 0.27)))
+        let minRail: CGFloat = width >= 820 ? 304 : 280
+        let rail = min(344, max(minRail, floor(width * 0.27)))
         let detail = width - rail - dividerWidth
         return Self(railWidth: rail, detailWidth: detail, railInset: 10,
             detailInset: min(32, max(16, floor(detail * 0.035))))
@@ -664,6 +690,7 @@ private struct MineAccountStatsBar: View {
 private struct MineAccountSwitcherMenu: View {
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mineSplitPaneHorizontalInset) private var mineSplitPaneHorizontalInset
     @ObservedObject var sessionStore: SessionStore
     let onOpenRoute: (MineOverlayRoute) -> Void
     let onLogoutAll: () -> Void
@@ -677,8 +704,9 @@ private struct MineAccountSwitcherMenu: View {
     var body: some View {
         let uidValue = sessionStore.user?.mid ?? 0
         let copyableUID = MinePresentationPolicy.copyableUIDString(mid: uidValue)
+        let isCompactRail = mineSplitPaneHorizontalInset != nil
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
+            HStack(spacing: isCompactRail ? 8 : 10) {
                 if let currentOwner, let openVideoOwnerRoute {
                     Button {
                         Haptics.light()
@@ -688,7 +716,8 @@ private struct MineAccountSwitcherMenu: View {
                             avatarURLString: sessionStore.user?.face,
                             username: sessionStore.user?.uname ?? "已登录",
                             uidText: "UID \(uidValue)",
-                            showsSpaceChevron: true
+                            showsSpaceChevron: !isCompactRail,
+                            avatarSide: isCompactRail ? 44 : 56
                         ).frame(maxWidth: .infinity, minHeight: MinePresentationPolicy.minimumInteractiveHitHeight, alignment: .leading)
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("\(currentOwner.name)，UID \(uidValue)")
@@ -699,7 +728,8 @@ private struct MineAccountSwitcherMenu: View {
                         avatarURLString: sessionStore.user?.face,
                         username: sessionStore.user?.uname ?? "已登录",
                         uidText: "UID \(uidValue)",
-                        showsSpaceChevron: false
+                        showsSpaceChevron: false,
+                        avatarSide: isCompactRail ? 44 : 56
                     ).frame(maxWidth: .infinity, alignment: .leading)
                 }
 
@@ -753,8 +783,10 @@ private struct MineAccountSwitcherMenu: View {
                         }
                     }
                 } label: {
-                    let chipTitle = MinePresentationPolicy.accountActionChipTitle(
-                        accountCount: sessionStore.accounts.count, copiedUID: copiedUID)
+                    let chipTitle = isCompactRail && copiedUID == nil
+                        ? (sessionStore.accounts.count > 1 ? "切换" : "账号")
+                        : MinePresentationPolicy.accountActionChipTitle(
+                            accountCount: sessionStore.accounts.count, copiedUID: copiedUID)
                     HStack(spacing: 4) {
                         if copiedUID != nil {
                             Image(systemName: "checkmark").font(.caption2.weight(.bold))
@@ -766,7 +798,7 @@ private struct MineAccountSwitcherMenu: View {
                         }
                     }
                     .foregroundStyle(copiedUID != nil ? Color.green : Color.primary)
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, isCompactRail ? 9 : 11)
                     .frame(minHeight: 34)
                     .background(
                         (copiedUID != nil ? Color.green.opacity(0.12) : Color(.secondarySystemFill)),
@@ -817,11 +849,12 @@ struct MineLoggedInHeaderView: View {
     let avatarURLString: String?
     let username, uidText: String
     var showsSpaceChevron = false
+    var avatarSide: CGFloat = 56
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: avatarSide < 50 ? 10 : 12) {
             AvatarRemoteImage(urlString: avatarURLString, pixelSize: 128) {
                 Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
-            }.frame(width: 56, height: 56).clipShape(Circle()).accessibilityHidden(true)
+            }.frame(width: avatarSide, height: avatarSide).clipShape(Circle()).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     Text(username).font(.headline).foregroundStyle(.primary).lineLimit(1)
@@ -927,7 +960,8 @@ struct MineLoginPanelView: View {
                                         .fixedSize()
                                 }
                             }
-                            Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                .multilineTextAlignment(.leading)
                         }
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
@@ -988,13 +1022,9 @@ private struct MineSettingsSection: View {
             MineOverlayNavigationButton(route: route(for: entry)) {
                 onOpenRoute(route(for: entry))
             } label: {
-                if horizontalSizeClass == .regular || mineSplitPaneHorizontalInset != nil {
-                    CiliSettingsEntryLabel(entry: entry, subtitle: summary(for: entry))
-                        .frame(minHeight: 44, alignment: .leading)
-                } else {
-                    SettingsNavigationRow(title: entry.title, subtitle: summary(for: entry),
-                        systemImage: entry.symbol, iconBackgroundColor: entry.color)
-                }
+                SettingsNavigationRow(title: entry.title, subtitle: summary(for: entry),
+                    systemImage: entry.symbol, iconBackgroundColor: entry.color)
+                    .frame(minHeight: (horizontalSizeClass == .regular || mineSplitPaneHorizontalInset != nil) ? 44 : nil, alignment: .leading)
             }
         }
     }

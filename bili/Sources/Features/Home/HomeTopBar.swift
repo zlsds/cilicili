@@ -186,6 +186,7 @@ struct HomeTopBar: ToolbarContent {
     var dailyPicksViewModel: DailyPicksViewModel? = nil
     var usesDuoVerticalBar = false
     var showsFeedRefreshButton = false
+    var feedRefreshViewModel: HomeViewModel? = nil
     var isRefreshingFeed = false
     var feedRefreshAccessibilityLabel = "刷新推荐"
     var onRefreshFeed: (() -> Void)? = nil
@@ -204,6 +205,7 @@ struct HomeTopBar: ToolbarContent {
         dailyPicksViewModel: DailyPicksViewModel? = nil,
         usesDuoVerticalBar: Bool = false,
         showsFeedRefreshButton: Bool = false,
+        feedRefreshViewModel: HomeViewModel? = nil,
         isRefreshingFeed: Bool = false,
         feedRefreshAccessibilityLabel: String = "刷新推荐",
         onRefreshFeed: (() -> Void)? = nil,
@@ -223,6 +225,7 @@ struct HomeTopBar: ToolbarContent {
         self.dailyPicksViewModel = dailyPicksViewModel
         self.usesDuoVerticalBar = usesDuoVerticalBar
         self.showsFeedRefreshButton = showsFeedRefreshButton
+        self.feedRefreshViewModel = feedRefreshViewModel
         self.isRefreshingFeed = isRefreshingFeed
         self.feedRefreshAccessibilityLabel = feedRefreshAccessibilityLabel
         self.onRefreshFeed = onRefreshFeed
@@ -255,17 +258,24 @@ struct HomeTopBar: ToolbarContent {
             ToolbarSpacer(.fixed, placement: .topBarTrailing)
         } else if showsFeedRefreshButton, let onRefreshFeed {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Haptics.light()
-                    onRefreshFeed()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+                if let feedRefreshViewModel {
+                    HomeTopBarFeedRefreshButton(
+                        viewModel: feedRefreshViewModel,
+                        fallbackAccessibilityLabel: feedRefreshAccessibilityLabel,
+                        onRefresh: onRefreshFeed)
+                } else {
+                    Button {
+                        Haptics.light()
+                        onRefreshFeed()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .tint(.primary)
+                    .foregroundStyle(.primary)
+                    .disabled(isRefreshingFeed)
+                    .accessibilityLabel(feedRefreshAccessibilityLabel)
+                    .accessibilityIdentifier("home.feed.topBarRefreshButton")
                 }
-                .tint(.primary)
-                .foregroundStyle(.primary)
-                .disabled(isRefreshingFeed)
-                .accessibilityLabel(feedRefreshAccessibilityLabel)
-                .accessibilityIdentifier("home.feed.topBarRefreshButton")
             }
         }
         if let vm = actions.accountMessageViewModel {
@@ -284,6 +294,27 @@ struct HomeTopBar: ToolbarContent {
                     onOpenMessages: actions.onOpenMessages)
             }
         }
+    }
+}
+
+private struct HomeTopBarFeedRefreshButton: View {
+    @ObservedObject var viewModel: HomeViewModel
+    let fallbackAccessibilityLabel: String
+    let onRefresh: () -> Void
+    var body: some View {
+        let isRefreshing = viewModel.isRefreshing || viewModel.isUserRefreshing
+        let label = viewModel.mode == .popular ? "刷新热门" : fallbackAccessibilityLabel
+        Button {
+            Haptics.light()
+            onRefresh()
+        } label: {
+            Image(systemName: "arrow.clockwise")
+        }
+        .tint(.primary)
+        .foregroundStyle(.primary)
+        .disabled(isRefreshing)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("home.feed.topBarRefreshButton")
     }
 }
 
@@ -753,16 +784,19 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
     @Environment(\.disablesDuoVerticalBar) private var disablesDuoVerticalBar
     @Environment(\.usesDuoVerticalBar) private var usesDuoVerticalBar
     @Environment(\.rootHiddenPageSwitcher) private var rootHiddenPageSwitcher
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let title: String
     let state: FeedChromeTitleState
     @ObservedObject private var compactPillState: FeedChromeCompactPillState
     let accessibilityID: String
     let isEnabled: Bool
     let hasAttachedTopSearchBar: Bool
+    let alignsToReadableMaxWidth: CGFloat?
     @State private var placement: RootFloatingFeedTitlePlacement
+    @State private var titleLeadingPadding: CGFloat = 20
     init(
         title: String, state: FeedChromeTitleState, accessibilityID: String, isEnabled: Bool,
-        hasAttachedTopSearchBar: Bool = false
+        hasAttachedTopSearchBar: Bool = false, alignsToReadableMaxWidth: CGFloat? = nil
     ) {
         self.title = title
         self.state = state
@@ -770,6 +804,7 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
         self.accessibilityID = accessibilityID
         self.isEnabled = isEnabled
         self.hasAttachedTopSearchBar = hasAttachedTopSearchBar
+        self.alignsToReadableMaxWidth = alignsToReadableMaxWidth
         if let window = UIApplication.shared.playbackDetailForegroundKeyWindow {
             let i = window.safeAreaInsets
             let windowInsets = EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
@@ -805,6 +840,9 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
         let usesLeadingToolbarSwitcher = activeSwitcher != nil && !activePlacement.usesInlineTopChrome
         let usesInlineSwitcher = activeSwitcher != nil && activePlacement.usesInlineTopChrome
         let usesSystemGlassCompactPill = compactPillState.isCompactPillActive
+        let sizeClass = horizontalSizeClass
+        let readableMaxWidth = alignsToReadableMaxWidth
+        let resolvedLeadingPadding = readableMaxWidth != nil ? titleLeadingPadding : 20
         content.safeAreaPadding(.top, isEnabled ? activePlacement.extraTopSafeAreaPadding : 0).onGeometryChange(
             for: RootFloatingFeedTitlePlacement.self
         ) { proxy in
@@ -832,6 +870,16 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
             if changedChromeMode || !attachedTopSearchBar {
                 state.resetBaseline()
             }
+        }.onGeometryChange(for: CGFloat.self) { proxy in
+            guard let readableMaxWidth else { return 20 }
+            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
+            let tier = AdaptiveLayoutPolicy.widthTier(containerSize: safeSize, horizontalSizeClass: sizeClass)
+            guard tier != .compact else { return 20 }
+            return AdaptiveLayoutPolicy.standardPageLeadingMargin(
+                containerSize: safeSize, horizontalSizeClass: sizeClass, maxContentWidth: readableMaxWidth,
+                adaptiveEnabled: true)
+        } action: { nextLeading in
+            if abs(titleLeadingPadding - nextLeading) > 0.5 { titleLeadingPadding = nextLeading }
         }.onChange(of: disablesDuoVerticalBar) { _, _ in
             state.resetBaseline()
         }.onChange(of: usesDuoVerticalBar) { _, _ in
@@ -849,11 +897,11 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
         }.overlay(alignment: .topLeading) {
             if usesInlineSwitcher, let switcher = activeSwitcher {
                 RootHiddenPageTitleSwitcherMenu(title: title, state: state, switcher: switcher)
-                    .padding(.leading, 20)
+                    .padding(.leading, resolvedLeadingPadding)
                     .offset(y: activePlacement.titleOffsetY)
             } else if isEnabled && !usesLeadingToolbarSwitcher {
                 FeedScrolledToolbarTitle(title: title, accessibilityID: accessibilityID, state: state).padding(
-                    .leading, 20
+                    .leading, resolvedLeadingPadding
                 ).offset(y: activePlacement.titleOffsetY)
             }
         }
@@ -863,12 +911,12 @@ private struct RootFloatingFeedTitleModifier: ViewModifier {
 extension View {
     @ViewBuilder func rootFloatingFeedTitle(
         _ title: String, state: FeedChromeTitleState, accessibilityID: String, isEnabled: Bool = true,
-        hasAttachedTopSearchBar: Bool = false
+        hasAttachedTopSearchBar: Bool = false, alignsToReadableMaxWidth: CGFloat? = nil
     ) -> some View {
         modifier(
             RootFloatingFeedTitleModifier(
                 title: title, state: state, accessibilityID: accessibilityID, isEnabled: isEnabled,
-                hasAttachedTopSearchBar: hasAttachedTopSearchBar))
+                hasAttachedTopSearchBar: hasAttachedTopSearchBar, alignsToReadableMaxWidth: alignsToReadableMaxWidth))
     }
 }
 

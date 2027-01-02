@@ -417,6 +417,7 @@ struct InitialVideoDetailCommentsContentPage: View {
     @Environment(\.commentModerationContext) private var commentModerationContext
     @Environment(\.commentActionCoordinator) private var commentActionCoordinator
     @Environment(\.openAppURLAction) private var openAppURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let viewModel: VideoDetailViewModel
     let onReply: (Comment) -> Void
     var onReplyInThread: ((Comment, Comment) -> Void)? = nil
@@ -444,7 +445,8 @@ struct InitialVideoDetailCommentsContentPage: View {
                 openAppURL: openAppURL,
                 longPressCommentActionsEnabled: longPressCommentActionsEnabled,
                 interactionAccountScope: interactionAccountScope,
-                emoteTapHandler: commentActionCoordinator?.emoteTapHandler), context: context
+                emoteTapHandler: commentActionCoordinator?.emoteTapHandler,
+                dynamicTypeSize: dynamicTypeSize), context: context
         ).background {
             Color.clear.allowsHitTesting(false).accessibilityHidden(true).task(
                 id: store.commentsLoadTaskID(autoLoads: true)

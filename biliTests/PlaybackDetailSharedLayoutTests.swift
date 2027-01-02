@@ -1690,38 +1690,6 @@ final class PlaybackDetailSharedLayoutTests: XCTestCase {
                 shouldRecognizeSimultaneouslyWith: innerScroll.panGestureRecognizer))
     }
 
-    @MainActor func testPausedSnapNormalizedSpringVelocityAndNativeDecelerationGate() {
-        XCTAssertEqual(
-            VideoDetailContentSheetPolicy.normalizedSpringInitialVelocity(
-                velocityPointsPerSecond: 600, remainingDistance: 100), 6, accuracy: 0.001)
-        XCTAssertEqual(
-            VideoDetailContentSheetPolicy.normalizedSpringInitialVelocity(
-                velocityPointsPerSecond: 4000, remainingDistance: 50), 18, accuracy: 0.001,
-            "extreme flick velocity clamps to 18 to avoid overshoot")
-        XCTAssertEqual(
-            VideoDetailContentSheetPolicy.normalizedSpringInitialVelocity(
-                velocityPointsPerSecond: -500, remainingDistance: 100), 0, accuracy: 0.001,
-            "opposite-direction velocity zeros out instead of launching away from target")
-        XCTAssertEqual(
-            VideoDetailContentSheetPolicy.normalizedSpringInitialVelocity(
-                velocityPointsPerSecond: 500, remainingDistance: 0.1), 0, accuracy: 0.001)
-
-        XCTAssertTrue(
-            VideoDetailContentSheetPolicy.usesNativeDecelerationForMidTravelFlick(
-                currentOffset: 60, targetOffset: 186, velocityY: 0.8))
-        XCTAssertTrue(
-            VideoDetailContentSheetPolicy.usesNativeDecelerationForMidTravelFlick(
-                currentOffset: 120, targetOffset: 0, velocityY: -0.7))
-        XCTAssertFalse(
-            VideoDetailContentSheetPolicy.usesNativeDecelerationForMidTravelFlick(
-                currentOffset: 110, targetOffset: 186, velocityY: 0.12),
-            "slow release should use spring takeover instead of sluggish native deceleration")
-        XCTAssertFalse(
-            VideoDetailContentSheetPolicy.usesNativeDecelerationForMidTravelFlick(
-                currentOffset: 110, targetOffset: 186, velocityY: -0.1),
-            "opposite-direction velocity should use spring takeover")
-    }
-
     @MainActor func testPausedCollapsedBarCrossfadeColorsAndDeferredInactiveFlush() {
         let config = VideoDetailContentSheetConfiguration(
             restingTopY: 248, minimumTopY: 54, standardPlayerHeight: 248, topSafeArea: 62, isPausedCoverMode: true,

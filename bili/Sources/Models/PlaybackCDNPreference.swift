@@ -483,9 +483,9 @@ nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
     static func canPreferSparseHealth(_ health:PlaybackCDNRouteHealthSummary)->Bool {
         !health.isTrustedCandidate && (0...2).contains(health.trustedSamples) && canPreferCleanHealth(health)
     }
-    // At the 0.60 startup latency weight, 6 points corresponds to 10 ms
-    // of average startup time when the other score terms are equal.
-    static let cleanTrustedScoreBand=6.0
+    // At the 1.0x startup latency weight, 30 points corresponds to a 30 ms
+    // advantage band for clean <180ms regional cn-* routes when other health terms match.
+    static let cleanTrustedScoreBand=30.0
 
     /// Counts distinct parsed URLs in the already-decoded response and exact
     /// planned representation. Labels, counts, and fixed enums only; no URL,
@@ -945,6 +945,9 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         let normalizedFailedHosts = Set(
             liveFailedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
         let redirectDemotedHosts = MPVVideoRedirectHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+        let slowStartupDemotedHosts = healthSummary == nil
+            ? MPVSlowStartupHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+            : []
         let lookupHealth: (URL) -> PlaybackCDNRouteHealthSummary = { url in
             let host = url.host ?? ""
             if let healthSummary {
@@ -953,43 +956,90 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
         }
 
+        let fastTierThresholdMs = 180
+        let slowTierThresholdMs = MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+
         func rankSlice(_ slice: [URL]) -> [URL] {
             guard slice.count > 1 else { return slice }
-            let entries = slice.enumerated().map { idx, url -> (index: Int, url: URL, tier: Int, score: Double, health:PlaybackCDNRouteHealthSummary) in
+            let entries = slice.enumerated().map { idx, url -> (index: Int, url: URL, tier: Int, score: Double, health: PlaybackCDNRouteHealthSummary, isHistoricalSlow: Bool) in
                 let host = (url.host ?? "").lowercased()
                 let summary = lookupHealth(url)
-                let isObservedSlow = summary.averageStartupMilliseconds.map {
-                    $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
-                } ?? false
+                let effectiveStartupMs = summary.effectiveStartupMilliseconds
+                let isObservedSlow = effectiveStartupMs.map { $0 >= slowTierThresholdMs } ?? false
+                let isHistoricalPersistentlySlow = summary.trustedSamples == 0
+                    && summary.historicalPriorSamples >= 3
+                    && (summary.historicalPriorStartupMilliseconds ?? 0) >= slowTierThresholdMs
+                let isFastCleanCurrent = summary.trustedSamples >= 1
+                    && PlaybackCDNRegionalPreference.canPreferCleanHealth(summary)
+                    && !slowStartupDemotedHosts.contains(host)
+                    && (effectiveStartupMs.map { $0 < fastTierThresholdMs } ?? (summary.goodStartups > 0 && summary.slowStartups == 0))
                 let tier: Int
-                if normalizedFailedHosts.contains(host) || redirectDemotedHosts.contains(host)
-                    || summary.isDegraded || isObservedSlow
+                if normalizedFailedHosts.contains(host)
+                    || redirectDemotedHosts.contains(host)
+                    || slowStartupDemotedHosts.contains(host)
+                    || summary.isDegraded
+                    || isObservedSlow
                 {
-                    tier = 2
-                } else if summary.isTrustedCandidate {
+                    tier = 3
+                } else if isFastCleanCurrent {
                     tier = 0
-                } else {
+                } else if summary.trustedSamples == 0 && !isHistoricalPersistentlySlow {
                     tier = 1
+                } else {
+                    tier = 2
                 }
-                return (idx, url, tier, summary.score.isFinite ? summary.score : .infinity,summary)
+                let effectiveScore: Double
+                if summary.score.isFinite {
+                    effectiveScore = summary.score
+                } else if let priorMs = summary.historicalPriorStartupMilliseconds {
+                    effectiveScore = Double(priorMs) + 10_000.0
+                } else {
+                    effectiveScore = .infinity
+                }
+                return (idx, url, tier, effectiveScore, summary, isHistoricalPersistentlySlow)
             }
-            func sortGroup(_ items: [(index: Int, url: URL, tier: Int, score: Double, health:PlaybackCDNRouteHealthSummary)]) -> [URL] {
+            func sortGroup(_ items: [(index: Int, url: URL, tier: Int, score: Double, health: PlaybackCDNRouteHealthSummary, isHistoricalSlow: Bool)]) -> [URL] {
+                guard let tier = items.first?.tier else { return [] }
                 let sorted: [URL]
-                if items.first?.tier == 1 {
-                    sorted = items.map(\.url)
+                if tier == 1 {
+                    // Unobserved in current generation: sort by 24h same-network weak prior
+                    // (historical fast <180ms > unknown > historical medium 180-249ms).
+                    sorted = items.sorted { lhs, rhs in
+                        func priorBucket(_ summary: PlaybackCDNRouteHealthSummary) -> (Int, Int) {
+                            guard let ms = summary.historicalPriorStartupMilliseconds else { return (1, Int.max) }
+                            if ms < fastTierThresholdMs { return (0, ms) }
+                            return (2, ms)
+                        }
+                        let lb = priorBucket(lhs.health), rb = priorBucket(rhs.health)
+                        if lb != rb { return lb < rb }
+                        return lhs.index < rhs.index
+                    }.map(\.url)
+                } else if tier == 2 {
+                    // Medium-slow current-gen (180-249ms) first, followed by persistently slow 24h priors at Tier 2 tail.
+                    let currentMedium = items.filter { !$0.isHistoricalSlow }
+                    let historicalSlow = items.filter(\.isHistoricalSlow).sorted { lhs, rhs in
+                        let lms = lhs.health.historicalPriorStartupMilliseconds ?? Int.max
+                        let rms = rhs.health.historicalPriorStartupMilliseconds ?? Int.max
+                        return lms == rms ? lhs.index < rhs.index : lms < rms
+                    }
+                    let orderedCurrent = Self.orderTrustedByScoreAndRegion(
+                        currentMedium.map { ($0.index, $0.url, $0.score, $0.health) },
+                        regionalPreference: effectiveRegionalPreference,
+                        allowsRegionalPreference: false)
+                    sorted = orderedCurrent + historicalSlow.map(\.url)
                 } else {
                     sorted = Self.orderTrustedByScoreAndRegion(
                         items.map { ($0.index, $0.url, $0.score, $0.health) },
                         regionalPreference: effectiveRegionalPreference,
-                        allowsRegionalPreference: items.first?.tier == 0)
+                        allowsRegionalPreference: tier == 0)
                 }
-                // Unknown and 1–2 successful, still-untrusted clean observations
-                // share the same regional ordering. Negative evidence never promotes.
-                let preferred:[URL]
-                if items.first?.tier==1 {
-                    let sparse=Set(items.filter{PlaybackCDNRegionalPreference.canPreferSparseHealth($0.health)}.map(\.url))
-                    preferred=effectiveRegionalPreference.preferredCleanOrder(sorted){sparse.contains($0)}
-                } else {preferred=sorted}
+                let preferred: [URL]
+                if tier == 1 {
+                    let sparse = Set(items.filter { PlaybackCDNRegionalPreference.canPreferSparseHealth($0.health) }.map(\.url))
+                    preferred = effectiveRegionalPreference.preferredCleanOrder(sorted) { sparse.contains($0) }
+                } else {
+                    preferred = sorted
+                }
                 return isCellularNetwork
                     ? CellularBiliTrafficCompatibility.prioritizedURLs(preferred, isCellularNetwork: true)
                     : preferred
@@ -997,6 +1047,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             return sortGroup(entries.filter { $0.tier == 0 })
                 + sortGroup(entries.filter { $0.tier == 1 })
                 + sortGroup(entries.filter { $0.tier == 2 })
+                + sortGroup(entries.filter { $0.tier == 3 })
         }
 
         let ordered: [URL]
@@ -1012,11 +1063,12 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 let isHealthy: (URL) -> Bool = { url in
                     let host = (url.host ?? "").lowercased()
                     let summary = lookupHealth(url)
-                    let isObservedSlow = summary.averageStartupMilliseconds.map {
-                        $0 >= MPVStableVideoRangeRelayPolicy.slowStartupPreflightMilliseconds
+                    let isObservedSlow = summary.effectiveStartupMilliseconds.map {
+                        $0 >= slowTierThresholdMs
                     } ?? false
                     return !normalizedFailedHosts.contains(host)
                         && !redirectDemotedHosts.contains(host)
+                        && !slowStartupDemotedHosts.contains(host)
                         && !summary.isDegraded
                         && !isObservedSlow
                 }

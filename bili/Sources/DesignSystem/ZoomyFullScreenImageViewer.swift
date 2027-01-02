@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import ImageIO
+import os
 import Photos
 import PhotosUI
 import SwiftUI
@@ -1431,14 +1432,23 @@ private nonisolated enum ZoomyViewerMediaLoader {
         -> PHLivePhoto?
     {
         await withCheckedContinuation { continuation in
-            var didResume = false
+            let resumeGate = OSAllocatedUnfairLock(initialState: false)
             PHLivePhoto.request(
                 withResourceFileURLs: [imageFileURL, videoFileURL], placeholderImage: placeholderImage,
                 targetSize: .zero, contentMode: .aspectFit
             ) { livePhoto, info in
-                _ = info[PHLivePhotoInfoIsDegradedKey]
-                guard !didResume else { return }
-                didResume = true
+                let isDegraded = (info[PHLivePhotoInfoIsDegradedKey] as? Bool) == true
+                let hasError = info[PHLivePhotoInfoErrorKey] != nil
+                let isCancelled = (info[PHLivePhotoInfoCancelledKey] as? Bool) == true
+                if isDegraded && !hasError && !isCancelled {
+                    return
+                }
+                let shouldResume = resumeGate.withLock { didResume -> Bool in
+                    guard !didResume else { return false }
+                    didResume = true
+                    return true
+                }
+                guard shouldResume else { return }
                 continuation.resume(returning: livePhoto)
             }
         }
@@ -1585,6 +1595,9 @@ private struct ZoomyLiveVideoView: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: ZoomyLiveVideoHostView, context _: Context) { updateUIView(view) }
+    static func dismantleUIView(_ view: ZoomyLiveVideoHostView, coordinator _: ()) {
+        view.stopPlayback()
+    }
     private func updateUIView(_ view: ZoomyLiveVideoHostView) {
         view.isDismissGestureEnabled = isDismissGestureEnabled
         view.onTapExit = onTapExit
@@ -1632,6 +1645,24 @@ private final class ZoomyLiveVideoHostView: UIView, UIGestureRecognizerDelegate 
     deinit {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         player?.pause()
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            player?.pause()
+        } else if player?.rate == 0 {
+            player?.play()
+        }
+    }
+    func stopPlayback() {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        player?.pause()
+        playerLayer.player = nil
+        player = nil
+        currentURL = nil
     }
     func setVideo(url: URL, placeholderImage _: UIImage) {
         guard currentURL != url else {
@@ -1842,6 +1873,9 @@ private final class ZoomyZoomableImageHostView: ZoomyScrollableHostBaseView {
         }
     }
     required init?(coder: NSCoder) { fatalError() }
+    isolated deinit {
+        stopStreamingAnimation()
+    }
     func setImage(_ image: UIImage) {
         let identifier = ObjectIdentifier(image)
         guard currentImageIdentifier != identifier else { return }
@@ -1871,7 +1905,12 @@ private final class ZoomyZoomableImageHostView: ZoomyScrollableHostBaseView {
         isAnimationActive = isActive
         animationTask?.cancel()
         animationTask = nil
-        guard isActive, let decoder = animatedDecoder else { return }
+        guard isActive, let decoder = animatedDecoder else {
+            if let decoder = animatedDecoder {
+                Task { await decoder.releaseSource() }
+            }
+            return
+        }
         animationTask = Task { [weak self] in
             let total = await decoder.frameCount()
             guard total > 1, !Task.isCancelled else { return }
@@ -1893,6 +1932,9 @@ private final class ZoomyZoomableImageHostView: ZoomyScrollableHostBaseView {
         animationTask?.cancel()
         animationTask = nil
         isAnimationActive = false
+        if let decoder = animatedDecoder {
+            Task { await decoder.releaseSource() }
+        }
         animatedDecoder = nil
         animatedFileURL = nil
         animationFrameIndex = 0

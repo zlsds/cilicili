@@ -26,6 +26,11 @@ struct BiliPlayerSurfaceChromeState {
     var seekUndoScope: PlayerSeekUndoScope? = nil
     var onRetryPlayback: (() -> Void)? = nil
     var activeLevelIndicator: PlayerLevelIndicatorState? = nil
+    var showsFirstFrameTimingHUD: Bool = false
+    var firstFrameBadgeText: String? = nil
+    var firstFrameBadgeDotColor: Color? = nil
+    var firstFrameCopyDetailsText: String? = nil
+    var onTapFirstFrameBadge: (() -> Void)? = nil
     fileprivate var showsSeekSnapshot: Bool { seekSnapshot != nil && (isUserSeeking || seekSnapshotOpacity > 0) }
     fileprivate var seekSnapshotDisplayOpacity: Double { isUserSeeking ? 1 : seekSnapshotOpacity }
     fileprivate var showsRotationSnapshot: Bool { rotationSnapshotOpacity > 0 && rotationSnapshot != nil }
@@ -501,6 +506,11 @@ struct BiliPlayerSurfaceOverlayLayer: View {
     var onUnlockSpeedBoost: (() -> Void)? = nil
     var chapterTimeline: VideoChapterTimeline? = nil
     var fullscreenBottomInset: CGFloat = 0
+    var showsFirstFrameTimingHUD: Bool = false
+    var firstFrameBadgeText: String? = nil
+    var firstFrameBadgeDotColor: Color? = nil
+    var firstFrameCopyDetailsText: String? = nil
+    var onTapFirstFrameBadge: (() -> Void)? = nil
     private static let overlayScaleTransition = AnyTransition.opacity.combined(with: .scale(scale: 0.96))
     var body: some View {
         let topAccessoryPadding = max(0, state.contentInsets.top) + (state.presentation == .embedded ? 10 : 16)
@@ -589,6 +599,24 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                 speedBoostModel: speedBoostModel, topAccessoryPadding: topAccessoryPadding,
                 transition: overlayTransition, onUnlockSpeedBoost: onUnlockSpeedBoost
             ).zIndex(8)
+            let effectiveShowsFirstFrameHUD = showsFirstFrameTimingHUD || state.showsFirstFrameTimingHUD
+            let effectiveFirstFrameBadgeText = firstFrameBadgeText ?? state.firstFrameBadgeText
+            if effectiveShowsFirstFrameHUD,
+               let badgeText = effectiveFirstFrameBadgeText,
+               !badgeText.isEmpty,
+               state.errorMessage == nil
+            {
+                PlayerFirstFrameTimingBadgePill(
+                    text: badgeText,
+                    dotColor: firstFrameBadgeDotColor ?? state.firstFrameBadgeDotColor ?? .green,
+                    copyDetailsText: firstFrameCopyDetailsText ?? state.firstFrameCopyDetailsText ?? badgeText,
+                    onTap: onTapFirstFrameBadge ?? state.onTapFirstFrameBadge
+                )
+                .padding(.top, topAccessoryPadding)
+                .padding(.trailing, max(12, state.contentInsets.trailing + 12))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .zIndex(7.8)
+            }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
                 networkUnavailable = currentPlayerNetworkUnavailable()
@@ -656,6 +684,51 @@ private struct PlayerSurfaceErrorOverlayCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ui.player.error")
         .padding(isEmbedded ? 10 : 16)
+    }
+}
+
+/// Lightweight read-only top-right first-frame timing pill (`● 首帧 512ms · mirrorcos`).
+/// Zero timers or periodic redraws once first frame lands; tap opens network diagnostics,
+/// long-press copies the 6-stage startup breakdown.
+private struct PlayerFirstFrameTimingBadgePill: View {
+    let text: String
+    let dotColor: Color
+    let copyDetailsText: String
+    let onTap: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.caption2.weight(.medium).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 22)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color.black.opacity(0.56))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                )
+        )
+        .contentShape(Capsule(style: .continuous))
+        .onTapGesture {
+            onTap?()
+        }
+        .onLongPressGesture(minimumDuration: 0.45) {
+            UIPasteboard.general.string = copyDetailsText
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(text)
+        .accessibilityAddTraits(onTap != nil ? .isButton : [])
+        .accessibilityIdentifier("ui.player.firstFrameTimingHUD")
     }
 }
 

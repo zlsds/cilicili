@@ -389,9 +389,11 @@ private nonisolated final class DanmakuBoundedGlyphCache: @unchecked Sendable {
 
     func setObject(_ value: DanmakuSyncCachedText, forKey key: DanmakuGlyphCacheKey, cost: Int) {
         let clampedCost = max(1, cost)
+        var evictedValues: [DanmakuSyncCachedText] = []
         state.withLock { s in
             if let existing = s.nodesByKey[key] {
                 s.totalCost += clampedCost - existing.cost
+                evictedValues.append(existing.value)
                 existing.value = value
                 existing.cost = clampedCost
                 Self.moveToHead(existing, state: &s)
@@ -404,25 +406,34 @@ private nonisolated final class DanmakuBoundedGlyphCache: @unchecked Sendable {
             while (s.totalCost > totalCostLimit || s.nodesByKey.count > countLimit),
                 let oldest = s.tail, oldest !== s.head
             {
+                evictedValues.append(oldest.value)
                 Self.remove(oldest, state: &s)
             }
         }
+        // Release CGImage buffers outside the unfair lock.
+        evictedValues.removeAll(keepingCapacity: false)
     }
 
     func removeObject(forKey key: DanmakuGlyphCacheKey) {
-        state.withLock { s in
-            guard let node = s.nodesByKey[key] else { return }
+        let removed: DanmakuSyncCachedText? = state.withLock { s in
+            guard let node = s.nodesByKey[key] else { return nil }
+            let value = node.value
             Self.remove(node, state: &s)
+            return value
         }
+        _ = removed
     }
 
     func removeAllObjects() {
-        state.withLock { s in
+        let removedNodes: [Node] = state.withLock { s in
+            let nodes = Array(s.nodesByKey.values)
             s.nodesByKey.removeAll(keepingCapacity: false)
             s.head = nil
             s.tail = nil
             s.totalCost = 0
+            return nodes
         }
+        _ = removedNodes
     }
 
     var currentTotalCost: Int { state.withLock { $0.totalCost } }
@@ -604,7 +615,7 @@ enum DanmakuSharedTextGlyphCache {
         guard !items.isEmpty else { return }
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let viewportWidth = max(scene?.screen.bounds.width ?? 430, 1)
-        let scale = max(scene?.screen.scale ?? 3, 1)
+        let scale = min(max(scene?.screen.scale ?? 3, 1), 2.0)
         let normalized = settings.normalized
         var jobs: [DanmakuPrewarmRawJob] = []
         jobs.reserveCapacity(min(items.count, 32))
@@ -730,6 +741,7 @@ enum DanmakuSharedTextGlyphCache {
     private var sceneBackgroundObserver: NSObjectProtocol?
     private var sceneForegroundObserver: NSObjectProtocol?
     private var sceneDidActivateObserver: NSObjectProtocol?
+    private static let maximumConcurrentPrewarmTasks = 3
     private var activePrewarmTasks: [UUID: Task<Void, Never>] = [:]
     private var inFlightPrewarmKeys: Set<DanmakuGlyphCacheKey> = []
     private let backgroundPrewarmCountLock = OSAllocatedUnfairLock(initialState: 0)
@@ -996,39 +1008,34 @@ enum DanmakuSharedTextGlyphCache {
         return traitScale > 0 ? traitScale : 3
     }
     private var resolvedGlyphRasterScale: CGFloat {
-        let baseScale = resolvedDisplayScale
-        let rate = configuration?.playbackRate ?? 1.0
-        if rate >= 2.0 || PlaybackEnvironment.current.isThermallyElevated {
-            return min(baseScale, 2.0)
-        }
-        return baseScale
+        // Cap danmaku glyph rasterization at 2.0x uniformly so 2.0x playback speed never flips
+        // scaleBucket (@3x -> @2x) and causes a 100% cache miss cliff while cutting RAM/CPU 2.25x.
+        min(resolvedDisplayScale, 2.0)
     }
-    deinit {
-        MainActor.assumeIsolated {
-            if let memoryWarningObserver { NotificationCenter.default.removeObserver(memoryWarningObserver) }
-            memoryWarningObserver = nil
-            if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
-            backgroundObserver = nil
-            if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
-            foregroundObserver = nil
-            if let didBecomeActiveObserver { NotificationCenter.default.removeObserver(didBecomeActiveObserver) }
-            didBecomeActiveObserver = nil
-            if let sceneBackgroundObserver { NotificationCenter.default.removeObserver(sceneBackgroundObserver) }
-            sceneBackgroundObserver = nil
-            if let sceneForegroundObserver { NotificationCenter.default.removeObserver(sceneForegroundObserver) }
-            sceneForegroundObserver = nil
-            if let sceneDidActivateObserver { NotificationCenter.default.removeObserver(sceneDidActivateObserver) }
-            sceneDidActivateObserver = nil
-            cancelEmoteLoads()
-            currentItemObservation?.invalidate()
-            currentItemObservation = nil
-            playerTimeControlObservation?.invalidate()
-            playerTimeControlObservation = nil
-            playerRateObservation?.invalidate()
-            playerRateObservation = nil
-            teardownRendering()
-            maskLoader.reset()
-        }
+    isolated deinit {
+        if let memoryWarningObserver { NotificationCenter.default.removeObserver(memoryWarningObserver) }
+        memoryWarningObserver = nil
+        if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
+        backgroundObserver = nil
+        if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+        foregroundObserver = nil
+        if let didBecomeActiveObserver { NotificationCenter.default.removeObserver(didBecomeActiveObserver) }
+        didBecomeActiveObserver = nil
+        if let sceneBackgroundObserver { NotificationCenter.default.removeObserver(sceneBackgroundObserver) }
+        sceneBackgroundObserver = nil
+        if let sceneForegroundObserver { NotificationCenter.default.removeObserver(sceneForegroundObserver) }
+        sceneForegroundObserver = nil
+        if let sceneDidActivateObserver { NotificationCenter.default.removeObserver(sceneDidActivateObserver) }
+        sceneDidActivateObserver = nil
+        cancelEmoteLoads()
+        currentItemObservation?.invalidate()
+        currentItemObservation = nil
+        playerTimeControlObservation?.invalidate()
+        playerTimeControlObservation = nil
+        playerRateObservation?.invalidate()
+        playerRateObservation = nil
+        teardownRendering()
+        maskLoader.reset()
     }
     func apply(configuration: DanmakuOverlayConfiguration, samplesStandaloneTime: Bool = true) {
         let workStart = DanmakuStabilityInspector.beginMainThreadWorkSample()
@@ -1091,33 +1098,40 @@ enum DanmakuSharedTextGlyphCache {
             itemsChanged = false
         } else {
             lastAppliedItemsRevision = configuration.itemsRevision
-            let mergeResult = Self.mergedByIdTrackingChanges(
-                current: rawSortedItems, incoming: configuration.items,
-                incomingIsSortedUnique: configuration.itemsAreSortedUnique)
-            rawSortedItems = mergeResult.items
-            itemsChanged = mergeResult.didChange
-            if itemsChanged {
-                if nextMergeDuplicates {
-                    if !mergePolicyChanged, mergeResult.appendedTailCount > 0, !sortedItems.isEmpty,
-                        rawSortedItems.count >= mergeResult.appendedTailCount
-                    {
-                        let tailStart = rawSortedItems.count - mergeResult.appendedTailCount
-                        sortedItems = DanmakuDuplicateMerger.mergeAppendingTail(
-                            existingMerged: sortedItems, tail: rawSortedItems[tailStart...])
+            if configuration.items.isEmpty {
+                itemsChanged = !rawSortedItems.isEmpty || !sortedItems.isEmpty
+                rawSortedItems = []
+                sortedItems = []
+                lastPrewarmedHorizon = nil
+            } else {
+                let mergeResult = Self.mergedByIdTrackingChanges(
+                    current: rawSortedItems, incoming: configuration.items,
+                    incomingIsSortedUnique: configuration.itemsAreSortedUnique)
+                rawSortedItems = mergeResult.items
+                itemsChanged = mergeResult.didChange
+                if itemsChanged {
+                    if nextMergeDuplicates {
+                        if !mergePolicyChanged, mergeResult.appendedTailCount > 0, !sortedItems.isEmpty,
+                            rawSortedItems.count >= mergeResult.appendedTailCount
+                        {
+                            let tailStart = rawSortedItems.count - mergeResult.appendedTailCount
+                            sortedItems = DanmakuDuplicateMerger.mergeAppendingTail(
+                                existingMerged: sortedItems, tail: rawSortedItems[tailStart...])
+                        } else {
+                            sortedItems = DanmakuDuplicateMerger.merge(rawSortedItems)
+                        }
                     } else {
-                        sortedItems = DanmakuDuplicateMerger.merge(rawSortedItems)
+                        sortedItems = rawSortedItems
                     }
-                } else {
-                    sortedItems = rawSortedItems
+                    pruneExpiredHistoryIfNeeded(currentTime: resolvedPlaybackTime())
+                    if let firstInserted = mergeResult.firstInsertedTime, let horizon = lastPrewarmedHorizon,
+                        firstInserted <= horizon
+                    {
+                        lastPrewarmedHorizon = nil
+                    }
+                } else if mergePolicyChanged {
+                    sortedItems = nextMergeDuplicates ? DanmakuDuplicateMerger.merge(rawSortedItems) : rawSortedItems
                 }
-                pruneExpiredHistoryIfNeeded(currentTime: resolvedPlaybackTime())
-                if let firstInserted = mergeResult.firstInsertedTime, let horizon = lastPrewarmedHorizon,
-                    firstInserted <= horizon
-                {
-                    lastPrewarmedHorizon = nil
-                }
-            } else if mergePolicyChanged {
-                sortedItems = nextMergeDuplicates ? DanmakuDuplicateMerger.merge(rawSortedItems) : rawSortedItems
             }
         }
         if mergePolicyChanged && !itemsChanged {
@@ -1171,56 +1185,68 @@ enum DanmakuSharedTextGlyphCache {
         updateSmartMaskActivity()
     }
     private func pruneExpiredHistoryIfNeeded(currentTime: Double) {
-        guard rawSortedItems.count > 400, currentTime > 30 else { return }
-        let cutoff = currentTime - 24
-        guard let first = rawSortedItems.first, first.time < cutoff else { return }
-        var low = 0
-        var high = rawSortedItems.count
-        while low < high {
-            let mid = (low + high) / 2
-            if rawSortedItems[mid].time < cutoff { low = mid + 1 } else { high = mid }
-        }
-        let rawDropCount = low
-        guard rawDropCount > 0 else { return }
+        guard !rawSortedItems.isEmpty else { return }
+        let futureCutoff = currentTime + 90
+        let needsPastPrune = rawSortedItems.count > 400 && currentTime > 30
+            && (rawSortedItems.first.map { $0.time < currentTime - 24 } ?? false)
+        let needsFuturePrune = rawSortedItems.last.map { $0.time > futureCutoff } ?? false
+        guard needsPastPrune || needsFuturePrune else { return }
+        let pastCutoff = needsPastPrune ? currentTime - 24 : -.infinity
 
         let activeIDs = Set(activeEntries.map(\.item.id))
-        var preservedRawPrefix: [DanmakuItem] = []
-        for idx in 0..<rawDropCount {
-            let item = rawSortedItems[idx]
-            if activeIDs.contains(item.id) {
-                preservedRawPrefix.append(item)
-            } else {
-                materializedAheadIds.remove(item.id)
-            }
-        }
-        var nextRaw = preservedRawPrefix
-        nextRaw.reserveCapacity(preservedRawPrefix.count + (rawSortedItems.count - rawDropCount))
-        nextRaw.append(contentsOf: rawSortedItems[rawDropCount...])
-        let mergedDiffersFromRaw = sortedItems.count != rawSortedItems.count
-        rawSortedItems = nextRaw
-
-        if mergedDiffersFromRaw {
-            var sLow = 0
-            var sHigh = sortedItems.count
-            while sLow < sHigh {
-                let sMid = (sLow + sHigh) / 2
-                if sortedItems[sMid].time < cutoff { sLow = sMid + 1 } else { sHigh = sMid }
-            }
-            if sLow > 0 {
-                var preservedSortedPrefix: [DanmakuItem] = []
-                for idx in 0..<sLow {
-                    let item = sortedItems[idx]
-                    if activeIDs.contains(item.id) {
-                        preservedSortedPrefix.append(item)
-                    } else {
-                        materializedAheadIds.remove(item.id)
-                    }
+        func pruneArray(_ items: [DanmakuItem], recordEvictions: Bool) -> [DanmakuItem] {
+            var low = 0
+            if needsPastPrune {
+                var hi = items.count
+                while low < hi {
+                    let mid = (low + hi) / 2
+                    if items[mid].time < pastCutoff { low = mid + 1 } else { hi = mid }
                 }
-                var nextSorted = preservedSortedPrefix
-                nextSorted.reserveCapacity(preservedSortedPrefix.count + (sortedItems.count - sLow))
-                nextSorted.append(contentsOf: sortedItems[sLow...])
-                sortedItems = nextSorted
             }
+            var upper = items.count
+            if needsFuturePrune {
+                var lo = low
+                var hi = items.count
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if items[mid].time <= futureCutoff { lo = mid + 1 } else { hi = mid }
+                }
+                upper = lo
+            }
+            guard low > 0 || upper < items.count else { return items }
+            var keptPrefix: [DanmakuItem] = []
+            for idx in 0..<low {
+                let item = items[idx]
+                if activeIDs.contains(item.id) {
+                    keptPrefix.append(item)
+                } else if recordEvictions {
+                    materializedAheadIds.remove(item.id)
+                }
+            }
+            var keptSuffix: [DanmakuItem] = []
+            for idx in upper..<items.count {
+                let item = items[idx]
+                if activeIDs.contains(item.id) {
+                    keptSuffix.append(item)
+                } else if recordEvictions {
+                    materializedAheadIds.remove(item.id)
+                }
+            }
+            var next: [DanmakuItem] = []
+            next.reserveCapacity(keptPrefix.count + max(0, upper - low) + keptSuffix.count)
+            next.append(contentsOf: keptPrefix)
+            if low < upper {
+                next.append(contentsOf: items[low..<upper])
+            }
+            next.append(contentsOf: keptSuffix)
+            return next
+        }
+
+        let mergedDiffersFromRaw = sortedItems.count != rawSortedItems.count
+        let nextRaw = pruneArray(rawSortedItems, recordEvictions: true)
+        rawSortedItems = nextRaw
+        if mergedDiffersFromRaw {
+            sortedItems = pruneArray(sortedItems, recordEvictions: true)
         } else {
             sortedItems = nextRaw
         }
@@ -1500,6 +1526,7 @@ enum DanmakuSharedTextGlyphCache {
             }
             installStandaloneClockLayerIfNeeded()
             syncStandaloneSchedulerActivity()
+            syncSmartMaskConfiguration()
         }
     }
     private func teardownRendering() {
@@ -2025,7 +2052,17 @@ enum DanmakuSharedTextGlyphCache {
         standaloneSchedulerTimer = nil
     }
     private func handleTimeJumpNotification() {
-        handlePlayerMotionStateChanged()
+        guard isRenderingActive, clockMode == .avPlayer, playerClockLayer != nil else { return }
+        let current = resolvedPlayerSnapshot().mediaTime
+        let previousLogical = hasPlayerTimeAnchor
+            ? currentPlayerLogicalTime(at: currentHostTime())
+            : (lastObservedPlaybackTime ?? current)
+        _ = syncPlayerClock(forceReanchor: true)
+        if hasDiscontinuousTimeJump(from: previousLogical, to: current) {
+            resynchronizePresentation(at: current)
+        } else {
+            lastObservedPlaybackTime = current
+        }
     }
     private func hasDiscontinuousTimeJump(from previous: Double, to current: Double) -> Bool {
         current + Self.backwardSeekResyncThreshold < previous || current - previous > Self.seekResyncThreshold
@@ -2122,6 +2159,7 @@ enum DanmakuSharedTextGlyphCache {
         materializedAheadIds.removeAll()
         lastObservedPlaybackTime = now
         recycleAllActiveLayers()
+        pruneExpiredHistoryIfNeeded(currentTime: now)
         if suppressPastGrace {
             cursor = lowerBound(of: now)
         } else {
@@ -2166,6 +2204,16 @@ enum DanmakuSharedTextGlyphCache {
         var index = cursor
         while index < sortedItems.count, sortedItems[index].time <= horizon {
             let item = sortedItems[index]
+            if !item.isSelfSent {
+                let plannedStart = max(0, item.time)
+                if plannedStart < currentTime - Self.lateEntryGrace
+                    || !DanmakuRenderPolicy.supports(item, settings: configuration.settings)
+                {
+                    materializedAheadIds.insert(item.id)
+                    index += 1
+                    continue
+                }
+            }
             if respectSpeculativeBudget,
                 item.time > currentTime + Self.speculativeLookAheadThreshold,
                 speculativePlacementsInPass >= Self.maxSpeculativePlacementsPerTick
@@ -2219,7 +2267,7 @@ enum DanmakuSharedTextGlyphCache {
         }
         if let deferredUrgentPrewarmStartIndex {
             prewarmUrgentImminentItems(
-                startingAt: deferredUrgentPrewarmStartIndex, currentTime: currentTime,
+                startingAt: firstBusyIndex ?? deferredUrgentPrewarmStartIndex, currentTime: currentTime,
                 through: horizon, configuration: configuration)
         } else if busyInPass > 0 {
             prewarmUrgentImminentItems(
@@ -2240,19 +2288,21 @@ enum DanmakuSharedTextGlyphCache {
         didBeginTransaction: inout Bool
     ) -> ItemSchedulingOutcome {
         guard !materializedAheadIds.contains(item.id) else { return .skipped }
+        let plannedStart = max(0, item.time)
+        // Evaluate expiration and filter policy BEFORE checking active capacity so expired or
+        // filtered items return .skipped instead of .busy and never pin `cursor` in the past.
+        guard (item.isSelfSent || DanmakuRenderPolicy.supports(item, settings: configuration.settings))
+                && plannedStart >= currentTime - Self.lateEntryGrace else {
+            materializedAheadIds.insert(item.id)
+            return .skipped
+        }
         guard DanmakuAdmitPolicy.canAdmitNewItem(
-            itemID: item.id, itemStartTime: max(0, item.time), isSelfSent: item.isSelfSent,
+            itemID: item.id, itemStartTime: plannedStart, isSelfSent: item.isSelfSent,
             alreadyVisibleIDs: alreadyVisibleIDs, activeCount: activeEntries.count,
             cap: maximumActiveCount, now: currentTime, isFreshPass: isFreshPass,
             lateGraceSeconds: Self.lateEntryGrace)
         else {
             if item.isSelfSent || activeEntries.count >= maximumActiveCount { return .busy }
-            materializedAheadIds.insert(item.id)
-            return .skipped
-        }
-        let plannedStart = max(0, item.time)
-        guard (item.isSelfSent || DanmakuRenderPolicy.supports(item, settings: configuration.settings))
-                && plannedStart >= currentTime - Self.lateEntryGrace else {
             materializedAheadIds.insert(item.id)
             return .skipped
         }
@@ -2566,9 +2616,11 @@ enum DanmakuSharedTextGlyphCache {
         updateSmartMaskActivity()
     }
     private func recycleLayer(_ layer: DanmakuSyncBulletLayer) {
-        layer.prepareForReuse(detachFromSuperlayer: true)
         if layerPool.count < Self.maximumPooledLayers {
+            layer.prepareForReuse(detachFromSuperlayer: false)
             layerPool.append(layer)
+        } else {
+            layer.prepareForReuse(detachFromSuperlayer: true)
         }
     }
     private func dequeueLayer() -> DanmakuSyncBulletLayer { layerPool.popLast() ?? DanmakuSyncBulletLayer() }
@@ -2642,11 +2694,11 @@ enum DanmakuSharedTextGlyphCache {
         scheduleItems(through: now + Self.schedulingLookAhead, currentTime: now)
         updateSmartMaskActivity()
     }
-    // MARK: - Smart Person Mask (Cloud 15Hz / On-Device Vision 10Hz)
+    // MARK: - Smart Person Mask (Cloud 15Hz)
     private func syncSmartMaskConfiguration() {
-        guard clockMode == .avPlayer, !isSceneInBackground, let configuration, configuration.isEnabled,
+        guard !isSceneInBackground, let configuration, configuration.isEnabled,
             configuration.hasPresentedPlayback, configuration.settings.danmakuKit.enablesSmartMask,
-            configuration.playbackRate < 2.0
+            configuration.playbackRate <= 2.0
         else {
             maskLoader.configure(maskInfo: nil)
             detachSmartMaskLayer()
@@ -2655,10 +2707,10 @@ enum DanmakuSharedTextGlyphCache {
         maskLoader.configure(maskInfo: configuration.danmakuMaskInfo)
     }
     private func isSmartMaskEligible(for configuration: DanmakuOverlayConfiguration) -> Bool {
-        guard clockMode == .avPlayer, !isSceneInBackground, configuration.isEnabled, configuration.hasPresentedPlayback
+        guard !isSceneInBackground, configuration.isEnabled, configuration.hasPresentedPlayback
         else { return false }
         guard configuration.settings.danmakuKit.enablesSmartMask else { return false }
-        guard configuration.playbackRate < 2.0 else { return false }
+        guard configuration.playbackRate <= 2.0 else { return false }
         let environment = PlaybackEnvironment.current
         guard !environment.isThermallyConstrained, !environment.isLowPowerModeEnabled else { return false }
         return configuration.danmakuMaskInfo?.normalizedURL != nil && !maskLoader.hasFailedPermanently
@@ -2921,6 +2973,9 @@ enum DanmakuSharedTextGlyphCache {
     private func resolvedPlaybackTime() -> Double {
         switch clockMode {
         case .avPlayer:
+            if usesNativeAVSynchronizedLayer {
+                return resolvedPlayerSnapshot().mediaTime
+            }
             if hasPlayerTimeAnchor && (playerClockIsPlaying || debugPlayerClockSnapshotProvider != nil) {
                 return currentPlayerLogicalTime(at: currentHostTime())
             }
@@ -3004,6 +3059,7 @@ enum DanmakuSharedTextGlyphCache {
         startingAt startIndex: Int, currentTime: Double, through horizon: Double,
         configuration: DanmakuOverlayConfiguration
     ) {
+        guard activePrewarmTasks.count < Self.maximumConcurrentPrewarmTasks else { return }
         let actionableFloor = lowerBound(of: max(0, currentTime - 0.35))
         var index = max(0, startIndex, actionableFloor)
         guard index < sortedItems.count else { return }
@@ -3065,7 +3121,8 @@ enum DanmakuSharedTextGlyphCache {
     private func prewarmUpcomingTextCache(
         after startHorizon: Double, through endHorizon: Double, currentTime: Double? = nil,
         configuration: DanmakuOverlayConfiguration, maximumActiveCount: Int? = nil) {
-        guard endHorizon > startHorizon, !sortedItems.isEmpty else { return }
+        guard endHorizon > startHorizon, !sortedItems.isEmpty,
+              activePrewarmTasks.count < Self.maximumConcurrentPrewarmTasks else { return }
         let settings = configuration.settings.normalized
         let width = max(viewportWidth, 1)
         let scale = resolvedGlyphRasterScale
@@ -3397,8 +3454,7 @@ enum DanmakuSharedTextGlyphCache {
         let originX = ((horizontalPadding * 0.5) * resolvedScale).rounded() / resolvedScale
         let rawBaselineY = max((clampedSize.height - (ascent + descent)) * 0.5, 0) + descent
         let baselineY = (rawBaselineY * resolvedScale).rounded() / resolvedScale
-        let outerStrokeWidth = min(max(font.pointSize * 0.145, 2.4), 3.4)
-        let innerStrokeWidth = min(max(font.pointSize * 0.08, 1.3), 1.8)
+        let strokeWidth = min(max(font.pointSize * 0.13, 2.2), 3.0)
         var r: CGFloat = 1, g: CGFloat = 1, b: CGFloat = 1
         let usesWhiteHalo: Bool
         if isVIPGradientColorful {
@@ -3412,11 +3468,7 @@ enum DanmakuSharedTextGlyphCache {
         cgContext.setTextDrawingMode(.stroke)
         cgContext.setLineJoin(.round)
         cgContext.setLineCap(.round)
-        cgContext.setLineWidth(outerStrokeWidth)
-        cgContext.setStrokeColor(usesWhiteHalo ? whiteHaloOuterCGColor : blackHaloOuterCGColor)
-        cgContext.textPosition = CGPoint(x: originX, y: baselineY)
-        CTLineDraw(line, cgContext)
-        cgContext.setLineWidth(innerStrokeWidth)
+        cgContext.setLineWidth(strokeWidth)
         cgContext.setStrokeColor(usesWhiteHalo ? whiteHaloInnerCGColor : blackHaloInnerCGColor)
         cgContext.textPosition = CGPoint(x: originX, y: baselineY)
         CTLineDraw(line, cgContext)

@@ -635,7 +635,14 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(PlaybackCDNRouteHealthSample.self,from:JSONEncoder().encode(sample)),sample)
         var baseline=PlaybackCDNRouteHealthModel(),observed=PlaybackCDNRouteHealthModel()
         baseline.record(old,scope:scope,now:now);observed.record(sample,scope:scope,now:now)
-        XCTAssertEqual(baseline.summary(host:host,scope:scope,now:now),observed.summary(host:host,scope:scope,now:now))
+        let baselineSummary=baseline.summary(host:host,scope:scope,now:now)
+        let observedSummary=observed.summary(host:host,scope:scope,now:now)
+        XCTAssertNil(baselineSummary.medianRecentNativeRangeBodyMilliseconds)
+        XCTAssertEqual(observedSummary.medianRecentNativeRangeBodyMilliseconds,187)
+        XCTAssertEqual(observedSummary.ewmaStartupMilliseconds,187)
+        XCTAssertLessThan(observedSummary.score,baselineSummary.score)
+        XCTAssertEqual(observedSummary.trustedSamples,baselineSummary.trustedSamples)
+        XCTAssertEqual(observedSummary.isDegraded,baselineSummary.isDegraded)
         XCTAssertEqual(observed.samplesByKey.values.first?.first?.nativeVideoLegToFirstObservedBodyMilliseconds,187)
         XCTAssertEqual(observed.summary(host:host,scope:scope,now:now).trustedSamples,1)
         XCTAssertEqual(observed.summary(host:host,scope:.init(networkClass:"wifi",networkGeneration:2),now:now).trustedSamples,0)
@@ -2666,19 +2673,19 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL:estgoss1,backupURL:mirrorcos,scope:scope,healthSummary:lookup),
-            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+            MPVStableVideoRangeRelayPolicy.immediateSlowPrimaryHedgeDelayNanoseconds)
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL:mirrorcos,backupURL:mirrorhw,scope:scope,healthSummary:lookup),
-            MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds)
+            MPVStableVideoRangeRelayPolicy.fastStablePrimaryHedgeDelayNanoseconds)
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL:estgoss1,backupURL:estgoss2,scope:scope,healthSummary:lookup),
-            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+            MPVStableVideoRangeRelayPolicy.fastStablePrimaryHedgeDelayNanoseconds)
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL:estgoss1,backupURL:estgoss1,scope:scope,healthSummary:lookup),
-            MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds)
+            MPVStableVideoRangeRelayPolicy.fastStablePrimaryHedgeDelayNanoseconds)
 
         // Route planner demotes degraded 450ms host below both trusted fast host (tier 0) and unproven mirror (tier 1).
         let plan=MPVDeclaredAutoRoutePlan.resolve(
@@ -2715,12 +2722,12 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", protocolFamily: "automatic", networkGeneration: 77)
         let now = Date()
 
-        // Cold primary with distinct-host backup tightens hedge delay to 100ms; slow-known (>=250ms) also 100ms; fast stays 150ms.
+        // Tiered hedge delay: cold cross-vendor = 40ms, slow-known (>=250ms) distinct host = 0ms, moderate (130-179ms) = 80ms.
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL: primary, backupURL: backup1, scope: scope,
                 healthSummary: { host, _ in .empty(host: host) }),
-            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+            MPVStableVideoRangeRelayPolicy.coldOrMediumCrossVendorHedgeDelayNanoseconds)
         var model = PlaybackCDNRouteHealthModel()
         for i in 0..<3 {
             model.record(
@@ -2740,11 +2747,11 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL: primary, backupURL: backup1, scope: scope, healthSummary: lookup),
-            MPVStableVideoRangeRelayPolicy.slowPrimaryHedgeDelayNanoseconds)
+            MPVStableVideoRangeRelayPolicy.immediateSlowPrimaryHedgeDelayNanoseconds)
         XCTAssertEqual(
             MPVStableVideoRangeRelay.startupHedgeDelayNanoseconds(
                 primaryURL: backup1, backupURL: backup2, scope: scope, healthSummary: lookup),
-            MPVOpenRangeHedgeGate.defaultHedgeDelayNanoseconds)
+            MPVStableVideoRangeRelayPolicy.moderatePrimaryHedgeDelayNanoseconds)
 
         // nextSequentialBackupURL skips already-attempted hedged backup URL and prefers unattempted distinct host.
         XCTAssertNil(MPVStableVideoRangeRelay.nextSequentialBackupURL(
@@ -2902,7 +2909,7 @@ final class HLSPlaybackTransferSchedulerTests: XCTestCase {
         let pass1Attempts = getObservations.filter { $0.ifRange == e1 }
         let pass2Attempts = getObservations.filter { $0.ifRange == nil }
         XCTAssertEqual(pass1Attempts.count, 1, "Pass 1 must abort immediately after active primary ETag mismatch")
-        XCTAssertEqual(pass1Attempts.first?.url, cdnB)
+        XCTAssertEqual(pass1Attempts.first?.url, cdnC)
         XCTAssertEqual(pass2Attempts.count, 1, "Pass 2 must reanchor in one request without probing remaining Pass 1 candidates")
         XCTAssertEqual(pass2Attempts.first?.url, cdnA)
 
