@@ -1750,6 +1750,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case playbackRestart(UInt64)
     case endFileEOF
     case endFileError(code: Int32, message: String, videoReceipt: MPVDirectVideoOpenReceipt?)
+    case endFileUnexpected(reasonCode: UInt32, errorCode: Int32)
     case referenceNativeQueueIssued(UUID)
     case referenceNativeQueueRetired(UUID)
     case loadCommandResult(code: Int32, message: String, submittedAt: CFTimeInterval)
@@ -2149,8 +2150,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
             // Keep pitch preservation enabled; mount scaletempo2 lazily only when playback rate != 1.0x
             // to avoid extra audio-filter startup buffering on default 1.0x opens.
-            // Use 100ms ao_audiounit buffer on local/wired routes to trim unpause clock-start latency,
-            // retaining 200ms on wireless (AirPlay/Bluetooth/CarAudio) routes to avoid underruns.
+            // Retain the proven 200ms ao_audiounit buffer across local and wireless routes to avoid
+            // Dolby Vision / high-bitrate AudioUnit underruns.
             let initialAudioBuffer = MPVPlayerRenderingEngine.resolvedAudioBufferOption()
             Self.setOptionString(handle, "audio-pitch-correction", "yes")
             Self.setOptionString(handle, "audio-buffer", initialAudioBuffer)
@@ -2514,6 +2515,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard submittedURLs.compactMap(URL.init(string:)).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
                     request.backupProbeLease?.dispose()
                     self.cancelAudioRecovery(handle)
+                    self.playlistLoadEpoch = MPVPlaylistLoadEpochState()
                     _=Self.runCommand(handle,["stop"])
                     self.eventHandler(request.generation,[.loadCommandResult(code:-1,message:MPVLoadRequest.mediaPolicyExcludedMessage,submittedAt:CACurrentMediaTime())])
                     return
@@ -2974,23 +2976,28 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 Self.setPropertyString(handle, "video-crop", cropOption)
                 if refreshPausedFrame {
-                    if self.pacing != nil { self.pacingBoundary(.seek, handle) }
-                    if self.audioStartup.experimentalRelayCommandID != nil, self.acceptedMobileLocalAudioOwner == nil {
-                        return
-                    }
-                    if let local = self.mobileLocalAudio, self.acceptedMobileLocalAudioOwner == local.owner {
-                        self.acceptedMobileLocalAudioSeekEpoch &+= 1
-                        if !local.relay.advanceExperimentalAudioSeek(for: local.owner, to: self.acceptedMobileLocalAudioSeekEpoch) {
-                            let target = Self.doubleProperty(handle, MPVObservedProperty.timePos.name) ?? 0
-                            let event = self.retireAcceptedLocalAudioSeek(handle, target: target,
-                                rawURL: local.raw.absoluteString, isRefreshPausedFrame: true)
-                            self.eventHandler(self.currentGeneration, [event])
-                            return
-                        }
-                    }
-                    _ = Self.runCommand(handle, ["seek", "0", "relative+exact"])
+                    self.refreshPausedFrameSafelyLocked(handle)
                 }
             }
+        }
+
+        func refreshPausedFrameIfNeeded() {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                self.refreshPausedFrameSafelyLocked(handle)
+            }
+        }
+
+        private func refreshPausedFrameSafelyLocked(_ handle: OpaquePointer) {
+            guard self.fileLoadedGeneration == self.currentGeneration else { return }
+            let isPaused = Self.flagProperty(handle, "pause") == true
+            guard MPVPlayerRenderingEngine.canRunPausedFrameRedrawSeek(
+                isMPVPaused: isPaused,
+                hasAcceptedLocalAudio: self.acceptedMobileLocalAudioOwner != nil,
+                hasPendingExperimentalAudioAttach: self.audioStartup.experimentalRelayCommandID != nil
+            ) else { return }
+            if self.pacing != nil { self.pacingBoundary(.seek, handle) }
+            _ = Self.runCommand(handle, ["seek", "0", "relative+exact"])
         }
 
         private static let configureMoltenVKEnvOnce: Void = {
@@ -3655,7 +3662,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.referenceRetainedEligible=false
                 if let parked=self.referenceRetainedOffer {
                     self.referenceRetainedOffer=nil
-                    if let handle=self.mpv,Self.stringProperty(handle,"path")==parked.path {_=Self.runCommand(handle,["stop"])}
+                    if let handle=self.mpv,Self.stringProperty(handle,"path")==parked.path {
+                        self.playlistLoadEpoch = MPVPlaylistLoadEpochState()
+                        _=Self.runCommand(handle,["stop"])
+                    }
                 }
             }
         }
@@ -3808,6 +3818,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     // Only the bounded parked owner is retired. A newer load or
                     // reattached owner has a different token and is untouched.
                     if let handle=self.mpv,Self.stringProperty(handle,"path")==retainedOffer.path {
+                        self.playlistLoadEpoch = MPVPlaylistLoadEpochState()
                         _=Self.runCommand(handle,["stop"])
                     }
                 }
@@ -4307,6 +4318,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         primary: nil, deferred: nil, fallback: [], receipt: nil, exhausted: true, now: .now())
                     self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                     self.exhaustedAudioRecovery = true
+                    self.playlistLoadEpoch = MPVPlaylistLoadEpochState()
                     _ = Self.runCommand(handle, ["stop"])
                     self.eventHandler(generation, [.loadCommandResult(code: -1, message: MPVLoadRequest.mediaPolicyExcludedMessage, submittedAt: CACurrentMediaTime())])
                     return
@@ -4375,6 +4387,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     primary: nil, deferred: nil, fallback: [], receipt: nil, exhausted: true, now: .now())
                 self.cancelAudioRecovery(handle, discardAcceptedLocalAudio: true)
                 self.exhaustedAudioRecovery = true
+                self.playlistLoadEpoch = MPVPlaylistLoadEpochState()
                 _ = Self.runCommand(handle, ["stop"])
                 onStopped?(referencePermit?.wasIssued ?? false)
             }
@@ -4747,7 +4760,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if playlistLoadEpoch.expectedEntryID == entryID { directVideoOnlyOpenCandidate = nil }
                     // Cache ownership is stricter than terminal delivery. The current open may
                     // fail before START_FILE or without a readable single-entry playlist.
-                    if playlistLoadEpoch.handleEndFile(playlistEntryID: entryID) {
+                    let endedCurrentEntry = playlistLoadEpoch.handleEndFile(playlistEntryID: entryID)
+                    if endedCurrentEntry {
                         cancelStartupTapRecheckLocked()
                         nativeStartupTap.clear()
                         referenceRetainedOffer=nil;referenceRetainedEligible=false
@@ -4764,7 +4778,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         case MPV_END_FILE_REASON_ERROR:
                             batch.append(.endFileError(code: endFile.error, message: Self.errorString(endFile.error), videoReceipt: videoReceipt))
                         default:
-                            break
+                            if endedCurrentEntry {
+                                batch.append(.endFileUnexpected(reasonCode: endFile.reason.rawValue, errorCode: endFile.error))
+                            }
                         }
                     }
                 case MPV_EVENT_AUDIO_RECONFIG:
@@ -5554,9 +5570,28 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
 @MainActor final class MPVPlayerRenderingEngine: PlayerRenderingEngine {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
-    nonisolated static let audioBufferOption = "0.10"
+    nonisolated static let audioBufferOption = "0.2"
     nonisolated static let wirelessAudioBufferOption = "0.2"
     nonisolated static let initialTargetColorspaceHintOption = "yes"
+
+    nonisolated static func canRunPausedFrameRedrawSeek(
+        isMPVPaused: Bool,
+        hasAcceptedLocalAudio: Bool,
+        hasPendingExperimentalAudioAttach: Bool
+    ) -> Bool {
+        isMPVPaused && !hasAcceptedLocalAudio && !hasPendingExperimentalAudioAttach
+    }
+
+    nonisolated static func endFileReasonLabel(_ rawValue: UInt32) -> String {
+        switch rawValue {
+        case 0: return "eof"
+        case 2: return "stop"
+        case 3: return "quit"
+        case 4: return "error"
+        case 5: return "redirect"
+        default: return "unknown"
+        }
+    }
 
     nonisolated static func audioBufferOption(for portTypes: [AVAudioSession.Port]) -> String {
         let usesWirelessOutput = portTypes.contains { port in
@@ -5995,10 +6030,27 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     private var isLiveScrubInFlight = false
     private var pendingLiveScrubTarget: TimeInterval?
 
+    #if DEBUG
+        var debugSimulatedClosedVideoRangeRelay = false
+    #endif
+
     // MARK: - PlayerRenderingEngine Properties
 
     var hasMedia: Bool { !isStopped && hasLoadedOrLoadingMedia }
-    var needsMediaRecovery: Bool { !isStopped && (hasFailedCurrentMedia || videoRangeRelay?.isClosed == true) }
+    var hasClosedLocalVideoRangeRelayWithoutFailure: Bool {
+        guard !isStopped, !hasFailedCurrentMedia, lastPlaybackFailureReason == nil else { return false }
+        #if DEBUG
+            if debugSimulatedClosedVideoRangeRelay { return true }
+        #endif
+        return videoRangeRelay?.isClosed == true
+    }
+    var needsMediaRecovery: Bool {
+        guard !isStopped else { return false }
+        #if DEBUG
+            if debugSimulatedClosedVideoRangeRelay { return true }
+        #endif
+        return hasFailedCurrentMedia || videoRangeRelay?.isClosed == true
+    }
     var canRetainPausedMediaAcrossAppBackground: Bool { true }
     var playbackErrorMessage: String? { lastErrorMessage }
     var lastFailureReason: HLSBridgeFailureReason? { lastPlaybackFailureReason }
@@ -6069,6 +6121,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
             case fileLoaded
             case playbackRestart(UInt64)
             case endFileEOF
+            case endFileUnexpected(reasonCode: UInt32, errorCode: Int32)
             case pause(Bool)
             case pausedForCache(Bool)
             case eofReached(Bool)
@@ -6081,6 +6134,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 case .fileLoaded: .fileLoaded
                 case let .playbackRestart(epoch): .playbackRestart(epoch)
                 case .endFileEOF: .endFileEOF
+                case let .endFileUnexpected(reasonCode, errorCode): .endFileUnexpected(reasonCode: reasonCode, errorCode: errorCode)
                 case let .pause(paused): .pause(paused)
                 case let .pausedForCache(buffering): .pausedForCache(buffering)
                 case let .eofReached(reached): .eofReached(reached)
@@ -6090,6 +6144,14 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                     .acceptedLocalAudioSeekRetired(target: target, rawURL: rawURL, isRefreshPausedFrame: isRefreshPausedFrame)
                 }
             }
+        }
+
+        func debugSimulateAppBackgroundVideoSuspend() {
+            handleAppDidEnterBackground()
+        }
+
+        func debugSimulateAppForegroundBecomeActive() {
+            handleAppDidBecomeActive()
         }
 
         #if canImport(Libmpv)
@@ -8704,17 +8766,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     func restoreVideoSurfaceAfterBackgroundPlayback() {
-        guard isVideoSurfaceSuspendedForBackgroundPlayback else { return }
-        isVideoSurfaceSuspendedForBackgroundPlayback = false
-        #if canImport(Libmpv)
-            if !isStopped, source?.playbackContentMode != .audioOnly {
-                runtime?.setVideoTrackMode("auto")
-            }
-        #endif
-        refreshSurfaceLayout()
-        pendingSurfaceResizeReconfig = true
-        flushPendingSurfaceResizeReconfigIfNeeded()
-        updatePresentationActivity()
+        restoreSuspendedVideoSurfaceIfNeeded(requiresNotStopped: false)
     }
 
     // MARK: - Seeking & Buffering
@@ -9309,6 +9361,52 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
                 shouldUpdatePresentationActivity = true
                 publishPlaybackState(.ended)
 
+            case let .endFileUnexpected(reasonCode, errorCode):
+                guard !isStopped, !hasFailedCurrentMedia else { continue }
+                let reasonLabel = Self.endFileReasonLabel(reasonCode)
+                let diagMessage = "mpvEndFileUnexpected reason=\(reasonLabel)(\(reasonCode)) error=\(errorCode) hadFileLoaded=\(hasFileLoaded ? 1 : 0) hadFirstFrame=\(didReportFirstFrame ? 1 : 0) gen=\(generation)"
+                if let source {
+                    PlayerMetricsLog.record(
+                        .manifestStage,
+                        metricsID: source.metricsID,
+                        title: source.title,
+                        message: diagMessage)
+                    PlayerMetricsLog.recordReleaseTerminalDiagnostic(
+                        event: "mpvEndFileUnexpected",
+                        metricsID: source.metricsID,
+                        message: diagMessage)
+                }
+                recordTapAttemptFailure(reason: "endFileUnexpected(\(reasonLabel))")
+                hasFileLoaded = false
+                hasFailedCurrentMedia = true
+                isWaitingForExternalAudio = false
+                isWaitingForInitialExternalAudioOpen = false
+                externalAudioWaitDeadline = nil
+                disposeActiveBackupProbeLease()
+                wantsPlayback = false
+                isMPVPaused = true
+                immediateUnpauseInFlight = nil
+                cancelPresentationWindow()
+                let reason = HLSBridgeFailureReason(
+                    layer: .local,
+                    category: .unknown,
+                    statusCode: nil,
+                    urlHost: nil,
+                    rangeDescription: nil,
+                    underlyingDescription: "mpvEndFileUnexpected(\(reasonLabel),\(errorCode))")
+                lastPlaybackFailureReason = reason
+                lastErrorMessage = reason.playbackMessage
+                emitAndClearStartupMilestones(
+                    outcome: .failed,
+                    at: CACurrentMediaTime(),
+                    sawPlaybackRestart: hasObservedPlaybackRestart,
+                    failureType: "endFileUnexpected(\(reasonLabel),\(errorCode))",
+                    recoveryAction: "none")
+                Self.logger.error("mpv unexpected end_file reason=\(reasonLabel, privacy: .public) code=\(errorCode, privacy: .public) gen=\(generation, privacy: .public)")
+                shouldUpdatePresentationActivity = true
+                publishPlaybackState(.failed(reason.playbackMessage))
+                onPlaybackIntentChange?(false)
+
             case let .referenceNativeQueueIssued(id):
                 if let permit=queuedReferenceNativePermit,permit.id==id,permit.generation==generation {
                     referencePlaybackContext?.markNativeQueueIssued(permit)
@@ -9576,7 +9674,8 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #endif
     }
 
-    private func handleMetalDrawableSizeChanged(_ size: CGSize) {
+    @discardableResult
+    private func handleMetalDrawableSizeChanged(_ size: CGSize) -> Bool {
         if referenceAudioAdmission?.token.permitsConsumption == true {
             if !MPVSurfaceResizePolicy.isValidDrawableSize(size) { retireReferenceAudioAdmission() }
         } else if MPVSurfaceResizePolicy.isValidDrawableSize(size) {
@@ -9584,7 +9683,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         }
         guard MPVSurfaceResizePolicy.needsDrawableReconfig(
             size, since: lastReconfiguredDrawableSize, pending: pendingSurfaceResizeReconfig)
-        else { return }
+        else { return false }
 
         guard hasFileLoaded,
               !isVideoSurfaceSuspendedForBackgroundPlayback,
@@ -9594,7 +9693,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
               !isStopped
         else {
             pendingSurfaceResizeReconfig = true
-            return
+            return false
         }
 
         lastReconfiguredDrawableSize = size
@@ -9602,7 +9701,7 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         guard Self.surfaceResizeNeedsLegacyCrop(
             nativeResizeEvents: Self.hasMoltenVKNativeResizeEvents,
             canRenderOnPlaybackFrame: wantsPlayback && !isMPVPaused && !isPausedForCache && !isCoreIdle
-        ) else { return }
+        ) else { return false }
         usesAlternateResizeCrop.toggle()
         let crop = Self.surfaceResizeCropOption(
             videoWidth: cachedVideoWidth,
@@ -9611,26 +9710,28 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #if canImport(Libmpv)
             runtime?.triggerSurfaceResizeReconfig(
                 cropOption: crop,
-                refreshPausedFrame: isMPVPaused && !wantsPlayback)
+                refreshPausedFrame: isMPVPaused || !wantsPlayback)
         #else
             _ = crop
         #endif
+        return true
     }
 
-    private func flushPendingSurfaceResizeReconfigIfNeeded() {
+    @discardableResult
+    private func flushPendingSurfaceResizeReconfigIfNeeded() -> Bool {
         guard hasFileLoaded,
               !isVideoSurfaceSuspendedForBackgroundPlayback,
               source?.playbackContentMode != .audioOnly,
               cachedVideoWidth > 2,
               cachedVideoHeight > 2,
               !isStopped
-        else { return }
+        else { return false }
 
         let currentSize = hostView.currentDrawablePixelSize
         guard MPVSurfaceResizePolicy.needsDrawableReconfig(
             currentSize, since: lastReconfiguredDrawableSize, pending: pendingSurfaceResizeReconfig)
-        else { return }
-        handleMetalDrawableSizeChanged(currentSize)
+        else { return false }
+        return handleMetalDrawableSizeChanged(currentSize)
     }
 
     func applyObservedVideoSigPeak(_ sigPeak: Double) {
@@ -9710,8 +9811,17 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
     }
 
     private func handleAppDidBecomeActive() {
-        guard !isStopped, isVideoSurfaceSuspendedForBackgroundPlayback else { return }
+        restoreSuspendedVideoSurfaceIfNeeded(requiresNotStopped: true)
+    }
+
+    private func restoreSuspendedVideoSurfaceIfNeeded(requiresNotStopped: Bool) {
+        guard isVideoSurfaceSuspendedForBackgroundPlayback else { return }
+        if requiresNotStopped, isStopped { return }
         isVideoSurfaceSuspendedForBackgroundPlayback = false
+        guard !isStopped else {
+            updatePresentationActivity()
+            return
+        }
         #if canImport(Libmpv)
             if source?.playbackContentMode != .audioOnly {
                 runtime?.setVideoTrackMode("auto")
@@ -9719,7 +9829,16 @@ nonisolated struct MPVMobileVideoStartupAuthorizationSeed:Sendable {
         #endif
         refreshSurfaceLayout()
         pendingSurfaceResizeReconfig = true
-        flushPendingSurfaceResizeReconfigIfNeeded()
+        let didTriggerResizeReconfig = flushPendingSurfaceResizeReconfigIfNeeded()
+        #if canImport(Libmpv)
+            if !didTriggerResizeReconfig,
+               hasFileLoaded,
+               source?.playbackContentMode != .audioOnly,
+               isMPVPaused || !wantsPlayback
+            {
+                runtime?.refreshPausedFrameIfNeeded()
+            }
+        #endif
         updatePresentationActivity()
     }
 

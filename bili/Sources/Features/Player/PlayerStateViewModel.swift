@@ -1472,6 +1472,23 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
         }
     }
+    static let presentedPlaybackStallPlayingGraceSeconds: TimeInterval = 0.8
+    @ObservationIgnored private var presentedPlaybackNotPlayingSince: CFTimeInterval?
+    #if DEBUG
+        var debugPresentedPlaybackStallClockOverride: (() -> CFTimeInterval)?
+        var debugHasPausedAppBackgroundSurfaceRecoveryWatchdog: Bool { appBackgroundResumeRecoveryTask != nil }
+        func debugRefreshPlaybackState() { refreshPlaybackState() }
+        func debugHandleAudioMediaServicesResetForTests() { handleAudioMediaServicesReset() }
+        func debugTriggerRebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: Bool = false) {
+            rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: allowsDetachedSurface)
+        }
+    #endif
+    private func currentMonotonicTimeForStallGrace() -> CFTimeInterval {
+        #if DEBUG
+            if let override = debugPresentedPlaybackStallClockOverride { return override() }
+        #endif
+        return CACurrentMediaTime()
+    }
     @ObservationIgnored private var deferredBufferingIndicatorTask: Task<Void, Never>?
     @ObservationIgnored private var playbackRecoveryWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var preFileLoadWaitStartedAt: CFTimeInterval?
@@ -2071,15 +2088,31 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     private func handleAudioMediaServicesReset() {
-        guard playbackContentMode == .audioOnly, !isTerminated else { return }
+        guard !isTerminated else { return }
         let shouldResume =
             wantsAutoplay || isPlaying || playbackSnapshot().isPlaying || audioInterruptionState.shouldResume
+        let isActivePlayer = ActivePlaybackCoordinator.shared.isActive(self)
+        PlayerMetricsLog.recordReleaseTerminalDiagnostic(
+            event: "audioMediaServicesReset",
+            metricsID: metricsID,
+            message: "mode=\(playbackContentMode == .audioOnly ? "audioOnly" : "video") active=\(isActivePlayer ? 1 : 0) shouldResume=\(shouldResume ? 1 : 0) hasMedia=\(engine.hasMedia ? 1 : 0)")
+        if playbackContentMode == .audioOnly {
+            audioInterruptionIntent.cancel()
+            audioInterruptionState.reset()
+            wantsAutoplay = shouldResume
+            reactivateAudioSessionForListenPlayback()
+            recordAudioSessionEvent("mediaServices=reset resume=\(shouldResume)")
+            rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: true)
+            return
+        }
+        guard isActivePlayer, shouldResume, engine.hasMedia else { return }
         audioInterruptionIntent.cancel()
         audioInterruptionState.reset()
-        wantsAutoplay = shouldResume
-        reactivateAudioSessionForListenPlayback()
-        recordAudioSessionEvent("mediaServices=reset resume=\(shouldResume)")
-        rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: true)
+        wantsAutoplay = true
+        PlayerMetricsLog.record(
+            .playbackRecovery, metricsID: metricsID, title: title,
+            message: "stage=mediaServicesResetRecovery mode=video resume=1")
+        rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: allowsPlaybackRecoveryWithDetachedSurface)
     }
     private func reactivateAudioSessionForListenPlayback() {
         PlaybackAudioSession.shared.activate(force: true, when: { [weak self] in
@@ -3520,7 +3553,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         let retained = currentRetainedPausedNativeBackground
         if retained == nil { retainedPausedNativeForBackground = nil }
-        if continuesPlaybackInBackground || hadPendingStandbyPiPGrace || retained?.surfaceRestored == false {
+        let needsForegroundSurfaceRestore = continuesPlaybackInBackground
+            || hadPendingStandbyPiPGrace
+            || retained?.surfaceRestored == false
+            || engine.isVideoSurfaceSuspendedForBackgroundPlayback
+        if needsForegroundSurfaceRestore {
             engine.restoreVideoSurfaceAfterBackgroundPlayback()
             if surfaceView != nil { refreshSurfaceLayout() }
             if currentRetainedPausedNativeBackground != nil {
@@ -3559,6 +3596,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
             rebuildMediaAfterPlaybackInterruption()
             return true
         }
+        if engine.isVideoSurfaceSuspendedForBackgroundPlayback {
+            engine.restoreVideoSurfaceAfterBackgroundPlayback()
+        }
         let didRefreshVideoOutput = engine.refreshVideoOutputForPlaybackRecovery()
         let restoredTime = engine.seek(toTime: restoreTime) ?? restoreTime
         let didWarmPausedPlayback = engine.warmPausedPlaybackForRecovery()
@@ -3580,6 +3620,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             updatePlaybackTime(rebuiltTime, force: true, countsAsNaturalPlayback: false)
             _ = engine.warmPausedPlaybackForRecovery()
             refreshSurfaceLayout()
+            schedulePausedAppBackgroundSurfaceRecoveryWatchdog(at: rebuiltTime)
             PlayerMetricsLog.record(.playbackRecovery, metricsID: metricsID, title: title, message:
                     "stage=foregroundPausedPlayerItem status=fallback bridge=reused target=\(String(format: "%.2fs", rebuiltTime))"
             )
@@ -3930,6 +3971,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
             guard !self.isStoppedAppBackgroundSurfaceRecoveryReadyForReveal() else { return }
             PlayerMetricsLog.record(.playbackRecovery, metricsID: self.metricsID, title: self.title, message:
                     "stage=foregroundPausedMediaRebuild status=started reason=surface-stalled-black target=\(String(format: "%.2fs", restoreTime))")
+            PlayerMetricsLog.recordReleaseTerminalDiagnostic(
+                event: "foregroundSurfaceWatchdog",
+                metricsID: self.metricsID,
+                message: "stage=foregroundPausedMediaRebuild reason=surface-stalled-black target=\(String(format: "%.2fs", restoreTime))")
             self.rebuildMediaAfterPlaybackInterruption()
         }
     }
@@ -4351,12 +4396,22 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             return
         }
+        let mpvEngineForRecovery = engine as? MPVPlayerRenderingEngine
+        let isClosedLocalVideoRangeRelay = mpvEngineForRecovery?.hasClosedLocalVideoRangeRelayWithoutFailure == true
+        if isClosedLocalVideoRangeRelay {
+            PlayerMetricsLog.recordReleaseTerminalDiagnostic(
+                event: "videoRangeRelayClosedRecovery",
+                metricsID: metricsID,
+                message: "stage=rebuildMediaAfterPlaybackInterruption reason=videoRangeRelayClosed referenceContext=\(referencePlaybackContext != nil ? 1 : 0)")
+        }
         if let context=referencePlaybackContext,!explicitReferenceRetry,engine.needsMediaRecovery {
-            // MPV needsMediaRecovery means an actual failed native media owner.
-            // AV also reports a dead local HLS listener; that is an OS/bridge
-            // lifecycle rebuild, not a remote/native terminal failure. Never
-            // duplicate the common owner transaction for an actual failed item.
-            let actualTerminal=engine is MPVPlayerRenderingEngine || (engine as? AVPlayerHLSBridgeEngine)?.hasCurrentReferenceFailedNativeItem==true
+            // MPV needsMediaRecovery means either an actual failed native media owner
+            // (`hasFailedCurrentMedia` / `lastFailureReason != nil`) or a closed local
+            // loopback `videoRangeRelay` (OS/bridge lifecycle rebuild, like AV's dead
+            // local HLS listener). Never swallow a closed local relay with a silent
+            // return, and never duplicate the common owner transaction for an actual failed item.
+            let actualTerminal = (mpvEngineForRecovery != nil && !isClosedLocalVideoRangeRelay)
+                || (engine as? AVPlayerHLSBridgeEngine)?.hasCurrentReferenceFailedNativeItem == true
             if actualTerminal {
                 if referenceNativeRecoveryTask != nil || recoverReferencePlaybackFailure(reason:engine.lastFailureReason,preservedIntent:wantsAutoplay || isPlaying){return}
                 // A native terminal callback can be queued behind this UI
@@ -4364,15 +4419,26 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 // publish terminal here; otherwise leave the prior intent for
                 // the real callback to consume, not an invented paused intent.
                 let hasTerminalWitness:Bool
-                if let mpv=engine as? MPVPlayerRenderingEngine {
+                if let mpv=mpvEngineForRecovery {
                     hasTerminalWitness=context.ownsNativeSubmission(ownerID:referencePlaybackOwnerID,attempt:mpv.referenceNativeAttempt)
                 }else{hasTerminalWitness=(engine as? AVPlayerHLSBridgeEngine)?.currentReferenceTerminalItem != nil}
                 if hasTerminalWitness,ActivePlaybackCoordinator.shared.isActive(self),let reason=engine.lastFailureReason,errorMessage==nil {
                     recordPlaybackFailure(message:reason.playbackMessage,reason:reason)
                     wantsAutoplay=false;isPlaying=false;isPreparing=false;isBuffering=false
                     playbackPhase = .failed(errorMessage)
+                    return
                 }
-                return // pending exact callback retains its original playback intent
+                if mpvEngineForRecovery != nil, engine.lastFailureReason == nil, ActivePlaybackCoordinator.shared.isActive(self) {
+                    // `hasFailedCurrentMedia == true` without a classified `lastFailureReason`
+                    // (e.g. deferred paused local-audio retirement) has no pending remote
+                    // terminal callback to consume — fall through to genuine media rebuild.
+                    PlayerMetricsLog.recordReleaseTerminalDiagnostic(
+                        event: "mpvNeedsRecoveryWithoutFailureReason",
+                        metricsID: metricsID,
+                        message: "stage=rebuildMediaAfterPlaybackInterruption reason=needsMediaRecoveryNoFailureReason referenceContext=1")
+                } else {
+                    return // pending exact callback retains its original playback intent
+                }
             }
         }
         // Terminal exact-track exhaustion is owned by the bounded PlayURL recovery,
@@ -5032,6 +5098,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         cancelAppBackgroundResumeRecovery()
         cancelScrubSeekTasks(resetUserSeeking: true)
+        presentedPlaybackNotPlayingSince = nil
         wantsAutoplay = false
         cancelActivePlaybackTracking()
         if let token = streamSource.resumeMeasurement {
@@ -5234,6 +5301,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         isStopping = true
         isTerminated = true
+        presentedPlaybackNotPlayingSince = nil
         cancelReferenceNativeRecovery()
         // A deliberate handoff moves the presentation lease before old-player
         // stop. Only the VM still owning that exact lease can retire it.
@@ -7145,7 +7213,23 @@ enum PlayerScrubInteractionSource: String, Sendable {
             engine.setPlaybackRate(playbackRate.rawValue)
             if !hasPresentedPlayback, !isBuffering { isBuffering = true }
         }
-        let shouldDisplayPlaying = snapshot.isPlaying || (wantsAutoplay && engine.hasMedia && errorMessage == nil)
+        let isPresentedPlaybackStalled: Bool
+        if hasPresentedPlayback, wantsAutoplay, engine.hasMedia, !snapshot.isPlaying, !isUserSeeking, errorMessage == nil {
+            let now = currentMonotonicTimeForStallGrace()
+            let stalledSince = presentedPlaybackNotPlayingSince ?? now
+            if presentedPlaybackNotPlayingSince == nil {
+                presentedPlaybackNotPlayingSince = stalledSince
+            }
+            isPresentedPlaybackStalled = (now - stalledSince) >= Self.presentedPlaybackStallPlayingGraceSeconds
+            if isPresentedPlaybackStalled, !isBuffering {
+                isBuffering = true
+            }
+        } else {
+            presentedPlaybackNotPlayingSince = nil
+            isPresentedPlaybackStalled = false
+        }
+        let shouldDisplayPlaying = snapshot.isPlaying
+            || (wantsAutoplay && engine.hasMedia && errorMessage == nil && !isPresentedPlaybackStalled)
         if isPlaying != shouldDisplayPlaying { isPlaying = shouldDisplayPlaying }
         if !clearUserSeekOverlayAfterPlaybackStartsIfNeeded(snapshot: snapshot) {
             let enteredSeeking = playbackPhase != .seeking

@@ -890,13 +890,15 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                 return self.liveCDNProbe.isCurrent(token,context:context)
             }
             guard !Task.isCancelled,authorized() else{return}
-            let session=SharedPlaybackTransport.makePlaybackCDNProbeSession(speedTest:true)
-            defer{session.invalidateAndCancel()}
+            let sessionLease=SharedProbeURLSessionLease(
+                session:SharedPlaybackTransport.makePlaybackCDNProbeSession(speedTest:true))
+            defer{sessionLease.invalidate()}
             if runsSnapshotProbe {
                 let result=await PlaybackCDNProbeService.$isAuthorized.withValue(authorized){
                     await PlaybackCDNProbeService.$allowedPreferences.withValue(preferences){
                         await PlaybackCDNProbeService.$prefixReader.withValue({request,count,bare in
-                            try await SharedBoundedPrefixProbe.read(request,limit:count,smallBareHostLimit:bare,session:session)
+                            try Task.checkCancellation()
+                            return try await sessionLease.read(request,limit:count,smallBareHostLimit:bare)
                         }){
                             await PlaybackCDNProbeService.recommendedSnapshot(addressFamilyPreference:family,
                                 playbackURLs:urls,networkServiceType:.background)
@@ -918,7 +920,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                 from: urls, audioURLs: declaredAudioURLs, scope: context.scope, now: Date())
             if !remainingUnobserved.isEmpty, !Task.isCancelled, authorized() {
                 let probedCount = await Self.probeUnobservedDeclaredHostsToRouteHealth(
-                    urls: remainingUnobserved, scope: context.scope, session: session, authorized: authorized)
+                    urls: remainingUnobserved, scope: context.scope, sessionLease: sessionLease, authorized: authorized)
                 if probedCount > 0 {
                     MacPlaybackDiagLogger.write(["event":"liveCDNDeclaredRangeProbe","bvid":bvid,"probedCount":probedCount])
                 }
@@ -974,7 +976,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
     private nonisolated static func probeUnobservedDeclaredHostsToRouteHealth(
         urls: [URL],
         scope: PlaybackCDNRouteHealthScope,
-        session: URLSession,
+        sessionLease: SharedProbeURLSessionLease,
         authorized: @escaping @MainActor @Sendable () -> Bool
     ) async -> Int {
         guard !urls.isEmpty, !scope.isUnknown else { return 0 }
@@ -983,7 +985,7 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
         await withTaskGroup(of: (URL, Int)?.self) { group in
             var nextIndex = 0
             func enqueueNext() {
-                guard nextIndex < urls.count else { return }
+                guard !Task.isCancelled, nextIndex < urls.count else { return }
                 let targetURL = urls[nextIndex]
                 nextIndex += 1
                 group.addTask {
@@ -996,8 +998,9 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
                     request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
                     let startedAt = CACurrentMediaTime()
                     do {
-                        let (http, byteCount) = try await SharedBoundedPrefixProbe.read(
-                            request, limit: 1, smallBareHostLimit: 0, session: session)
+                        try Task.checkCancellation()
+                        let (http, byteCount) = try await sessionLease.read(
+                            request, limit: 1, smallBareHostLimit: 0)
                         guard http.statusCode == 206, byteCount == 1 else { return nil }
                         let rttMs = max(1, Int(((CACurrentMediaTime() - startedAt) * 1_000).rounded()))
                         return (targetURL, rttMs)
@@ -1008,6 +1011,10 @@ nonisolated struct SharedSpeculativePlaybackPlanReceipt:Sendable,CustomStringCon
             }
             for _ in 0..<min(maxConcurrency, urls.count) { enqueueNext() }
             for await outcome in group {
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
                 enqueueNext()
                 guard let (probedURL, rttMs) = outcome,
                       !Task.isCancelled,

@@ -883,10 +883,12 @@ nonisolated enum PlaybackCDNProbeService {
         networkServiceType: NSURLRequest.NetworkServiceType = .responsiveData,
         onProgress: (@Sendable (PlaybackCDNProbeResult) async -> Void)? = nil) async -> PlaybackCDNProbeSnapshot {
         if prefixReader == nil {
-            let session = SharedPlaybackTransport.makePlaybackCDNProbeSession(speedTest: true)
-            defer { session.invalidateAndCancel() }
+            let sessionLease = SharedProbeURLSessionLease(
+                session: SharedPlaybackTransport.makePlaybackCDNProbeSession(speedTest: true))
+            defer { sessionLease.invalidate() }
             return await $prefixReader.withValue({ request, count, bare in
-                try await SharedBoundedPrefixProbe.read(request, limit: count, smallBareHostLimit: bare, session: session)
+                try Task.checkCancellation()
+                return try await sessionLease.read(request, limit: count, smallBareHostLimit: bare)
             }) {
                 await buildSnapshot(addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
                     scope: scope, depth: depth, networkServiceType: networkServiceType, onProgress: onProgress)
@@ -962,6 +964,27 @@ nonisolated enum PlaybackCDNProbeService {
                 }
             }
             return results
+        }
+    }
+    private static func runStructuredRequestWithTimeout<Value: Sendable>(
+        within nanoseconds: UInt64,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value? {
+        guard nanoseconds > 0 else { return nil }
+        try Task.checkCancellation()
+        return try await withThrowingTaskGroup(of: Value?.self) { group in
+            group.addTask {
+                try Task.checkCancellation()
+                return try await operation()
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: nanoseconds)
+                return nil
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { return nil }
+            group.cancelAll()
+            return first
         }
     }
     private static func probe(_ preference: PlaybackCDNPreference,
@@ -1041,7 +1064,8 @@ nonisolated enum PlaybackCDNProbeService {
             let bareLimit = target.mode == .bareHostFallback ? acceptedSmallBodyLimit : 0
             let capturedRequest = request
             let transferStart = ContinuousClock.now
-            let sample = try await PendingTaskDeadline.value(within: requestBudget) {
+            let sample = try await runStructuredRequestWithTimeout(within: requestBudget) {
+                try Task.checkCancellation()
                 if let prefixReader {
                     return try await prefixReader(capturedRequest,effectiveRangeBytes,bareLimit)
                 }
